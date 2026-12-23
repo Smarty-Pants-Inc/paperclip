@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
@@ -8,10 +9,11 @@ import { readRunCancellation } from "../run-cancellation.js";
 import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
 import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
 import { carriedOwnerWait } from "./native-blocker-stall-resume.fork.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
-import { handBackRefusedWaiterMessages } from "./refused-waiter-handback.js";
+import { handBackRefusedWaiterMessages, messagesOwed, taskGoesOnByItself } from "./refused-waiter-handback.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -223,9 +225,8 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     const waitedMs = new Date(clock.now).getTime() - Date.parse(waitingSince);
     since = Date.now() - waitedMs;
     if (input.waitingForOwner && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS && !waiterStopRecorded(run)) {
-      const timeout = await endOwnerWaitAtBound(tx, { ...input, waitingForOwner: input.waitingForOwner, run, waitingSince, waitedMs, now: clock.now });
-      if (await waiterDidNoWork(tx, run)) await finishWaiter(tx, run, input.issueId, timeout, new Date(clock.now));
-      return timeout;
+      // Fork: the attempt that waited closes its log and then ends the run (waiterEnd).
+      return endOwnerWaitAtBound(tx, { ...input, waitingForOwner: input.waitingForOwner, run, waitingSince, waitedMs, now: clock.now });
     }
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
@@ -281,17 +282,28 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   if (waiterStopRecorded(run)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
-  if (!await waiterDidNoWork(tx, run)) return null;
+  // A first attempt can have asked for a process and failed before any provider event. This end takes that run too.
+  if (!await waiterDidNoWork(tx, run, true)) return null;
   const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
     runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
     waitingSince: wait.since as string, waitedMs, now });
-  return finishWaiter(tx, run, coordinator.issueId, timeout, now);
+  // A preparation failed after that wait, or the agent's files were busy: that is what kept the run from its turn.
+  const failure = record(coordinator.failureDetail).lastFailure;
+  const [ended] = await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: now, errorCode: timeout.code,
+    error: typeof failure === "string" ? failure : timeout.message, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now,
+    executionStatusDeliveryId: randomUUID(), // An open page hears of the end, as of every other one (run-lifecycle.ts).
+    ...(typeof failure === "string" ? { contextSnapshot: { ...run.contextSnapshot, [RESUME_PREPARATION_EXHAUSTED_KEY]: true } } : {}) })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
+    .returning();
+  if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  await settleWaiterEnd(tx, ended, coordinator.issueId, now);
+  return ended;
 }
 
 type WaiterTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type WaiterRun = typeof heartbeatRuns.$inferSelect;
 
-export async function waiterDidNoWork(tx: Pick<Db, "select">, run: WaiterRun) {
+export async function waiterDidNoWork(tx: Pick<Db, "select">, run: WaiterRun, mayHaveAskedForAProcess = false) {
   // Only a waiter that holds no session of its own ends here: no provider work, no turn the provider accepted or
   // completed, no result and no checkpoint authority of its own.
   const [authority] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
@@ -301,53 +313,113 @@ export async function waiterDidNoWork(tx: Pick<Db, "select">, run: WaiterRun) {
   const [turn] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.completed"]))).limit(1);
-  return !authority && !result && !turn && !run.sessionIdAfter && !await hasNativeExecutionStartEvidence(tx, run)
+  return !authority && !result && !turn && (mayHaveAskedForAProcess || !run.sessionIdAfter && !await hasNativeExecutionStartEvidence(tx, run))
     && !(await nativeSessionProviderEvidence(tx, [run.id], run.companyId)).size;
 }
 
-/** A failed preparation or busy directory under the exact same-run claim. At the bound, or out of tries,
- * finish under the same task, coordinator and run locks as a refusal. No half-ended claim for teardown to guess at. */
-export async function endWaitingClaim(tx: WaiterTx, run: WaiterRun, owner: typeof nativeRunFinalizations.$inferSelect,
-  exhausted: boolean, cause: string, now: Date) {
-  const wait = sameRunClaimOwnerWait(owner).waitingForOwner;
-  if (typeof wait?.runId !== "string" || typeof wait.controllerBootId !== "string" || typeof wait.since !== "string"
-    || !Number.isFinite(Date.parse(wait.since))) return null;
-  const waitedMs = now.getTime() - Date.parse(wait.since);
-  const overdue = waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS;
-  if ((!overdue && !exhausted) || waiterStopRecorded(run)
-    || owner.issueId !== run.nativeIssueId || owner.resultId || !await waiterDidNoWork(tx, run)) return null;
-  if (overdue) {
-    const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: owner.issueId,
-      runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
-      waitingSince: wait.since, waitedMs, now });
-    await finishWaiter(tx, run, owner.issueId, timeout, now);
-    return timeout;
-  }
-  const error = { code: "adapter_failed", message: `Run preparation exhausted its retries before a turn (${cause}).` };
-  await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: error.code, recoveryState: null,
-    failureDetail: { originalFailureCode: cause, message: error.message, providerEventsExist: false, providerSessionEstablished: false },
-    leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, updatedAt: now,
-  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
-  await finishWaiter(tx, run, owner.issueId, error, now);
-  return error;
+type WaiterOwner = typeof nativeRunFinalizations.$inferSelect;
+type NamedWait = { runId: string; controllerBootId: string; since: string };
+
+function namedWait(value: unknown): NamedWait | null {
+  const wait = record(value);
+  return typeof wait.runId === "string" && typeof wait.controllerBootId === "string" && typeof wait.since === "string"
+    && Number.isFinite(Date.parse(wait.since)) ? wait as NamedWait : null;
 }
 
-/** Every end before a turn leaves the same receipt, releases only its own locks and wakes the same workers. */
-async function finishWaiter(tx: WaiterTx, run: WaiterRun, issueId: string, error: { code: string; message: string }, now: Date) {
-  const [ended] = await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: now, errorCode: error.code,
-    error: error.message, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
-    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
-    .returning();
-  if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+/** A failed preparation or a busy directory under the exact same-run claim, past the bound of the wait it carries or out of
+ * tries: the attempt ends the run instead of handing it back. It still has its log to close, so it does that itself
+ * (waiterEnd) and keeps its claim until then. */
+export async function waitingClaimEnds(tx: WaiterTx, run: WaiterRun, owner: WaiterOwner, exhausted: boolean, now: Date) {
+  const wait = namedWait(sameRunClaimOwnerWait(owner).waitingForOwner);
+  return wait !== null && (exhausted || now.getTime() - Date.parse(wait.since) >= WARM_OWNER_HANDOVER_TIMEOUT_MS)
+    && !waiterStopRecorded(run) && owner.issueId === run.nativeIssueId && !owner.resultId && await waiterDidNoWork(tx, run)
+    && await somethingGoesOn(tx, run, owner.issueId);
+}
+
+/** Whether something follows this end: a person's message goes back in line, or the task starts its next run by itself. If not,
+ * the run fails the ordinary way, which leaves a Retry on the task. */
+const somethingGoesOn = async (tx: Pick<Db, "select">, run: WaiterRun, issueId: string) =>
+  await messagesOwed(tx as Db, { run, issueId }) !== null || await taskGoesOnByItself(tx as Db, run.companyId, issueId);
+
+/** Whether this attempt may end the run as one that only waited: its own live claim, or the wait that it just ended at the bound. */
+async function attemptMayEndWaiter(tx: Pick<Db, "select">, run: WaiterRun, owner: WaiterOwner, leaseOwner: string | undefined) {
+  const ownClaim = owner.phase === "observed" && leaseOwner !== undefined && owner.leaseOwner === leaseOwner
+    && namedWait(sameRunClaimOwnerWait(owner).waitingForOwner);
+  const endedWait = owner.phase === "terminal_failure" && owner.failureCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT && !owner.leaseOwner
+    && namedWait(record(owner.failureDetail).waitingForOwner);
+  return run.status === "running" && run.runtimeMode === "native" && owner.issueId === run.nativeIssueId && !owner.resultId
+    && Boolean(ownClaim || endedWait) && !waiterStopRecorded(run) && await waiterDidNoWork(tx, run)
+    && await somethingGoesOn(tx, run, owner.issueId);
+}
+
+export async function runOnlyWaited(db: Db, scope: { companyId: string; runId: string; leaseOwner?: string }): Promise<boolean> {
+  const [row] = await db.select({ run: heartbeatRuns, owner: nativeRunFinalizations }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId)));
+  return row !== undefined && db.transaction(tx => attemptMayEndWaiter(tx, row.run, row.owner, scope.leaseOwner));
+}
+
+/**
+ * How an attempt ends a run that only waited. The ordinary failure (failRun, failRunSetup) closes the log, names the cause and
+ * settles everything else. These two steps belong to its one status write: `before` takes the task, the coordinator and the
+ * run, and says whether this end still applies (a Stop can have come meanwhile; then the claim is given back and the run fails
+ * the ordinary way). `after` frees the task and hands the unsent messages back in the same commit.
+ */
+export function waiterEnd(scope: { companyId: string; runId: string; leaseOwner?: string; preparationFailed: boolean }) {
+  let owner: WaiterOwner | undefined;
+  const end = {
+    /** Set by that write: the run ended this way, and whether a message went back in line. */
+    ended: false,
+    handedBack: false,
+    async before(db: Db): Promise<boolean> {
+      const tx = db as unknown as WaiterTx;
+      const [bound] = await tx.select({ issueId: nativeRunFinalizations.issueId }).from(nativeRunFinalizations)
+        .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId)));
+      if (!bound) return false;
+      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, bound.issueId))).for("update");
+      [owner] = await tx.select().from(nativeRunFinalizations)
+        .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId))).for("update");
+      const [run] = await tx.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId))).for("update");
+      if (!owner || !run) return false;
+      if (await attemptMayEndWaiter(tx, run, owner, scope.leaseOwner)) return true;
+      if (owner.phase === "observed" && scope.leaseOwner !== undefined && owner.leaseOwner === scope.leaseOwner)
+        await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+          .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId)));
+      return false;
+    },
+    async after(db: Db, ended: WaiterRun): Promise<void> {
+      const tx = db as unknown as WaiterTx, now = new Date();
+      const wait = namedWait(record(owner!.failureDetail).waitingForOwner) ?? namedWait(sameRunClaimOwnerWait(owner!).waitingForOwner);
+      if (scope.preparationFailed) await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: ended.errorCode,
+        recoveryState: null, leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, updatedAt: now,
+        failureDetail: { originalFailureCode: ended.errorCode, message: ended.error, providerEventsExist: false, providerSessionEstablished: false,
+          ...(wait ? { waitingForOwner: wait } : {}) },
+      }).where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId)));
+      await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now,
+        // No try reached the session, so the next run may resume it, also after a person's Retry (failedOnlyOnControllerLease).
+        ...(scope.preparationFailed ? { contextSnapshot: { ...ended.contextSnapshot, [RESUME_PREPARATION_EXHAUSTED_KEY]: true } } : {}) })
+        .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId)));
+      end.ended = true;
+      end.handedBack = await settleWaiterEnd(tx, ended, owner!.issueId, now);
+    },
+  };
+  return end;
+}
+export type WaiterEnd = ReturnType<typeof waiterEnd>;
+
+/** Every end before a turn leaves the same receipt, releases only its own locks and wakes the same workers. Returns whether a
+ * message went back in line. */
+async function settleWaiterEnd(tx: WaiterTx, run: WaiterRun, issueId: string, now: Date): Promise<boolean> {
   // It decided nothing for the task: the saved-receipt worker reads this mark and hands on what waited behind it.
   await tx.update(nativeRunFinalizations).set({
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb`,
   }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
   // A person's messages that started it (its own claimed wake, and wakes merged into it) were never sent: hand them
   // back once, in order, before that claim settles.
-  await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId });
+  const handedBack = await handBackRefusedWaiterMessages(tx as unknown as Db, { run, issueId }) !== null;
   // Its own claimed wake ends with it, as a run's end settles it.
-  await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await settleNativeTerminalWake(tx as unknown as Db, run);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
@@ -365,7 +437,9 @@ async function finishWaiter(tx: WaiterTx, run: WaiterRun, issueId: string, error
   await notifyNativeFinalizationWork(tx, { companyId: run.companyId, issueId, runId: run.id });
   // A refusal may have no executor left to return the session's box. Wake its lease worker on the same commit.
   await notifyLiveResourceRecovery(tx, { companyId: run.companyId, runId: run.id });
-  return ended;
+  // Fork: no attempt may be left to close the run's debug trace.
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.obsoleteStallTraceSeal);
+  return handedBack;
 }
 
 /**
@@ -468,9 +542,15 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
     // a deferral, instead of being due again at a bound that has already passed. The bound decides before the
     // deferral limit, so a run reaching both ends with the named hand-over timeout.
     const exhausted = deferrals >= input.maxDeferrals;
-    const end = await endWaitingClaim(tx, run, owner, exhausted, NATIVE_AGENT_DIRECTORY_BUSY_WAIT, new Date(clock.now));
-    if (end instanceof NativeWarmOwnerHandoverTimeoutError) endedAtBound(end);
-    if (end || exhausted) return "refused";
+    const claimedWait = namedWait(sameRunClaimOwnerWait(owner).waitingForOwner);
+    const waitedMs = claimedWait ? new Date(clock.now).getTime() - Date.parse(claimedWait.since) : 0;
+    if (claimedWait && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS && !waiterStopRecorded(run)) {
+      endedAtBound(await endOwnerWaitAtBound(tx, { companyId: input.companyId, agentId: run.agentId, issueId: current.issueId,
+        runId: input.runId, waitingForOwner: { runId: claimedWait.runId, controllerBootId: claimedWait.controllerBootId },
+        run, waitingSince: claimedWait.since, waitedMs, now: clock.now }));
+      return "refused";
+    }
+    if (exhausted) return "refused";
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: current.issueId, runId: input.runId });
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
@@ -496,6 +576,7 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
         providerSessionEstablished: false, providerEventsExist: false,
         ...carried,
         ...(fromSameRunClaim ? { [FROM_SAME_RUN_CLAIM_KEY]: true } : {}),
+        ...(carried === claimed && claimed.waitingForOwner ? { lastFailure: "Another run of this agent is still using its files" } : {}),
         ...detail,
         originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
         message: "Waiting for another run of this agent to finish with its files.",

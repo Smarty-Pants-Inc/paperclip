@@ -30,7 +30,8 @@ import { repairLostNativeReviews } from "./recovery/pending-native-review-recove
 import { registerQueuedRunDispatchWork, registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
-import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
+import { redactCurrentUserText } from "../log-redaction.js";
+import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, runOnlyWaited, waiterEnd, type WaiterEnd, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
@@ -88,7 +89,7 @@ import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-wo
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
-import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { createHeartbeatRunCompletion, maskedFailureText } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
@@ -2496,19 +2497,23 @@ export function heartbeatService(
     let requiredWorkspaceRestoreEvidence: Record<string, unknown> | null = null;
     let providerResourceDispositionForRun:
       ProviderResourceDisposition | undefined;
-    let waitingClaimEnded = false;
+    // Fork: set when this attempt ends a run that has only waited for another server's session.
+    let endingWaiter: WaiterEnd | undefined, saveAttemptLog: (() => Promise<void>) | undefined;
+    const waiterScope = { companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner };
     const preserveNativeWorkspaceOnFailure = async (preparationFailure?: { error: unknown }) => {
       const failureRun = await getRun(run.id);
       if (failureRun?.runtimeMode === "native"
         && (parseObject(failureRun.runnerProfileJson?.nativeWorkspaceSync).state === "prepared"
           || parseObject(failureRun.runnerProfileJson?.remoteWorkspace).state === "prepared")) {
         if (!nativeRunHasNoWorkspaceAccess(failureRun)) providerResourceDispositionForRun = "stop_and_retain";
+        // Fork: a run that only waited keeps its box for the conversation. It changed no file, so no broken folder is recorded.
+        if (endingWaiter) return true;
         // Workspace preservation ends an owned retry. Give an unstarted session its bounded
         // preparation retry first; checkpoint resumes still use the original failure path.
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
-          if (outcome === "ended") { waitingClaimEnded = true; return true; }
+          if (outcome === "ends") { endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: true }); return true; }
           if (outcome === "handed_back" || outcome === "not_owned") {
             nativeOwnershipHeld = true;
             return false;
@@ -2542,12 +2547,15 @@ export function heartbeatService(
       awaitingPredecessorRetirement = Boolean(instructionWorkingCopy?.nativeInstructionReservation);
       const nextAttemptAt = new Date(Date.now()
         + (awaitingPredecessorRetirement ? RESUME_PREPARATION_RETIREMENT_BOUND_MS : RESUME_PREPARATION_RETRY_MS));
+      await saveAttemptLog?.(); // Fork: another server may take the run once it is handed back.
+      const userRedaction = await getCurrentUserRedactionOptions();
+      const failureText = maskedFailureText(failureError, text => redactCurrentUserText(identityRedactor.redact(text), userRedaction)).slice(0, 2_000);
       const handBack = await handBackFailedResumePreparation({ db, companyId: run.companyId, runId: run.id,
-        ...claim, failure, nextAttemptAt }).catch(handBackError => {
+        ...claim, failure, nextAttemptAt, failureText }).catch(handBackError => {
         logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
         return null;
       });
-      if (handBack?.outcome === "ended" || handBack?.outcome === "preserve_workspace") return handBack.outcome;
+      if (handBack?.outcome === "ends" || handBack?.outcome === "preserve_workspace") return handBack.outcome;
       if (handBack?.outcome === "handed_back") {
         nativeSessionResumeScheduled = true;
         // Due when the hand-back made it due: never past the bound of an owner wait the retry carries.
@@ -4343,6 +4351,8 @@ export function heartbeatService(
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
         signal: executionControl.controller.signal,
       });
+      saveAttemptLog = () => runOutput.saveBeforeHandBack(runLogStore)
+        .catch(() => { logger.warn({ runId }, "failed to save the run log of an attempt that may be handed back"); });
       const goalCheckpointSession: {
         current: {
           params: Record<string, unknown>;
@@ -4807,7 +4817,9 @@ export function heartbeatService(
             (err instanceof StaleExecutionContinuationError && err.code === "continuation_provider_changed")) throw err;
         await persistUsageCaptureFailure?.();
         if (err instanceof AgentDirectoryPreparationDeferral) {
-          await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
+          // Fork: this can be the end of a run that only waited. Then its failure closes the log, with size and digest.
+          if (runOptions.nativeResumeClaim) await saveAttemptLog();
+          else await runOutput.closeDeferredAttempt(runLogStore).catch(() => {
             logger.warn({ runId }, "failed to finalize run log before deferring preparation");
           });
         }
@@ -4824,14 +4836,18 @@ export function heartbeatService(
           // The owner wait this attempt carried passed its bound while its files were busy: the run ends there, as
           // the owner wait itself ends it (session kept), instead of being deferred again.
           if (!(boundEnd instanceof NativeWarmOwnerHandoverTimeoutError)) throw boundEnd;
-          err = boundEnd;
+          // Fork: a run that only waited names what kept it from its turn, the busy files.
+          if (!await runOnlyWaited(db, waiterScope)) err = boundEnd;
           agentDirectoryDeferral = "refused";
         }
-        // An owner-wait deadline or exhausted busy claim can already have ended this run under its locks.
-        // Do not try to hand back a closed claim: teardown still owns the log, trace and lease.
-        if ((err instanceof NativeWarmOwnerHandoverTimeoutError || agentDirectoryDeferral === "refused")
-          && (await getRun(run.id))?.status === "failed") return;
+        // Fork: an owner wait past its deadline, or a busy claim out of tries. This claim is not handed back; the run ends below.
+        if ((err instanceof NativeWarmOwnerHandoverTimeoutError || agentDirectoryDeferral === "refused") && await runOnlyWaited(db, waiterScope))
+          endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: agentDirectoryDeferral === "refused" });
         if (agentDirectoryDeferral === "deferred") {
+          // Fork: the next attempt writes the log on. This one gives its writer up.
+          if (runOptions.nativeResumeClaim) await runOutput.closeDeferredAttempt(runLogStore, true).catch(() => {
+            logger.warn({ runId }, "failed to give up the run log after deferring preparation");
+          });
           nativeSessionResumeScheduled = true;
           return;
         }
@@ -5051,7 +5067,7 @@ export function heartbeatService(
           return null;
         });
         const workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure({ error: err });
-        if (resumeHandedBack || waitingClaimEnded) return;
+        if (resumeHandedBack) return;
         if (!predecessorRetirementFallback && !workspacePreserved) {
           const claim = runOptions.nativeRestartRecovery;
           let releaseFailed = false;
@@ -5080,10 +5096,13 @@ export function heartbeatService(
           nativeLeaseOwner: runOptions.nativeLeaseOwner,
           nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
-          deferRetirementRetry: finish => { retirementRetry.finish = finish; },
+          deferRetirementRetry: finish => { retirementRetry.finish = finish; }, waiterEnd: endingWaiter,
         });
         // The failed run's workspace could not be proven unchanged: keep it as today.
-        if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
+        // Fork: so is that of a run that did not end as one that only waited after all (a Stop came first).
+        const ordinaryEnd = endingWaiter?.ended === false;
+        if (ordinaryEnd) endingWaiter = undefined;
+        if (failed?.preserveFailedWorkspace || ordinaryEnd) await preserveNativeWorkspaceOnFailure();
       }
     } catch (outerErr) {
       if (outerErr instanceof ConfigurationSupersededFailure) {
@@ -5215,15 +5234,16 @@ export function heartbeatService(
           logger.info({ runId: run.id }, "run preparation stopped after cancellation");
         } else {
           await preserveNativeWorkspaceOnFailure({ error: outerErr });
-          if (!resumeHandedBack && !waitingClaimEnded && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+          if (!resumeHandedBack && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
               // The claim was just given back: recovery may already own the run, so only a lapsed lease may be failed.
               ...(configurationSupersessionClaimReleased ? { onlyWhileNativeLeaseLapsed: true as const } : {}),
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
-              identityRedactor, readFailureReportSecrets,
+              identityRedactor, readFailureReportSecrets, waiterEnd: endingWaiter,
             });
+            if (endingWaiter?.ended === false) { endingWaiter = undefined; await preserveNativeWorkspaceOnFailure(); } // Fork: as above.
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
           } else {
             logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),

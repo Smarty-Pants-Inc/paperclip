@@ -3,27 +3,42 @@
 // re-check, although the other server had handed the conversation over. If the wait ends before a turn, the next run must
 // get the message once, in the same conversation. Real queue, workers, PostgreSQL, executor and Runner; the other server
 // is a process of its own. The provider and sandbox service are stand-ins.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, cp, stat } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { eq, sql } from "drizzle-orm";
-import { afterEach, expect } from "vitest";
-import { agents, agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { afterEach, expect, vi } from "vitest";
+import { agents, agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, workspaceOperations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { registerProviderTraceRetentionWork } from "../provider-trace-retention-work.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { issueService } from "../issues.js";
-import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory } from "./native-controller-recovery.js";
+import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, waiterEnd } from "./native-controller-recovery.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 
 const WORDS = "Can you look at April as well?";
+
+/** Another run of the agent uses its files, as the product finds it when it prepares them. */
+const files = vi.hoisted(() => ({ inUse: false }));
+vi.mock("../agent-directory-working-copies.js", async original => {
+  const real = await original<typeof import("../agent-directory-working-copies.js")>();
+  return { ...real, agentDirectoryWorkingCopyService: (...args: Parameters<typeof real.agentDirectoryWorkingCopyService>) => {
+    const service = real.agentDirectoryWorkingCopyService(...args);
+    return { ...service, prepare: async (...input: Parameters<typeof service.prepare>) => {
+      if (files.inUse) throw new real.AgentDirectoryOperationBusyError();
+      return service.prepare(...input);
+    } };
+  } };
+});
 
 describeEmbeddedPostgres("a comment on a blocked task whose conversation another server holds", () => {
   // Hooks run in list order: close the warm sessions before nativeRestartFixture closes the database.
@@ -54,7 +69,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       heartbeat.resumeRemoteStopComments, canRun);
     const started = [recovery, heartbeat.registerNativeEnvironmentSettlementWork(coordinator, canRun),
       heartbeat.registerResidualRecoveryWork(coordinator, canRun), heartbeat.registerDeferredReceiptWork(coordinator, canRun),
-      heartbeat.registerRunDispatchWork(coordinator, canRun), heartbeat.registerCancelledWorkspacePreservationWork(coordinator, canRun), cleanup];
+      heartbeat.registerRunDispatchWork(coordinator, canRun), heartbeat.registerCancelledWorkspacePreservationWork(coordinator, canRun), cleanup,
+      registerProviderTraceRetentionWork(t.db, coordinator, canRun)];
     workers.push(...started);
     for (const worker of started) await worker.ready;
   }
@@ -63,9 +79,9 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     .catch(error => { if (error !== rollback) throw error; });
 
   /** An assignment never waits here: it starts a conversation of its own. A start by hand carries the old one on. */
-  type Wake = "comment" | "by hand";
+  type Wake = "comment" | "by hand" | "agent comment";
   /** One turn on the other server, which keeps the session warm. Then a wake starts a run here, and it waits. */
-  async function runWaits(status: "in_progress" | "blocked" | "todo", dependency: boolean, wake: Wake = "comment", agentFiles = false) {
+  async function runWaits(status: "in_progress" | "blocked" | "todo" | "in_review", dependency: boolean, wake: Wake = "comment", agentFiles = false) {
     await setup(agentFiles);
     if (agentFiles) {
       // Each server has a separate home. Give both the test agent's managed instructions.
@@ -79,9 +95,10 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     if (dependency) await openDependency();
     await t.db.update(issues).set({ status, completedAt: null }).where(eq(issues.id, t.issueId));
-    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: WORDS }).returning();
-    await t.heartbeat.wakeup(t.agentId, wake === "comment" ? { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: WORDS,
+      ...(wake === "agent comment" ? { authorType: "agent", authorAgentId: await colleague() } : { authorType: "user", authorUserId: t.owner }) }).returning();
+    await t.heartbeat.wakeup(t.agentId, wake !== "by hand" ? { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: wake === "comment" ? "user" : "agent", requestedByActorId: comment!.authorAgentId ?? t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } }
       : { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: t.owner,
         payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } });
@@ -95,6 +112,11 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!.failureDetail,
       { timeout: 30_000, interval: 250 }).toMatchObject({ warmSessionClosed: {} });
     return { comment: comment!, second, claim };
+  }
+  async function colleague() {
+    const [agent] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Colleague", role: "engineer", status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" }, runtimeConfig: {}, permissions: {} }).returning();
+    return agent!.id;
   }
   async function openDependency(db: Db = t.db) {
     const blocker = randomUUID();
@@ -174,8 +196,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await compared(second.id);
     const input = { companyId: t.companyId, ...taken!, retryAt: new Date() };
     if (how === "failed preparation") {
-      await handBackFailedResumePreparation({ db: t.db, ...input, nextAttemptAt: input.retryAt, maxHandBacks: end === "bound" ? 3 : 0,
-        failure: describeReattachPreparationFailure(new Error("instructions"), "instructions") });
+      expect(await handBackFailedResumePreparation({ db: t.db, ...input, nextAttemptAt: input.retryAt, maxHandBacks: end === "bound" ? 3 : 0,
+        failure: describeReattachPreparationFailure(new Error("instructions"), "instructions") })).toEqual({ outcome: "ends" });
     } else if (end === "exhausted") {
       await deferNativeRunForBusyAgentDirectory(t.db, { ...input, maxDeferrals: 0 });
     } else {
@@ -184,8 +206,18 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
         : deferNativeRunForBusyAgentDirectory(t.db, { ...input, maxDeferrals: 3 });
       await expect(result).rejects.toMatchObject({ code: "native_warm_owner_handover_timeout" });
     }
+    await attemptEnds(second.id, taken!.leaseOwner, how !== "owner", end === "bound" ? "native_warm_owner_handover_timeout" : "adapter_failed");
     await expectAnswer(waiting, end === "bound" ? "native_warm_owner_handover_timeout" : "adapter_failed");
   }, 260_000);
+
+  /** The attempt's own failure path writes the end (failRun). Here only its one write, for the cases above. */
+  const attemptEnds = (runId: string, leaseOwner: string, preparationFailed: boolean, errorCode: string) => t.db.transaction(async tx => {
+    const end = waiterEnd({ companyId: t.companyId, runId, leaseOwner, preparationFailed }), db = tx as unknown as Db;
+    expect(await end.before(db)).toBe(true);
+    const [ended] = await db.update(heartbeatRuns).set({ status: "failed", error: "fixture", errorCode, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId)).returning();
+    await end.after(db, ended!);
+    expect(end.handedBack).toBe(true);
+  });
 
   boxIt.each([
     ["failed preparation", "open"], ["busy files", "open"],
@@ -221,7 +253,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   }, 260_000);
 
   boxIt("parks the message instead of offering it again if the replacement also waits and fails", async () => {
-    const { second, comment } = await runWaits("in_progress", false);
+    const { second, comment } = await runWaits("in_progress", true);
     // The claim has the receipt that got a replacement through the queue.
     await t.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({
       handedBackInput: { sourceRunId: (await t.runs())[0]!.id, status: "in_progress", statusVersion: 0, lastStatusDecisionId: null },
@@ -239,7 +271,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     } });
     expect(await t.heard(WORDS)).toBe(0);
     const comments = await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId));
-    expect(comments.filter(c => c.body.includes("Retry") && c.body.includes("saved"))).toHaveLength(1);
+    expect(comments.filter(c => c.body.includes("Send a new message to try again"))).toHaveLength(1);
   }
 
   boxIt.each(["opens again", "stays shut"])("uses all attempts with an open dependency; the test agent's directory %s", async how => {
@@ -274,6 +306,134 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await answered(waiting);
   }, 300_000);
 
+  const row = async (runId: string) => (await t.runs()).find(r => r.id === runId)!;
+  /** What a run leaves behind: a whole log from the moment it is seen as failed, its real failure, and a closed trace. */
+  async function expectRecord(runId: string, failure: RegExp, inAttempt: boolean, ended: () => Promise<void>) {
+    let first = await row(runId);
+    for (const end = Date.now() + 100_000; first.status === "running" && Date.now() < end; first = await row(runId)) await new Promise(r => setTimeout(r, 10));
+    await ended();
+    const read = async () => { let text = "", offset: number | undefined = 0;
+      while (offset !== undefined) { const page = await t.heartbeat.readLog(runId, { offset }); text += page.content; offset = page.nextOffset; }
+      return text; };
+    const text = await read();
+    expect.soft(first.status).toBe("failed");
+    expect.soft(text.length, "the run wrote a log").toBeGreaterThan(0);
+    if (inAttempt) expect.soft({ bytes: first.logBytes, sha256: first.logSha256 }).toEqual({ bytes: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") });
+    // A re-check can run on another server than the one that wrote the log. It leaves the log open, and every line can be read.
+    else expect.soft(first.logBytes).toBeNull();
+    expect.soft(first.error).toMatch(failure);
+    expect.soft(first.contextSnapshot?.resumePreparationExhausted).toBe(true);
+    const events = async (type: string) => (await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, type)))).map(e => e.message);
+    if (inAttempt) await expect.poll(() => events("error"), { timeout: 20_000 }).toEqual([expect.stringMatching(failure)]);
+    expect.soft(first.executionStatusDeliveryId, "open pages are told").not.toBeNull();
+    await expect.poll(async () => (await t.db.select({ status: providerTraceRecords.status }).from(providerTraceRecords).where(eq(providerTraceRecords.runId, runId)))
+      .map(r => r.status), { timeout: 40_000, interval: 250 }).toEqual([expect.not.stringMatching("capturing")]);
+    await t.heartbeat.drainActiveRunExecutions();
+    expect.soft(await read(), "nothing comes after the end").toBe(text);
+  }
+  boxIt.each([
+    ["failed preparation", "exhausted"], ["failed preparation", "bound"], ["failed preparation", "bound, in the re-check"],
+    ["busy files", "exhausted"], ["busy files", "bound"],
+  ] as const)("leaves a whole record, and hands the trace setting on, when it ends by itself after %s (%s)", async (how, end) => {
+    const waiting = await runWaits("in_progress", false, "comment", true), { second } = waiting;
+    const debug = { providerTrace: "raw" };
+    await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, debug,
+      ...(end === "exhausted" ? { resumePreparationHandBacks: 3, agentDirectoryBusyDeferrals: 30 } : {}) } }).where(eq(heartbeatRuns.id, second.id));
+    // A claim that came back names the same wait in its history.
+    const overdue = async () => {
+      const { since } = (await waiting.claim()).failureDetail!.waitingForOwner as { since: string }, long = new Date(Date.now() - 601_000).toISOString();
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0),
+        failureDetail: sql`replace(${nativeRunFinalizations.failureDetail}::text, ${since}, ${long})::jsonb`,
+        recoveryHistory: sql`replace(${nativeRunFinalizations.recoveryHistory}::text, ${since}, ${long})::jsonb` }).where(eq(nativeRunFinalizations.runId, second.id));
+    };
+    await t.db.update(heartbeatRuns).set({ executionStatusDeliveryId: null }).where(eq(heartbeatRuns.id, second.id));
+    if (end === "bound") await overdue();
+    else await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, second.id));
+    const directory = dirname(t.agentFiles), mode = (await stat(directory)).mode & 0o777;
+    const free = async () => { files.inUse = false; await chmod(directory, mode); };
+    files.inUse = how === "busy files";
+    if (how === "failed preparation") await chmod(directory, 0);
+    try {
+      await startWorkers();
+      const failure = how === "busy files" ? /still using its files/ : /EACCES|permission/i;
+      const ended = end === "bound, in the re-check" ? null : expectRecord(second.id, failure, true, free);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      if (!ended) {
+        await expect.poll(async () => (await waiting.claim()).failureCode, { timeout: 40_000, interval: 50 }).toBe("resume_preparation_failed");
+        await pause("pause");
+        await t.heartbeat.drainActiveRunExecutions();
+        await expect.poll(async () => {
+          if ((await waiting.claim()).phase === "retryable_failure") await overdue();
+          await take(t.db, second.id, 0);
+          return (await row(second.id)).status;
+        }, { timeout: 40_000, interval: 250 }).toBe("failed");
+      }
+      await (ended ?? expectRecord(second.id, failure, false, free));
+    } finally { await free(); }
+    if (end === "bound, in the re-check") await pause("resume");
+    await answered(waiting);
+    expect((await t.runs())[2]!.contextSnapshot?.debug).toEqual(debug);
+  }, 300_000);
+
+  /** The test agent's folder cannot be opened, so every start fails. */
+  async function shutFolder() {
+    const directory = dirname(t.agentFiles), mode = (await stat(directory)).mode & 0o777;
+    await chmod(directory, 0);
+    return () => chmod(directory, mode);
+  }
+  const startsAgain = async (runId: string) => {
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+  };
+
+  boxIt.each<["agent comment" | "by hand", "in_progress" | "blocked" | "in_review", boolean]>([
+    ["agent comment", "in_progress", true], ["agent comment", "blocked", true], ["agent comment", "in_review", false], ["by hand", "in_review", false],
+  ])("leaves a Retry or an answer when its tries are used up and no person's message goes back: %s, task %s, open dependency %s", async (wake, status, dependency) => {
+    const { second } = await runWaits(status, dependency, wake, true);
+    const open = await shutFolder();
+    try {
+      await startWorkers();
+      await startsAgain(second.id);
+      await expect.poll(async () => (await row(second.id)).status, { timeout: 150_000, interval: 100 }).toBe("failed");
+    } finally { await open(); }
+    const recovery = t.heartbeat.registerIssueStateRecoveryWork(coordinator, () => true);
+    workers.push(recovery);
+    await recovery.ready;
+    // As without this change: the page offers Retry, or the product goes on by itself and answers.
+    await expect.poll(async () => {
+      const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+      return (await taskInterruptionPresentation(t.db, task!))?.canRetry === true || (await t.holds()).some(h => h.status === "active")
+        || (await t.runs()).slice(2).some(run => run.status === "succeeded");
+    }, { timeout: 150_000, interval: 500 }).toBe(true);
+  }, 300_000);
+
+  boxIt("says nothing when the replacement fails too but the task goes on by itself", async () => {
+    const waiting = await runWaits("in_progress", false, "comment", true), { second } = waiting;
+    const open = await shutFolder();
+    try {
+      await startWorkers();
+      const recovery = t.heartbeat.registerIssueStateRecoveryWork(coordinator, () => true);
+      workers.push(recovery);
+      await recovery.ready;
+      await startsAgain(second.id);
+      await expect.poll(async () => (await t.runs())[2]?.status, { timeout: 200_000, interval: 20 }).toBe("failed");
+    } finally { await open(); }
+    await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 150_000, interval: 250 }).toBe("succeeded");
+    expect((await t.runs()).filter(run => run.status === "succeeded"), "one run answers it").toHaveLength(2);
+    // Not counted by turns: that run can be told a saved message a second time. That is older than this change.
+    expect(await t.heard(WORDS)).toBeGreaterThan(0);
+    const comments = await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId));
+    expect(comments.filter(c => !c.authorUserId && !c.authorAgentId).map(c => c.body), "no notice beside the answer").toEqual([]);
+  }, 420_000);
+
+  boxIt("ends a refused run at its bound, also when an earlier start had asked for a process", async () => {
+    const { second } = await runWaits("in_progress", false, "by hand");
+    await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: second.id, seq: 9_999, eventType: "native.process_start_requested" });
+    await pause("pause");
+    await take(t.db, second.id, 11);
+    expect(await row(second.id)).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+  }, 200_000);
+
   boxIt.each(["open dependency", "person blocked"])("answers after all preparation tries fail without a pause (%s)", async why => {
     const waiting = await runWaits("in_progress", why === "open dependency"), { second } = waiting;
     if (why === "person blocked") await block("person");
@@ -284,6 +444,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       if (i === 3) await startWorkers();
       await handBackFailedResumePreparation({ db: t.db, companyId: t.companyId, ...taken!, nextAttemptAt: new Date(),
         failure: describeReattachPreparationFailure(new Error("instructions"), "instructions") });
+      if (i === 3) await attemptEnds(second.id, taken!.leaseOwner, true, "adapter_failed");
     }
     expect((await t.runs())[1]).toMatchObject({ status: "failed", errorCode: "adapter_failed", contextSnapshot: { resumePreparationHandBacks: 3 } });
     await answered(waiting);

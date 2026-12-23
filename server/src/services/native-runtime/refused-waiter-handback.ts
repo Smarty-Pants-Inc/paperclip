@@ -3,6 +3,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } fr
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
+import { issueService } from "../issues.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { SavedDecision } from "./handed-back-input-authority.js";
@@ -10,6 +11,10 @@ import type { SavedDecision } from "./handed-back-input-authority.js";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The debug-trace setting of a run, for the run that takes its place. A saved wake is not asked for it again. */
+const traceSetting = (context: Record<string, unknown>) => Object.fromEntries(["debug", "providerTraceRequestedBy", "providerTraceRequestSource"]
+  .filter(name => context[name] != null).map(name => [name, context[name]]));
 
 /** The payload mark of input a run handed back unsent: saved input, not a new person's act. */
 const HANDED_BACK_INPUT_KEY = "handedBackInput";
@@ -22,27 +27,24 @@ export function handedBackDecision(wakeId: string, payload: unknown): SavedDecis
     lastStatusDecisionId: typeof mark.lastStatusDecisionId === "string" ? mark.lastStatusDecisionId : null };
 }
 
-/** Only beside the one saved receipt, under the task and run locks. No new wake. */
-export function sayReplacementFailed(tx: Parameters<typeof insertIssueComment>[0], companyId: string, issueId: string) {
-  return insertIssueComment(tx, { companyId, issueId,
-    body: "The next run also stopped before it could answer your saved message. Press Retry to continue.",
+/** An open task that waits for no other one: the product's own recovery starts its next run. */
+export async function taskGoesOnByItself(db: Db, companyId: string, issueId: string): Promise<boolean> {
+  const [task] = await db.select({ status: issues.status }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  return task !== undefined && ["todo", "in_progress"].includes(task.status)
+    && (await issueService(db).getDependencyReadiness(issueId, db)).isDependencyReady;
+}
+
+/** Only beside the one saved receipt, under the task and run locks. No new wake. An open task that nothing holds is started
+ * once more by the product's own recovery, which answers the message: then there is nothing to ask for. */
+export async function sayReplacementFailed(tx: Parameters<typeof insertIssueComment>[0], companyId: string, issueId: string) {
+  if (await taskGoesOnByItself(tx as unknown as Db, companyId, issueId)) return;
+  await insertIssueComment(tx, { companyId, issueId,
+    body: "The next run also stopped before it could answer your saved message. Send a new message to try again.",
     presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
 }
 
-/**
- * A refused waiter that ended at its bound (endRefusedOwnerWaitAtBound) sent no provider turn. Its own claimed wake,
- * and the wakes merged into it, can be a person's messages: they started the run, and the run never sent them. Before
- * that claim settles, hand the still-owed messages back once, in their order, as one saved receipt: the failed run's
- * pre-dispatch input handback (`continuous-unanswered:<run>`, as native-predispatch-input.ts), marked as handed back
- * (`handedBackInput`, with the task's board decision it was saved under), not a new person's act. Nothing starts
- * here: the saved-receipt worker offers it as the task's next turn under the task's lock, and only while it is still
- * current (handed-back-input-authority.ts); a newer block, a Stop or a hold keeps it saved. Messages a live run or another
- * saved wake already carries stay theirs, and the rest keep the person's queued order. Written under the end's row
- * locks (task, coordinator, run); returns the receipt's id, or null when nothing is owed.
- */
-export async function handBackRefusedWaiterMessages(tx: Db, input: {
-  run: typeof heartbeatRuns.$inferSelect; issueId: string;
-}): Promise<string | null> {
+/** A person's messages that this run would hand back, in their order, or null when it owes none. Read under the task's lock. */
+export async function messagesOwed(tx: Db, input: { run: typeof heartbeatRuns.$inferSelect; issueId: string }) {
   const { run, issueId } = input;
   const key = `continuous-unanswered:${run.id}`;
   if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -77,6 +79,28 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
   ))).map(comment => [comment.id, comment.authorUserId!]));
   const ids = candidates.filter(id => live.has(id) && !owned.has(id));
   if (!ids.length) return null;
+  return { claims, context, live, ids };
+}
+
+/**
+ * A refused waiter that ended at its bound (endRefusedOwnerWaitAtBound) sent no provider turn. Its own claimed wake,
+ * and the wakes merged into it, can be a person's messages: they started the run, and the run never sent them. Before
+ * that claim settles, hand the still-owed messages back once, in their order, as one saved receipt: the failed run's
+ * pre-dispatch input handback (`continuous-unanswered:<run>`, as native-predispatch-input.ts), marked as handed back
+ * (`handedBackInput`, with the task's board decision it was saved under), not a new person's act. Nothing starts
+ * here: the saved-receipt worker offers it as the task's next turn under the task's lock, and only while it is still
+ * current (handed-back-input-authority.ts); a newer block, a Stop or a hold keeps it saved. Messages a live run or another
+ * saved wake already carries stay theirs, and the rest keep the person's queued order. Written under the end's row
+ * locks (task, coordinator, run); returns the receipt's id, or null when nothing is owed.
+ */
+export async function handBackRefusedWaiterMessages(tx: Db, input: {
+  run: typeof heartbeatRuns.$inferSelect; issueId: string;
+}): Promise<string | null> {
+  const { run, issueId } = input;
+  const key = `continuous-unanswered:${run.id}`;
+  const owed = await messagesOwed(tx, input);
+  if (!owed) return null;
+  const { claims, context, live, ids } = owed;
   const own = claims.find(claim => claim.id === run.wakeupRequestId);
   // A replacement that also waited gets no further automatic turn. Use the normal failed-start
   // receipt so Retry or new input can still carry the unanswered comment.
@@ -90,7 +114,7 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
     payload: withQueuedCommentIdsInWakePayload({ issueId, mutation: "comment", preDispatchSourceRunId: run.id,
       ...(replacement ? { preDispatchInputOnly: true } : { [HANDED_BACK_INPUT_KEY]: {
         sourceRunId: run.id, status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId } }),
-      _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented" }, ids) }, ids),
+      _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented", ...traceSetting(context) }, ids) }, ids),
     requestedByActorType: "user", requestedByActorId: live.get(ids.at(-1)!)!,
     // It stands for the waiter's own request, so it keeps that request's place in dispatch order.
     requestedAt, idempotencyKey: key,

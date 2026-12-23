@@ -18,7 +18,7 @@ import type { ReattachPreparationFailure } from "../heartbeat/reattach-preparati
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { dueWithinOwnerWaitBound, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
-import { endWaitingClaim, waiterStopRecorded, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
+import { waiterStopRecorded, waitingClaimEnds, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 
 export const NATIVE_SESSION_EXECUTION_LEASE_TTL_MS = 20 * 60_000;
 const NATIVE_SESSION_EXECUTION_LEASE_RENEW_INTERVAL_MS = 5 * 60_000;
@@ -354,7 +354,8 @@ export type ResumePreparationHandBack =
   | { outcome: "handed_back"; count: number; event: AppendHeartbeatRunEventResult["row"];
       /** When the retry is due: never past the bound of an owner wait it carries. */ nextAttemptAt: Date }
   | { outcome: "released"; reason: "bound_reached" | "stop_requested"; count: number }
-  | { outcome: "ended" }
+  /** Fork: a run that only waited is over. The attempt keeps its claim and ends it (waiterEnd). */
+  | { outcome: "ends" }
   | { outcome: "preserve_workspace" }
   | { outcome: "not_owned" };
 
@@ -370,6 +371,8 @@ export type ResumePreparationHandBack =
 export async function handBackFailedResumePreparation(input: {
   db: Db; companyId: string; runId: string; leaseOwner: string; attempt: number; failure: ReattachPreparationFailure; nextAttemptAt: Date;
   maxHandBacks?: number;
+  /** Fork: the failure in words, already masked, for a run that ends while it waits for its next try. */
+  failureText?: string;
 }): Promise<ResumePreparationHandBack> {
   const maxHandBacks = input.maxHandBacks ?? RESUME_PREPARATION_MAX_HAND_BACKS;
   return input.db.transaction(async tx => {
@@ -406,8 +409,7 @@ export async function handBackFailedResumePreparation(input: {
     const context = { ...(run.contextSnapshot ?? {}) } as Record<string, unknown>;
     const count = typeof context.resumePreparationHandBacks === "number" ? context.resumePreparationHandBacks : 0;
     const stopRequested = waiterStopRecorded(run);
-    if (await endWaitingClaim(tx, run, coordinator, count >= maxHandBacks, RESUME_PREPARATION_FAILED, new Date()))
-      return { outcome: "ended" as const };
+    if (await waitingClaimEnds(tx, run, coordinator, count >= maxHandBacks, new Date())) return { outcome: "ends" as const };
     if (stopRequested || count >= maxHandBacks) {
       await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
         .where(eq(nativeRunFinalizations.runId, input.runId));
@@ -433,7 +435,7 @@ export async function handBackFailedResumePreparation(input: {
       failureDetail: { originalFailureCode: RESUME_PREPARATION_FAILED,
         message: "Preparation failed on a same-run retry before any provider work; the same run is retried.",
         recoveryMode: evidence.recoveryMode, providerSessionEstablished: false, providerEventsExist: false,
-        ...(waitingForOwner ? { waitingForOwner } : {}),
+        ...(waitingForOwner ? { waitingForOwner, ...(input.failureText ? { lastFailure: input.failureText } : {}) } : {}),
         resumePreparationFailure: { ...input.failure } },
       updatedAt: new Date(),
     }).where(eq(nativeRunFinalizations.runId, input.runId));

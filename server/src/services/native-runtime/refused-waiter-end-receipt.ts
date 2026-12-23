@@ -1,8 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-recovery-wait-codes.js";
 
-/** Set by finishWaiter at the wait deadline or on the last preparation attempt, only before any turn. */
+/** Set by settleWaiterEnd at the wait deadline or on the last preparation attempt, only before any turn. */
 export const REFUSED_WAITER_ENDED_AT_BOUND = "refusedWaiterEndedAtBound";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -14,7 +13,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
  */
 export async function hasRefusedWaiterEndReceipt(tx: Pick<Db, "select">, run: Pick<Run,
   "companyId" | "id" | "nativeIssueId" | "errorCode" | "status" | "runtimeMode">, issueId: string | null) {
-  if (run.runtimeMode !== "native" || run.status !== "failed" || (run.errorCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT && run.errorCode !== "adapter_failed")
+  if (run.runtimeMode !== "native" || run.status !== "failed" || !run.errorCode
       || !issueId || run.nativeIssueId !== issueId) return false;
   // Recheck Stop under the task's lock: a person's Stop settles the run its own way.
   const [receipt] = await tx.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
