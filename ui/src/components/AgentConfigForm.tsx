@@ -2870,17 +2870,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   />
                 </Field>
               )}
-              {/* Fork: places the board reserves for this agent. */}
-              {!isExternalRunner && (
-                <Field label="Reserved runs" hint={help.reservedRuns}>
-                  <DraftNumberInput
-                    value={eff("heartbeat", "reservedRuns", Number(heartbeat.reservedRuns ?? 0))}
-                    onCommit={(v) => mark("heartbeat", "reservedRuns", v)}
-                    immediate
-                    className={inputClass}
-                  />
-                </Field>
-              )}
               <div className="rounded-md border border-border/70 px-3 py-2">
                 <ToggleField
                   label="Continue after max-turn stop"

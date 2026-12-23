@@ -16,6 +16,7 @@ import { parseAgentConfigurationYaml, serializeAgentConfigurationDocument } from
 import { loadAgentConfiguration, type AgentConfigurationSnapshot } from "../lib/agent-configuration/load";
 import { ConfigurationSaveInterrupted, planAgentConfiguration, saveAgentConfiguration, type ConfigurationReceipt } from "../lib/agent-configuration/save";
 import { compactAgentConfiguration } from "../lib/agent-configuration/compact";
+import { followSavedRuns, type SavedRuns } from "../lib/agent-configuration/follow-saved-runs";
 
 const editableYaml = (configuration: AgentConfigurationSnapshot) => serializeAgentConfigurationDocument(compactAgentConfiguration(configuration.document));
 
@@ -32,6 +33,8 @@ export interface AgentAdvancedTabProps {
   onDirtyChange: (dirty: boolean) => void;
   onSaved: (updated: Agent) => void;
   onSavingChange?: (saving: boolean) => void;
+  /** Fork: what the panel "Runs at once" above this text saved last, null before its first save; undefined without a panel. */
+  savedRuns?: SavedRuns | null;
 }
 
 export function AgentAdvancedTab(props: AgentAdvancedTabProps) {
@@ -54,7 +57,7 @@ export function AgentAdvancedTab(props: AgentAdvancedTabProps) {
   return <ConfigurationEditor key={props.agent.id} {...props} initial={initial} />;
 }
 
-function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingChange }: AgentAdvancedTabProps & { initial: AgentConfigurationSnapshot }) {
+function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingChange, savedRuns }: AgentAdvancedTabProps & { initial: AgentConfigurationSnapshot }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [saved, setSaved] = useState(initial);
@@ -126,7 +129,31 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
     onSettled: () => { operationPending.current = false; },
     onError: cause => setError(cause.message),
   });
-  const busy = save.isPending || reload.isPending;
+  // Fork: the panel above saves two of the numbers in this text. The text shows them at once, and an unsaved text keeps its edits.
+  const latest = useRef({ source, saved, original });
+  latest.current = { source, saved, original };
+  const followed = useRef(savedRuns);
+  const follow = useMutation({
+    mutationFn: (_runs: SavedRuns) => loadAgentConfiguration(agent.id, agent.companyId),
+    onSuccess: (updated, runs) => {
+      queryClient.setQueryData(["agent-configuration-yaml", agent.companyId, agent.id], updated);
+      if (!active.current) return;
+      const text = latest.current;
+      if (text.source === text.original) { setSaved(updated); setSource(editableYaml(updated)); setError(null); return; }
+      const next = followSavedRuns(text.source, text.saved, updated, runs);
+      if (next) { setSaved(next.snapshot); setSource(next.text); }
+    },
+    onSettled: () => { operationPending.current = false; },
+    onError: cause => { if (active.current) setError(cause.message); },
+  });
+  const busy = save.isPending || reload.isPending || follow.isPending;
+  useEffect(() => {
+    if (!savedRuns || followed.current === savedRuns || busy || reloadRequired || operationPending.current) return;
+    followed.current = savedRuns;
+    operationPending.current = true;
+    follow.mutate(savedRuns);
+  }, [savedRuns, busy, reloadRequired, follow.mutate]);
+  const inText = savedRuns === undefined ? "" : " in the text";
   // A rename or a restore elsewhere on the page changes the saved configuration under this editor.
   // A clean editor reloads it, as "Reload saved" does; a draft is kept, and its save reports the change.
   const pageConfiguration = canonicalAgentConfiguration(agentConfigurationSpec(agent));
@@ -166,8 +193,8 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
       <Button variant="ghost" disabled={busy} onClick={() => { if (!operationPending.current) { operationPending.current = true; reload.mutate(undefined); } }}>Reload saved</Button>
       <div className="flex flex-wrap items-center gap-3">
         <span role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
-          {!save.isPending && !reload.isPending && dirty ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--agent-detail-dot-unsaved)" /> : null}
-          {save.isPending ? `Saving: ${progress || "configuration"}…` : reload.isPending ? "Loading configuration…" : dirty ? validation.document && !validation.changes.length ? "No configuration changes" : "Unsaved changes" : "No unsaved changes"}
+          {!busy && dirty ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--agent-detail-dot-unsaved)" /> : null}
+          {save.isPending ? `Saving: ${progress || "configuration"}…` : reload.isPending || follow.isPending ? "Loading configuration…" : dirty ? validation.document && !validation.changes.length ? "No configuration changes" : `Unsaved changes${inText}` : `No unsaved changes${inText}`}
         </span>
         <Button disabled={!dirty || busy || reloadRequired || !validation.document || !validation.changes.length} onClick={() => { if (!operationPending.current) { operationPending.current = true; save.mutate(); } }}>{save.isPending ? "Saving…" : "Save changes"}</Button>
       </div>
