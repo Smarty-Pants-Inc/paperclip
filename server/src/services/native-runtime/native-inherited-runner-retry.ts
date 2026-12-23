@@ -128,6 +128,7 @@ async function launchedRunnerNeverAuthenticated(
   tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "nativeSessionId" | "runnerInstanceId">,
   binding: { companyId: string; issueId: string; runId: string },
+  allowContinuationRotation: boolean,
 ): Promise<boolean> {
   if (!run.nativeSessionId || !run.runnerInstanceId) return false;
   const [runnerEvidence] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -138,7 +139,7 @@ async function launchedRunnerNeverAuthenticated(
   if (runnerEvidence) return false;
   return nativeRunnerNeverAuthenticated(tx, binding,
     { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId },
-    { allowContinuationRotation: true });
+    { allowContinuationRotation });
 }
 
 export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string): Promise<InheritedRunnerRetirement> {
@@ -179,8 +180,11 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
     if ((await nativeSessionProviderEvidence(tx, [run.id])).has(run.id)) return "not_applicable";
     const binding = { companyId: run.companyId, issueId: issue.id, runId: run.id };
     const ownCheckpoint = await hasNativeRunnerCheckpoint(tx, binding);
+    // Reconcile a refused upload in a new sandbox. Retiring this inherited
+    // identity would retry in place and overwrite the transfer's backoff.
+    const refusedUpload = detail.beforeFirstTurn === true && detail.recoveryUploadRefused === true;
     if ((ownCheckpoint || await hasNativeExecutionStartEvidence(tx, run))
-      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))) return "not_applicable";
+      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding, !refusedUpload))) return "not_applicable";
 
     const predecessor = await settledPredecessorWithRunnerIdentity(tx, run);
     if (!predecessor) return "not_applicable";

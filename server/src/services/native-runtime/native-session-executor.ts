@@ -21091,7 +21091,8 @@ async function executePaperclipNativeSessionAttempt(
               // A recovery run can fail while reopening a saved session, before any journal of
               // its own exists. Record the actual startup boundary, not a guess from its error.
               ...(beforeFirstTurn && !updatedRun.resultJson?.firstTurnDispatchCommitted
-                ? { beforeFirstTurn: true, transferRetryAfterMs: transferRetryAfterMs(error) } : {}),
+                ? { beforeFirstTurn: true, transferRetryAfterMs: transferRetryAfterMs(error),
+                  ...(refusedRecoveryUpload(error) ? { recoveryUploadRefused: true } : {}) } : {}),
               // Restart recovery relaunches a remote runner for this retry only
               // with this proof that the failed runner is gone.
               ...(recoveryEvidence.recoveryMode === "bootstrap_retry" && nativeRunnerExitConfirmed(error)
