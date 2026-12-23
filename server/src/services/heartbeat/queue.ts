@@ -22,7 +22,9 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { heartbeatRunJsonKeys } from "./run-json-keys.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -7432,8 +7434,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             && opts.contextSnapshot?.forceFreshSession !== true && enrichedContextSnapshot.previousRunId === failedSource) {
             const retry = personRetryQuestionSource && !personRetryQuestionSource.automatic && !failedChatRetry
               ? opts.taskRetryRequestId ? "task" : opts.failedRunId ? "detail" : undefined : undefined;
-            const saved = await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource, retry }, true);
-            if (saved) {
+            // A comment or Retry can adopt the recovery before its scheduled delivery.
+            // It must not re-pin the very backup the recovery could not open.
+            const [source] = await tx.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
+              resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["nativeExactResumeRefusal"]) })
+              .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, failedSource),
+                eq(heartbeatRuns.agentId, agentId), eq(boundRunIssueIdSql(), issue.id)));
+            const refused = source && runRefusedBackup(source);
+            const saved = !refused && await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource, retry }, true);
+            if (refused) {
+              enrichedContextSnapshot.forceFreshSession = true;
+              enrichedContextSnapshot.refusedBackupSourceRunId = failedSource;
+            } else if (saved) {
               delete enrichedContextSnapshot.forceFreshSession;
               enrichedContextSnapshot.preTurnRetrySession = retry || deliveryId
                 ? { ...saved, failedStartId: failedSource, personRetry: !!retry } : saved;

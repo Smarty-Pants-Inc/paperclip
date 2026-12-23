@@ -198,6 +198,11 @@ export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as con
 /** `freshContinuation.session` when the continuation resumes the task's own session (see `nativeSessionUntouchedByRun`). */
 export const FRESH_CONTINUATION_SESSION_KEPT = "kept" as const;
 
+export function runRefusedBackup(run: { errorCode: string | null; error: string | null; resultJson?: unknown }) {
+  return (run.errorCode === "runner_harness_state_mismatch" || run.errorCode === "native_session_interrupted") &&
+    /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
+}
+
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
 export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined): boolean {
   return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
@@ -1365,8 +1370,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
   // A copy the new box is not authorized to restore cannot satisfy an exact
   // resume. Neither a transient read error nor another mismatch says this.
-  const refusedBackup = (run.errorCode === "runner_harness_state_mismatch" || run.errorCode === "native_session_interrupted") &&
-    /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
+  const refusedBackup = runRefusedBackup(run);
   const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const preTurnWriter = refusedBackup ? null : opening;
