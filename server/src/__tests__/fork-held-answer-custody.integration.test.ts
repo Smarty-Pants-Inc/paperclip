@@ -843,6 +843,42 @@ describe("Stop-held question answers", () => {
     expect(await f.start((await f.send()).id)).toContain(text.trimEnd());
   });
 
+  it.each([
+    { word: "BRIARREPLY", shown: "a reply", delivered: true }, { word: "CLOVERUSE", shown: "its token use", delivered: true },
+    { word: "DOGWOODNONE", shown: "nothing", delivered: false }, { word: "GORSENOTICE", shown: "a system notice", delivered: false },
+    { word: "HEATHERFAIL", shown: "a reply, then it failed", delivered: false },
+  ])("a program outside the Runner that shows $shown: is the answer delivered? $delivered", async ({ word, shown, delivered }) => {
+    const { createRunDispatch } = await import("../modules/run-dispatch/index.js");
+    const f = await stopped(word);
+    async function turn(proves: boolean) {
+      const run = await f.send();
+      await db.update(issues).set({ executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+      await db.update(runs).set({ status: "running", runtimeMode: "legacy", startedAt: new Date() }).where(eq(runs.id, run.id));
+      const [reservation] = await db.insert(budgetReservations).values({ companyId: f.companyId, runId: run.id, agentId: f.agentId,
+        amountCents: "100", state: "held" }).returning();
+      let prompt = "";
+      const gate = await createRunDispatch(db).dispatchResolvedInteractionIfCurrent({ companyId: f.companyId, runId: run.id,
+        expectedStatus: "running", reservationId: reservation.id, now: new Date(), dispatch: async (_started, answers) => {
+          prompt = `# Question\n\n${answers ?? ""}`;
+          await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: run.id, eventType: "adapter.invoke",
+            stream: "system", level: "info", message: "adapter invocation", payload: { adapterType: "kimi_local", prompt } });
+        } });
+      if (gate.dispatched) await gate.resultPromise;
+      expect(gate.dispatched).toBe(true);
+      if (proves && shown !== "its token use" && shown !== "nothing") await db.insert(issueComments).values({ companyId: f.companyId,
+        issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: run.id, body: "Done as you said.",
+        ...(shown === "a system notice" ? { presentation: { kind: "system_notice", tone: "info", title: "Notice", density: "compact", detailsDefaultOpen: false } } : {}) });
+      const [ended] = await db.update(runs).set({ status: shown.endsWith("failed") ? "failed" : "succeeded", finishedAt: new Date(),
+        ...(proves && shown === "its token use" ? { usageJson: { inputTokens: 20 } } : {}) }).where(eq(runs.id, run.id)).returning();
+      await db.transaction(tx => answerCustody.release(tx, ended));
+      return prompt;
+    }
+    expect((await turn(true)).split(word)).toHaveLength(2);
+    expect((await f.delivery()).status).toBe(delivered ? "delivered" : "held");
+    // Without a proof the answer stays saved, and the person's next message brings it again.
+    expect((await turn(false)).split(word)).toHaveLength(delivered ? 1 : 2);
+  });
+
   it("a held answer that another run of the task already read and replied to is not sent again", async () => {
     const f = await stopped("PECAN");
     const readerId = id();

@@ -701,9 +701,16 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   // Legacy adapters have no PRP turn id. Require both their actual prompt
   // record and metered input. Hand-off, process launch and success alone are
   // not evidence. Adapters omitting either fact leave the answer visible.
+  // Some programs never report their use. The run's own reply, written after
+  // the hand-off by a turn that succeeded, then shows that the model read it.
   const receipt = record(run.contextSnapshot?.firstTurnQueuedInput);
   if (run.runtimeMode === "legacy" && receipt.runId === run.id && Array.isArray(receipt.answers) &&
-      Number(run.usageJson?.inputTokens) > 0) {
+      (Number(run.usageJson?.inputTokens) > 0 || (run.status === "succeeded" && (await tx.select({ id: issueComments.id })
+        .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.createdByRunId, run.id),
+          sql`${issueComments.issueId}::text = ${run.contextSnapshot?.issueId}`, sql`${issueComments.authorAgentId} is not null`,
+          isNull(issueComments.deletedAt), sql`btrim(${issueComments.body}) <> ''`,
+          sql`${issueComments.presentation}->>'kind' is distinct from 'system_notice'`,
+          sql`${issueComments.createdAt} >= ${receipt.claimedAt}::timestamptz`)).limit(1)).length > 0))) {
     const invocations = await tx.select({ id: heartbeatRunEvents.id, prompt: sql<string>`${heartbeatRunEvents.payload}->>'prompt'` })
       .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
         eq(heartbeatRunEvents.eventType, "adapter.invoke")));
