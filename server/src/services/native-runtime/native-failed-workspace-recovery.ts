@@ -20,7 +20,7 @@ import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "..
 import type { NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
 import { handOffInterruptedSshStop } from "./stopped-ssh-workspace.js";
-import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-workspace-finalization-state.js";
@@ -30,6 +30,7 @@ import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js"
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
+import { nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
 import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
@@ -178,6 +179,11 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       )).limit(1);
       if (!accepted) return;
     }
+    // Fork: a person's Stop ended this start before it asked for a Runner, and its row is not closed yet. Nothing is recorded
+    // for an open row: the teardown under the closed one comes right after, and hands the folder on by the proof below, or
+    // records the save there.
+    if (options.allowPreterminal && !claim && !coordinator.resultId && run.status === "running" && hasRecordedUserStopRequest(run)
+      && await nativeRunAskedForNoRunner(tx, { companyId: run.companyId, runId: run.id })) return;
     // A run that ended without changing its files has nothing to keep: its
     // workspace is handed on at the saved version it started from. A warm
     // follow-up whose turn the controller refused unsent first records that proof,
