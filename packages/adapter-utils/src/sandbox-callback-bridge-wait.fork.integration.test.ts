@@ -413,6 +413,143 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
   }, 20_000);
 });
 
+describe("file bridge across a pause", () => {
+  // A silence window is the observation, not a delay for the worker to get ready.
+  // Fail on the first command, including reads and writes, not just another listing.
+  async function expectSilence(ms: number) {
+    const starts = channel("child_process");
+    await new Promise<void>((resolve, reject) => {
+      const started = () => {
+        clearTimeout(deadline);
+        starts.unsubscribe(started);
+        reject(new Error("command during pause"));
+      };
+      const deadline = setTimeout(() => {
+        starts.unsubscribe(started);
+        resolve();
+      }, ms);
+      starts.subscribe(started);
+    });
+  }
+
+  async function withOpenWait() {
+    const state = await startBridge();
+    expect(await until(state.waiting, 5_000)).toBe(true);
+    const [wait] = state.openWaits();
+    return { ...state, wait: wait! };
+  }
+
+  it("resumes with a plain poll long after an empty wait ends", async () => {
+    const { bridge, wait, polls, failures } = await withOpenWait();
+    const next = polls.length;
+    bridge.pause!();
+    await expectSilence(12_000);
+    expect(wait.endedAt).not.toBeNull();
+    expect(wait.child.exitCode).toBe(0);
+    await bridge.resume!({ refuseQueued: true });
+    expect(polls[next]?.waits).toBe(false);
+    expect(failures).toEqual([]);
+  }, 30_000);
+
+  it("resumes with a plain poll even if a plain poll was still in flight at pause", async () => {
+    // The first empty poll after serving a request will reach the idle maximum
+    // *after* the pause. There is not yet an idle wait for pause to end.
+    let served = false;
+    let pause!: () => void;
+    const { bridge, polls, failures, request } = await startBridge({
+      onPoll: async (poll, reply) => {
+        const result = await reply;
+        if (!poll.waits && result.stdout.trim()) served = true;
+        else if (!poll.waits && served) { served = false; pause(); }
+        return result;
+      },
+    });
+    const paused = new Promise<void>((resolve) => {
+      pause = () => { bridge.pause!(); resolve(); };
+    });
+    await request();
+    await paused;
+    const next = polls.length;
+    await expectSilence(1_000);
+    await bridge.resume!({ refuseQueued: true });
+    expect(polls[next]?.waits).toBe(false);
+    expect(failures).toEqual([]);
+  }, 20_000);
+
+  it.each(["still open", "already returned names"])("refuses only the old request with the wait %s", async (outcome) => {
+    const { bridge, wait, polls, failures, request } = await withOpenWait();
+    const next = polls.length;
+    let names = "";
+    wait.child.stdout!.on("data", chunk => { names += chunk; });
+    // Hold the real listing process across the handover in the first order.
+    const held = outcome === "still open";
+    if (held) expect(wait.child.kill("SIGSTOP")).toBe(true);
+    try {
+      bridge.pause!();
+      const queued = fetch(`${bridge.env.PAPERCLIP_API_URL}/api/agents/me`,
+        { headers: { authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}` } });
+      await expectSilence(1_500);
+      const { readdir } = await import("node:fs/promises");
+      const files = await readdir(path.join(bridge.env.PAPERCLIP_BRIDGE_QUEUE_DIR!, "requests"));
+      expect(files.filter(name => name.endsWith(".json"))).toHaveLength(1);
+      expect(wait.endedAt === null).toBe(held);
+      if (!held) expect(files).toContain(names.trim());
+      await bridge.resume!({ refuseQueued: true });
+      expect(polls[next]?.waits).toBe(false);
+      const old = await queued;
+      expect(old.status).toBe(403);
+      expect(await old.json()).toEqual({ error: "The run that sent this request has ended." });
+      await request();
+      if (held) expect(wait.endedAt).toBeNull();
+      expect(failures).toEqual([]);
+    } finally {
+      if (held) wait.child.kill("SIGCONT");
+    }
+  }, 20_000);
+
+  it("does not report a wait lost three seconds into a pause", async () => {
+    const { bridge, wait, failures, polls } = await withOpenWait();
+    const next = polls.length;
+    bridge.pause!();
+    const loss = setTimeout(() => wait.child.kill("SIGKILL"), 3_000);
+    try {
+      await expectSilence(4_000);
+    } finally {
+      clearTimeout(loss);
+    }
+    expect(wait.endedAt).not.toBeNull();
+    expect(wait.child.exitCode).toBeNull();
+    expect(wait.child.signalCode).toBe("SIGKILL");
+    expect(failures).toEqual([]);
+    await bridge.resume!({ refuseQueued: true });
+    expect(polls[next]?.waits).toBe(false);
+  }, 20_000);
+
+  it.each(["stop", "abandon"])("starts no worker command on %s with a wait open", async (action) => {
+    const { bridge, wait, failures, stop, pidFile } = await withOpenWait();
+    const starts = channel("child_process");
+    const commands: ChildProcess[] = [];
+    const record = (message: unknown) => { commands.push((message as { process: ChildProcess }).process); };
+    starts.subscribe(record);
+    try {
+      if (action === "stop") {
+        bridge.pause!(); // A paused bridge stops the gateway, then stops the worker without draining.
+        await stop();
+      } else {
+        await bridge.abandon!();
+      }
+      expect(await until(() => wait.endedAt !== null, 15_000)).toBe(true);
+      expect(commands).toHaveLength(action === "stop" ? 1 : 0);
+      if (action === "stop") expect(commands[0]!.spawnargs.at(-1)).toContain('kill "$pid"');
+      expect(failures).toEqual([]);
+    } finally {
+      starts.unsubscribe(record);
+      // Abandon leaves the gateway to its new owner. Here that is the test.
+      if (action === "abandon") process.kill(Number(await readFile(pidFile, "utf8")), "SIGTERM");
+    }
+  }, 25_000);
+});
+
 const busybox = spawnSync("busybox", ["true"]).status === 0;
 
 describe.each(["sh", "bash", ...(busybox ? ["busybox"] : [])])("waitForJsonFiles in %s", (shell) => {
