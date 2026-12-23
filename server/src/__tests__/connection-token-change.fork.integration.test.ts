@@ -39,6 +39,8 @@ describe("Change sign-in method on a connected custom app", () => {
   let receivedTwin: string | undefined;
   /** While set, the app has a new key in its hands and does not answer yet. */
   let slow: { key: string; asked: () => void; answer: Promise<void> } | null = null;
+  /** A wrong key that the app takes its time to turn down. */
+  let refuseSlowly: { key: string; asked: () => void; answer: Promise<void> } | null = null;
   /** How the app turns a wrong key down: plainly, or by asking for a sign-in it offers. */
   let refusal: "plain" | "sign-in" = "plain";
   // A private, one-tool MCP endpoint. Only the synthetic keys work.
@@ -54,6 +56,7 @@ describe("Change sign-in method on a connected custom app", () => {
     // An address of the app may hold a key too; then that one has to be right as well.
     const addressed = new URL(req.url ?? "/", origin).searchParams.get("key");
     if (addressed !== null && !names[addressed]) return res.writeHead(403).end();
+    if (refuseSlowly && req.headers.authorization === `Bearer ${refuseSlowly.key}`) { const { asked, answer } = refuseSlowly; asked(); await answer; }
     if (!key && refusal === "plain") return res.writeHead(403).end();
     if (!key) return res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` }).end();
     if (slow?.key === key) { slow.asked(); await slow.answer; }
@@ -427,6 +430,37 @@ describe("Change sign-in method on a connected custom app", () => {
     const answer = await finish(undefined, lastStep, 409);
     expect(answer.body.details?.code).toBe("connection_access_removed");
     expect(await saved()).toEqual([]);
+    await check("replacement");
+  });
+
+  it("does not make access anew that was removed while the app was asked", async () => {
+    const { id, companyId, change, finish, check } = await connect();
+    const app = hold(replacement);
+    const changing = change(replacement).then((response) => response);
+    try {
+      await app.asked;
+      await db.delete(toolProfiles).where(eq(toolProfiles.companyId, companyId));
+    } finally { app.answer(); }
+    expect(await changing).toMatchObject({ status: 201, body: { keepsSavedAccess: true } });
+    expect((await finish(undefined, lastStep, 409)).body.details?.code).toBe("connection_access_removed");
+    expect(await db.select({ id: toolProfiles.id }).from(toolProfiles).where(and(eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${id}`)))).toEqual([]);
+    await check("replacement");
+  });
+
+  it("keeps an accepted key when an older setup of the same app fails afterwards", async () => {
+    const { change, check, row } = await connect();
+    // A page from before this version has the app in setup, and waits for its answer to a key that will be refused.
+    const refused = randomUUID();
+    let asked!: () => void, answer!: () => void;
+    const wasAsked = new Promise<void>((resolve) => { asked = resolve; }), mayAnswer = new Promise<void>((resolve) => { answer = resolve; });
+    refuseSlowly = { key: refused, asked, answer: mayAnswer };
+    const older = change(refused, {}, {}).then((response) => response);
+    try {
+      await wasAsked;
+      expect(await row()).toMatchObject({ status: "draft" });
+      expect((await change(replacement)).status).toBe(201);
+    } finally { answer(); refuseSlowly = null; }
+    expect((await older).status).toBeGreaterThanOrEqual(400);
     await check("replacement");
   });
 

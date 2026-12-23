@@ -2849,12 +2849,13 @@ export function toolAccessService(
     );
     // The same app, address, kind of sign-in and owner, with a new value for each stored key: only the key changes. It becomes the next
     // version of the stored one. A dedicated agent's key is set up anew below, because a new setup may choose another agent. So is a
-    // connection with a secret address: a new address is not tried by asking at the stored one. And so is a paused app.
+    // connection with a secret address: a new address is not tried by asking at the stored one. And so is an app that is paused, or
+    // that somebody is still setting up: that setup may yet take back what it has stored.
     const inUse = requestedResumeConnection?.status === "active" && requestedResumeConnection.enabled;
     const storedKeyPaths = (requestedResumeConnection?.credentialRefs ?? []).map(credentialRefConfigPath);
     const suppliedKeyPaths = Object.keys(credentialValues).filter((path) => credentialValues[path]!.trim());
     if (
-      input.canKeepSavedAccess && requestedResumeConnection && (inUse || requestedResumeConnection.status === "draft") && !galleryEntry && !remoteUrlCredential?.secretUrl &&
+      input.canKeepSavedAccess && requestedResumeConnection && inUse && !galleryEntry && !remoteUrlCredential?.secretUrl &&
       requestedResumeConnection.credentialSource === "paperclip_vault" &&
       requestedResumeConnection.authKind === "api_key" && genericAuthKind === "api_key" &&
       requestedGrantKind !== "agent" && previousGrantKind === requestedGrantKind &&
@@ -2866,17 +2867,18 @@ export function toolAccessService(
       const connection = requestedResumeConnection;
       // Access taken away before this setup began is given back by it. Access taken away while the app is asked is the newer decision.
       const accessBefore = await accessOf(db, connection);
-      const keepsSavedAccess = inUse && Boolean(await savedAccessProfile(connection));
+      const keepsSavedAccess = Boolean(await savedAccessProfile(connection));
       await assertAppAcceptsCredentials(connection, credentialValues, actor);
       const updated = await replaceStoredCredentials(connection, companyId, { credentialValues }, actor, {
-        // Finishing a setup that was left keeps the access that was saved for the app. An app in use gets no such mark: see keepsSavedAccess.
-        preserveAccess: !inUse && retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions, setup: { accessBefore },
+        agentInstructions: input.agentInstructions, setup: { accessBefore },
       });
       forgetMcpHttpSessions(updated.id);
       emitConnectionUpdated(updated, connection, "gallery");
       await checkConnectionHealth(updated.id, actor);
       const refresh = await refreshCatalog(updated.id, actor, {
-        enableAllByDefault: connection.status !== "draft", restoreDraftDefaults: connection.status !== "draft",
+        enableAllByDefault: true,
+        // Access that was removed while the app was asked is not made anew.
+        skipDefaultProfileSync: keepsSavedAccess && !await savedAccessProfile(connection),
       });
       const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, connection.applicationId));
       return {
@@ -4442,7 +4444,6 @@ export function toolAccessService(
     input: { credentialValues: Record<string, string> },
     actor?: ActorInfo,
     alongside: {
-      preserveAccess?: boolean;
       agentInstructions?: typeof toolConnections.$inferSelect["agentInstructions"];
       /** Setting an app up again records a personal change, and gives access back that had been revoked before it began. */
       setup?: { accessBefore: string };
@@ -4641,10 +4642,6 @@ export function toolAccessService(
             ? connection.credentialSecretRefs
             : credentialSecretRefs,
           ...(alongside.agentInstructions !== undefined ? { agentInstructions: alongside.agentInstructions } : {}),
-          ...(alongside.preserveAccess ? {
-            config: sql`${toolConnections.config} || '{"mcpPreserveAccess":true}'::jsonb`,
-            transportConfig: sql`${toolConnections.transportConfig} || '{"mcpPreserveAccess":true}'::jsonb`,
-          } : {}),
           lastError: null,
           updatedAt,
         })
