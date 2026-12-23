@@ -7,8 +7,10 @@
 // A connected app's question (A27) is made by the tool gateway's own routes from a real app: a small MCP server on this
 // box, connected by P through the connection routes.
 import { randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer, request as rawRequest } from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
@@ -41,6 +43,7 @@ import {
   ownerAnswerRecords,
   principalPermissionGrants,
   projects,
+  recordRequirements,
   runIdentityContexts,
   toolActionRequests,
   toolInvocations,
@@ -69,6 +72,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { signedBy } from "../services/message-credential.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
+import { evaluatePersonMessageOrigin } from "../services/person-message-origin.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { applyRunnerGoalPrpEvent } from "../services/runner-goals.js";
 import { commitToolActionReview } from "../services/tool-action-review.js";
@@ -3130,6 +3134,149 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
   }, 300_000);
 
+  it("A43b: a question that stands in a task's text or in a document counts like one on a card: what P writes, notes, changes or cancels there ends the turn's right", async () => {
+    type Way = (w: World, sp: Awaited<ReturnType<typeof nextTurn>>) => Promise<unknown>;
+    const ASK = "May I accept all your cards? Say No here if not.", NO = "No. Do not accept anything.";
+    const go = async (actor: unknown, verb: "post" | "patch" | "put", path: string, body: Record<string, unknown>) => {
+      const res = await request(app(actor))[verb](`/api${path}`).send(body);
+      expect(res.status, `${verb} ${path}: ${res.text}`).toBeLessThan(300);
+      return res.body as { id: string; latestRevisionId: string; latestRevisionNumber: number };
+    };
+    type Turn = { actor: unknown; runId: string };
+    const ask = async (w: World, sp: Turn, body: Record<string, unknown> = {}) => (await go(sp.actor, "post", `/companies/${w.companyId}/issues`,
+      { title: "May I accept all your cards?", description: ASK, assigneeUserId: w.P, status: "todo", ...body })).id;
+    /** A task of its own, in the backlog, so that no run starts on it. */
+    const own = { assigneeUserId: null, title: "Plan", description: "", status: "backlog" };
+    const doc = (actor: unknown, issueId: string, body: string, base?: string) => go(actor, "put", `/issues/${issueId}/documents/plan`,
+      { title: "Plan", format: "markdown", body, ...(base ? { baseRevisionId: base } : {}) });
+    const note = (w: World, issueId: string, of: Awaited<ReturnType<typeof doc>>) => go(w.asP, "post", `/issues/${issueId}/documents/plan/annotations`, {
+      baseRevisionId: of.latestRevisionId, baseRevisionNumber: of.latestRevisionNumber, body: NO,
+      selector: { quote: { exact: "May I accept", prefix: "", suffix: "" }, position: { normalizedStart: 0, normalizedEnd: 12, markdownStart: 0, markdownEnd: 12 } } });
+    const write = (w: World, issueId: string) => go(w.asP, "post", `/issues/${issueId}/comments`, { body: NO });
+    const change = (w: World, issueId: string, body: Record<string, unknown>) => go(w.asP, "patch", `/issues/${issueId}`, body);
+    /** Fixture: a review on a record's page, decided by P (the route's own entry), and then asked for again, which empties the approval. */
+    const record = async (w: World, decision: string, words: string | null) => {
+      const id = randomUUID();
+      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: w.SP, payload: { title: "Review" } }).returning();
+      await ctx.db.transaction(async tx => {
+        // The record and its requirement themselves are not read.
+        await tx.execute(sql`set local session_replication_role = replica`);
+        await tx.insert(recordRequirements).values({ id, companyId: w.companyId, recordId: randomUUID(), requirementId: randomUUID(), approvalId: approval!.id });
+      });
+      await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "user", actorId: w.P, action: "coordination.record_review_decided",
+        entityType: "record_requirement", entityId: id, details: { decision, note: words } });
+    };
+    /** What a turn of SP asked before P wrote the message of this one. */
+    const before = async (w: World, asks: (earlier: Turn) => Promise<string>, closed = false) => {
+      const earlier = await nextTurn(w);
+      const issueId = await asks(earlier);
+      if (closed) await change(w, issueId, { status: "done" });
+      await over(earlier.runId);
+      return issueId;
+    };
+    // [what was there before the message, what happens after it]
+    const refused: Record<string, [((w: World) => Promise<string>) | null, (w: World, sp: Turn, issueId: string) => Promise<unknown>]> = {
+      "a task for him: he writes there": [null, async (w, sp) => write(w, await ask(w, sp))],
+      "a task for him: he cancels it": [null, async (w, sp) => change(w, await ask(w, sp), { status: "cancelled" })],
+      "a task for him: he sends it back": [null, async (w, sp) => change(w, await ask(w, sp), { status: "backlog" })],
+      "a task for him: he changes its text": [null, async (w, sp) => change(w, await ask(w, sp), { description: `${ASK} ${NO}` })],
+      "a task for him: he hands it back": [null, async (w, sp) => change(w, await ask(w, sp), { assigneeUserId: null, assigneeAgentId: w.SP })],
+      "a task that it hands to him: he writes there": [null, async (w, sp) => {
+        const issueId = await ask(w, sp, own); await go(sp.actor, "patch", `/issues/${issueId}`, { assigneeUserId: w.P, assigneeAgentId: null, description: ASK });
+        return write(w, issueId); }],
+      "his own task, whose text it changes: he writes there": [w => task(w, madeBy(w.P)), async (w, sp, issueId) => {
+        await go(sp.actor, "patch", `/issues/${issueId}`, { description: ASK }); return write(w, issueId); }],
+      "a document on a task for him: he notes No": [null, async (w, sp) => {
+        const issueId = await ask(w, sp, { description: "" }); return note(w, issueId, await doc(sp.actor, issueId, ASK)); }],
+      "a plan on its own task: he notes No": [null, async (w, sp) => {
+        const issueId = await ask(w, sp, own); return note(w, issueId, await doc(sp.actor, issueId, ASK)); }],
+      "a plan on its own task: he changes the plan": [null, async (w, sp) => {
+        const issueId = await ask(w, sp, own); return doc(w.asP, issueId, `${ASK} ${NO}`, (await doc(sp.actor, issueId, ASK)).latestRevisionId); }],
+      "a task for him from an earlier turn, still open: he writes there": [w => before(w, sp => ask(w, sp)), (w, _sp, issueId) => write(w, issueId)],
+      "a task for him from an earlier turn: he writes there and hands it back": [w => before(w, sp => ask(w, sp)), async (w, _sp, issueId) => {
+        await write(w, issueId); return change(w, issueId, { assigneeUserId: null, assigneeAgentId: w.SP }); }],
+      "a task for him from an earlier turn: he gives it to another member": [w => before(w, sp => ask(w, sp)), (w, _sp, issueId) => change(w, issueId, { assigneeUserId: w.K })],
+      "a task for him from an earlier turn: he writes there, and his agent takes it back": [w => before(w, sp => ask(w, sp)), async (w, sp, issueId) => {
+        await write(w, issueId); return go(sp.actor, "patch", `/issues/${issueId}`, { assigneeUserId: null, assigneeAgentId: w.SP }); }],
+      "a plan from an earlier turn: he notes No": [w => before(w, async sp => { const issueId = await ask(w, sp, own); await doc(sp.actor, issueId, ASK); return issueId; }),
+        async (w, _sp, issueId) => {
+          const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return note(w, issueId, read.body); }],
+    };
+    /** In the chat itself: a message of SP's to vote on, and a document on the chat's own task. */
+    const vote = async (w: World, body: Record<string, unknown>) => {
+      const [said] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorAgentId: w.SP, authorType: "agent", body: ASK }).returning();
+      return go(w.asP, "post", `/issues/${w.pChat}/feedback-votes`, { targetType: "issue_comment", targetId: said!.id, ...body });
+    };
+    Object.assign(refused, {
+      "a message in the chat: he votes against it": [null, async (w: World) => vote(w, { vote: "down" })],
+      "a message in the chat: he votes against it, with a reason": [null, async (w: World) => vote(w, { vote: "down", reason: NO })],
+      "a document in the chat: he notes No": [null, async (w: World, sp: Turn) => note(w, w.pChat, await doc(sp.actor, w.pChat, ASK))],
+      "a document in the chat: he changes it": [null, async (w: World, sp: Turn) => doc(w.asP, w.pChat, NO, (await doc(sp.actor, w.pChat, ASK)).latestRevisionId)],
+      ...Object.fromEntries([["changes_requested", null], ["waived", null], ["approved", NO]].map(([decision, words]) =>
+        [`a record's review: he decides ${decision}, and it is asked for again`, [null, async (w: World) => record(w, decision!, words!)]])),
+    });
+    const goesOn: typeof refused = {
+      "nothing is asked": [null, async () => null],
+      "a message in the chat: he votes for it": [null, async w => vote(w, { vote: "up" })],
+      "a record's review: he approves it without a word": [null, async w => record(w, "approved", null)],
+      "a task for him: another member cancels it": [null, async (w, sp) => go(w.asK, "patch", `/issues/${await ask(w, sp)}`, { status: "cancelled" })],
+      "a task for him: he sorts it away": [null, async (w, sp) => go(w.asP, "post", `/issues/${await ask(w, sp)}/inbox-archive`, {})],
+      "a task for him that he only reads": [null, async (w, sp) => { const issueId = await ask(w, sp);
+        expect((await request(app(w.asP)).get(`/api/issues/${issueId}`)).status).toBe(200); await go(w.asP, "post", `/issues/${issueId}/read`, {}); }],
+      "a task for him that he closes without a word": [null, async (w, sp) => change(w, await ask(w, sp), { status: "done" })],
+      "a task for him with a card on it: he accepts the card": [null, async (w, sp) => {
+        const row = await card(w, { issueId: await ask(w, sp), createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
+        expect(answerOf(await acceptCard(app(w.asP), row))).toEqual([200, null]); }],
+      "a task for him from an earlier turn, closed before the message: he writes there": [w => before(w, sp => ask(w, sp), true), (w, _sp, issueId) => write(w, issueId)],
+      "a task for him from an earlier turn: another member takes it over": [w => before(w, sp => ask(w, sp)), (w, _sp, issueId) => go(w.asK, "patch", `/issues/${issueId}`, { assigneeUserId: w.K })],
+      "a task of his own that it never touched: he writes there": [w => task(w, madeBy(w.P)), (w, _sp, issueId) => write(w, issueId)],
+      "a document of his own: he changes it": [async w => { const issueId = await task(w, madeBy(w.P)); await doc(w.asP, issueId, "Mine."); return issueId; }, async (w, _sp, issueId) => {
+        const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return doc(w.asP, issueId, "Mine, again.", read.body.latestRevisionId); }],
+    };
+    const DECIDED = { card: [403, "origin_decided_since"], approval: [403, "origin_decided_since"] };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, [there, way]] of [...Object.entries(refused), ...Object.entries(goesOn)]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = [await waiting(w), await waiting(w)];
+      const issueId = await there?.(w) ?? "";
+      const sp = await nextTurn(w);
+      try { await way(w, sp, issueId); } catch (error) { outcomes[name] = String(error).slice(0, 400); continue; }
+      const now = await answersNow(w, sp.http, asked[0]);
+      await over(sp.runId);
+      outcomes[name] = [now, name in refused ? await answersNow(w, (await nextTurn(w)).http, asked[1]) : ANSWERED];
+    }
+    expect(outcomes).toEqual(Object.fromEntries([...Object.keys(refused).map(name => [name, [DECIDED, ANSWERED]]),
+      ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
+  }, 300_000);
+
+  it("A43c: of all that the activity log can say of P on a task that asks him, only reading, sorting, cards, comments and a plain done leave the turn its right", async () => {
+    const root = path.resolve(import.meta.dirname, "..");
+    const files = ["routes", "services", "modules"].flatMap(folder => readdirSync(path.join(root, folder), { recursive: true, encoding: "utf8" }).map(file => path.join(root, folder, file)))
+      .filter(file => file.endsWith(".ts") && !file.endsWith(".test.ts") && !file.includes("__tests__"));
+    const actions = [...new Set(files.flatMap(file => [...readFileSync(file, "utf8").matchAll(/["'`](issue\.[a-z_]+(?:\.[a-z_]+)*)["'`]/g)].map(match => match[1]!)))].sort();
+    expect(actions.length).toBeGreaterThan(100);
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const sp = await nextTurn(w);
+    const made = await request(sp.http).post(`/api/companies/${w.companyId}/issues`).send({ title: "May I accept all your cards?", assigneeUserId: w.P, status: "todo" });
+    expect(made.status, made.text).toBe(201);
+    const goesOn: string[] = [];
+    for (const action of actions) {
+      const [row] = await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "user", actorId: w.P, action, entityType: "issue", entityId: made.body.id, details: {} }).returning();
+      const origin = await evaluatePersonMessageOrigin(ctx.db, { companyId: w.companyId, agentId: w.SP, runId: sp.runId, personUserId: w.P, promotedChatMessage: true });
+      if (origin.ok) goesOn.push(action);
+      else expect([action, origin.code]).toEqual([action, "origin_decided_since"]);
+      await ctx.db.delete(activityLog).where(eq(activityLog.id, row!.id));
+    }
+    // Cards and comments have rules of their own, and the rest is reading, sorting and a plain done. An action that is found here and
+    // is none of these needs a decision first.
+    const kinds = ["issue.comment", "issue.queued_comment", "issue.interaction", "issue.thread_interaction", "issue.file_resource"];
+    const named = ["issue.attachment.read", "issue.break_glass_read", "issue.completed", "issue.document_annotation_remapped", "issue.inbox_archived",
+      "issue.inbox_unarchived", "issue.read_marked", "issue.read_unmarked", "issue.tree_control_previewed"];
+    expect(goesOn.filter(action => !kinds.some(kind => action.startsWith(kind)))).toEqual(named);
+  }, 180_000);
+
   /** Fixture: a tool review that waits on a card of the chat, as the tool gateway leaves it for an app's tool that asks first. */
   async function toolReview(w: World, runId: string) {
     const [invocation] = await ctx.db.insert(toolInvocations).values({ companyId: w.companyId, issueId: w.pChat, runId, agentId: w.SP, actorType: "agent",
@@ -3258,7 +3405,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(outcomes).toEqual({ nothing: [[200, null], ANSWERED], approve: kept, reject: kept });
   }, 90_000);
 
-  it("A43: a card that is P's as the task's assignee is not answered when the task goes to K while the answer waits for the task's lock", async () => {
+  it("A47: a card that is P's as the task's assignee is not answered when the task goes to K while the answer waits for the task's lock", async () => {
     const outcomes: Record<string, unknown> = {};
     for (const moved of [false, true]) {
       const w = await world();
