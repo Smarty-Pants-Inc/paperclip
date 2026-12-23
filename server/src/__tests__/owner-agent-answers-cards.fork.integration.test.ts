@@ -3155,14 +3155,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const write = (w: World, issueId: string) => go(w.asP, "post", `/issues/${issueId}/comments`, { body: NO });
     const change = (w: World, issueId: string, body: Record<string, unknown>) => go(w.asP, "patch", `/issues/${issueId}`, body);
     /** Fixture: a review on a record's page, decided by P (the route's own entry), and then asked for again, which empties the approval. */
-    const record = async (w: World, decision: string, words: string | null) => {
-      const id = randomUUID();
-      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: w.SP, payload: { title: "Review" } }).returning();
+    const record = async (w: World, decision: string, words: string | null, first = w.SP, then?: string) => {
+      const [id, recordId] = [randomUUID(), randomUUID()];
+      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: first, payload: { title: "Review" } }).returning();
       await ctx.db.transaction(async tx => {
         // The record and its requirement themselves are not read.
         await tx.execute(sql`set local session_replication_role = replica`);
-        await tx.insert(recordRequirements).values({ id, companyId: w.companyId, recordId: randomUUID(), requirementId: randomUUID(), approvalId: approval!.id });
+        await tx.insert(recordRequirements).values({ id, companyId: w.companyId, recordId, requirementId: randomUUID(), approvalId: approval!.id });
       });
+      if (then) await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "agent", actorId: then, agentId: then, action: "coordination.record_review_requested",
+        entityType: "record", entityId: recordId, details: { recordRequirementIds: [id], note: null } });
       await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "user", actorId: w.P, action: "coordination.record_review_decided",
         entityType: "record_requirement", entityId: id, details: { decision, note: words } });
     };
@@ -3253,6 +3255,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "a card of its on his own task: he renames the task to No": [null, async (w: World, sp: Turn) => change(w, await byCard(w, sp), { title: NO })],
       "an approval of its on his own task: he writes No into the text": [null, async (w: World, sp: Turn) => change(w, (await linked(w, sp)).issueId, { description: NO })],
     });
+    refused["a record's review that another agent had asked for first, and then his own: he sends it back"] = [null, async w => record(w, "changes_requested", NO, w.X, w.SP)];
     /** In the chat itself: a message of SP's to vote on, and a document on the chat's own task. */
     const vote = async (w: World, body: Record<string, unknown>) => {
       const [said] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorAgentId: w.SP, authorType: "agent", body: ASK }).returning();
@@ -3269,6 +3272,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const goesOn: typeof refused = {
       "nothing is asked": [null, async () => null],
       "a message in the chat: he votes for it": [null, async w => vote(w, { vote: "up" })],
+      "a record's review that only another agent asked for: he sends it back": [null, async w => record(w, "changes_requested", NO, w.X, w.X)],
       "a record's review: he approves it without a word": [null, async w => record(w, "approved", null)],
       "a task for him: another member cancels it": [null, async (w, sp) => go(w.asK, "patch", `/issues/${await ask(w, sp)}`, { status: "cancelled" })],
       "a task for him: he sorts it away": [null, async (w, sp) => go(w.asP, "post", `/issues/${await ask(w, sp)}/inbox-archive`, {})],

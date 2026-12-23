@@ -199,6 +199,21 @@ export async function decidedSince(
     .limit(1);
   if (approval) return `approval ${approval.id}`;
 
+  // A record's review keeps one approval, also when this agent asks for it after another one did: the approval still names the first,
+  // and only the log says that this agent asked too.
+  const askedReview = alias(activityLog, "asked_review");
+  const [recordReview] = await db.select({ id: recordRequirements.approvalId }).from(activityLog)
+    .innerJoin(recordRequirements, and(eq(recordRequirements.companyId, activityLog.companyId), sql`${recordRequirements.id}::text = ${activityLog.entityId}`))
+    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "record_requirement"),
+      eq(activityLog.action, "coordination.record_review_decided"), eq(activityLog.actorType, "user"), eq(activityLog.actorId, input.personUserId),
+      gte(activityLog.createdAt, firstMessage),
+      or(sql`${activityLog.details} ->> 'decision' is distinct from 'approved'`, hasWords(sql`${activityLog.details} ->> 'note'`)),
+      exists(db.select({ id: askedReview.id }).from(askedReview).where(and(eq(askedReview.companyId, input.companyId), eq(askedReview.entityType, "record"),
+        sql`${askedReview.entityId} = ${recordRequirements.recordId}::text`, eq(askedReview.agentId, input.agentId),
+        eq(askedReview.action, "coordination.record_review_requested"), sql`${askedReview.details} -> 'recordRequirementIds' ? ${activityLog.entityId}`)))))
+    .limit(1);
+  if (recordReview) return recordReview.id ? `approval ${recordReview.id}` : "a record's review";
+
   const [decision] = await db
     .select({ id: decisions.id })
     .from(decisions)
