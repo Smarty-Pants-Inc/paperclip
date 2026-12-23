@@ -2,6 +2,8 @@ import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
+import { insertIssueComment } from "../issue-comment-writes.js";
+import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { SavedDecision } from "./handed-back-input-authority.js";
 
@@ -18,6 +20,13 @@ export function handedBackDecision(wakeId: string, payload: unknown): SavedDecis
   if (typeof mark.sourceRunId !== "string" || typeof mark.status !== "string" || typeof mark.statusVersion !== "number") return null;
   return { wakeId, sourceRunId: mark.sourceRunId, kind: "comment", status: mark.status, statusVersion: mark.statusVersion,
     lastStatusDecisionId: typeof mark.lastStatusDecisionId === "string" ? mark.lastStatusDecisionId : null };
+}
+
+/** Only beside the one saved receipt, under the task and run locks. No new wake. */
+export function sayReplacementFailed(tx: Parameters<typeof insertIssueComment>[0], companyId: string, issueId: string) {
+  return insertIssueComment(tx, { companyId, issueId,
+    body: "The next run also stopped before it could answer your saved message. Press Retry to continue.",
+    presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
 }
 
 /**
@@ -69,6 +78,9 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
   const ids = candidates.filter(id => live.has(id) && !owned.has(id));
   if (!ids.length) return null;
   const own = claims.find(claim => claim.id === run.wakeupRequestId);
+  // A replacement that also waited gets no further automatic turn. Use the normal failed-start
+  // receipt so Retry or new input can still carry the unanswered comment.
+  const replacement = own && handedBackDecision(own.id, own.payload);
   const requestedAt = own?.requestedAt ?? run.createdAt;
   const [task] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId })
     .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
@@ -76,13 +88,14 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
   const [receipt] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
     source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
     payload: withQueuedCommentIdsInWakePayload({ issueId, mutation: "comment", preDispatchSourceRunId: run.id,
-      [HANDED_BACK_INPUT_KEY]: { sourceRunId: run.id, status: task.status, statusVersion: task.statusVersion,
-        lastStatusDecisionId: task.lastStatusDecisionId },
+      ...(replacement ? { preDispatchInputOnly: true } : { [HANDED_BACK_INPUT_KEY]: {
+        sourceRunId: run.id, status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId } }),
       _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented" }, ids) }, ids),
     requestedByActorType: "user", requestedByActorId: live.get(ids.at(-1)!)!,
     // It stands for the waiter's own request, so it keeps that request's place in dispatch order.
     requestedAt, idempotencyKey: key,
   }).returning({ id: agentWakeupRequests.id });
+  if (replacement) await sayReplacementFailed(tx, run.companyId, issueId);
   await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: receipt!.id });
   return receipt!.id;
 }

@@ -16,7 +16,7 @@ import type { RecoverableScanLease } from "../instance-scan-lease.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
-import { FROM_SAME_RUN_CLAIM_KEY } from "./same-run-resume-disposition.js";
+import { dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY } from "./same-run-resume-disposition.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -45,7 +45,6 @@ import {
 } from "../recovery/ownership-invariant-report.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
-import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { QUEUED_RUN_NOT_DISPATCHED } from "../queued-run-dispatch-liveness.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -130,15 +129,15 @@ export async function dispatchNativeSessionResumptions(input: {
 // recheck, even while the task is blocked or its lock has moved: a warm-owner wait (it names its owner) and a
 // retained-owner wait (it waits on the source run's lease and names no owner) alike, so no wait is dropped.
 function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect) {
-  return coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT && !isNativeRunnerOwnershipHeld(run);
+  return !isNativeRunnerOwnershipHeld(run) && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || carriedOwnerWait(coordinator));
 }
 
 /** A refused waiter the claim could otherwise take (no live lease, no process, no result, due): past the bound of the
  * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed. */
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
-  return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
+  return run.runtimeMode === "native" && run.status === "running" && isRefusedWarmOwnerWaiter(run, coordinator)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
+    && coordinator.phase === "retryable_failure"
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -243,26 +242,23 @@ export async function claimNativeSessionResumptions(input: {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
         const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
         if (!ended) return false;
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
-        await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
-        await notifyQueuedRunDispatch(tx, { companyId: run.companyId });
-        await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
-        await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
-        await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
-        await notifyUnsafeWorkspaceExportRunChange(tx, run);
-        // The task's saved wakes (a message that came while it waited) are no longer held by this run.
-        await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
         endedRunningRun = true;
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
+      const onlyWaited = isRefusedWarmOwnerWaiter(run, coordinator);
+      if (onlyWaited) {
+        // A returned claim keeps the original wait's clock. Never re-arm a Stop or another owner's work in the past.
+        const due = dueWithinOwnerWaitBound(new Date(recheckAt), record(coordinator.failureDetail?.waitingForOwner), WARM_OWNER_HANDOVER_TIMEOUT_MS);
+        if (due > now) recheckAt = due.getTime();
+      }
       // A blocked task's stall notification, and a comment on one, need the original admission check again.
-      const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
+      const recheckStall = issue.status === "blocked" && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || carriedStallWait(run, coordinator)
         || (answersCommentOnBlockedTask(run) && carriedOwnerWait(coordinator)));
       if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
-        waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
+        waiterRefused = onlyWaited;
         return false;
       }
       const row = { run, coordinator };
@@ -308,7 +304,7 @@ export async function claimNativeSessionResumptions(input: {
         // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
         if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
-        waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
+        waiterRefused = recheckStall || onlyWaited;
         return false;
       }
       const { agent } = admission;

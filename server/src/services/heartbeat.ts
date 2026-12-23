@@ -2496,6 +2496,7 @@ export function heartbeatService(
     let requiredWorkspaceRestoreEvidence: Record<string, unknown> | null = null;
     let providerResourceDispositionForRun:
       ProviderResourceDisposition | undefined;
+    let waitingClaimEnded = false;
     const preserveNativeWorkspaceOnFailure = async (preparationFailure?: { error: unknown }) => {
       const failureRun = await getRun(run.id);
       if (failureRun?.runtimeMode === "native"
@@ -2507,6 +2508,7 @@ export function heartbeatService(
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
+          if (outcome === "ended") { waitingClaimEnded = true; return true; }
           if (outcome === "handed_back" || outcome === "not_owned") {
             nativeOwnershipHeld = true;
             return false;
@@ -2545,7 +2547,7 @@ export function heartbeatService(
         logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
         return null;
       });
-      if (handBack?.outcome === "preserve_workspace") return handBack.outcome;
+      if (handBack?.outcome === "ended" || handBack?.outcome === "preserve_workspace") return handBack.outcome;
       if (handBack?.outcome === "handed_back") {
         nativeSessionResumeScheduled = true;
         // Due when the hand-back made it due: never past the bound of an owner wait the retry carries.
@@ -4792,6 +4794,10 @@ export function heartbeatService(
           err = boundEnd;
           agentDirectoryDeferral = "refused";
         }
+        // An owner-wait deadline or exhausted busy claim can already have ended this run under its locks.
+        // Do not try to hand back a closed claim: teardown still owns the log, trace and lease.
+        if ((err instanceof NativeWarmOwnerHandoverTimeoutError || agentDirectoryDeferral === "refused")
+          && (await getRun(run.id))?.status === "failed") return;
         if (agentDirectoryDeferral === "deferred") {
           nativeSessionResumeScheduled = true;
           return;
@@ -5012,7 +5018,7 @@ export function heartbeatService(
           return null;
         });
         const workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure({ error: err });
-        if (resumeHandedBack) return;
+        if (resumeHandedBack || waitingClaimEnded) return;
         if (!predecessorRetirementFallback && !workspacePreserved) {
           const claim = runOptions.nativeRestartRecovery;
           let releaseFailed = false;
@@ -5176,7 +5182,7 @@ export function heartbeatService(
           logger.info({ runId: run.id }, "run preparation stopped after cancellation");
         } else {
           await preserveNativeWorkspaceOnFailure({ error: outerErr });
-          if (!resumeHandedBack && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+          if (!resumeHandedBack && !waitingClaimEnded && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
               // The claim was just given back: recovery may already own the run, so only a lapsed lease may be failed.

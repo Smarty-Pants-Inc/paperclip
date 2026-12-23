@@ -2060,6 +2060,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           const [failed] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
             eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),
             eq(nativeRunFinalizations.issueId, contextIssueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
+            sql`${nativeRunFinalizations.failureDetail}->>'refusedWaiterEndedAtBound' is distinct from 'true'`,
           )).limit(1);
           if (failed) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
