@@ -268,6 +268,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** Between a release and the word that the box has stopped: a real one takes up to a minute, or throws when it can't confirm it. */
+    beforeStopped?: (providerLeaseId: string) => void | Promise<void>;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -362,7 +364,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
-    if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentReleaseLease") {
+      // As the real plug-ins: a box in which no Runner lives is stopped when it is released, and the answer says so. Without
+      // that word the server holds the task's folder for the ended run, and no later start gets it.
+      const box = boxes.get(id);
+      if (!box || box.runners()) return undefined;
+      await provider.beforeStopped?.(id);
+      box.halt();
+      return { state: "stopped", providerLeaseId: id };
+    }
     if (method === "environmentStopLease") {
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
