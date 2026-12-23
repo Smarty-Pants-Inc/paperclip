@@ -6727,9 +6727,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .limit(1)
               .then((rows) => rows[0] ?? null);
             // Fork: without the pointer, an unstarted run of the task's earlier agent ends as it would with it; it does not
-            // take the task back. An agent with a free place ends the run itself as soon as it takes it up, and the wake
-            // that waits goes on then. A reviewer works on another agent's task by right.
-            const takesUpNow = async (agentId: string) => {
+            // take the task back. An agent with a free place, on a server that has one too, ends the run itself
+            // as soon as it takes it up, and the wake that waits goes on then. A reviewer works on another agent's task by right.
+            const takesUpNow = async ({ id, agentId }: typeof heartbeatRuns.$inferSelect) => {
+              if (await serverRunAtCapacity(tx) && !(await readReservedRunIds(tx, [id])).has(id)) return false;
               const [earlier] = await tx.select().from(agents).where(and(eq(agents.companyId, issue.companyId), eq(agents.id, agentId)));
               if (!earlier || !(await evaluateAgentInvokabilityFromDb(tx as unknown as Db, earlier)).invokable) return false;
               const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
@@ -6738,7 +6739,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             };
             const releaseEarlierAgentsRun = async (run: typeof heartbeatRuns.$inferSelect) => {
               if (run.status === "running" || !issue.assigneeAgentId || run.agentId === issue.assigneeAgentId) return false;
-              if (run.status === "queued" && await takesUpNow(run.agentId)) return false;
+              if (run.status === "queued" && await takesUpNow(run)) return false;
               const [review] = issue.status === "in_review" ? await tx.select({ state: issues.executionState }).from(issues)
                 .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))) : [];
               if (parseIssueExecutionState(review?.state)?.currentParticipant?.agentId === run.agentId ||

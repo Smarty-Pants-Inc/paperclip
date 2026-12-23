@@ -1,9 +1,9 @@
 // test-budget:allow-standalone-db: fork-only caught RED for a previous agent's queued run; the owning suite is an upstream file that fork cases may not extend
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns,
-  issues } from "@paperclipai/db";
+  issues, userCompanyPreferences } from "@paperclipai/db";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -87,14 +87,17 @@ describe("a queued run of the agent that had the task before", () => {
     expect((await f.wakes()).filter(wake => wake.agentId === f.first || wake.status === "deferred_issue_execution")).toEqual([{ agentId: f.first, status: "cancelled" }]);
   }, 120_000);
 
-  it.each(["paused", "free"])("ends early only when its agent can't take it up now: %s", async state => {
+  it.each([["paused", true], ["free", false], ["free, but the server is full", true], ["free, the server is full, but a person's own agent doesn't wait for that", false],
+  ] as const)("ends early only when its agent can't take it up now: %s", async (state, early) => {
     const f = await fixture();
     await f.wake(f.first);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, f.first), eq(heartbeatRuns.status, "running")));
     if (state === "paused") await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, f.first));
+    if (state.includes("own agent")) await db.insert(userCompanyPreferences).values({ companyId: f.companyId, userId, primaryAgentId: f.first, primaryAgentInitialized: true });
     await f.handOver(f.second);
-    const present = await f.wake(f.second);
-    if (state === "paused") {
+    if (state.includes("is full")) vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", String(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"))));
+    const present = await f.wake(f.second).finally(() => vi.unstubAllEnvs());
+    if (early) {
       expect(present).toMatchObject({ agentId: f.second, status: "queued" });
       expect((await f.runs())[0]).toEqual({ agent: 1, ...ENDED });
     } else {
@@ -104,7 +107,7 @@ describe("a queued run of the agent that had the task before", () => {
       await f.free();
       expect((await f.runs())[0]).toEqual({ agent: 1, status: "cancelled", errorCode: "issue_assignee_changed", started: false });
     }
-    if (state === "paused") await f.free();
+    if (early) await f.free();
     const runs = await f.runs();
     expect(runs.filter(run => run.agent !== 1)[0]).toEqual({ agent: 2, status: "succeeded", errorCode: null, started: true });
     expect(runs.filter(run => run.agent === 1), "the earlier run and no other").toHaveLength(1);
