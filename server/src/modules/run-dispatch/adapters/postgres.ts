@@ -1196,8 +1196,13 @@ export function createPostgresRunDispatchAdapter(
 
       let gate = decideScheduledRetryGate(factsResult.facts, now);
       if (beforeCapTurn(run)) {
-        const result = await capStart(tx, run, gate.allowed ? "check" : "refusal", publications);
-        if (result === "restored" || (gate.allowed && result === "superseded")) {
+        // Fork: the stopped run can still hold the task. capStart tells its lock from another run's.
+        const result = await capStart(tx, run, gate.allowed || gate.errorCode === "issue_execution_lock_changed" ? "check" : "refusal", publications);
+        // Fork: the stopped run's clean-up isn't done. The same attempt waits for it.
+        if (result === "cleanup" && await deferRetryForCleanupInTx(tx, run, run.issueId!, now, capCleanup(run))) {
+          return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+        }
+        if (result === "restored" || result === "handed_over" || (gate.allowed && result === "superseded")) {
           gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
             reason: CAP_START_MESSAGE, details: {} };
         }
@@ -1625,6 +1630,9 @@ export function createPostgresRunDispatchAdapter(
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
+  // Fork: capStart has seen that the stopped run still cleans up. Its answer stands for the read of deferRetryForCleanupInTx.
+  const capCleanup = (run: HeartbeatRun) => ({ cause: "execution_owner_active", runId: run.retryOfRunId }) as Awaited<ReturnType<typeof getExecutionBlocker>>;
+
   /**
    * Keep the existing attempt durable while the previous execution releases
    * ownership. Only an unstarted legacy conversation retry can wait here;
@@ -1641,7 +1649,7 @@ export function createPostgresRunDispatchAdapter(
     if (
       run.runtimeMode !== "legacy" || !run.retryOfRunId || run.startedAt ||
       run.processPid || run.processGroupId ||
-      !hasConversationContinuationPolicy(run.resultJson) ||
+      (!hasConversationContinuationPolicy(run.resultJson) && !beforeCapTurn(run)) || // Fork: or the continuation after a limit.
       !["scheduled_retry", "queued"].includes(run.status)
     ) return null;
     // Use the dispatch gate's observation when supplied. A second read could
@@ -1784,10 +1792,14 @@ export function createPostgresRunDispatchAdapter(
       // A retained lease may enter cleanup after promotion. Do not strand
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
-        const result = await capStart(tx, run, decision.stale ? "refusal" : "check", publications);
-        if (result === "restored" || (!decision.stale && result === "superseded")) {
+        const result = await capStart(tx, run, decision.stale && decision.errorCode !== "issue_execution_lock_changed" ? "refusal" : "check", publications);
+        if (result === "cleanup") { // Fork: as at promotion.
+          const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, capCleanup(run));
+          if (deferred) return deferred;
+        }
+        if (result === "restored" || result === "handed_over" || (!decision.stale && result === "superseded")) {
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
-            errorCode: result === "restored" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
+            errorCode: result === "restored" || result === "handed_over" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
         }
       }
       if (!decision.stale || !issueId) {

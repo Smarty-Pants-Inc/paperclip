@@ -1,5 +1,5 @@
-import { and, eq, exists, sql } from "drizzle-orm";
-import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
+import { and, desc, eq, exists, gt, inArray, ne, sql } from "drizzle-orm";
+import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
@@ -10,7 +10,8 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
+import { NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE } from "./status-arbiter.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 /** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
@@ -25,6 +26,62 @@ function capSource(run: Run): string | null {
   return link === run.retryOfRunId ? source : null;
 }
 export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
+
+/** How long the start waits for the stopped run's own clean-up, from the decision to continue. */
+const CLEANUP_WAIT_MS = 30 * 60_000;
+const CLEANUP_LATE_MESSAGE = "The run before stopped at a limit, and its clean-up did not finish within 30 minutes. Retry the task to go on.";
+
+/** What waits for the task beside the continuation. A hold is a person's or another task's to lift and wins over input. */
+async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, executionState: typeof issues.$inferSelect["executionState"]) {
+  // Use the same authorities as a new turn. Governance includes linked
+  // approvals (also revision requests); child reports can be held by a
+  // dispatcher claim or a queued run, not only by the deferred queue.
+  const [{ pendingNativeGovernance }, { hasUnstartedChildReport }, { issueTreeControlService }, { listIssueDependencyReadinessMap }, { getExecutionBlocker }] = await Promise.all([
+    import("./native-governance.js"), import("./native-child-completion-delivery.js"), import("../issue-tree-control.js"),
+    import("../issues.js"), import("../execution-blocker.js"),
+  ]);
+  const scope = { companyId: run.companyId, issueId, agentId: run.agentId };
+  if (await pendingNativeGovernance({ db: tx, ...scope, runId: run.id, executionState })
+    || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issueId)
+    || !(await listIssueDependencyReadinessMap(tx, run.companyId, [issueId])).get(issueId)?.isDependencyReady
+    || await getExecutionBlocker(tx, run.companyId, issueId, { recoveryHoldOnly: true, resumingNativeRunId: run.id })) return "hold";
+  const [question] = await tx.execute(sql`select 1 from ${issueThreadInteractions}
+    where company_id = ${run.companyId} and issue_id = ${issueId} and kind = 'ask_user_questions'
+      and status = 'pending' and (dismissed_at is null or source_run_id = ${source}) limit 1`);
+  if (question) return "hold";
+  if (await hasUnstartedChildReport(tx, scope)) return "input";
+  const [wake] = await tx.execute(sql`select 1 from ${agentWakeupRequests}
+    where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
+      and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId} limit 1`);
+  return wake ? "input" : null;
+}
+
+/**
+ * Input that waits at the limit is the continuation: its own run goes on where the stopped turn stood, and this note tells it so.
+ * The words are those of the withdrawn continuation, whatever stopped the turn: a fixed sentence, because this run can act for another
+ * person than the stopped one. Said to the next turn of the task only.
+ */
+export async function stoppedTurnNote(db: Db, input: { companyId: string; issueId: string | null; agentId: string | null | undefined; runId: string | null | undefined }) {
+  if (!input.issueId || !input.agentId || !input.runId) return null;
+  const runsOfTask = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.issueId, input.issueId),
+    eq(heartbeatRuns.agentId, input.agentId), ne(heartbeatRuns.id, input.runId));
+  const [turn] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(runsOfTask, sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (!turn) return null;
+  const [withdrawn] = await db.select({ reason: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'livenessContinuationReason'`,
+    instruction: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'livenessContinuationInstruction'` }).from(heartbeatRuns)
+    .where(and(runsOfTask, gt(heartbeatRuns.createdAt, turn.createdAt), eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, CAP_START_REFUSED)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (withdrawn?.instruction) return withdrawn;
+  // Input that waited already when the limit was judged: no continuation was made at all (status-arbiter.ts).
+  const [yielded] = await db.select({ id: statusDecisions.id }).from(statusDecisions).where(and(eq(statusDecisions.companyId, input.companyId),
+    eq(statusDecisions.runId, turn.id), inArray(statusDecisions.reasonCode, [NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE, "native_child_completion_pending"]),
+    exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.companyId),
+      eq(heartbeatRunEvents.runId, turn.id), eq(heartbeatRunEvents.eventType, NATIVE_TOOL_CALL_LIMIT_NOTICE.eventType),
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'category' = ${NATIVE_TOOL_CALL_LIMIT_NOTICE.value}`))))).limit(1);
+  return yielded ? { reason: NATIVE_TOOL_CALL_LIMIT_CODE, instruction: NATIVE_TOOL_CALL_LIMIT_HINT } : null;
+}
 
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
@@ -54,31 +111,17 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
-  const [{ issueService, listIssueDependencyReadinessMap, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup, getExecutionBlocker }] = await Promise.all([
+  const [{ issueService, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup }] = await Promise.all([
     import("../issues.js"), import("../execution-blocker.js"),
   ]);
   const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
+    [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id) &&
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
-  if (cause === "check" && sourceSettled) {
-    // Use the same authorities as a new turn. Governance includes linked
-    // approvals (also revision requests); child reports can be held by a
-    // dispatcher claim or a queued run, not only by the deferred queue.
-    const [{ pendingNativeGovernance }, { hasUnstartedChildReport }, { issueTreeControlService }] = await Promise.all([
-      import("./native-governance.js"), import("./native-child-completion-delivery.js"), import("../issue-tree-control.js"),
-    ]);
-    const scope = { companyId: run.companyId, issueId, agentId: run.agentId };
-    const waiting = await pendingNativeGovernance({ db: tx, ...scope, runId: run.id, executionState: prior.executionState })
-      || await hasUnstartedChildReport(tx, scope)
-      || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issueId)
-      || !(await listIssueDependencyReadinessMap(tx, run.companyId, [issueId])).get(issueId)?.isDependencyReady
-      || await getExecutionBlocker(tx, run.companyId, issueId, { recoveryHoldOnly: true, resumingNativeRunId: run.id });
-    const [input] = waiting ? [] : await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
-      where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
-        and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId})
-      or exists (select 1 from ${issueThreadInteractions}
-      where company_id = ${run.companyId} and issue_id = ${issueId} and kind = 'ask_user_questions'
-        and status = 'pending' and (dismissed_at is null or source_run_id = ${source}))`);
-    if (!waiting && !input) return "quiet";
+  const waiting = ownsTask ? await waitsForTask(tx, run, issueId, source, prior.executionState) : null;
+  if (cause === "check" && ownsTask && waiting === null) {
+    if (sourceSettled) return "quiet";
+    // The stopped run is still putting its things away. That is no reason to give up: the same attempt is tried again.
+    if (["scheduled_retry", "queued"].includes(run.status) && prior.appliedAt && Date.now() - prior.appliedAt.getTime() < CLEANUP_WAIT_MS) return "cleanup";
   }
   // Claim may have started sandbox setup. Fence reservation under these
   // locks, then let normal Stop settlement prove termination and drain input.
@@ -89,7 +132,12 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
     }) }).where(eq(heartbeatRuns.id, run.id));
   }
   if (!ownsTask) return "superseded";
-  const action = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
+  // The waiting or arriving input's own run is the continuation (stoppedTurnNote). The task stays in progress for it.
+  if (waiting === "input" || (waiting === null && cause === "input")) return "handed_over";
+  const reported = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
+  // Say why it ends here. What the run itself had asked of somebody outside still stands beside it.
+  const action = cause !== "check" || waiting !== null || run.status === "running" ? reported
+    : prior.externalBlock ? `${CLEANUP_LATE_MESSAGE} ${reported}` : CLEANUP_LATE_MESSAGE;
   // Restore the reporting run's block, not a new wait by the cancelled attempt.
   // Dependency recovery needs both the author and the original boundary: only a
   // prerequisite completed after that decision should wake this task again.
@@ -186,7 +234,7 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
       readPredecessorRetirementFallback(run.resultJson) !== null;
     const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
     if (result === "quiet") return false;
-    if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
+    if ((result === "restored" || result === "handed_over") && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
     return true;
   });
