@@ -49,7 +49,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { resolveRunnerAuthorityCollision, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -12867,6 +12867,13 @@ function runnerExitBeforeSessionOpenMessage(error: unknown, depth = 0): boolean 
     || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => runnerExitBeforeSessionOpenMessage(item, depth + 1)));
 }
 
+/** Fork: the archive step saw a later start's state in the place and not the older one that must lie beside it. */
+function archiveOutOfSight(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 5) return false;
+  const value = error as { archiveOutOfSight?: unknown; cause?: unknown };
+  return value.archiveOutOfSight === true || archiveOutOfSight(value.cause, depth + 1);
+}
+
 export function nativeRunnerExitedBeforeSessionOpen(error: unknown): boolean {
   return nativeRunnerExitConfirmed(error) && runnerExitBeforeSessionOpenMessage(error);
 }
@@ -19441,7 +19448,8 @@ async function executePaperclipNativeSessionAttempt(
       const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
       // The Runner may refuse run.attach without a typed provider failure. This is the one
       // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
-      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
+      // Fork: a state that is only out of sight refuses nothing. The server asks again by itself.
+      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && !archiveOutOfSight(error) && (
         startupFailure === "native_session_interrupted" || startupFailure === NATIVE_PROVIDER_STATE_INCOMPATIBLE
         || startupFailure === "provider_session_open_rejected" || startupFailure === "provider_session_open_timeout"
       ) ? NATIVE_CHECKPOINT_RESUME_REFUSED : startupFailure;
@@ -22431,6 +22439,10 @@ const REMOTE_RUNNER_IDENTITY_CHECK_SCRIPT =
  */
 export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'set -eu; if test -L "$2" || { test -e "$2" && test ! -d "$2"; }; then exit 1; fi; ' +
+  // Fork: after a crash a sandbox can show one file and hide its neighbour for minutes. Only the state of the run being
+  // put aside ($4) may take the archive's place. Any other run's state there means that the archive is out of sight.
+  'if test -n "${4:-}" && test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3" && ' +
+  '! grep -Eq "\\"runId\\"[[:space:]]*:[[:space:]]*\\"$4\\"" "$1"; then printf runner_archive_out_of_sight; exit 1; fi; ' +
   'if test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then umask 077; install -d -m 0700 "$2"; mv -- "$1" "$3"; ' +
   'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then :; ' +
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
@@ -22446,7 +22458,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
   remoteSessionRoot: string;
   archiveKey: string;
   priorIdentity?: DurableRecoveryIdentity;
-  current?: { db: Db; execution: NativeExecutionInput };
+  current?: Parameters<typeof resolveRunnerAuthorityCollision>[0]["current"];
 }): Promise<Record<string, unknown>> {
   if (!/^[0-9a-f]{24}$/.test(input.archiveKey)) {
     throw new Error("runner_remote_authority_archive_invalid");
@@ -22464,7 +22476,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
     archiveDirectory,
     "runner-state.json",
   );
-  const result = await input.runner.execute({
+  const putAside = () => input.runner.execute({
     command: "sh",
     args: [
       "-c",
@@ -22473,18 +22485,28 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       sourcePath,
       archiveDirectory,
       archivedStatePath,
+      input.priorIdentity?.runId ?? "",
     ],
     bypassSession: true,
     timeoutMs: 10_000,
   });
+  const outOfSight = (answer: Awaited<ReturnType<typeof putAside>>) => answer.exitCode === 1 && !answer.timedOut
+    && answer.stdout.trim() === "runner_archive_out_of_sight";
+  let result = await putAside();
+  for (const deadline = Date.now() + 10_000; outOfSight(result) && Date.now() < deadline;) {
+    await new Promise(done => setTimeout(done, 500));
+    result = await putAside();
+  }
+  let historyOutOfSight = false;
   if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
     const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
-      priorIdentity: input.priorIdentity }).catch(() => null);
+      priorIdentity: input.priorIdentity }).catch((error: unknown) => { historyOutOfSight = error instanceof SavedHistoryOutOfSightError; return null; });
     if (resolved) return resolved;
   }
   if (result.exitCode !== 0 || result.timedOut) {
     throw Object.assign(new Error("runner_remote_authority_archive_failed"),
-      { runnerStateAbsent: result.exitCode === 1 && !result.timedOut && result.stdout.trim() === "runner_state_absent" });
+      { runnerStateAbsent: result.exitCode === 1 && !result.timedOut && result.stdout.trim() === "runner_state_absent",
+        archiveOutOfSight: outOfSight(result) || historyOutOfSight });
   }
   try {
     return record(
@@ -27630,9 +27652,14 @@ async function createRunnerdBackendWithinSessionClaim(
             remoteSessionRoot,
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
-            current: { db: input.db, execution: input.execution },
+            current: { db: input.db, execution: input.execution, savedHistories: async () => {
+              await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
+              return savedConversationFiles(resolve(harnessBackupRoot(root), "current"), nativeSessionKey(input.execution));
+            } },
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
+            // Fork: the old state is only out of sight. That is no refusal of the conversation: a later start asks again.
+            if ((error as { archiveOutOfSight?: unknown } | null)?.archiveOutOfSight === true) transientResumeProviderStateReadFailure = error as Error;
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
             if ((error as { runnerStateAbsent?: unknown } | null)?.runnerStateAbsent !== true || !prepareExternalRunnerState

@@ -223,12 +223,55 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expectSameConversation(first, 2);
   }, 400_000);
 
+  boxIt("a sandbox that shows an older version of the conversation is not taken at its word", async () => {
+    const first = await savedConversation();
+    const [one] = await t.histories();
+    await t.say("Check March again.");
+    const second = (await t.drain()).at(-1)!;
+    expect(second.status, second.error ?? "second turn").toBe("succeeded");
+    await saved(second);
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    for (const box of t.boxes.values()) box.halt();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    const file = join(dirname(live!), "pi-sessions", "model", "session.jsonl"), whole = await readFile(file, "utf8");
+    expect(whole.startsWith(one!) && whole.length > one!.length, "one more turn than after the first").toBe(true);
+    await writeFile(file, one!);
+    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(4);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
+    expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
+    // The whole file is there again.
+    await writeFile(file, whole);
+    await expect.poll(async () => (await pass(20)).at(-1)!, { timeout: 90_000 }).toMatchObject({ status: "succeeded" });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
   boxIt("the server's own repeat goes on with a conversation that was still kept ready", async () => {
     const first = await savedConversation();
     let live: string | undefined;
     t.provider.beforeArchive = async path => { live = path; };
     await fall(() => t.say(WORDS, { refreshTools: true }), false, () => live);
     await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    await expectSameConversation(first, 2);
+    expect(t.boxes.size).toBe(1);
+  }, 400_000);
+
+  boxIt("a saved state that is out of sight for a while is not replaced, and the server asks again", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined, hide: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    const fallen = await readFile(live!);
+    t.provider.beforeArchive = async (_, archived) => { if (!hide) await rename(hide = archived, `${archived}.unseen`); };
+    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
+    // The fallen start's state stayed where it was, and did not take the place of the one that was out of sight.
+    expect(await readFile(live!)).toEqual(fallen);
+    expect(existsSync(hide!)).toBe(false);
+    await rename(`${hide}.unseen`, hide!);
+    await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(4);
     await expectSameConversation(first, 2);
     expect(t.boxes.size).toBe(1);
   }, 400_000);
