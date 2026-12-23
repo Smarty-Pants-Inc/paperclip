@@ -4184,8 +4184,15 @@
     {
       "idx": 606,
       "version": "7",
-      "when": 1797978776588,
-      "tag": "0606_owner_agent_answers",
+      "when": 1797939586208,
+      "tag": "0606_onepassword_pointer_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 607,
+      "version": "7",
+      "when": 1797994428328,
+      "tag": "0607_owner_agent_answers",
       "breakpoints": true
     }
   ]
