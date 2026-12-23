@@ -10096,7 +10096,7 @@ export function issueRoutes(
       return;
     }
     const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
-    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+    if (!normalizedPrefix) {
       res.status(404).json({ error: "Company not found" });
       return;
     }
@@ -22520,7 +22520,7 @@ export function issueRoutes(
         return;
       }
       const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
-      if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      if (!normalizedPrefix) {
         res.status(404).json({ error: "Company not found" });
         return;
       }
