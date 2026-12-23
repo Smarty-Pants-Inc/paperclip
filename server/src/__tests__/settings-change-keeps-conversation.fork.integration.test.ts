@@ -459,6 +459,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
         await new Promise(done => setTimeout(done, 1_000));
       }
       await show("END");
+      for (const turn of t.turns) process.stdout.write(`CS281 ${unsaved} TURN ${turn.how} has One=${turn.message.includes("One.")} goOn=${turn.message.includes("Please go on.")} unsavedLine=${turn.message.includes("could not be saved")} text=${JSON.stringify(turn.message).slice(0, 1200)}\n`);
       if (Date.now() > 0) return;
       expect(next!.row.status, JSON.stringify([next!.row.error, next!.row.errorCode])).toBe("succeeded");
       expect(next!.turn?.how).toBe("opened");
