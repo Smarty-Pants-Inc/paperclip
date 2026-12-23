@@ -209,6 +209,8 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
   const answered = { card: [200, null, "accepted"], approval: [200, null, "approved"], inbox: 200 };
   const refusedWith = (code: string) => ({ card: [403, code, "pending"], approval: [403, code, "pending"] });
   const LIMITED = refusedWith("origin_limited_credential");
+  /** While a newer message of P's is in the chat, the turn answers nothing; his Inbox is still read. */
+  const WROTE_AGAIN = { ...refusedWith("person_wrote_again"), inbox: 200 };
 
   /** The mark the server saved on each message P's chat holds, oldest first. */
   const marks = async (w: World) => (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments)
@@ -313,7 +315,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     expect(await tries(w, own.asSP)).toEqual(answered);
     await say(w, "And the other one, please.");
     await joinTurn(w, own);
-    expect(await tries(w, own.asSP)).toEqual(answered);
+    expect(await tries(w, own.asSP)).toEqual(WROTE_AGAIN);
     await post();
     await joinTurn(w, own);
     expect(await tries(w, own.asSP)).toMatchObject(LIMITED);
@@ -361,7 +363,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     /** What happens to P's two waiting messages, and what each of the turns that come may do. `own` is P in a Cloud session. */
     type Step = (w: World, own: express.Express, support: express.Express, first: string, second: string) => Promise<unknown>;
     const steps: Record<string, [Step, unknown[]]> = {
-      "nothing": [async () => {}, [answered, answered]],
+      "nothing": [async () => {}, [WROTE_AGAIN, answered]],
       "P edits one, adds a file and discards the other": [async (w, own, _support, first, second) => {
         await edit(w, own, first); await addFile(w, own, first); await discard(w, own, second); }, [answered]],
       "support edits the first": [(w, _own, support, first) => edit(w, support, first), [notHis, notHis]],
@@ -479,7 +481,8 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       runId: own.runId, revision, responsibleUserId: w.P, messageId: message!.id, cause: "steering", correlationId: `steer-${revision}`,
       status }).returning({ id: runIdentityContexts.id }))[0]!.id;
     await steer(101, "rejected");
-    expect(await tries(w, own.asSP)).toEqual(answered);
+    // The turn did not take it, so the turn keeps its Inbox read. The message still waits under P's name.
+    expect(await tries(w, own.asSP)).toEqual(WROTE_AGAIN);
     const pending = await steer(102, "pending");
     const reconciling = [409, "run_identity_reconciling", "pending"];
     expect(await tries(w, own.asSP)).toMatchObject({ card: reconciling, approval: reconciling });

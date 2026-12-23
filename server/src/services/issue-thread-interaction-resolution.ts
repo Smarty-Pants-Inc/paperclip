@@ -28,6 +28,7 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "card_raised_by_person",
   "not_recorded_as_theirs",
   "newer_than_their_message",
+  "person_wrote_again",
   "approval_requester_excluded",
   "own_click_required",
   "change_consent_his_own",

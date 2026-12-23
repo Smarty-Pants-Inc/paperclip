@@ -59,6 +59,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  *   changed since (owner-answer-record.ts);
  * - the card or approval was there, as it is now, before the newest of P's own messages that the turn began with
  *   (thereBeforeMessage): what came up later waits for P's next message;
+ * - P has not written again in the chat since that message (wroteAgain): P's newest word goes first. An answer that is
+ *   already saved stays;
  * - P did not raise the card himself, by any sign-in: the review rule that keeps the sender of a task from deciding it
  *   holds for his agent too, also after that rule or the sender was changed;
  * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
@@ -111,6 +113,7 @@ export type OwnerPrimaryAgentRefusalCode =
   | "card_raised_by_person"
   | "not_recorded_as_theirs"
   | "newer_than_their_message"
+  | "person_wrote_again"
   | "own_click_required"
   | "change_consent_his_own"
   | "app_question_his_own"
@@ -183,6 +186,9 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
     "This came up, or changed, after the person wrote the message that this turn answers, so this turn cannot answer it, also if they "
     + "told you beforehand to approve what comes up. Their next message counts: finish the turn, and ask them to write again in this "
     + "chat, or to answer it themselves.",
+  person_wrote_again:
+    "The person has written again in this chat since the message that this turn answers, so this turn cannot answer for them any more. "
+    + "Their new message comes next: finish the turn, and go by that message in its own turn.",
   own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",
@@ -272,6 +278,34 @@ async function thereBeforeMessage(
     ))
     .limit(1);
   return Boolean(message);
+}
+
+/**
+ * Whether the chat holds a message under P's name that is not older than the newest one the turn began with. Any sign-in's
+ * counts, a connected assistant's too: it only refuses, and it may be P's "stop" from elsewhere. An agent's or the server's
+ * message does not, nor one that was deleted or taken back. Read for each answer anew, before the lock and under it.
+ */
+async function wroteAgain(
+  db: Db,
+  input: { companyId: string; runId: string; forUserId: string; origin: Extract<PersonMessageOriginResult, { ok: true }> },
+): Promise<boolean> {
+  const { companyId, runId, forUserId, origin } = input;
+  const [row] = await db.execute<{ again: boolean }>(sql`
+    with began as (
+      select message.id, date_trunc('milliseconds', message.created_at) as sent_at
+        from issue_comments message join heartbeat_runs run on run.company_id = message.company_id and run.id = ${runId}::uuid
+        where message.company_id = ${companyId}::uuid and message.issue_id = ${origin.issueId}::uuid
+          and message.id = any(${sql.param(origin.verifiedCommentIds)}::uuid[])
+          and (message.id = any(${sql.param(origin.openingCommentIds)}::uuid[]) or message.created_at <= run.started_at)
+    )
+    select not exists (select 1 from began) or exists (
+      select 1 from issue_comments later
+        where later.company_id = ${companyId}::uuid and later.issue_id = ${origin.issueId}::uuid
+          and later.author_user_id = ${forUserId} and later.author_agent_id is null and later.derived_author_agent_id is null
+          and later.deleted_at is null and later.id not in (select id from began)
+          and later.created_at >= (select max(sent_at) from began)
+    ) as again`);
+  return row?.again !== false;
 }
 
 async function companyCapRequiresHuman(db: Db, companyId: string, kind: string) {
@@ -465,7 +499,8 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     // The relay's own limits: a company cap of human_only for this kind, or a quality review, stays on-card.
     const payload = readObject(interaction.payload);
     if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
-    // Last, so its answer ("their next message counts") is true.
+    // Last, so that what these two say to do ("finish the turn", "their next message counts") helps.
+    if (await wroteAgain(db, { companyId, runId, forUserId, origin })) return refused("person_wrote_again", baseDetails);
     if (!await thereBeforeMessage(db, { companyId, runId, forUserId, origin, source: { kind: "card", id: interaction.id, payload } })) {
       return refused("newer_than_their_message", baseDetails);
     }
@@ -484,6 +519,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     if (!await recordStillNames(db, forUserId, { kind: "approval", companyId, id: card.approval.id })) {
       return refused("not_recorded_as_theirs", baseDetails);
     }
+    if (await wroteAgain(db, { companyId, runId, forUserId, origin })) return refused("person_wrote_again", baseDetails);
     if (!await thereBeforeMessage(db, { companyId, runId, forUserId, origin, source: { kind: "approval", id: card.approval.id } })) {
       return refused("newer_than_their_message", baseDetails);
     }

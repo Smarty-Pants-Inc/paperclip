@@ -97,7 +97,7 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
         eq(activityLog.entityId, issueId)))).filter(row => row.action.startsWith("issue.thread_interaction_"));
       return { id, issueId, sourceRunId, answer, read, events };
     }
-    return { companyId, userId, agentId, askerId, runId, commentId, person, agent, card };
+    return { companyId, userId, agentId, askerId, chatId, runId, commentId, person, agent, card };
   }
   type World = Awaited<ReturnType<typeof setup>>;
 
@@ -175,6 +175,8 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
       tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, w.runId)),
     "the task has gone private to the person": (tx: Pick<typeof ctx.db, "update">, _w: World, issueId: string) =>
       tx.update(issues).set({ visibility: "private" }).where(eq(issues.id, issueId)),
+    "the person has written again": (_tx: unknown, w: World) => ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.chatId,
+      authorUserId: w.userId, authorType: "user", clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", body: "Stop. Do not accept anything." }),
   };
   it.each(Object.keys(meanwhile).flatMap(change => names.map(name => [change, name] as const)))(
     "refuses an answer that waited for the task's lock when %s: %s", async (change, name) => {

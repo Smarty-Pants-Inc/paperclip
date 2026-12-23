@@ -1509,6 +1509,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const approve = async (http: ReturnType<typeof app>, id: string) => answerOf(await request(http).post(`/api/approvals/${id}/approve`).send({}));
   const NOT_THEIRS = [403, "not_recorded_as_theirs"];
   const NEWER = [403, "newer_than_their_message"];
+  const AGAIN = [403, "person_wrote_again"];
   /** What P himself then sees: the card or approval is still pending. */
   const approvalStatus = async (id: string) => (await ctx.db.select({ status: approvals.status }).from(approvals).where(eq(approvals.id, id)))[0]!.status;
 
@@ -2117,8 +2118,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     return res.body.id as string;
   }
   /** P writes in P's own chat. */
-  async function ownWord(w: World) {
-    const res = await request(app(w.asP)).post(`/api/issues/${w.pChat}/comments`).send({ body: WORDS, clientRequestId: randomUUID() });
+  async function ownWord(w: World, body = WORDS) {
+    const res = await request(app(w.asP)).post(`/api/issues/${w.pChat}/comments`).send({ body, clientRequestId: randomUUID() });
     expect(res.status, res.text).toBe(201);
     return res.body.id as string;
   }
@@ -2421,9 +2422,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const PEOPLE_ONLY = [403, "interaction_human_only"];
     const worker = (await runFrom(w, w.W, w.P, w.pChat)).http;
     const othersAgent = (await runFrom(w, w.SK, w.K, w.kChat)).http;
-    const own = await runFrom(w, w.SP, w.P, w.pChat);
     const routine = (await runFrom(w, w.SP, w.P, w.pChat, { initiating: { source: "timer", reason: "routine_scheduled",
       requestedByActorType: "system", requestedByActorId: "routine-scheduler", idempotencyKey: `routine:${randomUUID()}` } })).http;
+    const own = await runFrom(w, w.SP, w.P, w.pChat);
     expect({ worker: await respond(worker), othersAgent: await respond(othersAgent), asker: await respond(x), own: await respond(own.http) })
       .toEqual({ worker: PEOPLE_ONLY, othersAgent: PEOPLE_ONLY, asker: PEOPLE_ONLY, own: [403, "delegation_not_enabled"] });
     await switchFor(w, w.asP, true);
@@ -2506,6 +2507,77 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   }, 90_000);
 
   const BOTH_NEWER = { card: NEWER, approval: NEWER };
+
+  const BOTH_AGAIN = { card: AGAIN, approval: AGAIN };
+  /** SP's turn is over. */
+  const over = (runId: string) => ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+
+  it("A37a: P's 'stop' after the first of three cards holds from the next one on, cards and approvals; his next message counts again", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const asked = [await waiting(w), await waiting(w), await waiting(w)];
+    const sp = await nextTurn(w);
+    expect(await answersNow(w, sp.http, asked[0])).toEqual(ANSWERED);
+    await ownWord(w, "Stop. Do not accept anything.");
+    expect([await answersNow(w, sp.http, asked[1]), await answersNow(w, sp.http, asked[2])]).toEqual([BOTH_AGAIN, BOTH_AGAIN]);
+    const refusal = await acceptCard(sp.http, asked[1]!.card);
+    expect(refusal.body.error).toContain("has written again");
+    expect(refusal.body.error).toContain("finish the turn");
+    // The answer that was saved before it stays.
+    expect([await status(asked[0]!.card.id), await status(asked[1]!.card.id), await approvalStatus(asked[1]!.approval.id)]).toEqual(["accepted", "pending", "pending"]);
+    await over(sp.runId);
+    expect(await answersNow(w, (await nextTurn(w)).http, asked[1])).toEqual(ANSWERED);
+  }, 60_000);
+
+  it("A37b: every newer message under P's name counts, whoever sent it for him; one he deleted, an agent's and the server's do not", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const said = (values: Partial<typeof issueComments.$inferInsert>) => ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat,
+      body: "Stop.", ...values } as never).returning();
+    // Fixtures but for the first two: no route of this suite signs in an assistant, a key or another channel, and none lets
+    // another agent write in P's chat.
+    const cases: Array<[string, (sentAt: Date) => Promise<unknown>, unknown]> = [
+      ["P's own", () => ownWord(w), BOTH_AGAIN],
+      ["P's own, deleted by him", async () => {
+        const id = await ownWord(w);
+        const gone = await request(app(w.asP)).delete(`/api/issues/${w.pChat}/comments/${id}`);
+        expect(gone.status, gone.text).toBeLessThan(300);
+      }, ANSWERED],
+      ["a connected assistant's, under his name", () => said({ authorUserId: w.P, authorType: "user", senderCredential: "mcp_oauth" }), BOTH_AGAIN],
+      ["his from another channel, with no mark", () => said({ authorUserId: w.P, authorType: "user", metadata: { sourceChannel: "email" } as never }), BOTH_AGAIN],
+      ["another agent's", () => said({ authorAgentId: w.X, authorType: "agent" }), ANSWERED],
+      ["SP's own", () => said({ authorAgentId: w.SP, authorType: "agent" }), ANSWERED],
+      ["the server's", () => said({ authorType: "system" }), ANSWERED],
+      ["his, saved in the same millisecond", (sentAt) => said({ authorUserId: w.P, authorType: "user", senderCredential: "session", createdAt: sentAt }), BOTH_AGAIN],
+      ["his, saved one millisecond earlier", (sentAt) => said({ authorUserId: w.P, authorType: "user", senderCredential: "session",
+        createdAt: new Date(sentAt.getTime() - 1) }), ANSWERED],
+    ];
+    const outcomes: Array<[string, unknown]> = [];
+    for (const [name, say] of cases) {
+      const asked = await waiting(w);
+      const sp = await nextTurn(w);
+      await say(sp.sentAt);
+      outcomes.push([name, await answersNow(w, sp.http, asked)]);
+      await over(sp.runId);
+    }
+    expect(outcomes).toEqual(cases.map(([name, , expected]) => [name, expected]));
+  }, 120_000);
+
+  it("A37c: SP answers one card after another in P's chat itself, one with a reason; its own answers do not hold back the next", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // Cards of X's that stand in P's chat (fixtures: only SP writes there by a route).
+    const inChat = (values: Record<string, unknown> = {}) => card(w, { issueId: w.pChat, ...values });
+    const [first, second, third, fourth] = [await inChat(), await inChat(), await inChat({ kind: "ask_user_questions", payload: QUESTION }), await inChat()];
+    const sp = await nextTurn(w);
+    const before = await ctx.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.issueId, w.pChat), eq(issueComments.authorUserId, w.P)));
+    const at = (row: { id: string }, verb: string, body: Record<string, unknown>) =>
+      request(sp.http).post(`/api/issues/${w.pChat}/interactions/${row.id}/${verb}`).send(body);
+    const outcomes = [await at(first, "accept", {}), await at(second, "reject", { reason: "Pat wants the short version first." }),
+      await at(third, "respond", { answers: [{ questionId: "color", optionIds: ["green"] }] }), await at(fourth, "accept", {})].map(answerOf);
+    expect(outcomes).toEqual([[200, null], [200, null], [200, null], [200, null]]);
+    expect(await ctx.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.issueId, w.pChat), eq(issueComments.authorUserId, w.P)))).toEqual(before);
+  }, 60_000);
 
   it("A36a: what a helper raises while the turn runs waits for P's next message, also one about something else; what was there before is answered", async () => {
     const w = await world();
@@ -2658,6 +2730,6 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       return answerOf(await acceptCard(sp.http, await card(w, { createdAt: ago(60), updatedAt: ago(60) })));
     };
     expect(await turnStarted(ago(20))).toEqual([200, null]);
-    expect(await turnStarted(ago(40))).toEqual(NEWER);
+    expect(await turnStarted(ago(40))).toEqual(AGAIN);
   }, 60_000);
 });

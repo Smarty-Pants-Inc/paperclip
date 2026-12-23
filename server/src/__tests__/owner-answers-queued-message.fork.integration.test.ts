@@ -372,7 +372,7 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     await finish(w);
   }, 120_000);
 
-  it("Q2: two of P's messages that waited behind the same turn each start his own turn in order, and each answers his card", async () => {
+  it("Q2: two of P's messages that waited behind the same turn each start his own turn in order; the first answers nothing while the second waits, and the second answers both cards", async () => {
     const w = await world();
     const { r1 } = await firstTurn(w);
     const [first, second] = [await confirmation(w), await confirmation(w)];
@@ -384,11 +384,11 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     expect((await promotedRowOf(r2)).row.idempotencyKey).toBe(`conversation-comment:${m2}`);
     // The second waits behind the first one's turn.
     expect(await messageWake(m3)).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    expect(await answer(w, r2, first)).toMatchObject({ status: 200, card: "accepted", originCommentId: m2 });
+    expect(await answer(w, r2, first)).toMatchObject(refusedAs("person_wrote_again"));
     expect(await inbox(w, r2)).toEqual(ALLOWED_INBOX);
     const r3 = await promote(w, r2);
     expect((await promotedRowOf(r3)).row.idempotencyKey).toBe(`conversation-comment:${m3}`);
-    expect(await answer(w, r3, second)).toMatchObject({ status: 200, card: "accepted", originCommentId: m3 });
+    for (const card of [first, second]) expect(await answer(w, r3, card)).toMatchObject({ status: 200, card: "accepted", originCommentId: m3 });
     expect(await inbox(w, r3)).toEqual(ALLOWED_INBOX);
     await finish(w);
   }, 120_000);

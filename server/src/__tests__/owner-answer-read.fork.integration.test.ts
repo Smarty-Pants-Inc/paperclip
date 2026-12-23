@@ -68,7 +68,7 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     const taskId = randomUUID();
     await db.insert(issues).values({ id: taskId, companyId, title: "Draft", status: "in_progress",
       assigneeAgentId: requesterId, createdByAgentId: requesterId, visibility });
-    return { companyId, userId, agentId, runId, requesterId, taskId, person, agent: routes(delegate) };
+    return { companyId, userId, agentId, runId, chatId: issueId, requesterId, taskId, person, agent: routes(delegate) };
   }
 
   /** The dates of a card or an approval that was there when the person wrote. */
@@ -157,6 +157,22 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     });
     expect({ http: (await response).status, ...await w.state() }).toEqual({ http: 403, ...pending });
     await request(w.person).get(w.path).expect(404);
+  });
+
+  it("checks again for a newer message of the person's while the decision waits on the approval", async () => {
+    const w = await approval("open");
+    let response!: Promise<request.Response>;
+    await ctx.db.transaction(async tx => {
+      await tx.select().from(approvals).where(eq(approvals.id, w.id)).for("update");
+      response = w.decide("approve").then(r => r);
+      await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+        where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`)).length, { timeout: 10_000 }).toBe(1);
+      await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.chatId, authorUserId: w.userId, authorType: "user",
+        clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", body: "Stop. Do not approve anything." });
+    });
+    const result = await response;
+    expect({ http: result.status, code: result.body.code ?? result.body.details?.code, ...await w.state() })
+      .toEqual({ http: 403, code: "person_wrote_again", ...pending });
   });
 
   // With no linked task, the run that an approval wakes takes no person from a task: the approval stays the person's own.
