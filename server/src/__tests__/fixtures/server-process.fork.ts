@@ -21,6 +21,12 @@ const call = (plugin: string, method: string, params: unknown) => new Promise<un
   answers.set(id, ({ value, error }) => error ? reject(new JsonRpcCallError(error)) : resolve(value));
   process.send!({ call: id, plugin, method, params });
 });
+// Before anything asks: the work that this server takes over at its start can already be a question to the provider.
+process.on("message", (message: Partial<Reply>) => {
+  if (message.reply === undefined) return;
+  answers.get(message.reply)?.(message as Reply);
+  answers.delete(message.reply);
+});
 const supportedMethods = JSON.parse(process.env.SERVER_PROCESS_METHODS!) as string[];
 const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }), call } as unknown as PluginWorkerManager;
 
@@ -43,12 +49,7 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
 }
 
 process.on("message", (message: { endSharing: boolean } | Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
-  if ("endSharing" in message) return;
-  if ("reply" in message) {
-    answers.get(message.reply)?.(message);
-    answers.delete(message.reply);
-    return;
-  }
+  if ("endSharing" in message || "reply" in message) return;
   void (async () => {
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
