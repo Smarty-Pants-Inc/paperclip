@@ -6,6 +6,8 @@ import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, N
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
+import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_EXHAUSTED_CODE, NATIVE_HISTORY_CUT_MAX_CONTINUATIONS,
+  nativeHistoryCutExhaustedAction, type NativeHistoryCutPlace } from "./native-history-cut.fork.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
@@ -88,6 +90,8 @@ export type NativeStatusEffect =
       kind: "bind_blocker";
       owner: IssueUnblockDescriptor["owner"];
       action: string;
+      /** Fork: also tell the agents whose tasks wait for this one (the parent's first of all), under this cause. */
+      stallCause?: string;
     }
   | { kind: "schedule_retry"; cause: string; summary: string; agentId: string }
   | {
@@ -317,6 +321,12 @@ export function arbitrateNativeStatus(input: {
   toolCallLimitContinuationCount?: number;
   /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
   toolCallLimitBlockerNeedsPerson?: boolean;
+  /** Fork: the Pi driver's history guard ended this turn (its verified notice on the turn), and nobody asked for a Stop. */
+  historyCut?: boolean;
+  /** Fork: continuations after such a cut that this chain already spent in the open window. */
+  historyCutContinuationCount?: number;
+  /** Fork: where the conversation is held, for the words to a person once those continuations are spent. */
+  historyCutPlace?: NativeHistoryCutPlace;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -531,6 +541,43 @@ export function arbitrateNativeStatus(input: {
       reasonCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
       unblockDescriptor: { owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION },
       effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }],
+    };
+  }
+  // Fork: the driver's own history guard ended the turn. The task goes on by itself, a chat too, unless something else
+  // already owns its next step. A 'cancelled' that nobody asked for is no Stop: without this it kept no next step at all.
+  if (input.historyCut && input.terminalState !== "succeeded" && !input.nativeReviewOutcome &&
+      !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && input.priorIssueStatus === "in_progress") {
+    // The agent had already asked. As after an ordinary turn, the task waits in review and the answer starts the next turn.
+    if (input.governanceGate) return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "in_review", toStatus: "in_review",
+      reasonCode: "native_history_cut_waiting_for_answer", unblockDescriptor: null,
+      effects: [{ kind: "create_interaction", gate: input.governanceGate }],
+    };
+    const waitsFor = input.hasQueuedChatRequest ? NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE
+      : input.hasPendingChildCompletion ? "native_child_completion_pending" : null;
+    // The waiting message or child report starts the next turn. Do not put a continuation ahead of it.
+    if (waitsFor) return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "preserve", toStatus: input.priorIssueStatus,
+      reasonCode: waitsFor, unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
+    };
+    if ((input.historyCutContinuationCount ?? 0) < NATIVE_HISTORY_CUT_MAX_CONTINUATIONS) return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "preserve", toStatus: input.priorIssueStatus,
+      reasonCode: NATIVE_HISTORY_CUT_CODE, unblockDescriptor: null,
+      effects: [
+        { kind: "schedule_retry", cause: NATIVE_HISTORY_CUT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId },
+        ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
+      ],
+    };
+    const action = nativeHistoryCutExhaustedAction((input.historyCutContinuationCount ?? 0) + 1, input.historyCutPlace ?? "task");
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "blocked", toStatus: "blocked",
+      reasonCode: NATIVE_HISTORY_CUT_EXHAUSTED_CODE,
+      unblockDescriptor: { owner: "board", action },
+      effects: [{ kind: "bind_blocker", owner: "board", action, stallCause: NATIVE_HISTORY_CUT_EXHAUSTED_CODE }],
     };
   }
   if (input.nativeReviewOutcome) {

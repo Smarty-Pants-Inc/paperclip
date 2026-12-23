@@ -5,6 +5,7 @@ import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.j
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_WINDOW_MS } from "./native-runtime/native-history-cut.fork.js";
 import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
 /**
@@ -39,6 +40,8 @@ const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   // Fork: a run that reached the tool-call limit made progress; its continuations keep their own count, saved
   // with the chain (toolCallLimitContinuations) so a resource wait in between never resets it.
   NATIVE_TOOL_CALL_LIMIT_CODE,
+  // Fork: the history guard's cuts keep their own count too, within one window (historyCutContinuations).
+  NATIVE_HISTORY_CUT_CODE,
 ]);
 
 type RetryRun = {
@@ -66,6 +69,9 @@ export interface ExecutionRetryAccounting {
   runtimeUpdateWaits?: number;
   /** Fork: tool-call-cap continuations in this chain, kept across intervening resource waits. Omitted while zero. */
   toolCallLimitContinuations?: number;
+  /** Fork: continuations after the history guard's cuts in the current window, and that window's start (ISO time). Omitted while zero. */
+  historyCutContinuations?: number;
+  historyCutWindowStartedAt?: string;
   /** Server-restart continuations in the current window. Omitted while zero. */
   serverRestarts?: number;
   /** Start of the current server-restart window (ISO time). Saved with serverRestarts. */
@@ -88,6 +94,9 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
   const agentDirectoryWaits = count(saved.agentDirectoryWaits) ?? 0;
   const runtimeUpdateWaits = count(saved.runtimeUpdateWaits) ?? 0;
   const toolCallLimitContinuations = count(saved.toolCallLimitContinuations) ?? 0;
+  const historyCutContinuations = count(saved.historyCutContinuations) ?? 0;
+  const historyCutWindowStartedAt = typeof saved.historyCutWindowStartedAt === "string"
+    && Number.isFinite(Date.parse(saved.historyCutWindowStartedAt)) ? saved.historyCutWindowStartedAt : null;
   const serverRestarts = count(saved.serverRestarts) ?? 0;
   const windowStartedAt = typeof saved.serverRestartWindowStartedAt === "string"
     && Number.isFinite(Date.parse(saved.serverRestartWindowStartedAt)) ? saved.serverRestartWindowStartedAt : null;
@@ -97,6 +106,7 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
     ...(agentDirectoryWaits > 0 ? { agentDirectoryWaits } : {}),
     ...(runtimeUpdateWaits > 0 ? { runtimeUpdateWaits } : {}),
     ...(toolCallLimitContinuations > 0 ? { toolCallLimitContinuations } : {}),
+    ...(historyCutContinuations > 0 && historyCutWindowStartedAt ? { historyCutContinuations, historyCutWindowStartedAt } : {}),
     ...(serverRestarts > 0 && windowStartedAt ? { serverRestarts, serverRestartWindowStartedAt: windowStartedAt } : {}) };
 }
 
@@ -138,9 +148,18 @@ export function executionRetryAccounting(run: RetryRun): ExecutionRetryAccountin
     ...(agentDirectoryWaits > 0 ? { agentDirectoryWaits } : {}),
     ...(runtimeUpdateWaits > 0 ? { runtimeUpdateWaits } : {}),
     ...(toolCallLimitContinuations > 0 ? { toolCallLimitContinuations } : {}),
+    ...(saved?.historyCutContinuations ? { historyCutContinuations: saved.historyCutContinuations,
+      historyCutWindowStartedAt: saved.historyCutWindowStartedAt } : {}),
     ...(saved?.serverRestarts ? { serverRestarts: saved.serverRestarts,
       serverRestartWindowStartedAt: saved.serverRestartWindowStartedAt } : {}),
   };
+}
+
+/** Fork: continuations after the history guard's cuts already spent in the window that is open at `now`. */
+function historyCutAttemptCount(run: RetryRun, now: Date): number {
+  const accounting = executionRetryAccounting(run);
+  const startedAt = Date.parse(accounting.historyCutWindowStartedAt ?? "");
+  return Number.isFinite(startedAt) && now.getTime() - startedAt < NATIVE_HISTORY_CUT_WINDOW_MS ? accounting.historyCutContinuations ?? 0 : 0;
 }
 
 /** Server-restart continuations already spent in the window that is open at `now`. */
@@ -167,6 +186,7 @@ export function executionRetryAttemptCount(run: RetryRun, reason: string): numbe
   if (reason === AGENT_DIRECTORY_WAIT_RETRY_REASON) return executionRetryAccounting(run).agentDirectoryWaits ?? 0;
   if (reason === RUNTIME_UPDATE_WAIT_RETRY_REASON) return executionRetryAccounting(run).runtimeUpdateWaits ?? 0;
   if (reason === NATIVE_TOOL_CALL_LIMIT_CODE) return executionRetryAccounting(run).toolCallLimitContinuations ?? 0;
+  if (reason === NATIVE_HISTORY_CUT_CODE) return historyCutAttemptCount(run, new Date());
   if (UNCHARGED_RETRY_LANES.has(reason)) {
     return run.scheduledRetryReason === reason ? count(run.scheduledRetryAttempt) ?? 0 : 0;
   }
@@ -180,6 +200,11 @@ export function accountingForScheduledRetry(run: RetryRun, reason: string, attem
     // Attempt 1 opens a new window; a later attempt stays in the open one.
     if (attempt <= 1 || serverRestartAttemptCount(run, now) === 0) accounting.serverRestartWindowStartedAt = now.toISOString();
     accounting.serverRestarts = attempt;
+    return accounting;
+  }
+  if (reason === NATIVE_HISTORY_CUT_CODE) {
+    if (attempt <= 1) accounting.historyCutWindowStartedAt = now.toISOString();
+    accounting.historyCutContinuations = attempt;
     return accounting;
   }
   if (reason === "max_turns_continuation") accounting.maxTurnContinuations = attempt;

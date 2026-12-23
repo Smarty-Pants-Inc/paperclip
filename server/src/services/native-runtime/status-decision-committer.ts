@@ -116,8 +116,9 @@ import {
 } from "../activity-log.js";
 import { emitAgentTaskCompleted, emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry, materializeNativeProviderCapacityRetry,
-  materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+  materializeNativeHistoryCutContinuation, materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-tool-call-limit.js";
+import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_EXHAUSTED_CODE } from "./native-history-cut.fork.js";
 import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
@@ -961,6 +962,17 @@ async function materializeDecisionEffect(input: {
       )
       .returning({ id: issues.id });
     if (!bound) throw new Error("native_blocker_binding_not_persisted");
+    if (effect.stallCause) {
+      // Fork: an incident that is the board's already. It wakes the waiting tasks' agents (recovery/blocker-stall-wakeups.ts)
+      // with the same words, and adds no second card for a person. Another open incident on the task does so itself.
+      const incidents = issueRecoveryActionService(input.tx as unknown as Db);
+      const incident = await incidents.upsertSourceScoped({ companyId: input.companyId, sourceIssueId: input.issue.id, createOnly: true,
+        kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: input.issue.assigneeAgentId, cause: effect.stallCause,
+        fingerprint: `${effect.stallCause}:${input.runId}`, evidence: { runId: input.runId, decisionId: input.decisionId },
+        nextAction: effect.action, wakePolicy: null, maxAttempts: null });
+      if (incident.cause === effect.stallCause) await incidents.resolveActiveForIssue({ companyId: input.companyId, sourceIssueId: input.issue.id,
+        actionId: incident.id, status: "resolved", outcome: "blocked", resolutionNote: effect.action });
+    }
     let wakeId: string | null = null;
     if (effect.owner !== "board" && "agentId" in effect.owner) {
       wakeId = await enqueueWake({
@@ -988,9 +1000,10 @@ async function materializeDecisionEffect(input: {
     failAt("continuation_materialization", input.failpoint);
     if (effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE || effect.cause === NATIVE_TOOL_RECEIPT_LIMIT_CODE
         || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
-        || effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE) {
+        || effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE || effect.cause === NATIVE_HISTORY_CUT_CODE) {
       const materialize = effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE ? materializeNativeProviderCapacityRetry
         : effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE ? materializeNativeToolCallLimitContinuation
+        : effect.cause === NATIVE_HISTORY_CUT_CODE ? materializeNativeHistoryCutContinuation
         : effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE ? materializeNativeEnvironmentBlockerRetry
           : effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE ? materializeNativeAgentBlockerContinuation
             : materializeNativeToolReceiptLimitContinuation;
@@ -1013,7 +1026,7 @@ async function materializeDecisionEffect(input: {
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
-      if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
+      if (run && (executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0 || executionRetryAttemptCount(run, NATIVE_HISTORY_CUT_CODE) > 0)) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a
@@ -1918,6 +1931,7 @@ export async function commitNativeStatusDecision(input: {
       || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
       || reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
+      || reasonCode === NATIVE_HISTORY_CUT_CODE || reasonCode === NATIVE_HISTORY_CUT_EXHAUSTED_CODE
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
       || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
@@ -2317,7 +2331,8 @@ export async function commitNativeStatusDecision(input: {
     )) throw new NativeStatusRaceError();
     if (input.requireModelRejectionOwner || input.requireProviderFailureOwner) {
       const owner = (input.requireProviderFailureOwner ?? input.requireModelRejectionOwner)!;
-      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE) &&
+      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
+          || reasonCode === NATIVE_HISTORY_CUT_CODE || reasonCode === NATIVE_HISTORY_CUT_EXHAUSTED_CODE) &&
           await hasQueuedChatRequest(tx, { companyId: input.companyId, issueId: issue.id, agentId: owner.agentId })) {
         throw new NativeStatusRaceError();
       }
