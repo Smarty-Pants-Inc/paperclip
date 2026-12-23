@@ -2,6 +2,7 @@ import type { ConnectionAvailability, ConnectionReplay } from "../connection-ins
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { appSearchNotice } from "./app-search-notice.fork.js"; // Fork: see there.
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -584,6 +585,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
+  let appSearchKnownFrom: string | null = null; // Fork: saved with the run (app-search-notice.fork.ts).
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let piLegacyMcpDigest: string | undefined;
@@ -1435,14 +1437,19 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         allowPiSkillRecovery = true;
         nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
       }
+      // Fork: a kept conversation that knows its apps' tools by their earlier names is told once how it finds them now.
+      const appSearch = await appSearchNotice(db, { run, context, execution: nativeExecution, resumed: nativeResumeCheckpoint !== null,
+        previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null });
+      appSearchKnownFrom = appSearch.knownFrom;
       // Deliver the changed instructions once, in this turn: the session's saved
       // fingerprint takes the new instructions when this run settles.
-      if ((settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
+      // Fork: or the app notice, whose session was proved by the checkpoint and its earlier runs.
+      if (appSearch.notice || (settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
         // Fork: the settings line has a field of its own. The compact turn carries it; an instructions edit still takes
         // the full turn framing, whose history gives the conversation its answered messages again.
         context.paperclipWake = { ...parseObject(context.paperclipWake),
-          ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+          ...(settingsChangeNotice || appSearch.notice ? { settingsChangeNotice: [settingsChangeNotice, appSearch.notice].filter(Boolean).join("\n\n") } : {}),
           ...(instructionsUpdateNotice ? { agentInstructionsUpdate: instructionsUpdateNotice } : {}) };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
@@ -1672,6 +1679,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
                 : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
+              // Fork: a run's saved input keeps the mark that was saved with it.
+              nativeAppSearchKnownFrom: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeAppSearchKnownFrom ?? null : appSearchKnownFrom,
               nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeOpeningHumanResponses ?? null
                 : openingWitness,
