@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
@@ -14,7 +14,7 @@ import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
-  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -488,11 +488,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     } else await expectSameConversation(first);
     if (!readFailed) {
       expect(t.boxes.has(box!)).toBe(true);
-      // A start that is proven unused leaves the box as it was: the same one goes on. A Retry that waited for a real save goes on in the
-      // same conversation too, but that save's box stays put away, as it did when such a Retry began anew: a second box is right there.
-      // Whether that save had really begun when Retry was pressed is a race: without it the first box goes on.
-      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId;
-      expect(sameBox && racing ? [1, 2] : [sameBox ? 1 : 2]).toContain(t.boxes.size);
+      // A start that is proven unused leaves the box as it was: the same one goes on. Once that start's files were read out of the box and
+      // saved, the box stays put away, and the task goes on in a second one. When Retry is pressed during that, either can come first.
+      const [saved] = await t.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(eq(workspaceOperations.companyId, t.companyId),
+        eq(workspaceOperations.heartbeatRunId, failed.id), eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"))).limit(1);
+      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId && !(racing && saved);
+      expect(t.boxes.size, saved ? "after a save" : "without a save").toBe(sameBox ? 1 : 2);
     }
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
