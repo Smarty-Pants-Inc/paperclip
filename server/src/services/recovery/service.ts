@@ -1406,6 +1406,8 @@ export function recoveryService(
       runId: string,
       outcome?: StrandedRecoveryOutcome,
       workspaceWait?: StrandedWorkspaceRetry,
+      /** Fork: the latest run the sweep saw on the task, where it isn't the retried one. */
+      latestRunSeenId?: string,
     ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
     /** Settle retained explicit retry claims through the queue-first release policy. */
     settleExplicitContinuationRetry?: (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) => Promise<void>;
@@ -2636,6 +2638,7 @@ export function recoveryService(
     retryOfRunId?: string | null;
     workspaceWait?: StrandedWorkspaceRetry;
     reviewAssigneeId?: string | null;
+    latestRunSeenId?: string;
     extraContext?: Record<string, unknown>;
     /**
      * Out-parameter: set `retryExhausted` when no successor was queued
@@ -2678,6 +2681,7 @@ export function recoveryService(
           // Only a workspace waiter carries its wait; an ordinary retry keeps the two-argument call.
           const retry = input.workspaceWait
             ? await deps.scheduleRecoveryRetry(predecessor.id, scheduling, input.workspaceWait)
+            : input.latestRunSeenId ? await deps.scheduleRecoveryRetry(predecessor.id, scheduling, undefined, input.latestRunSeenId)
             : await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
           if (retry) return retry;
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
@@ -5652,7 +5656,8 @@ export function recoveryService(
         continue;
       }
 
-      const stranded = await workspaceRecoverySource(issue, await getLatestIssueRun(issue.companyId, issue.id));
+      const latestRunSeen = await getLatestIssueRun(issue.companyId, issue.id);
+      const stranded = await workspaceRecoverySource(issue, latestRunSeen);
       if (stranded.stopped) { result.skipped += 1; continue; }
       let latestRun = stranded.latest;
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
@@ -6314,6 +6319,8 @@ export function recoveryService(
             retryReason: "issue_continuation_needed",
             source: "issue.interaction_continuation_recovery",
             workspaceWait: withheld,
+            // Fork: the card can belong to an old run, with others after it that knew nothing of the answer.
+            latestRunSeenId: latestRunSeen?.id,
             retryOfRunId:
               latestPostResolutionRun?.id ??
               acceptedContinuationInteraction.sourceRunId ??
