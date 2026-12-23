@@ -10995,9 +10995,10 @@ async function refreshFinishedPerTurnRunnerdProjection(
       if (!oldProof.finished) return refuse(oldProof.refused);
       const sourceProof = await inspectFinishedPerTurnRunnerdOwner({ ...input, db: tx as unknown as Db, root: sourceRoot, identity: sourceIdentity });
       if (!sourceProof.finished) return refuse(`source_${sourceProof.refused}`);
-      // Fork: a run made earlier can have been claimed later, after it waited.
-      if (reference.runId !== sourceRunId && !await startedAfter(tx as unknown as Db, { companyId: input.execution.binding.companyId,
-        runId: reference.runId, otherRunId: sourceRunId })) return refuse("source_not_newer");
+      // Fork: a run made earlier can have been claimed later, after it waited. Only one that has ended has a place
+      // before another; a late event of it changes nothing.
+      if (reference.runId !== sourceRunId && (!oldProof.run.finishedAt || !await startedAfter(tx as unknown as Db, {
+        companyId: input.execution.binding.companyId, runId: reference.runId, otherRunId: sourceRunId }))) return refuse("source_not_newer");
       for (const run of [oldProof.run, sourceProof.run]) {
         let previous: NativeExecutionInput;
         try { previous = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput); }

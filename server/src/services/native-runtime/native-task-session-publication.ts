@@ -88,7 +88,7 @@ export async function taskSessionLinkReplaceable(tx: Transaction, lastRunId: str
   const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
     recorded: sql<boolean>`${recordedWorkAt()} is not null`,
-  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, lastRunId)).limit(1);
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.id, lastRunId))).limit(1);
   return Boolean(prior && prior.companyId === owner.companyId && prior.agentId === owner.agentId
     && (prior.nativeIssueId ?? prior.issueId) === owner.issueId && prior.finishedAt && owner.startedAt
     && (prior.recorded ? !await workedAfter(tx, { companyId: owner.companyId, runId: owner.runId, otherRunId: lastRunId })
