@@ -219,6 +219,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
 
   const boxes = new Map<string, Box>();
   let loseNextSave = false;
+  let saveMs = 0;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -227,6 +228,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
     kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
     const done = [];
+    if (direction === "out" && saveMs && operations.some(({ files }) => files.some(({ kind }) => kind === "directory"))) {
+      console.log("PROBE5 save starts, takes", saveMs / 1000, "s");
+      await new Promise(resolve => setTimeout(resolve, saveMs));
+    }
     for (const { operationId, files, postUploadCommands } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
@@ -326,7 +331,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"), sweep: () => ask("sweep"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -338,6 +343,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   return { db, companyId, issueId, owner, startController,
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
+    /** From now on, a folder takes this long to leave its box. */
+    slowSaves: (ms: number) => { saveMs = ms; },
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
     stopRunner: () => { for (const box of boxes.values()) box.halt(); },
     async loseBox() {
