@@ -4,7 +4,7 @@ import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-eviden
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { lastSaveNoticeOwed } from "./last-save-notice.fork.js";
-import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, unusedOpeningReleased, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
@@ -896,7 +896,9 @@ export async function admitExplicitNativeContinuation(input: {
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId! } : {}),
     ...(taskRetry ? { taskRetryRequestId: input.taskRetryRequestId! } : {}), ...(readiness ? { readiness } : {}) };
   if (input.dryRun) return continuation;
-  if (givenUp) await (await import("./fresh-continuation-fallback.js")).fenceSourceWorkspace(db, givenUp);
+  const unused = givenUp !== null && lastSaveIn !== null && await unusedOpeningReleased(db, { companyId, issueId, agentId, runId: givenUp.id, workspaceId: lastSaveIn,
+    person: actorId, successorRunId: input.successorRunId, actionId: actions.find(action => action.evidence.runId === givenUp!.id)?.id ?? "" });
+  if (givenUp && !unused) await (await import("./fresh-continuation-fallback.js")).fenceSourceWorkspace(db, givenUp);
   for (const stopped of stoppedSessions) {
     if (!stopped.retire()) return blocked("local_cleanup", "The previous provider cleanup changed. Your message is saved.");
     await appendHeartbeatRunEvent(db, {
@@ -937,7 +939,8 @@ export async function admitExplicitNativeContinuation(input: {
   }).where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, nativeSources.map(run => run.id))));
   const unrecoverableSource = actions.find(action => freshSources.has(String(action.evidence.runId))
     && unrecoverableSavedFilesFailure(readSystemRecovery(action.evidence)) !== null);
-  const unrecoverable = unrecoverableSource
+  // Fork: an unused start lost nothing.
+  const unrecoverable = unrecoverableSource && !unused
     ? unrecoverableSavedFilesFailure(readSystemRecovery(unrecoverableSource.evidence)) : null;
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });

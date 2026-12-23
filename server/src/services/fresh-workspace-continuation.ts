@@ -691,6 +691,27 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
   });
 }
 
+/** Fork: asked by a Retry before it gives up what the failed start left in the task's own folder. The same proof as `retainedOpening`: that
+ * start was this person's and never reached the agent, so the folder is as it was saved and stays in its sandbox. Nothing is lost then.
+ * A second start in a row whose agent did not sign in there gets another sandbox, as before. */
+export async function unusedOpeningReleased(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; workspaceId: string;
+  person: string; successorRunId: string; actionId: string }): Promise<boolean> {
+  const { companyId, workspaceId } = input, binding = { companyId, issueId: input.issueId, agentId: input.agentId, runId: input.runId };
+  const { preTurnFailure, preTurnRetrySession, repeatedSignInMiss } = await import("./native-runtime/pre-turn-session.js");
+  const source = await preTurnFailure(db, binding);
+  if (!source || source.person !== input.person || !("retiredLeases" in source) || source.retiredLeases.length !== 1) return false;
+  const writer = await preTurnRetrySession(db, binding, true), signIn = source.detail?.piSignInWait === "await_remote_stop";
+  if (!writer || signIn && await repeatedSignInMiss(db, binding, writer, input.successorRunId)) return false;
+  const { releaseUnchangedRemoteWorkspaceWriterById } = await import("./remote-workspace-unchanged-release.js");
+  const released = await db.transaction(tx => releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, runId: input.runId, workspaceId, retiredAttachmentOnly: true }));
+  if (!released?.authority.location || !released.authority.snapshotId) return false;
+  if (signIn) {
+    const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
+    await settleRecoveredWorkspaceRestoreHolds(db, { ...binding, actionId: input.actionId }, { ...released.authority.location, snapshotId: released.authority.snapshotId });
+  }
+  return true;
+}
+
 // Fork: the explicit and automatic paths can both acquire another box after
 // the unchanged release. An older copy is not the saved writer's thread.
 export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">,
