@@ -170,7 +170,7 @@ import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
-import { captureRunIdentityWithRetry } from "../run-identity.js";
+import { captureRunIdentityWithRetry, isRunIdentityReconcilingError, requestRunIdentityFields } from "../run-identity.js";
 import { asAgentCall } from "../takeover-preparation.fork.js";
 import { projectedReceiptKey } from "../tool-access/connections/content-cleaning.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
@@ -712,6 +712,15 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
+    // Fork: while it is open whose run it is, a read gets that as its answer, and a write is a call whose outcome the restart has cut off.
+    return asAgentCall(() => this.#recover(call)).catch(error => {
+      if (!isRunIdentityReconcilingError(error)) throw error;
+      return RECOVERABLE_READ_OPERATIONS.has(call.tool) ? { isError: true, result: { success: false,
+        contentItems: [{ type: "inputText", text: (error as Error).message }] } } : null;
+    });
+  }
+
+  async #recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     await this.#assertToolScope(call.tool);
     // Recoverable reads go through execute() and the same context check before delivery.
     if (call.tool !== "get_task_context") await this.#recordPersonScopedRead(call.tool);
@@ -3246,12 +3255,18 @@ export class PaperclipRunnerToolAuthority {
   }
 
   #boundContext(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean; includeResultJson?: boolean } = {}) {
-    return measureToolPhase("authorize", () => this.#boundContextUntimed(options));
+    return measureToolPhase("authorize", async () => {
+      for (;;) {
+        const bound = await this.#boundContextUntimed(options);
+        if (bound) return bound;
+      }
+    });
   }
 
   /** The run's responsible user at the last bind; see #boundContextUntimed. */
   #boundResponsibleUserId: string | null | undefined;
 
+  /** Fork: null when the run has begun to work for another person meanwhile: it is read again. */
   async #boundContextUntimed(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean; includeResultJson?: boolean } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
     // Task privacy depends on the run's responsible user, which this read
@@ -3289,7 +3304,8 @@ export class PaperclipRunnerToolAuthority {
     // The same task snapshot, but without anyone's implicit access or grants. No
     // privacy proof (including privacy mode off) means the result stays scoped.
     ...(options.tool === "get_task_context" ? { publicTask: issueReadPrivacySelection({ type: "none" })?.column ?? sql<boolean>`false` } : {}),
-    issueReadable: privacySelection?.column ?? sql<boolean | null>`null` })
+    issueReadable: privacySelection?.column ?? sql<boolean | null>`null`,
+    pendingIdentity: requestRunIdentityFields.pendingIdentityContext })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
       .innerJoin(agents, eq(agents.id, this.binding.agentId))
@@ -3324,7 +3340,12 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    const { company, project, responsibleUser, responsibleUserMembership, issueReadable, ...context } = row;
+    const { company, project, responsibleUser, responsibleUserMembership, issueReadable, pendingIdentity, ...context } = row;
+    if (pendingIdentity) {
+      // Fork: the model can have the words of another person already. The call waits until it is known, and is served for nobody before.
+      const { run } = await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" });
+      if (run.responsibleUserId !== context.run.responsibleUserId) return null;
+    }
     this.#boundResponsibleUserId = context.run.responsibleUserId;
     if (company?.status !== "active") throw forbidden("Company or budget authority unavailable");
     // The budget, review, and privacy checks are independent reads, so they

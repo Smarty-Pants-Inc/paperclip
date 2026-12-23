@@ -25,7 +25,8 @@ import {
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
-import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
+import { giveUpPlace } from "../../../services/open-steering-acceptance.fork.js";
+import { acceptSteeredIdentity, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -1327,6 +1328,18 @@ export function createAutomaticQueuedCommentSteering(db: Db, settleAttemptId?: s
   };
 }
 
+/** Fork: another call for the same message can have given its place back before this one put its sending on record. */
+async function requireSteeredPlace(tx: IssueQueueTx, identity: RunIdentityContext | null) {
+  if (!await keepsSteeredPlace(tx, identity)) {
+    throw new QueuedCommentMutationError("queued_comment_stale_target", "The message has lost its place in this turn. It is still queued.");
+  }
+}
+
+/** Fork: the provider's refusal is about this call's own send. Without a send, or when the message had its place before, the journal is asked. */
+async function rejectOwnPlace(db: Db, identity: RunIdentityContext, sent: boolean) {
+  await (sent && placedByCaller(identity) ? rejectSteeredIdentity(db, identity) : giveUpPlace(db, identity));
+}
+
 async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentInput, reservation: Record<string, unknown>) {
   await db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(
@@ -1540,6 +1553,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
           if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
           return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
         }
+        await requireSteeredPlace(tx, identity);
         reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt,
           ...(expectedTurnId !== undefined ? { expectedTurnId } : {}), targetRunId: input.targetRunId, ownerId: localSteeringOwnerId };
         reservations[input.commentId] = reservation;
@@ -1583,7 +1597,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       return refreshQueue({ queue, turnId: acknowledgement.turnId, duplicate: false });
     } catch (error) {
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
-      if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+      if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await rejectOwnPlace(db, identity, attempted);
       throw error;
     }
   };
@@ -1676,6 +1690,7 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
       const ack = locked.previousAcknowledgement;
       if (ack.status === "acknowledged" && ack.queueId === input.queueId) return null;
       const selected = await readSteeringTarget(locked, input, body => steeringMessageDigest(body) === command.messageDigest);
+      await requireSteeredPlace(tx, identity);
       // Nothing was reserved (the run ended or this attempt settled): that is not a receipt.
       if (!await reserveNativeSteering(tx, command, owner)) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
@@ -1694,7 +1709,7 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
       }
     });
   } catch (error) {
-    if (identity && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+    if (identity && !steeringDeliveryIsUncertain(error, attempted)) await rejectOwnPlace(db, identity, attempted);
     throw error;
   }
 }
@@ -1709,6 +1724,7 @@ export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnTy
       if (error instanceof QueuedCommentMutationError) return "rejected";
       if (error instanceof NativeSessionSteeringError && !steeringDeliveryIsUncertain(error, true)
         && error.code !== "steering_temporarily_unavailable") return "rejected";
+      if ((error as { final?: unknown } | null)?.final === true) return "rejected"; // Fork: the message keeps its place in the turn, and is answered after it
       throw error;
     }
   }, {

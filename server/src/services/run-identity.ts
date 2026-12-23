@@ -115,7 +115,7 @@ type Executor = Pick<Db, "select" | "insert" | "update">;
  * FOR UPDATE can deadlock with an append that holds KEY SHARE on the run and
  * then checks the task while identity capture holds the task and waits on the run.
  */
-async function lockIdentityTask(
+export async function lockIdentityTask(
   executor: Pick<Db, "select">,
   companyId: string,
   runId: string,
@@ -542,6 +542,10 @@ export class PendingSteeredIdentityError extends HttpError {
   }
 }
 
+/** Fork: the places that this process has just made. A place that was there before can belong to a message that is already on its way. */
+const placedHere = new WeakSet<RunIdentityContext>();
+export const placedByCaller = (context: RunIdentityContext) => placedHere.has(context);
+
 type IdentityTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReserveSteeredIdentityOptions = {
   beforeReserve?: (executor: IdentityTransaction, run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
@@ -604,7 +608,7 @@ export async function reserveSteeredIdentityWithTaskLock(
       ),
     );
   if (existing) return existing;
-  const context = await prepareSteeredIdentity(tx, input);
+  const context = await prepareSteeredIdentity(tx, input), first = pending?.messageId !== input.messageId;
   if (context.status === "rejected") {
     // Fork: refused, and still on record as sent into this run: it waits for the next one. Nobody would ever settle a second reservation.
     if (await onRecordAsSent(tx, run, input.messageId)) throw new PendingSteeredIdentityError(null);
@@ -612,12 +616,22 @@ export async function reserveSteeredIdentityWithTaskLock(
       .update(runIdentityContexts)
       .set({ status: "pending" })
       .where(eq(runIdentityContexts.id, context.id));
-    return { ...context, status: "pending" };
+    const again = { ...context, status: "pending" as const };
+    placedHere.add(again);
+    return again;
   }
+  if (first) placedHere.add(context);
   return context;
 }
 
-async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, messageId: string) {
+/** Fork: asked where the sending is put on record: another call can have given the place back since it was reserved. */
+export async function keepsSteeredPlace(tx: Pick<Db, "select">, context: RunIdentityContext | null): Promise<boolean> {
+  if (!context) return true;
+  const [now] = await tx.select({ status: runIdentityContexts.status }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id));
+  return now?.status === "pending" || now?.status === "accepted";
+}
+
+export async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, messageId: string) {
   const sends = run.resultJson?.automaticSteeringSends;
   if (Array.isArray(sends) && sends.some(send => send?.commentId === messageId && send.state === "pending")) return true;
   const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -778,7 +792,8 @@ export async function captureRunCompletionIdentity(
 async function keepsPerson(tx: Pick<Db, "select">, run: Pick<FullIdentityRun, "id" | "activeIdentityContextId">, pending: RunIdentityContext) {
   if (!run.activeIdentityContextId) return false;
   const [active] = await tx.select({ person: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
-    .where(and(eq(runIdentityContexts.id, run.activeIdentityContextId), eq(runIdentityContexts.runId, run.id)));
+    .where(and(eq(runIdentityContexts.id, run.activeIdentityContextId), eq(runIdentityContexts.runId, run.id),
+      eq(runIdentityContexts.companyId, pending.companyId)));
   // A company default names a person who has not asked for anything. Their own message does.
   return active !== undefined && active.cause !== "company_default" && active.person === pending.responsibleUserId;
 }

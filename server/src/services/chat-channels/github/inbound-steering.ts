@@ -10,7 +10,8 @@ import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.
 import { chatMessageSteers } from "../../agent-chat-delivery.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
-import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
+import { giveUpPlace } from "../../open-steering-acceptance.fork.js";
+import { acceptSteeredIdentity, keepsSteeredPlace, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../queued-comment-steering.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
 import { isLowTrustQuarantined } from "../../source-trust.js";
@@ -219,21 +220,23 @@ export async function steerGitHubInboundWake(
       const [run] = await tx.select({ status: heartbeatRuns.status, responsibleUserId: heartbeatRuns.responsibleUserId })
         .from(heartbeatRuns).where(eq(heartbeatRuns.id, candidate.run.id));
       if (comment?.updatedAt.getTime() !== candidate.comment.updatedAt.getTime() ||
-          run?.status !== "running" || run.responsibleUserId !== candidate.comment.authorUserId) return null;
+          run?.status !== "running" || run.responsibleUserId !== candidate.comment.authorUserId || !await keepsSteeredPlace(tx, identity)) return null;
       const marker: SteeringReceipt = { runId: candidate.run.id, identityId: identity.id,
         commentUpdatedAt: candidate.comment.updatedAt.toISOString(), commentDigest: commentDigest(candidate.comment.body) };
       await tx.update(agentWakeupRequests).set({ payload: { ...wake.payload, githubSteering: marker }, updatedAt: new Date() })
         .where(eq(agentWakeupRequests.id, wake.id));
       return marker;
     });
-    if (!marker) { await rejectSteeredIdentity(db, identity); return; }
+    if (!marker) { await giveUpPlace(db, identity); return; }
     deliveryAttempted = true;
     const acknowledgement = await deliverSteeredMessage(db, { companyId: request.companyId, runId: candidate.run.id,
       messageId: request.commentId, message: candidate.message, identity,
       onAcknowledged: async () => { await recoverGitHubSteeredWake(db, action, request); } });
     await consumeSteeredWake(db, action, request, marker, acknowledgement.turnId);
   } catch (error) {
-    if (!steeringDeliveryIsUncertain(error, deliveryAttempted)) await rejectSteeredIdentity(db, identity);
+    if (!steeringDeliveryIsUncertain(error, deliveryAttempted)) {
+      await (deliveryAttempted && placedByCaller(identity) ? rejectSteeredIdentity(db, identity) : giveUpPlace(db, identity));
+    }
     if (error instanceof NativeSessionSteeringError) return;
     throw error;
   }

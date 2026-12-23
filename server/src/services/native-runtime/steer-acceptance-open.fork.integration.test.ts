@@ -2,11 +2,13 @@
 // executor and Runner; the other server is a process of its own. Only the provider and the model are stand-ins. Each moment is
 // held open: nothing here depends on which side is faster.
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, runIdentityContexts,
+import { agents, authUsers, companyMemberships, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunnerCheckpoints, runIdentityContexts,
   toolApplications, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -15,13 +17,18 @@ import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
 import { errorHandler } from "../../middleware/index.js";
 import { actorMiddleware } from "../../middleware/auth.js";
+import { createBoardQueuedCommentSteering } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
 import { issueRoutes } from "../../routes/issues.js";
+import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { awaitAcceptanceLeftOpen, settleAcceptanceLeftOpen } from "../open-steering-acceptance.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { createToolGatewayService } from "../tool-gateway.js";
+import { decryptNativeRunnerCheckpointParts } from "./native-runner-checkpoint.js";
 
 type Wakeup = Awaited<ReturnType<typeof refusingSandboxTask>>["heartbeat"]["wakeup"];
 const WORDS = "And April, please.";
@@ -446,6 +453,151 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect(await delivered()).toEqual({ steered: 1, opened: 0 });
   }, 200_000);
 
+  /** The run's journal, as the next owner reads it. */
+  async function journal(run: { id: string }, part: "command" | "event") {
+    const binding = { companyId: t.companyId, issueId: t.issueId, runId: run.id };
+    const rows = await t.db.select().from(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.runId, run.id), sql`${nativeRunnerCheckpoints.part} like ${`${part}:%`}`));
+    return [...(await decryptNativeRunnerCheckpointParts(createLocalEncryptedCipher("read"), binding, rows)).values()]
+      .map(text => JSON.parse(text) as { type?: string; status?: string; controllerSeq?: number });
+  }
+  const steerCommand = async (run: { id: string }) => (await journal(run, "command")).find(command => command.type === "turn.steer");
+  /** The model calls a tool in its running turn, and gets its answer. */
+  async function tool(name: string, args: Record<string, unknown> = {}) {
+    const before = (await t.toolAnswers()).length;
+    await t.calls(name, args);
+    await expect.poll(async () => (await t.toolAnswers()).length, { timeout: 25_000 }).toBeGreaterThan(before);
+    return (await t.toolAnswers())[before]!;
+  }
+  /** Each of the two has a task that only its person may see. */
+  async function privateTasks() {
+    for (const [person, title] of [[t.owner, "Salary list of Anna"], [ben, "Salary list of Ben"]] as const) await t.db.insert(issues).values({ companyId: t.companyId,
+      title, status: "backlog", priority: "medium", createdByUserId: person, responsibleUserId: person, assigneeAgentId: t.agentId, visibility: "private" });
+  }
+  const lists = (answer: string) => ["Anna", "Ben"].filter(name => answer.includes(`Salary list of ${name}`));
+  /** Messages wait in the queue until their person presses Steer. */
+  const untilPressed = (on: boolean) => instanceSettingsService(t.db).updateExperimental({ enableQueuedMessageSteerCountdown: on });
+  /** The task as Ben's page has it now, with his first waiting message, and what a press of Steer on it says. */
+  async function bensPage(run: { id: string }) {
+    const actor = { actorType: "user" as const, actorId: ben, agentId: null, runId: null, agentApiKeyId: null };
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    const read = async () => readBoardQueuedComments({ executor: t.db, issue: issue!, activeRun: (await t.runs())[0]!, actor });
+    await expect.poll(async () => (await read()).queueId, { timeout: 20_000 }).toBeTruthy();
+    const { queueId, revision, entries } = await read();
+    return { press: () => createBoardQueuedCommentSteering(t.db)({ issue: issue!, actor, queueId: queueId!, revision, targetRunId: run.id, commentId: entries[0]!.comment.id },
+      { userId: ben, source: "session" } as never).then(() => "steered", error => String(error.code ?? error.details?.code ?? error.message)) };
+  }
+  const refusedFor = async (run: { id: string }, title: string) => {
+    expect(await asks(run, title).answer).toMatchObject({ status: 409, body: { details: { code: "run_identity_reconciling" } } });
+    expect(await madeFor(), "nothing was done in anybody's name").toEqual([]);
+  };
+
+  /** The Runner has waited 30 s for the model's answer. Until then it hands on no call of a tool either; now nobody can say more. */
+  const nobodyKnows = (run: { id: string }) => expect.poll(async () => (await steerCommand(run))?.status, { timeout: 45_000 }).toBe("failed");
+
+  boxIt("gives the model nothing of the person before through a tool while nobody knows whose run it is", async () => {
+    await privateTasks();
+    const run = await openSteer();
+    await nobodyKnows(run);
+    expect(lists(await tool("search_tasks", { query: "salary" }))).toEqual([]);
+    expect(await tool("write_document", { key: "notes", title: "Notes", body: "March", baseRevisionId: null, idempotencyKey: "notes-1" })).toContain("being reconciled");
+    expect(await t.db.select().from(documents).where(and(eq(documents.companyId, t.companyId), eq(documents.title, "Notes")))).toEqual([]);
+    expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+    expect(await delivered(), "his own run answers it").toEqual({ steered: 1, opened: 1 });
+  }, 200_000);
+
+  boxIt("answers a call that its server left behind, and tells the model nothing of the person before", async () => {
+    await privateTasks();
+    const other = await t.otherServer();
+    await t.hold("steer");
+    const run = await annasTurn(other.wakeup);
+    await writes(ben, WORDS, other.wakeup);
+    await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+    await nobodyKnows(run);
+    await t.calls("search_tasks", { query: "salary" });
+    await expect.poll(async () => (await journal(run, "event")).filter(entry => JSON.stringify(entry).includes("search_tasks")).length, { interval: 20 }).toBeGreaterThan(0);
+    await dies(other);
+    expect(await t.toolAnswers()).toEqual([]);
+    await dialled(() => takesOver(run));
+    await expect.poll(async () => (await t.toolAnswers()).length, { timeout: 40_000 }).toBe(1);
+    expect(lists((await t.toolAnswers())[0]!)).toEqual([]);
+    expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+  }, 200_000);
+
+  boxIt("stays open when its person presses Steer on an older page", async () => {
+    const run = await openSteer(), page = await bensPage(run);
+    await writes(t.owner, "And May, please.");
+    await expect.poll(async () => (await t.db.execute(sql`select 1 from agent_wakeup_requests where status = 'deferred_issue_execution' and payload::text like ${`%${(await t.db.select({ id: issueComments.id })
+      .from(issueComments).where(eq(issueComments.body, "And May, please.")))[0]!.id}%`}`)).length).toBeGreaterThan(0);
+    expect(await page.press()).not.toBe("steered");
+    expect(await steered(), "the model can have the words").toEqual([["Ben", "pending"]]);
+    await refusedFor(run, "March");
+    await t.release("steer");
+    await expect.poll(async () => (await steered())[0], { timeout: 30_000 }).toEqual(["Ben", "accepted"]);
+    await finish();
+  }, 200_000);
+
+  boxIt("gives its place back when the press of Steer that made it sends nothing", async () => {
+    await untilPressed(true);
+    try {
+      const run = await annasTurn();
+      await writes(ben, WORDS);
+      const page = await bensPage(run);
+      await t.db.update(issueComments).set({ body: "And April and May, please.", updatedAt: new Date() }).where(eq(issueComments.body, WORDS));
+      expect(await page.press()).toBe("queued_comment_revision_conflict");
+      expect(await steered()).toEqual([["Ben", "rejected"]]);
+      expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+      expect(await madeFor()).toEqual([["March", "Anna"]]);
+    } finally { await untilPressed(false); }
+    await finish();
+  }, 200_000);
+
+  boxIt("is not sent when another call has given its place back in between", async () => {
+    await untilPressed(true);
+    try {
+      const run = await annasTurn(), holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+      await writes(ben, WORDS);
+      const page = await bensPage(run);
+      // The press has made the place, and now looks for an earlier receipt.
+      await holder.execute(sql`begin`);
+      await holder.execute(sql`lock table heartbeat_run_events in access exclusive mode`);
+      const pressed = page.press();
+      try {
+        await expect.poll(steered, { timeout: 15_000 }).toEqual([["Ben", "pending"]]);
+        await holder.execute(sql`update run_identity_contexts set status = 'rejected' where run_id = ${run.id} and cause = 'steering'`);
+      } finally { await holder.execute(sql`commit`); await holder.$client.end(); }
+      expect(await pressed).toBe("queued_comment_stale_target");
+      expect(await t.steers()).toEqual([]);
+      expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+      expect(await madeFor()).toEqual([["March", "Anna"]]);
+    } finally { await untilPressed(false); }
+    await finish();
+  }, 200_000);
+
+  /** The same stand-in model behind Codex's own door. */
+  async function asCodex() {
+    const root = dirname(t.controller), path = join(root, "codex");
+    const source = await readFile(join(root, "pack/dist/cli/pi-app-server-proxy.cjs"), "utf8");
+    await writeFile(path, `#!${process.execPath}\nif (process.argv.includes("--version")) { console.log("codex-cli 0.177.4"); process.exit(0); }\n${source
+      .replaceAll("process.env.PAPERCLIP_PI_RUNTIME_DIR", "(process.env.CODEX_HOME || process.env.HOME)")
+      .replace('|| waiting.some(entry => entry.name === "hold-answer")', '|| frame.method && waiting.some(entry => entry.name === "hold-answer")')}`);
+    await chmod(path, 0o755);
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", path);
+    await t.db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-5.5", lifecycleMode: "warm", idleTimeoutMs: 600_000,
+      env: { OPENAI_API_KEY: "made-up-key" } } }).where(eq(agents.id, t.agentId));
+  }
+
+  boxIt("serves the run's person when Codex refuses the message", async () => {
+    await asCodex();
+    const run = await openSteer();
+    await t.refuseSteer("no active turn to steer");
+    await t.release("steer");
+    // Its sender is here, and knows it at once.
+    await expect.poll(steered, { timeout: 5_000 }).toEqual([["Ben", "rejected"]]);
+    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+  }, 200_000);
+
   // Servers that share the work: the message arrives here, the run lives on the other one, which sends it.
   describe("on servers that share the work", () => {
     let leave: () => Promise<void>;
@@ -480,6 +632,31 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
         .toEqual([[run.id, "succeeded", "Ben"]]);
       expect(await delivered()).toEqual({ steered: 1, opened: 0 });
     }, 200_000);
+
+    boxIt("stays open when Codex gives no answer to a press of Steer", async () => {
+      await untilPressed(true);
+      try {
+        await asCodex();
+        const other = await t.otherServer();
+        await t.hold("steer");
+        const run = await annasTurn(other.wakeup);
+        await writes(ben, WORDS);
+        const pressed = (await bensPage(run)).press();
+        await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+        await pressed;
+        // The Runner waits 30 s for Codex, and then answers with an error that has the code of a refusal.
+        await nobodyKnows(run);
+        await new Promise(resolve => setTimeout(resolve, 3_000));
+        expect(await steered(), "the model can have the words").toEqual([["Ben", "pending"]]);
+        await refusedFor(run, "March");
+        expect(await steered()).toEqual([["Ben", "pending"]]);
+        expect((await t.steers()).length).toBe(1);
+        await t.release("answer");
+        await expect.poll(async () => (await t.runs()).map(row => [row.status, nameOf(row.responsibleUserId)]), { timeout: 90_000 })
+          .toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+        expect(await delivered(), "his own run answers it").toEqual({ steered: 1, opened: 1 });
+      } finally { await untilPressed(false); }
+    }, 280_000);
 
     boxIt("goes on here when the other server dies with the acceptance open", async () => {
       const { other, run } = await openSteerElsewhere();

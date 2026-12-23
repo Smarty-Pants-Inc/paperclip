@@ -4,9 +4,9 @@ import { logger } from "../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
-import { decryptNativeRunnerCheckpointParts } from "./native-runtime/native-runner-checkpoint.js";
+import { decryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpointHeader } from "./native-runtime/native-runner-checkpoint.js";
 import { automaticSteeringSends } from "./native-runtime/native-steering-delivery.js";
-import { acceptSteeredIdentity, rejectSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
+import { acceptSteeredIdentity, lockIdentityTask, onRecordAsSent, placedByCaller, rejectSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 
 /**
  * Fork: a steered message is confirmed by the process that sent it. When that process loses the run, nobody confirms the
@@ -15,7 +15,8 @@ import { acceptSteeredIdentity, rejectSteeredIdentity, storedSteeringAcknowledge
  */
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Binding = { companyId: string; issueId: string; runId: string; agentId: string };
-type Steer = { state: "not_sent" | "waiting" | "refused" | "unknown" } | { state: "accepted"; turnId: string };
+/** `gone`: it isn't in the journal, and the journal has thrown commands out. It keeps the latest 500, and every answer to a tool is one. */
+type Steer = { state: "not_sent" | "waiting" | "refused" | "unknown" | "gone" } | { state: "accepted"; turnId: string };
 
 /** How long the next owner asks a Runner it has attached. The Runner itself waits 30 s for the model. */
 const RUNNER_ANSWER_MS = 60_000;
@@ -24,18 +25,39 @@ const JOURNAL_READ_COMMANDS = 16;
 /** What the Runner says when it has sent the model nothing. */
 const NEVER_SENT = new Set(["Codex has no active provider turn", "Codex steering text is empty or oversized", "Codex request id exhausted"]
   .map(message => `Codex turn steer failed: ${message}`).concat("turn.steer payload.text is required", "turn.steer named a stale or inactive turn",
-    "turn.steer violates its bounded contract", "turn.steer correlationId is invalid"));
+    "turn.steer violates its bounded contract", "turn.steer correlationId is invalid", "Codex provider session is closed",
+    "Codex provider has not been prepared", "Codex provider session requires explicit reconciliation and a fresh session",
+    "Codex does not expose queued follow-up through turn.steer", "ACPX provider is not prepared",
+    "ACPX turn control failed: ACPX turn control violates its bounded contract", "ACPX turn control failed: ACPX turn control was not negotiated"));
 /** The model's own answer to the message, an error. When no answer came, or the stream closed, the Runner's text goes on in another way. */
-const PROVIDER_REFUSED = /^Codex turn steer failed: Codex turn\/steer failed: \{/;
+const PROVIDER_REFUSED = /^Codex turn steer failed: Codex turn\/steer failed: (\{.*)$/s;
+/** Pi's own words, whole, for a message that it has not taken: those without the marker are from before it had one. */
+const PI_NOT_TAKEN = new Set(["Pi steering refers to a stale or inactive turn", "Pi steering refused: a person's Stop is ending this turn",
+  "Pi steering raced the turn end; not delivered", "Pi thread is not open", "Pi steering accepts text input only"]);
+
+function piRefused(answer: string): boolean {
+  let message: unknown;
+  try { message = (JSON.parse(answer) as { message?: unknown }).message; } catch { return false; }
+  return typeof message === "string" && (message.startsWith("pi_steer_not_delivered") || PI_NOT_TAKEN.has(message));
+}
 
 /**
  * Whether the error proves that the model doesn't have the message. The Runner writes the same code when the message went out and
- * only the answer to it didn't come: then the words can be in the turn. Pi answers with an error in that case too, and names a
- * message that it has not delivered.
+ * only the answer to it didn't come: then the words can be in the turn. Pi answers with an error in that case too, and says of a
+ * message that it has not taken it.
  */
 export function provesNotTaken(provider: string | null, detail: { code?: unknown; message?: unknown } | null | undefined): boolean {
   if (detail?.code !== "command_execution_failed" || typeof detail.message !== "string") return false;
-  return NEVER_SENT.has(detail.message) || PROVIDER_REFUSED.test(detail.message) && (provider !== "pi_rpc" || detail.message.includes("pi_steer_not_delivered"));
+  const answer = PROVIDER_REFUSED.exec(detail.message)?.[1];
+  return NEVER_SENT.has(detail.message) || answer !== undefined && (provider !== "pi_rpc" || piRefused(answer));
+}
+
+/** Read after the commands: what is thrown out meanwhile shows here, in the same write. */
+async function journalIsWhole(db: Db, binding: Binding): Promise<boolean> {
+  const header = await loadNativeRunnerCheckpointHeader(db, binding).catch(() => null);
+  if (header === null) return false;
+  const { state } = JSON.parse(header) as { state?: { compactedThroughControllerSeq?: number } };
+  return state !== undefined && !state.compactedThroughControllerSeq;
 }
 
 async function journaledSteer(db: Db, { binding, messageId, provider }: OpenAcceptance): Promise<Steer> {
@@ -49,7 +71,7 @@ async function journaledSteer(db: Db, { binding, messageId, provider }: OpenAcce
       .select({ part: nativeRunnerCheckpoints.part, material: nativeRunnerCheckpoints.material, seq }).from(nativeRunnerCheckpoints)
       .where(and(ofRun, sql`${nativeRunnerCheckpoints.part} ~ '^command:[0-9]+$'`, before === null ? undefined : sql`${seq} < ${before}`))
       .orderBy(desc(seq)).limit(JOURNAL_READ_COMMANDS);
-    if (!rows.length) return { state: found ? "not_sent" : "unknown" };
+    if (!rows.length) return { state: !found ? "unknown" : await journalIsWhole(db, binding) ? "not_sent" : "gone" };
     found = true;
     const parts = await decryptNativeRunnerCheckpointParts(createLocalEncryptedCipher("read"), binding, rows);
     for (const row of rows) {
@@ -171,7 +193,7 @@ async function giveBack(db: Db, open: OpenAcceptance, attempt: Attempt) {
 async function settleFromJournal(db: Db, open: OpenAcceptance): Promise<boolean> {
   const attempt = await attemptOf(db, open);
   const steer = await journaledSteer(db, open);
-  if (steer.state === "waiting" || steer.state === "unknown") return true;
+  if (steer.state === "waiting" || steer.state === "unknown" || steer.state === "gone") return true;
   if (steer.state === "not_sent" && (attempt.routed || !attempt.gone)) return true;
   const settled = steer.state === "accepted" ? await confirm(db, open, steer.turnId)
     : steer.state === "not_sent" ? await giveBack(db, open, attempt)
@@ -189,6 +211,38 @@ export async function settleFailedAcceptance(db: Db, runId: string): Promise<boo
   if (!await settle(db, open, tx => rejectSteeredIdentity(tx, open.context))) return false;
   logger.info({ runId, messageId: open.messageId }, "a steered message ended with an error of the Runner; the run stays with its person");
   return true;
+}
+
+/**
+ * A call that has reserved the message's place ends before it has sent anything, and gives the place back. A place that was there before
+ * the call is not its own: the same message can be on its way, or in the turn, by another call or an earlier owner. Then only the journal
+ * says that it is not.
+ */
+export async function giveUpPlace(db: Db, context: RunIdentityContext): Promise<void> {
+  const { companyId, runId, messageId } = context;
+  if (!placedByCaller(context)) {
+    const open = await openAcceptance(db, runId);
+    if (open?.context.id !== context.id) return;
+    const { state } = await journaledSteer(db, open);
+    if (state === "refused") await settle(db, open, tx => rejectSteeredIdentity(tx, context));
+    if (state !== "not_sent") return;
+  }
+  await db.transaction(async tx => {
+    await lockIdentityTask(tx, companyId, runId);
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("no key update");
+    if (!run || !messageId || await onRecordAsSent(tx, run, messageId)) return;
+    // A routed Steer: the owner's worker marks it before it sends.
+    const commands = run.resultJson?.nativeSteeringCommands;
+    if (Array.isArray(commands) && commands.some(command => command?.state === "pending" && command.reserved === true
+      && command.input?.commentId === messageId)) return;
+    await rejectSteeredIdentity(tx, context);
+  });
+}
+
+/** For a place that was there before: its message can have been sent, and the journal no longer has it. It isn't sent into the same turn again. */
+export async function sentBeforeAndForgotten(db: Db, context: RunIdentityContext): Promise<boolean> {
+  const open = await openAcceptance(db, context.runId);
+  return open?.context.id === context.id && (await journaledSteer(db, open)).state === "gone";
 }
 
 /**
