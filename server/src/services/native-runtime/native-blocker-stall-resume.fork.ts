@@ -25,7 +25,12 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "executionRunI
 /** Only a hand-back of the claim that consumed this exact named wait may
  * re-enter the stall check under a different failure code. */
 export function carriedStallWait(run: Run, owner: typeof nativeRunFinalizations.$inferSelect) {
-  if (run.contextSnapshot?.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON || owner.attempt !== 0 ||
+  return run.contextSnapshot?.wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON && carriedOwnerWait(owner);
+}
+
+/** Whether this failure hands back a claim that consumed a wait on a named owner, and still carries that wait. */
+export function carriedOwnerWait(owner: typeof nativeRunFinalizations.$inferSelect) {
+  if (owner.attempt !== 0 ||
       !(owner.failureCode === NATIVE_RESUME_PREPARATION_FAILED ||
         (owner.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && owner.failureDetail?.[FROM_SAME_RUN_CLAIM_KEY] === true))) return false;
   const prior = sameRunClaimOwnerWait(owner).waitingForOwner;
@@ -60,7 +65,8 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
   const [wake] = await tx.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    eq(agentWakeupRequests.reason, ISSUE_BLOCKER_STALLED_WAKE_REASON), eq(agentWakeupRequests.status, "claimed"),
+    inArray(agentWakeupRequests.reason, [ISSUE_BLOCKER_STALLED_WAKE_REASON, "issue_execution_promoted"]),
+    eq(agentWakeupRequests.status, "claimed"),
     eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system"),
     eq(agentWakeupRequests.requestedByActorId, "issue-blocker-stall"), eq(agentWakeupRequests.coalescedCount, 0),
     eq(agentWakeupRequests.idempotencyKey, issueBlockerStalledWakeKey({ waiterIssueId: task.id, stalledIssueId, recoveryActionId })),

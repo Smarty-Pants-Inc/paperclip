@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues, issueWatchdogs } from "@paperclipai/db";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 
 const MAX_WATCHDOG_SCOPE_ANCESTRY_DEPTH = 100;
 export const TASK_WATCHDOG_ORIGIN_KIND = "task_watchdog";
@@ -63,7 +64,12 @@ export async function resolveTaskWatchdogMutationScope(
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
+      // Every key readTaskWatchdogContext reads.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["taskWatchdog", "watchedIssueId", "stopFingerprint"],
+        { taskWatchdog: ["watchedIssueId", "stopFingerprint"] },
+      ),
     })
     .from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, runId))

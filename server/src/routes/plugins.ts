@@ -559,6 +559,18 @@ export function pluginRoutes(
     workerManager: bridgeDeps?.workerManager ?? webhookDeps?.workerManager,
   });
   const issuesSvc = issueService(db);
+  const configSyncQueues = new Map<string, Promise<void>>();
+  function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
+    const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    const tracked = next.finally(() => {
+      if (configSyncQueues.get(pluginId) === tracked) {
+        configSyncQueues.delete(pluginId);
+      }
+    });
+    configSyncQueues.set(pluginId, tracked);
+    return next;
+  }
 
   function matchScopedApiRoute(route: PluginApiRouteDeclaration, method: string, requestPath: string) {
     if (route.method !== method) return null;
@@ -1129,6 +1141,7 @@ export function pluginRoutes(
         });
         res.json(result);
       } catch (err) {
+        if (respondToHostCallRefusal(req, res, err, true)) return;
         if (err instanceof ToolGatewayHttpError) {
           res.status(err.status).json({ error: err.message, reasonCode: err.reasonCode, ...err.details });
           return;
@@ -1158,6 +1171,7 @@ export function pluginRoutes(
       );
       res.json(result);
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err, true)) return;
       const message = err instanceof Error ? err.message : String(err);
 
       // Distinguish between "worker not running" (502) and other errors (500)
@@ -1409,23 +1423,23 @@ export function pluginRoutes(
   }
 
   /**
-   * A worker action or data call that failed because Core refused one of its host calls for this person (the
-   * primary-agent rule): answer 403, not a worker fault, and log the failure content-free (status, route and a type
+   * A worker action or data call that failed because Core refused one of its host calls for this person by
+   * policy: answer 403, not a worker fault, and log the failure content-free (status, route and a type
    * marker; no request body, parameters text or refusal wording). Returns whether it answered.
    */
-  function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
-    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
+  function respondToHostCallRefusal(req: Request, res: Response, err: unknown, operatorOnly = false): boolean {
+    const refusal = readHostCallPolicyRefusal(err);
+    if (!refusal || (operatorOnly && refusal !== "settings_operator_managed")) return false;
     (res as any).__errorContext = {
-      error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
+      error: { name: "PluginHostCallRefused", message: refusal },
       method: req.method,
       url: req.originalUrl,
       reqBody: "[REDACTED]",
       reqParams: req.params,
     };
-    const body: PluginBridgeErrorResponse = {
-      code: "ACCESS_DENIED",
-      message: "Only the owner of that primary agent or an instance admin can do this.",
-    };
+    const body: PluginBridgeErrorResponse = refusal === "settings_operator_managed"
+      ? { code: refusal, message: "This action is disabled by the hosting operator." }
+      : { code: "ACCESS_DENIED", message: "Only the owner of that primary agent or an instance admin can do this." };
     res.status(403).json(body);
     return true;
   }
@@ -2043,6 +2057,7 @@ export function pluginRoutes(
         res.status(status).json(result.body ?? null);
       }
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err, true)) return;
       const status = typeof (err as { status?: unknown }).status === "number"
         ? (err as { status: number }).status
         : err instanceof JsonRpcCallError && (
@@ -2493,6 +2508,7 @@ export function pluginRoutes(
         companyId,
         configJson: body.configJson,
       });
+      bridgeDeps?.workerManager.markConfigPersisted?.(plugin.id);
       await logPluginMutationActivity(req, "plugin.config.updated", plugin.id, {
         pluginId: plugin.id,
         pluginKey: plugin.pluginKey,
@@ -2502,45 +2518,53 @@ export function pluginRoutes(
       });
 
       // Notify the running worker about the config change (PLUGIN_SPEC §25.4.4).
-      // If the worker implements onConfigChanged, send the new config via RPC.
-      // If it doesn't (METHOD_NOT_IMPLEMENTED), restart the worker so it picks
-      // up the new config on re-initialize. If no worker is running, skip.
-      if (bridgeDeps?.workerManager.isRunning(plugin.id)) {
-        // Refresh the worker's authorized proactive company scopes so the
-        // just-configured company can be acted on from proactive loops (e.g.
-        // the chat gateway's notifier drain) without requiring a restart
-        // (LOOA-629). The set is exactly the plugin's configured companies.
-        try {
-          const configRows = await registry.listConfigs(plugin.id);
-          bridgeDeps.workerManager.setProactiveCompanyScopes(
-            plugin.id,
-            configRows.map((row) => row.companyId),
-          );
-        } catch {
-          // Non-fatal: the set is rebuilt from the DB on the next worker start.
-        }
-
-        try {
-          await bridgeDeps.workerManager.call(
-            plugin.id,
-            "configChanged",
-            { config: body.configJson, companyId },
-          );
-        } catch (rpcErr) {
-          if (
-            rpcErr instanceof JsonRpcCallError &&
-            rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
-          ) {
-            // Worker doesn't handle live config — restart it.
-            try {
-              await lifecycle.restartWorker(plugin.id);
-            } catch {
-              // Restart failure is non-fatal for the config save response.
+      // Serialize per-plugin notifications and re-read the persisted config row
+      // inside the serialized step so overlapping HTTP saves never push an older
+      // payload over a newer saved configuration.
+      if (bridgeDeps) {
+        await enqueueConfigSync(plugin.id, async () => {
+          if (!bridgeDeps.workerManager.isRunning(plugin.id)) return;
+          // Refresh the worker's authorized proactive company scopes so the
+          // just-configured company can be acted on from proactive loops (e.g.
+          // the chat gateway's notifier drain) without requiring a restart
+          // (LOOA-629). The set is exactly the plugin's configured companies.
+          let latestConfigJson: Record<string, unknown> = body.configJson ?? {};
+          try {
+            const configRows = await registry.listConfigs(plugin.id);
+            bridgeDeps.workerManager.setProactiveCompanyScopes(
+              plugin.id,
+              configRows.map((row) => row.companyId),
+            );
+            const storedRow = configRows.find((row) => row.companyId === companyId);
+            if (storedRow) {
+              latestConfigJson = (storedRow.configJson ?? {}) as Record<string, unknown>;
             }
+          } catch {
+            // Non-fatal: the set is rebuilt from the DB on the next worker start.
           }
-          // Other RPC errors (timeout, unavailable) are non-fatal — config is
-          // already persisted and will take effect on next worker restart.
-        }
+
+          try {
+            await bridgeDeps.workerManager.call(
+              plugin.id,
+              "configChanged",
+              { config: latestConfigJson, companyId },
+            );
+          } catch (rpcErr) {
+            if (
+              rpcErr instanceof JsonRpcCallError &&
+              rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ) {
+              // Worker doesn't handle live config — restart it.
+              try {
+                await lifecycle.restartWorker(plugin.id);
+              } catch {
+                // Restart failure is non-fatal for the config save response.
+              }
+            }
+            // Other RPC errors (timeout, unavailable) are non-fatal — config is
+            // already persisted and will take effect on next worker restart.
+          }
+        });
       }
 
       res.json(result);

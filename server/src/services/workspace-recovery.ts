@@ -47,7 +47,7 @@ import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, sto
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
-import { expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -500,7 +500,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               const settled = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
                 lease: cleanupLease as EnvironmentLease }).then(receipt => settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token, receipt }), () => null);
               if (!settled || !hasRemoteTerminationReceipt(settled))
-                await restoreSandboxStopAfterFailedRestart(db, cleanupLease, { attemptId: ownership.token });
+                // Fork: with no prior stop receipt left to restore, settle the stop-only cleanup so the next sweep stops the box at once.
+                await restoreSandboxStopAfterFailedRestart(db, cleanupLease, { attemptId: ownership.token })
+                  ?? await settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token });
             } catch { /* The persisted stop-only obligation remains authoritative. */ }
           }
         }
@@ -905,14 +907,17 @@ async function recoverRunAction(db: Db, runtime: EnvironmentRuntimeService,
     if (recovered || exhausted) {
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       if (current) {
-        if (recovered) {
-          await resumePreservedResultFinalization(db, current.companyId, current.id);
-          await scheduleRecoveredWorkspaceCleanup(db, current);
-        }
+        const resumed = recovered && await resumePreservedResultFinalization(db, current.companyId, current.id);
+        if (recovered) await scheduleRecoveredWorkspaceCleanup(db, current);
         // Only normal dispatch can consume existing authorized input. An
         // exhausted export permits evaluation of an isolated continuation,
         // never another export attempt or a replay of an old assignment.
         await onRecovered(current);
+        // Fork: let saved user input take the task first. A cancelled result
+        // behind recovered files needs the ordinary held-work handoff instead.
+        if (recovered && !resumed && current.errorCode === "native_workspace_sync_out_retry_exhausted")
+          await ensureFreshContinuation(db, { companyId: current.companyId, runId: current.id, trigger: "held_recovery",
+            recoveredCancellationActionId: action.id });
       }
     }
   } catch (error) { logger.warn({ err: error, runId: run.id, actionId: action.id }, "Retained workspace remains pending"); }

@@ -1,5 +1,8 @@
+// First: the 1Password provider's token leaves the environment before the server starts any process.
+import "./secrets/onepassword-token-startup.js";
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { takeOnePasswordProviderToken } from "./secrets/onepassword-token.js";
 import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
@@ -33,7 +36,6 @@ import { registerToolConnectionContentDeletionWork } from "./services/tool-conne
 import { registerGooglePendingRevocationWork } from "./services/google-pending-revocation-work.js";
 import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
-import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
 import { registerToolConnectionHealthWork } from "./services/tool-connection-health-work.js";
 import { approvalQueueSeedingService, registerApprovalQueueSeedingWork } from "./services/approval-queue-seeding-work.js";
@@ -53,7 +55,8 @@ import { registerToolReviewExpiryWork } from "./services/tool-review-expiry-work
 import { registerGatewayCredentialExpiryWork } from "./services/gateway-credential-expiry-work.js";
 import { registerMcpTaskWork } from "./services/mcp-task-work.js";
 import { registerSecretProposalExpiryWork } from "./services/secret-proposal-expiry-work.js";
-import { registerCloudPluginNotifications } from "./services/cloud-plugin-notifications.js";
+import { createCloudPluginNotificationSender } from "./services/cloud-plugin-notifications.js";
+import { registerPluginAvailabilityDelivery } from "./services/plugin-availability-delivery.js";
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
@@ -63,9 +66,7 @@ import { timeStartupRecovery } from "./startup-recovery-timing.js";
 import { runtimeAssetRetention } from "./services/native-runtime/runtime-asset-retention.js";
 import { skillPackageWork } from "./services/skill-package-work.js";
 import { skillSourceSyncService } from "./services/skill-source-sync.js";
-import {
-  skillVersionRetentionService,
-} from "./services/skill-version-retention.js";
+import { registerLocalSkillWork } from "./services/local-skill-work.js";
 import {
   nativeHarnessBackupExpirationService,
 } from "./services/native-runtime/native-harness-backup-expiration.js";
@@ -109,7 +110,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
-import { createInstanceScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
+import { createInstanceScanLease, createRecoverableScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -174,6 +175,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
+import { PROCESS_PROFILE_DIR_ENV, startProcessProfileTrigger } from "./process-profile-trigger.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -200,6 +202,7 @@ import {
   recordExistingCredentialDestinations,
   tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
+  companySkillService,
   environmentCustomImageService,
   decisionService,
   decisionRetentionService,
@@ -251,7 +254,13 @@ import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
 import { shutdownSkillPackageCacheTrims } from "./services/skill-package-store.js";
 import { shutdownGitHubCatalogRevalidations } from "./services/tool-access.js";
-import { initTelemetry, getTelemetryClient, shutdownTelemetry } from "./telemetry.js";
+import {
+  createPluginWorkerTelemetrySink,
+  getTelemetryClient,
+  initTelemetry,
+  setServerTelemetryPluginSink,
+  shutdownTelemetry,
+} from "./telemetry.js";
 import { conflict } from "./errors.js";
 import { ensureDecisionSigningSecret } from "./services/decision-signing.js";
 import { createDecisionRetentionNotifyOriginAgent, createDecisionWakeOriginAgent } from "./services/decision-wakeup.js";
@@ -427,6 +436,8 @@ async function startServerWithDatabaseTeardown(
   startupDatabase: StartupDatabaseTeardown,
 ): Promise<StartedServer> {
   setStartupRecoveryPhase("starting");
+  // Again, for a setting put into the environment after the first import.
+  takeOnePasswordProviderToken();
   markServerEnvironment();
   setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
@@ -1130,7 +1141,17 @@ async function startServerWithDatabaseTeardown(
     managedPluginAutoInstall,
     managedPluginUninstall: managedConfig?.plugins.uninstall ?? [],
   });
-  
+
+  const telemetryAppLocals = (app as {
+    locals?: { managedBundledPluginKeys?: readonly string[] };
+  }).locals;
+  setServerTelemetryPluginSink(
+    createPluginWorkerTelemetrySink(pluginWorkerManager, {
+      db: db as any,
+      managedPluginKeys: () => telemetryAppLocals?.managedBundledPluginKeys ?? [],
+    }),
+  );
+
   startupTimeline.mark("app_created");
   if (listenPort !== requestedListenPort) {
     logger.warn(`Requested port is busy; using next free port (requestedPort=${requestedListenPort}, selectedPort=${listenPort})`);
@@ -1267,6 +1288,11 @@ async function startServerWithDatabaseTeardown(
   });
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", () => eventLoopStallMonitor.stop());
+  // Where the processor time and heap go, on the operator's request: off unless
+  // the operator names a directory; no signal and no port (process-profile-trigger.ts).
+  const processProfileTrigger = startProcessProfileTrigger({ dir: process.env[PROCESS_PROFILE_DIR_ENV],
+    log: (message, fields) => logger.info({ processProfile: fields }, message) });
+  server.once("close", () => processProfileTrigger.stop());
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
@@ -1632,14 +1658,6 @@ async function startServerWithDatabaseTeardown(
     }, () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby())
     : null;
   if (nativeRunnerEvidenceRetentionWorker) trackHeartbeatSchedulerWork(nativeRunnerEvidenceRetentionWorker.ready);
-  const skillVersionRetentionWorker = config.skillVersionRetentionEnabled
-    ? registerSkillVersionRetentionWork(deliveryWork, skillVersionRetentionService(db as any, {
-      dryRun: config.skillVersionRetentionDryRun,
-      keepNewest: config.skillVersionRetentionKeepNewest,
-      graceMs: config.skillVersionRetentionGraceMinutes * 60 * 1000,
-    }), () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby())
-    : null;
-  if (skillVersionRetentionWorker) trackHeartbeatSchedulerWork(skillVersionRetentionWorker.ready);
   const workspaceRecoveryWork = registerWorkspaceRecoveryWork(db, deliveryWork, workspaceRecoveryRuntime,
     accountingHeartbeat.resumeRemoteStopComments, () => !heartbeatSchedulerStopped);
   // Each native cleanup quarantine is logged with its cause when created. The
@@ -1702,6 +1720,7 @@ async function startServerWithDatabaseTeardown(
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
   skillSourceSync.start(deliveryWork);
+  trackHeartbeatSchedulerWork(registerLocalSkillWork(deliveryWork, companySkillService(db)).ready);
   idleDeadlineOwners.skills = bindIdleDeadlineOwner(skillSourceSync.reconciliationSnapshot, readIdleSkillSourceSchedule,
     () => ({ coverage: { kind: "skill_sources" } }));
   skillPackageWork(db).start(deliveryWork);
@@ -1911,6 +1930,8 @@ async function startServerWithDatabaseTeardown(
     let lastTerminalWorkspaceSkipLogAt = 0;
     const terminalWorkspaceWorker = registerTerminalWorkspaceWork(deliveryWork, {
       ...terminalWorkspaces,
+      localFolderWork: config.taskDirectoryRetentionEnabled,
+      scanLease: crossProcessWork ? createRecoverableScanLease(db, "terminal_workspaces") : undefined,
       terminalWorkspaceWorkSettled: (hints, options) => {
         terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints, options);
         gitRestorePointWorker.issuesChanged();
@@ -2103,7 +2124,8 @@ async function startServerWithDatabaseTeardown(
     // Its first pass runs in the background so it never delays readiness.
       void registerOwnershipReconciliationWork(db as any, deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed }).ready
+      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed,
+        scanLease: crossProcessWork ? createRecoverableScanLease(db, "ownership_report") : undefined }).ready
       .catch(err => logger.warn({ err }, "ownership reconciliation report pass failed"));
       await pass("ActiveRunSilence", () => heartbeat.registerActiveRunSilenceWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
@@ -2216,13 +2238,14 @@ async function startServerWithDatabaseTeardown(
         work().catch((err: unknown) => {
           logger.error({ err, startupStep: name }, "startup housekeeping step failed");
         });
-      await step("plugin_availability_notifications", async () => registerCloudPluginNotifications(
+      await step("plugin_availability_notifications", async () => registerPluginAvailabilityDelivery(
         db,
         deliveryWork,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby(),
-        process.env,
-        fetch,
-        { pluginWorkerManager },
+        {
+          pluginWorkerManager,
+          fallbackSend: createCloudPluginNotificationSender(process.env, fetch),
+        },
       )?.ready);
       await step("secret_proposal_expiry", () => registerSecretProposalExpiryWork(deliveryWork, secretProposals,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
@@ -2531,7 +2554,6 @@ async function startServerWithDatabaseTeardown(
     await preDrain.stops.run("systemd_notify", () =>
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
-    skillVersionRetentionWorker?.unsubscribe();
     await preDrain.stops.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.stops.run("skill_source_sync_stop", () => skillSourceSync.stop());
@@ -2559,9 +2581,7 @@ async function startServerWithDatabaseTeardown(
     }
     await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
-    await preDrain.stops.run("skill_version_retention_dispose", async () => {
-      await skillVersionRetentionWorker?.dispose();
-    });
+
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
     await afterStalledShutdownStep(await preDrain.stops.run("workspace_recovery_stop", () => workspaceRecoveryStop),
       async () => { await preDrain.stops.run("multipart_abort_after_workspace_recovery_stop", () => abortStuckMultipartUploads(signal)); });
@@ -2660,6 +2680,7 @@ async function startServerWithDatabaseTeardown(
         log: logger,
       });
     }
+    setServerTelemetryPluginSink(null);
 
     // One deadline covers every stop from here through the application
     // teardown, and each step is logged by name. A stalled stop must not keep

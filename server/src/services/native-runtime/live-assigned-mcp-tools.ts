@@ -163,7 +163,8 @@ export function createLiveAssignedMcpTools(input: {
       return executeAssignedAction(() => gateway.executeTool({
         sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
-          ...binding, ref, deliveredInstructions,
+          // Fork: only a listed direct name uses a server-owned reference. A wrapper's ref is always the caller's.
+          ...binding, ref, deliveredInstructions, preparedDirect: wrapped ? undefined : direct,
           onResolved(tool) {
             review = tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "submit_review";
           },

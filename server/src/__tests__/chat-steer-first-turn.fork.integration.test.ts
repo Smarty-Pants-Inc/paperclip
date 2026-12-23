@@ -125,7 +125,7 @@ const support = await getEmbeddedPostgresTestSupport();
       }
     }, 60_000);
 
-  it("holds a second steer on the board and at delivery until a receipt names the first", async () => {
+  it("does not hold a second steer behind an unanswered first: the board offers it and the delivery sends it", async () => {
     const f = await seed();
     const first = randomUUID();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
@@ -135,9 +135,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run!,
       actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null } });
-    expect(board.entries.find(entry => entry.comment.id === f.kiwiId)?.automaticHold).toBe("next_run");
-    expect(board.steeringDisposition).toBe("unsupported");
-    expect(await attempt(f.scope)).toBe("not_sent");
+    expect(board.entries.find(entry => entry.comment.id === f.kiwiId)?.automaticHold).toBeUndefined();
+    expect(board.steeringDisposition).not.toBe("unsupported");
+    expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
       "turn-1:final-1": { commentId: randomUUID(), questionCommentIds: [first] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");

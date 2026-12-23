@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { readObject } from "../lib/objects.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 export const LOW_TRUST_QUARANTINED_BODY =
@@ -182,7 +183,7 @@ export async function resolveActorSourceTrustStateForIssue(input: {
           .select({
             companyId: heartbeatRuns.companyId,
             agentId: heartbeatRuns.agentId,
-            contextSnapshot: heartbeatRuns.contextSnapshot,
+            contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["executionPolicy"]),
           })
           .from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.id, input.actor.runId), eq(heartbeatRuns.companyId, input.issue.companyId)))
