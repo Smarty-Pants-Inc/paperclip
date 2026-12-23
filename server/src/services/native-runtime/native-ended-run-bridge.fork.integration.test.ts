@@ -209,6 +209,21 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     expect(commands.slice(sent).filter(({ line }) => !isLook(line)).map(({ line }) => line)).toEqual([]);
   }, 300_000);
 
+  boxIt("sends the box no command when the lost execution comes back before it has learned of the loss", async () => {
+    await begin();
+    await firstTurn();
+    const run = await silentWork("Check April too.");
+    await asking();
+    await t.db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID(), controllerGeneration: 9, leaseOwner: "the other controller",
+      leaseExpiresAt: new Date(Date.now() + 600_000) }).where(eq(nativeRunFinalizations.runId, run.id));
+    const sent = commands.length;
+    // No renewal has told it yet: the Runner's next words do, whose save is refused.
+    signal("SIGCONT");
+    await t.heartbeat.drainActiveRunExecutions();
+    await silent();
+    expect(commands.slice(sent).filter(({ line }) => !isLook(line)).map(({ line }) => line)).toEqual([]);
+  }, 300_000);
+
   boxIt("is silent while the save of a session that ends with its run gets no answer", async () => {
     await begin();
     await configure({ lifecycleMode: "per_turn" });
