@@ -166,6 +166,7 @@ import { terminateLocalService } from "../local-service-supervisor.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
 import { WakeQueueApplicationError, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { isUuidLike } from "@paperclipai/shared";
+import { runBudgetProjectIdSql } from "../run-budget-project.js";
 import {
   type ProviderResourceDisposition,
 } from "../environment-runtime.js";
@@ -1256,10 +1257,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const runIssueId = sql<
       string | null
     >`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
-    const effectiveProjectId = sql<
-      string | null
-    >`coalesce(${heartbeatRuns.contextSnapshot} ->> 'projectId', ${issues.projectId}::text)`;
-
     const rows = await database
       .selectDistinctOn([heartbeatRuns.id], { id: heartbeatRuns.id })
       .from(heartbeatRuns)
@@ -1277,7 +1274,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           inArray(heartbeatRuns.status, [
             ...CANCELLABLE_HEARTBEAT_RUN_STATUSES,
           ]),
-          sql`${effectiveProjectId} = ${projectId}`,
+          sql`${runBudgetProjectIdSql} = ${projectId}`,
         ),
       );
 
@@ -1292,9 +1289,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const wakeIssueId = sql<
       string | null
     >`${agentWakeupRequests.payload} ->> 'issueId'`;
+    // No run exists yet: the task's current project decides, not the one the wake was sent with.
     const effectiveProjectId = sql<
       string | null
-    >`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
+    >`case when ${issues.id} is not null then ${issues.projectId}::text else ${agentWakeupRequests.payload} ->> 'projectId' end`;
 
     const rows = await database
       .selectDistinctOn([agentWakeupRequests.id], {

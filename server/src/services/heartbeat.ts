@@ -310,6 +310,7 @@ import {
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 
 import { reserveRunBudget } from "./budget-reservations.js";
+import { runProviderWorkHandedOff } from "./run-budget-project.js";
 import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
 
 import { toolActionDeliveryService } from "./tool-action-delivery.js";
@@ -3110,9 +3111,14 @@ export function heartbeatService(
       };
       let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
       const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
-      const runLedgerScope = Object.keys(storedLedgerScope).length > 0
-        ? storedLedgerScope
-        : await resolveLedgerScopeForRun(db, agent.companyId, run);
+      // A run is charged to the project it is prepared in: its task's project as this preparation read it. A run prepared
+      // again before its provider work started (a wait for a plugin worker, a configuration park) does not keep the
+      // project its first preparation stored. A recovery keeps its scope.
+      const keepsStoredScope = Object.keys(storedLedgerScope).length > 0 && (!issueContext
+        || Boolean(runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery) || runProviderWorkHandedOff(run)
+        || readNonEmptyString(storedLedgerScope.projectId) === issueContext.projectId);
+      const runLedgerScope = keepsStoredScope ? storedLedgerScope
+        : { ...await resolveLedgerScopeForRun(db, agent.companyId, run), ...(issueContext ? { projectId: issueContext.projectId } : {}) };
       await db.update(heartbeatRuns).set({
         usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
       }).where(eq(heartbeatRuns.id, run.id));

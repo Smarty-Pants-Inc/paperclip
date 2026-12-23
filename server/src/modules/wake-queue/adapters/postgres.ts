@@ -1508,6 +1508,7 @@ export function createIssueWakePreflightReader(db: Db) {
       conversationState: issues.conversationState,
       status: issues.status,
       originKind: issues.originKind,
+      projectId: issues.projectId,
     }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     return issue ?? null;
   };

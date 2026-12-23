@@ -45,6 +45,7 @@ import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetReadOnly } from "../../../services/budgets.js";
+import { readTaskProject, runBudgetProjectId } from "../../../services/run-budget-project.js";
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
@@ -119,6 +120,8 @@ type LoadGateFactsInput = {
   companyId: string;
   agentId: string;
   contextSnapshot: Record<string, unknown>;
+  /** The gated run itself, when it is the run that will start; absent when the gate decides for a run not yet made. */
+  startingRun?: Pick<HeartbeatRun, "usageJson" | "resultJson">;
   scheduledRetryReason: string | null;
   retryReasonOverride?: string | null;
   wakeupRequestId: string | null;
@@ -415,7 +418,8 @@ export function createPostgresRunDispatchAdapter(
 
     const budgetBlock = await budgetsForRead.getInvocationBlock(input.companyId, input.agentId, {
       issueId,
-      projectId: readNonEmptyString(input.contextSnapshot.projectId),
+      projectId: runBudgetProjectId({ contextSnapshot: input.contextSnapshot, usageJson: input.startingRun?.usageJson ?? null,
+        resultJson: input.startingRun?.resultJson ?? null }, await readTaskProject(dbOrTx, input.companyId, issueId) ?? null),
     });
     facts.budgetBlock = budgetBlock
       ? { reason: budgetBlock.reason, scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId }
@@ -981,6 +985,7 @@ export function createPostgresRunDispatchAdapter(
           conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
           responsibleUserId: run.responsibleUserId,
           contextSnapshot: parseObject(run.contextSnapshot),
+          startingRun: run,
           scheduledRetryReason: run.scheduledRetryReason,
           retryReasonOverride: run.scheduledRetryReason,
           wakeupRequestId: run.wakeupRequestId,
@@ -1354,7 +1359,7 @@ export function createPostgresRunDispatchAdapter(
       try {
         await validateReconstructedWorkspaceDispatch(tx, run);
         const current = await loadGateFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-          responsibleUserId: run.responsibleUserId, conversationContinuation: true, contextSnapshot,
+          responsibleUserId: run.responsibleUserId, conversationContinuation: true, contextSnapshot, startingRun: run,
           scheduledRetryReason: run.scheduledRetryReason, retryReasonOverride: "native_safe_replacement", wakeupRequestId: run.wakeupRequestId,
         }, now, tx, publications);
         if (!current.agentFound || !decideScheduledRetryGate(current.facts, now).allowed) throw new Error("reconstruction_execution_not_eligible");
