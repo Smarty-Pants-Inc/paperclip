@@ -268,7 +268,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect((await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(copy => copy.status === "current")
       .map(copy => copy.runId)).toEqual([fallen!.id]);
     const row = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
-    const here = await row(fallen!.id), there = { ...await row(answered!.id), runId: fallen!.id };
+    const here = await row(fallen!.id), there = { ...await row(answered!.id), runId: fallen!.id, failureDetail: here.failureDetail };
     const owners = [];
     for (const owner of [here, there]) owners.push((await liveWarmConversationOwner(t.db, { owner, finishedAt: fallen!.finishedAt, idleTimeoutMs: 600_000, waitingRunId: randomUUID() }))?.runId);
     expect(owners, "the start fell on this server, on the other one").toEqual([answered!.id, answered!.id]);
