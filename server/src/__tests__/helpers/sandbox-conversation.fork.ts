@@ -213,6 +213,21 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
 
   const boxes = new Map<string, Box>();
   let loseNextSave = false;
+  // The pack check on a box whose files are still coming back: how much reading is left, and the time each try was given.
+  let coldPack = 0, silentFrom = Infinity, packRoot = "";
+  const packChecks: number[] = [];
+  /** As the provider answers: a command that outlasts its time is never confirmed, and what it read stays read. */
+  const readColdPack = async ({ args, timeoutMs = 30_000 }: { args?: string[]; timeoutMs?: number }) => {
+    if (!args?.[1]?.includes("paperclip-pack-check=")) return;
+    packRoot = args[2]!;
+    packChecks.push(timeoutMs);
+    if (packChecks.length >= silentFrom) await new Promise(() => {});
+    if (coldPack > timeoutMs) {
+      coldPack -= timeoutMs;
+      throw new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
+    }
+    coldPack = 0;
+  };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -282,7 +297,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       return { state: "destroyed", providerLeaseId: id };
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
-    if (method === "environmentExecute") return execute(boxOf(id), params);
+    if (method === "environmentExecute") {
+      await readColdPack(params);
+      return execute(boxOf(id), params);
+    }
     if (method === "environmentSyncIn") return sync(boxOf(id), "in", params.operations);
     if (method === "environmentSyncOut") return sync(boxOf(id), "out", params.operations);
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
@@ -320,7 +338,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -329,7 +347,21 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, companyId, issueId, startController,
+  return { db, companyId, agentId, issueId, startController,
+    /** The box slept: reading its pack takes this long from now on. */
+    coolPack: (ms: number) => { coldPack = ms; silentFrom = Infinity; packChecks.length = 0; },
+    /** From this check of the pack on, the box says nothing. */
+    silencePack: (check: number) => { silentFrom = check; },
+    /** One file of the pack in the box is not the released one. */
+    async spoilPack() {
+      for (const box of boxes.values()) {
+        const file = box.outside(join(packRoot, DRIVER));
+        await chmod(file, 0o755);
+        await writeFile(file, `${await readFile(file, "utf8")}# other\n`);
+      }
+    },
+    /** The time that each check of the pack was given since then. */
+    packChecks: () => [...packChecks],
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
