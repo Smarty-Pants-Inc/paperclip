@@ -32,6 +32,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -834,7 +835,33 @@ async function inherit(tx: Store, target: Target, predecessorId: string, options
   return projectRun(tx, target, rows);
 }
 
+/** Fork: an answer goes with a run only while nothing newer than its person's message or Retry speaks against it: a Stop
+ * on the task, a block by a person, or a Retry that lost its run. Else it is saved again, for that person's next message. */
+async function returnOvertaken(tx: Store, target: Target) {
+  const mine = and(scoped(target), owed, eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "coalesced"));
+  const [row] = await tx.select({ userId: delivery.answeringUserId, owned: sql<boolean>`${agentWakeupRequests.reason} is distinct from 'task_retry'
+      or ${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId} or ${agentWakeupRequests.runId} = ${heartbeatRuns.id}
+      or (${agentWakeupRequests.runId} is not null and ${heartbeatRuns.retryOfRunId} is not null)`,
+    at: sql<string>`greatest(${agentWakeupRequests.requestedAt}, (select max(said.created_at) from issue_comments said
+      where said.company_id = ${target.companyId} and said.issue_id = ${target.issueId} and said.author_user_id = ${delivery.answeringUserId}
+        and coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb) || jsonb_build_array(${heartbeatRuns.contextSnapshot}->'wakeCommentId') ? said.id::text))` })
+    .from(delivery).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, delivery.authorizingReceiptId), eq(agentWakeupRequests.companyId, delivery.companyId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, delivery.targetRunId), eq(heartbeatRuns.companyId, delivery.companyId))).where(mine).limit(1);
+  if (!row) return; // A task Pause is not a Stop, and another person's Stop sends this person's message on.
+  const lets = sql`${heartbeatRuns.resultJson} ? 'treeHoldTurnStop' or exists (select 1 from issue_tree_hold_members held join issue_tree_holds hold on hold.id = held.hold_id
+      where held.active_run_id = ${heartbeatRuns.id} and not held.skipped and hold.mode = 'pause') or exists (select 1 from issue_comments sent
+      where sent.author_user_id = ${row.userId} and sent.issue_id = ${target.issueId} and ${heartbeatRuns.resultJson}->'personStopReadmitted' ? sent.id::text)`;
+  const [decided] = await tx.select({ status: sql<string>`${activityLog.details}->>'status'` }).from(activityLog).where(and(
+    eq(activityLog.companyId, target.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, target.issueId),
+    eq(activityLog.action, "issue.updated"), eq(activityLog.actorType, "user"), sql`${activityLog.details}->>'status' is not null`,
+    sql`${activityLog.createdAt} > ${row.at}::timestamptz`)).orderBy(desc(activityLog.createdAt)).limit(1);
+  if (row.owned && decided?.status !== "blocked" && await savedInputFollowsStops(tx as Db, { companyId: target.companyId, id: target.issueId },
+    target.agentId, new Date(row.at), null, lets)) return;
+  await tx.update(delivery).set({ status: "held", targetRunId: null, authorizingReceiptId: null, attemptCount: nextGeneration, updatedAt: new Date() }).where(mine);
+}
+
 async function seal(tx: Store, target: Target, steer?: { turnId: string; commentId: string }): Promise<SealedAnswer[]> {
+  if (!steer) await returnOvertaken(tx, target);
   const rows = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
     .innerJoin(issueThreadInteractions, cardScope).innerJoin(issues, and(eq(issues.id, delivery.issueId), eq(issues.companyId, delivery.companyId)))
     .where(and(scoped(target), owed, inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
