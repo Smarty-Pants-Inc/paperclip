@@ -103,7 +103,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       createdAt: new Date(), updatedAt: new Date() });
     const agent = async (name: string) => {
       const [row] = await ctx.db.insert(agents).values({ companyId, name, role: "general", status: "idle", adapterType: "process",
-        adapterConfig: { command: "sh", args: ["-c", `until [ -e "${gate}/$PAPERCLIP_RUN_ID" ]; do sleep 0.1; done`], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).returning();
+        adapterConfig: { command: "sh", args: ["-c", `until [ -e "${gate}/$PAPERCLIP_RUN_ID" ] || [ ! -d "${gate}" ]; do sleep 0.1; done`], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).returning();
       await ctx.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: row!.id, status: "active",
         membershipRole: "member", updatedAt: new Date() });
       return row!.id;
