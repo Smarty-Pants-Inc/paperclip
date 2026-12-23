@@ -70,6 +70,23 @@ describe("a question that names a person, in that person's Inbox", () => {
     expect(await f.inbox(f.named)).toEqual({ cards: [second], badge: 1 });
   });
 
+  it("does not come back after the person dismissed it, also when the company narrows who may answer", async () => {
+    const f = await fixture();
+    const chatId = await f.chat(), taskId = await f.task(), ids: string[] = [];
+    for (const issueId of [chatId, taskId]) {
+      const id = await f.question(issueId, f.named);
+      await pg.db.update(issueThreadInteractions).set({ requestedResolverPolicy: "anyone", effectiveResolverPolicy: "human_only",
+        effectiveResolverPolicySource: "company_cap" }).where(eq(issueThreadInteractions.id, id));
+      ids.push(id);
+    }
+    await f.says(chatId, f.named, "What is on for Friday?");
+    await f.says(taskId, f.colleague, "I moved the notes to the shared folder.");
+    expect((await f.inbox(f.named)).cards.sort()).toEqual([...ids].sort());
+    await f.api(f.named).post(`/api/issues/${chatId}/interactions/${ids[0]}/dismiss`).send({}).expect(200);
+    await f.api(f.named).post(`/api/issues/${taskId}/interactions/${ids[1]}/dismiss`).send({}).expect(200);
+    expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
+  });
+
   it("still leaves once the named person comments on the task, or anybody does when it names nobody", async () => {
     const f = await fixture();
     const namedTask = await f.task(), openTask = await f.task();

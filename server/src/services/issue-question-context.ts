@@ -173,7 +173,7 @@ export function listedForPersonCondition() {
   return sql<boolean>`(coalesce(${activeIssueInteractionCondition()}, false) or (
     ${ordinaryQuestionCondition()}
     and nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
-    and (${deferredInteractionCondition()}) is not true
+    and ${issueThreadInteractions.dismissedAt} is null
     and ((${sql.raw(historicalQuestionExpr(card, true))}) is not true or exists (
       select 1 from issues chat where chat.id = ${sql.raw(card)}.issue_id and chat.conversation_agent_id is not null
     ))
