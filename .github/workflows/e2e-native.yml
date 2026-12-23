@@ -11,7 +11,7 @@ name: e2e native
 # lands (dispatch needs the file on the default branch).
 on:
   push:
-    branches: [fix-line, "ci/native-e2e/**"]
+    branches: [fix-line, future-line, "ci/native-e2e/**"]
   workflow_dispatch:
 
 permissions:
