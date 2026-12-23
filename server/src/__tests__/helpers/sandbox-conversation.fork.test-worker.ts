@@ -119,6 +119,16 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
         await registerNativeCancellationDelivery(db as never, work as never, { personStopRunCancellation: heartbeat } as never)?.ready;
         await registerNativeRuntimeResponseDelivery(db as never, work as never)?.ready;
         await registerBoardQueuedCommentSteering(db as never, work as never)?.ready;
+        // Only a server that holds the start lease may start runs, as index.ts sets it up.
+        const { registerControllerInstanceDb, registerControllerInstanceLeaseWork } = await import("../../services/controller-instance-lease.js");
+        const { createRunStartHandover, registerRunStartHandover } = await import("../../services/run-start-handover.js");
+        registerControllerInstanceDb(db as never);
+        registerControllerInstanceLeaseWork(db as never, work as never);
+        const starts = createRunStartHandover({ db: db as never, coordinator: work as never, crossProcessWork: true, canDispatch: can });
+        registerRunStartHandover(starts);
+        await starts.ready;
+        await starts.begin();
+        if (!starts.isReady()) throw new Error("this server may not start runs");
         done.push("cross-process work and its three deliveries");
       }
       const all = heartbeat as unknown as Record<string, (...args: unknown[]) => { ready?: Promise<unknown> }>;

@@ -39,8 +39,10 @@ describeEmbeddedPostgres("PROBE6 a person's Stop, then the next message", () => 
       return { status: response.status, body: await response.json() as Record<string, unknown> };
     };
     void controller.wake().catch(error => console.log("PROBE6 first turn:", String(error).slice(0, 200)));
+    const early = setTimeout(() => void runs().then(list => console.log("PROBE6 no reply after a minute", JSON.stringify(list.map(r => `${r.status}:${r.errorCode ?? "-"}:${String(r.error ?? "").slice(0, 120)}`)))), 60_000);
     await waitForCondition("the reply to stream", async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "item.delta")))).length === 20, 180_000);
+    clearTimeout(early);
     if (how === "a save of 20 seconds") t.slowSaves(20_000);
     const [{ id: runId }] = await runs() as [typeof heartbeatRuns.$inferSelect];
     const froze = how === "a box that hangs" ? freeze(/paperclip-runnerd|pi-app-server-proxy|codex-app-server|app-server/) : 0;
