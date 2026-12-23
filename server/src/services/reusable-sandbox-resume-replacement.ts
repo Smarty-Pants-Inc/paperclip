@@ -388,6 +388,8 @@ export async function retireReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId?: string;
+  /** It was asked to destroy the sandbox, and its provider gave no receipt. The cleanup asks again. */
+  destroyUnconfirmed?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -410,7 +412,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   }).where(and(
     predecessor(lease, input.companyId),
     reusableSandboxFreeForSql(input.heartbeatRunId),
-    inArray(environmentLeases.status, ["released", "retained"]),
+    inArray(environmentLeases.status, input.destroyUnconfirmed ? ["expired", "pending_cleanup"] : ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
       SELECT 1 FROM ${heartbeatRuns}

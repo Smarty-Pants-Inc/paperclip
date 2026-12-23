@@ -3,7 +3,7 @@
 // never open in two places. Real queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model are
 // stand-ins.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -77,6 +77,46 @@ describeEmbeddedPostgres("a conversation whose sandbox was given up and waits to
       expect(last.status, last.error ?? "the message is answered").toBe("succeeded");
       expect((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
       expect((await t.turns()).at(-1)!.before, "it knows both turns before").toBe(2);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  // The provider took it down and says nothing more, or its answer was lost. The save is in the store, and that is enough.
+  boxIt.each([["its provider sees it gone", "destroyed", "nothing"], ["its provider sees it gone", "destroyed", "an error"], ["its provider has no stop", "active", "nothing"],
+    ["its provider has no stop", "active", "an error"]] as const)("goes on in a new one when it was destroyed without a receipt: %s (%s), and it answers the destroy with %s", async (_how, seen, answer) => {
+    const { t, box, second } = await givenUp();
+    try {
+      // The save can be made just before its run is written down as ended. Here it is the later of the two, so the sandbox holds nothing more.
+      await t.db.update(heartbeatRuns).set({ finishedAt: new Date(second.finishedAt!.getTime() - 5_000) }).where(eq(heartbeatRuns.id, second.id));
+      const { call } = t.pluginWorkerManager;
+      const gone = vi.spyOn(t.pluginWorkerManager, "call").mockImplementation((async (...args: Parameters<typeof call>) => {
+        const result = await call(...args);
+        if (args[1] !== "environmentDestroyLease") return result;
+        if (answer === "an error") throw new Error("the answer was lost");
+        return undefined;
+      }) as typeof call);
+      try {
+        t.provider.cannotStop = seen === "active";
+        t.provider.inspect = () => t.boxes.has(box) ? seen : "destroyed";
+        t.provider.create = () => true;
+        await t.say("Please go on.");
+        expect((await t.drain()).at(-1)!.status, "no sandbox").toBe("failed");
+        expect(t.boxes.has(box), "it is gone").toBe(false);
+        t.provider.create = undefined;
+        await t.say("And May?");
+        const last = (await t.drain()).at(-1)!, leases = await t.db.select({ status: environmentLeases.status, reason: environmentLeases.failureReason, metadata: environmentLeases.metadata })
+          .from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box));
+        const saw = JSON.stringify([last.error, leases.map(({ status, reason, metadata }) => [status, reason, metadata?.remoteExecutionTermination, metadata?.reusableSandboxKeptAfterReplacement])]);
+        expect(last.status, saw).toBe("succeeded");
+        expect((await t.opens()).filter(open => open.event === "start"), `one conversation ${saw}`).toHaveLength(1);
+        expect((await t.turns()).at(-1)!.before, "it knows both turns before").toBe(2);
+        // Nothing stays owed once the provider says so.
+        gone.mockRestore();
+        for (let pass = 0; pass < 2; pass++) {
+          await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` }).where(eq(environmentLeases.providerLeaseId, box));
+          await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        }
+        expect((await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box))).at(-1)).toMatchObject({ status: "expired" });
+      } finally { gone.mockRestore(); }
     } finally { await t.close(); }
   }, 240_000);
 
