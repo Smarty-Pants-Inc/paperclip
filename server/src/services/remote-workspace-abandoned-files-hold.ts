@@ -39,14 +39,18 @@ type HoldLease = Pick<typeof environmentLeases.$inferSelect, "companyId" | "prov
 type Receipt = Record<string, unknown> & { location?: { providerLeaseId?: unknown }; released?: unknown };
 
 export function abandonedWorkspaceFilesHeldSql(companyId: SQL | string, providerLeaseId: SQL | string): SQL {
-  return sql`exists (select 1 from execution_workspaces held_workspace
+  // Indexed by allocation for active checks, by abandoned epochs after fallback.
+  return sql`(exists (select 1 from environment_leases checking_lease
+    where checking_lease.company_id = ${companyId} and checking_lease.provider_lease_id = ${providerLeaseId}
+      and checking_lease.metadata ? 'remoteFolderCheck')
+    or exists (select 1 from execution_workspaces held_workspace
     cross join lateral jsonb_array_elements(case when jsonb_typeof(held_workspace.metadata->'remoteWorkspaceAbandonedEpochs') = 'array'
       then held_workspace.metadata->'remoteWorkspaceAbandonedEpochs' else '[]'::jsonb end) held_receipt
     where held_workspace.company_id = ${companyId}
       and held_workspace.metadata ? 'remoteWorkspaceAbandonedEpochs'
       and held_receipt->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA}
       and held_receipt->'location'->>'providerLeaseId' = ${providerLeaseId}
-      and coalesce(jsonb_typeof(held_receipt->'released'), 'null') = 'null')`;
+      and coalesce(jsonb_typeof(held_receipt->'released'), 'null') = 'null'))`;
 }
 
 export function abandonedWorkspaceFilesHeldOnLeaseRowSql(): SQL {

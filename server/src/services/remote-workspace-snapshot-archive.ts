@@ -1157,6 +1157,11 @@ export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePat
 }
 
 export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
+  const entries = await readRemoteWorkspaceArchiveEntries(archivePath, expectedManifestDigest);
+  return new Set(entries.filter(entry => entry.type === "directory").map(entry => entry.path));
+}
+
+export async function readRemoteWorkspaceArchiveEntries(archivePath: string, expectedManifestDigest: string) {
   const fs = await import("node:fs/promises");
   const crypto = await import("node:crypto");
   const archive = await fs.open(archivePath, "r");
@@ -1176,7 +1181,7 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
     if (manifest.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(manifest.entries)) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    return new Set(manifest.entries.filter(entry => entry.type === "directory").map(entry => entry.path));
+    return manifest.entries;
   } finally { await archive.close(); }
 }
 

@@ -49,13 +49,18 @@ import {
 } from "./remote-workspace-snapshot-storage.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
+import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories, readRemoteWorkspaceArchiveEntries } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachments, retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
+import type { EnvironmentRuntimeService } from "./environment-runtime.js";
+import { retainedWorkspaceEpochs } from "./remote-workspace-epoch-abandonment.js";
+import { assertCompleteFolder, captureRetainedFolder } from "./remote-workspace-folder-recovery.js";
+import { pinFolderCheck, unpinFolderCheck, warnMissingLateFiles, assertPendingFolderCheck, compareRemoteFolder, comparisonMatches, folderBinding, folderCheckSource,
+  pendingFolderCheck, reservationFolderCheck, type FolderCheck, type FolderComparison, type PriorTarget } from "./remote-workspace-folder-check.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
 import {
@@ -361,11 +366,14 @@ export async function reserveRemoteWorkspace(input: {
       if (hold.kind === "held") throw new RemoteWorkspaceWriterActiveError(existing.id, hold.writer);
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
       if (authority.writerRunId === input.runId) return existing;
+      const remoteWorkspaceFolderCheck = await reservationFolderCheck(tx, existing, authority);
+      if (remoteWorkspaceFolderCheck && existing.metadata?.remoteWorkspaceFolderCheck === undefined)
+        await pinFolderCheck(tx, remoteWorkspaceFolderCheck as FolderCheck);
       const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: authority.epoch + 1, writerRunId: input.runId };
       // A failed checkout can leave the originals as the final save. Transfer
       // the unfinished work only when this writer takes that exact snapshot.
       const receipt = object(existing.metadata?.remoteWorkspaceSnapshotRepositories);
-      const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...existing.metadata, remoteWorkspace: next,
+      const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...existing.metadata, remoteWorkspace: next, remoteWorkspaceFolderCheck,
         ...(authority.snapshotId && receipt.snapshotId === authority.snapshotId && receipt.pendingSetupRunId
           ? { remoteWorkspaceSnapshotRepositories: { ...receipt, pendingSetupRunId: input.runId } } : {}),
         ...(authority.snapshotId && existing.metadata?.remoteWorkspaceSnapshotRepositories === undefined
@@ -615,11 +623,13 @@ export async function prepareRemoteWorkspace(input: {
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
   deferInitialSave?: boolean;
+  resolvePriorTarget?: PriorTarget;
+  environmentRuntime?: EnvironmentRuntimeService;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
   buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
 }) {
   const target = requireRemoteWorkspaceTarget(input.target);
-  const initial = readRemoteWorkspaceAuthority(input.workspace.metadata);
+  let initial = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if ((input.source ?? initial?.source)?.repositories?.some(repository => repository.readOnly)) {
     throw conflict("The selected native sandbox cannot enforce read-only referenced project roots.",
       { code: "remote_workspace_readonly_sources_unsupported" });
@@ -627,6 +637,46 @@ export async function prepareRemoteWorkspace(input: {
   if (!initial || initial.writerRunId !== input.runId || !input.lease.environmentId || !input.lease.providerLeaseId
     || input.lease.companyId !== input.workspace.companyId || input.lease.heartbeatRunId !== input.runId) throw new Error("remote_workspace_binding_mismatch");
   await input.assertOwned?.();
+  const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
+    && initial.location?.environmentId === input.lease.environmentId;
+  // A cancelled writer handed over the right to start, not proof that the old disk
+  // was pristine. Do this before any restore, checkout, or command on the new root.
+  let owed: FolderCheck | null = null;
+  let comparison: FolderComparison | null = null;
+  let fallback: "gone" | "unavailable" | undefined;
+  try { owed = pendingFolderCheck(input.workspace, initial); }
+  catch (error) {
+    if (sameAllocation || initial.dirty) throw error;
+    fallback = "unavailable";
+  }
+  if (owed) {
+    const check = owed;
+    const source = () => folderCheckSource({ db: input.db, owed: check, sameAllocation, target, lease: input.lease,
+      resolvePriorTarget: input.resolvePriorTarget });
+    if (sameAllocation) {
+      const local = await source();
+      comparison = local.forceCapture ? null : await compareRemoteFolder(input.workspace, initial, local.target, local.lease);
+      // The live folder is already here. A changing log or unreadable file
+      // must not block a turn that can fix it. Transfer the full-save duty
+      // with the writer below, regardless of the quick check's verdict.
+    } else {
+      const result = await captureRetainedFolder({ db: input.db, runtime: input.environmentRuntime, workspace: input.workspace,
+        storage: input.storage, runId: input.runId, owed: check, assertOwned: input.assertOwned, source });
+      if (result !== "saved") fallback = result;
+    }
+    await input.assertOwned?.();
+    if (!sameAllocation) {
+      const [refreshed] = await input.db.select().from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id)));
+      const updated = readRemoteWorkspaceAuthority(refreshed?.metadata);
+      if (!refreshed || !updated || updated.writerRunId !== input.runId || updated.epoch !== initial.epoch
+        || updated.dirty || !updated.snapshotId) throw new Error("remote_workspace_authority_changed");
+      // A concurrent content save may already have paid the check.
+      if (!refreshed.metadata?.remoteWorkspaceFolderCheck) { fallback = undefined; owed = null; }
+      input = { ...input, workspace: refreshed };
+      initial = updated;
+    }
+  }
   const resumeSetup = awaitingRecoverySetup(input.workspace, initial);
   const initialSetup = !initial.snapshotId || resumeSetup;
   const commands = [initialSetup ? input.provisionCommand : null, input.runtimeProvisionCommand];
@@ -638,8 +688,6 @@ export async function prepareRemoteWorkspace(input: {
     try { checkout = pinnedInitialSource(recovering, source, commands, input.workspace.projectWorkspaceId); }
     catch (error) { return refuseInitialRecovery(input, recovering, initial.epoch, { path: null }, error); }
   }
-  const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
-    && initial.location?.environmentId === input.lease.environmentId;
   if (initial.location && !sameAllocation && initial.dirty) {
     throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
       { code: "remote_workspace_prior_allocation_unsaved" });
@@ -861,6 +909,16 @@ export async function prepareRemoteWorkspace(input: {
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== initial.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_authority_changed");
+    if (!sameAllocation && initial.snapshotId !== current.snapshotId) throw new Error("remote_workspace_authority_changed");
+    if (!fallback) assertPendingFolderCheck(workspace, current, owed);
+    else if (taskId) await warnMissingLateFiles(tx as unknown as Db, workspace.companyId, taskId, workspace.id, owed?.epoch ?? current.epoch);
+    if (comparison) {
+      if (!comparisonMatches(workspace, current, comparison)) throw new Error("remote_workspace_folder_binding_changed");
+      await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
+        action: "workspace.folder_verified", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
+        details: { snapshotId: current.snapshotId, epoch: current.epoch, sourceRunId: owed!.runId,
+          sourceLeaseId: comparison.location.leaseId, acrossStop: comparison.stopped } });
+    }
     // The same run can retry with a different allocation and stale preparation
     // input. Its controller lease alone cannot replace already-published dirty files.
     if (current.dirty && current.location && (current.location.environmentId !== input.lease.environmentId
@@ -868,9 +926,8 @@ export async function prepareRemoteWorkspace(input: {
       || current.location.remoteCwd !== remoteRoot)) throw new Error("remote_workspace_authority_changed");
     const authority: RemoteWorkspaceAuthority = { ...current, dirty: true, location: { environmentId: input.lease.environmentId!,
       leaseId: input.lease.id, providerLeaseId: input.lease.providerLeaseId!, remoteCwd: remoteRoot } };
-    // Files published here equal the saved version only when this preparation
-    // started from a clean saved version and added nothing to it. Later writes
-    // (provisioning, runner commands, saves) leave their own durable records.
+    // A clean starting snapshot plus a no-work journal clears only this writer.
+    // A reused root can still hold files left by an earlier process.
     // Fork: preparing the same writer again on the exact locked allocation
     // must not erase its original baseline. Never infer one from dirty files.
     const original = readUnchangedBaseline(workspace.metadata);
@@ -885,9 +942,20 @@ export async function prepareRemoteWorkspace(input: {
     if (!lease || lease.status !== "active" || lease.environmentId !== input.lease.environmentId
       || lease.providerLeaseId !== authority.location!.providerLeaseId || lease.heartbeatRunId !== input.runId
       || (lease.executionWorkspaceId && lease.executionWorkspaceId !== workspace.id)) throw new Error("remote_workspace_lease_changed");
+    const liveCheck = sameAllocation && owed ? folderBinding(workspace, authority) : null;
+    // The workspace row still names the old root. Switch its temporary pin
+    // to the new writer or a recoverable, time-limited hold in this commit.
+    // A malformed old receipt must not redirect retention to a foreign disk.
+    const retained = fallback === "unavailable" && current.location
+      ? owed ?? { companyId: workspace.companyId, workspaceId: workspace.id, location: current.location,
+        runId: original?.runId ?? null, epoch: original?.epoch ?? current.epoch - 1, snapshotId: current.snapshotId }
+      : null;
+    if (liveCheck && owed) await unpinFolderCheck(tx, owed);
+    if (retained) await unpinFolderCheck(tx, retained);
     const extraLeaseMetadata = input.buildLeaseMetadata?.({ lease: lease as EnvironmentLease, remoteRoot }) ?? {};
     const [savedLease] = await tx.update(environmentLeases).set({
-      metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata },
+      metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata,
+        ...(liveCheck ? { remoteFolderCheck: { ...liveCheck, since: new Date().toISOString() } } : {}) },
       updatedAt: new Date(),
     }).where(eq(environmentLeases.id, lease.id)).returning();
     const recipe = eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
@@ -895,6 +963,11 @@ export async function prepareRemoteWorkspace(input: {
       ? newInitialRecipe(workspace, taskId, authority, checked, commands) : null;
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
+        remoteWorkspaceFolderCheck: undefined,
+        ...(retained ? { remoteWorkspaceAbandonedEpochs: retainedWorkspaceEpochs(workspace, retained) } : {}),
+        // The new dirty writer now holds the disk. Its save must read content
+        // before the allocation can become eligible for destructive cleanup.
+        remoteWorkspaceCaptureRequired: sameAllocation ? liveCheck ?? workspace.metadata?.remoteWorkspaceCaptureRequired : undefined,
         ...(recipe ? { [INITIAL_RECIPE]: recipe } : {}),
         // A live copy names the run it is shown to; the next preparation retires
         // it once that run has succeeded. Retired records stay so a sandbox
@@ -1110,6 +1183,9 @@ async function settleSaveInvocation(input: { db: Db; workspace: Workspace; runId
 export async function committedRemoteWorkspaceFinalSave(db: Db, input: { companyId: string; workspaceId: string; runId: string }) {
   const [row] = await db.select({ reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
     snapshot: executionWorkspaceSnapshots }).from(heartbeatRuns)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, input.companyId),
+      eq(executionWorkspaces.id, input.workspaceId),
+      sql`${executionWorkspaces.metadata}#>>'{remoteWorkspaceFolderCheck,runId}' is distinct from ${input.runId}`))
     .innerJoin(executionWorkspaceSnapshots, and(eq(executionWorkspaceSnapshots.companyId, heartbeatRuns.companyId),
       eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspaceId),
       sql`${executionWorkspaceSnapshots.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,snapshotId}'`))
@@ -1125,15 +1201,23 @@ export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
+  /** Capture the retained source before publishing this reservation's own prepared root. */
+  handoff?: FolderCheck;
+  handoffSignal?: AbortSignal;
+  inspectFolder?: () => Promise<void>;
   /** Check physical exit outside the transaction, then the exact Stop binding under the publication locks. */
   stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
 }) {
   const saveStarted = performance.now();
-  const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
+  const target = requireRemoteWorkspaceTarget(input.target);
+  // A prior attempt's staged archive may predate another late write.
+  const boundary = input.handoff ? `handoff:${randomUUID()}` : input.boundary ?? "final";
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
-  if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
+  const beforeStop = input.handoff && expected?.writerRunId === null && input.handoff.runId === input.runId;
+  if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId
+    || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
   if (!expected.snapshotId || awaitingRecoverySetup(input.workspace, expected)) {
     await joinInitialSave(input, expected);
     // A failed replacement may reach recovery or finalization under a different boundary.
@@ -1147,6 +1231,20 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  // Only an ended writer with a baseline can skip the capture. Normal successful
+  // turns keep the ordinary capture path without an extra remote walk.
+  let comparison: FolderComparison | null = null;
+  let requireFreshCapture = Boolean(input.handoff || input.stoppedWriter || input.workspace.metadata?.remoteWorkspaceCaptureRequired);
+  if (boundary === "final" && !input.stoppedWriter && expected.writerRunId === input.runId && expected.snapshotId
+    && readUnchangedBaseline(input.workspace.metadata)?.runId === input.runId) {
+    const [writer] = await input.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.workspace.companyId), eq(heartbeatRuns.id, input.runId)));
+    if (writer && ["failed", "cancelled", "interrupted", "timed_out"].includes(writer.status)) {
+      comparison = await compareRemoteFolder(input.workspace, expected, target, input.lease);
+      requireFreshCapture ||= !comparison;
+      await input.assertOwned();
+    }
+  }
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1155,6 +1253,13 @@ export async function saveRemoteWorkspace(input: {
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== expected.epoch || (current.writerRunId !== input.runId && current.dirty)) throw new Error("remote_workspace_authority_changed");
+    requireFreshCapture ||= Boolean(workspace.metadata?.remoteWorkspaceCaptureRequired);
+    if (workspace.metadata?.remoteWorkspaceFolderCheck && !input.handoff) throw new Error("remote_workspace_folder_check_required");
+    if (input.handoff) {
+      input.handoffSignal?.throwIfAborted();
+      if (current.dirty || current.writerRunId !== (beforeStop ? null : input.runId)) throw new Error("remote_workspace_authority_changed");
+      assertPendingFolderCheck(workspace, current, input.handoff);
+    }
     await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
     // A stopped SSH writer that reached the provider always needs the full capture.
@@ -1163,7 +1268,8 @@ export async function saveRemoteWorkspace(input: {
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
       const released = replayed ? { authority: current } : current.writerRunId === input.runId
-        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true }) : null;
+        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true,
+          allowWithRequiredWorkspaceRecovery: true, comparison }) : null;
       if (released?.authority.snapshotId) {
         const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
@@ -1307,11 +1413,25 @@ export async function saveRemoteWorkspace(input: {
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+      operationId: operation.id, timing, requireFreshCapture, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
     if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
+    if (input.inspectFolder && captured && !unchanged) {
+      await input.inspectFolder();
+      const parent = snapshot.parentSnapshotId && await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
+        workspaceId: input.workspace.id, snapshotId: snapshot.parentSnapshotId });
+      if (!parent || !captured.archivePath) throw new Error("remote_workspace_snapshot_missing");
+      const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retained-parent-"));
+      try {
+        const archivePath = path.join(scratch, "parent.pcws");
+        await loadWorkspaceSnapshotArchive({ storage, reference: parent, targetPath: archivePath, temporaryParent: scratch });
+        assertCompleteFolder(await readRemoteWorkspaceArchiveEntries(archivePath, parent.manifestDigest),
+          await readRemoteWorkspaceArchiveEntries(captured.archivePath, captured.manifestDigest));
+      } finally { await rm(scratch, { recursive: true, force: true }); }
+      await input.assertOwned();
+    }
     const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
       manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
@@ -1346,7 +1466,9 @@ export async function saveRemoteWorkspace(input: {
           eq(workspaceOperations.heartbeatRunId, input.runId))).for("update");
         if (published?.status === "succeeded" && published.metadata?.reusedSnapshotId === saved.id) return;
       }
-      if (!current || current.epoch !== expected.epoch || current.writerRunId !== input.runId || current.snapshotId !== snapshot.parentSnapshotId
+      input.handoffSignal?.throwIfAborted();
+      if (!current || current.epoch !== expected.epoch || current.writerRunId !== (beforeStop ? null : input.runId)
+        || current.snapshotId !== snapshot.parentSnapshotId
         || unchanged && !sameExportLocation(current.location, expected.location!)) {
         if (!unchanged && current?.epoch === expected.epoch && current.snapshotId === saved.id) return;
         throw new Error("remote_workspace_publication_fenced");
@@ -1360,8 +1482,12 @@ export async function saveRemoteWorkspace(input: {
           eq(executionWorkspaceSnapshots.generation, saved.generation))).for("update");
         if (!parent) throw new Error("remote_workspace_snapshot_publication_changed");
       }
+      if (input.handoff) {
+        if (current.dirty) throw new Error("remote_workspace_publication_fenced");
+        assertPendingFolderCheck(workspace, current, input.handoff);
+      }
       const authority: RemoteWorkspaceAuthority = { ...current, snapshotId: saved.id,
-        dirty: boundary !== "final", writerRunId: boundary !== "final" ? input.runId : null };
+        dirty: !input.handoff && boundary !== "final", writerRunId: boundary !== "final" && !beforeStop ? input.runId : null };
       const [committed] = unchanged
         ? await tx.update(executionWorkspaceSnapshots).set({ status: "deleted", deleteAfter: null, updatedAt: at }).where(and(
           eq(executionWorkspaceSnapshots.id, snapshot.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
@@ -1387,14 +1513,24 @@ export async function saveRemoteWorkspace(input: {
       const priorRepositories = receipt.snapshotId === current.snapshotId && Array.isArray(receipt.repositories)
         ? remoteWorkspaceSourceSchema.parse({ kind: "empty", repositories: receipt.repositories }).repositories ?? [] : [];
       const repositories = [...new Map([
-        ...priorRepositories, ...(expected.source.repositories ?? []), ...(input.repositories ?? []),
+        ...priorRepositories, ...(input.handoff ? [] : expected.source.repositories ?? []), ...(input.repositories ?? []),
       ].map(repository => [repository.id, repository])).values()]
         .filter(repository => !repository.readOnly && capturedDirectories.has(repository.relativePath));
       // Only a synchronous preparation still owns an unexposed folder at publication.
       const initialBaseline: UnchangedBaseline | undefined = boundary === "initial" && current.snapshotId === null
         && current.writerRunId === input.runId
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
+      input.handoffSignal?.throwIfAborted();
+      if (input.handoff) await unpinFolderCheck(tx, input.handoff);
+      if (workspace.metadata?.remoteWorkspaceCaptureRequired && current.writerRunId && current.snapshotId)
+        await unpinFolderCheck(tx, folderBinding(workspace, current));
+      const previous = beforeStop ? readUnchangedBaseline(workspace.metadata) : null;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
+        ...(previous?.releasedAt ? { [UNCHANGED_BASELINE_KEY]: { ...previous, snapshotId: saved.id, folder: "captured" } } : {}),
+        remoteWorkspaceCaptureRequired: undefined,
+        remoteWorkspaceSavedTree: captured && "treeStamp" in captured && captured.treeStamp
+          ? { ...folderBinding(workspace, { ...current, writerRunId: input.runId, snapshotId: saved.id }), stamp: captured.treeStamp } : undefined,
+        ...(input.handoff ? { remoteWorkspaceFolderCheck: undefined } : {}),
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories,
           ...(boundary !== RECOVERED_REPOSITORIES && setupPendingAtPublication(workspace, current)
             ? { pendingSetupRunId: input.runId } : {}) },
@@ -1405,7 +1541,8 @@ export async function saveRemoteWorkspace(input: {
         metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ snapshotId: saved.id, sha256: saved.sha256,
           ...(unchanged ? { reusedSnapshotId: saved.id } : {}) })}::jsonb` })
         .where(eq(workspaceOperations.id, operation.id));
-      await persistRunReference(tx, workspace.companyId, input.runId, reference(workspace.id, authority, boundary === "final" ? "saved" : "prepared"));
+      if (!input.handoff || beforeStop) await persistRunReference(tx, workspace.companyId, input.runId,
+        reference(workspace.id, authority, boundary === "final" || beforeStop ? "saved" : "prepared"));
       await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
         action: unchanged ? "workspace.snapshot_skipped_unchanged" : "workspace.snapshot_saved", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
         details: { snapshotId: saved.id, generation: saved.generation, epoch: current.epoch, boundary } });

@@ -69,7 +69,8 @@ export async function inspectRemoteWorkspacePersistence(db: Db | Transaction, wo
   if (authority && !authority.snapshotId && readWorkspaceFilesUnavailable(workspace.metadata)) {
     return { ready: false, reason: WORKSPACE_FILES_UNAVAILABLE_MESSAGE, authority, filesUnavailable: true };
   }
-  if (!authority || authority.dirty || authority.writerRunId || !authority.snapshotId) {
+  if (!authority || authority.dirty || authority.writerRunId || !authority.snapshotId
+    || workspace.metadata?.remoteWorkspaceFolderCheck || workspace.metadata?.remoteWorkspaceCaptureRequired) {
     return { ready: false, reason: "The workspace still has unsaved work or an unfinished writer.", authority };
   }
   const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(

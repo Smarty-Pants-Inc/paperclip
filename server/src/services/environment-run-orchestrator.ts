@@ -925,7 +925,15 @@ export function environmentRunOrchestrator(
       });
       const prepared = await measureRunPhase("environment.realize.remote_prepare", () => prepareRemoteWorkspace({
         db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
-        source: remoteAuthority.source,
+        source: remoteAuthority.source, environmentRuntime,
+        resolvePriorTarget: async prior => {
+          if (!prior.environmentId) return null;
+          await assertEnvironmentCompanyBinding(db, prior.environmentId, companyId);
+          const oldEnvironment = await environmentsSvc.getById(prior.environmentId);
+          if (!oldEnvironment) return null;
+          return resolveEnvironmentExecutionTarget({ db, companyId, adapterType, environment: oldEnvironment,
+            leaseId: prior.id, leaseMetadata: prior.metadata, lease: prior, environmentRuntime });
+        },
         deferInitialSave: input.deferInitialSave,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,

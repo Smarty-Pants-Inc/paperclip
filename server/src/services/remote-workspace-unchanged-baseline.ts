@@ -5,16 +5,15 @@ const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /**
- * A writer's prepared files equal its saved version only while nothing ran in
- * them. Preparation records that starting point; everything after it leaves a
- * durable record (an operation, a runner checkpoint, a run event or a
- * process) before it can write. A run with none of those changed nothing.
+ * Preparation identifies the writer's starting snapshot. A no-work journal
+ * does not exclude a predecessor's process still writing into a reused root.
  */
 export const UNCHANGED_BASELINE_KEY = "remoteWorkspaceUnchangedBaseline";
 export const UNCHANGED_BASELINE_SCHEMA = "paperclip.remote-workspace-unchanged-baseline.v1";
 
 export type UnchangedBaseline = {
   schema: typeof UNCHANGED_BASELINE_SCHEMA; epoch: number; runId: string; snapshotId: string;
+  folder?: "restored" | "matched" | "pending" | "captured";
   /** Set once the writer was released without a new save. */
   releasedAt?: string;
 };
