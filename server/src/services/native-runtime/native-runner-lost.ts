@@ -7,7 +7,8 @@ import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { RunnerReplacedDiagnostic } from "./native-session-diagnostics.js";
 
-const TOOL_CALLS_MAX = 4;
+const TOOL_CALLS_MAX = 16;
+const TOOL_NAMES_SHOWN_MAX = 4;
 const OPEN_TOOL_CALLS_MAX = 512;
 /**
  * The one label of every tool that runs a command. A provider can report such a
@@ -20,6 +21,8 @@ const TOOL_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 export interface NativeRunnerLostEvidence extends RunnerReplacedDiagnostic {
   /** Labels of the tool calls that were open, never their arguments or output. Empty when none was open or nameable. */
   toolCalls: string[];
+  /** How many tool calls were open, the ones without a usable name too. */
+  openCalls: number;
   observedAt: string;
 }
 
@@ -27,12 +30,11 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-/** Labels from a stored loss record or the open calls: identifiers only, bounded and without repeats. */
+/** One label for each open call, from a stored loss record or the open calls: identifiers only, and bounded. */
 export function nativeRunnerLostToolCalls(evidence: unknown): string[] {
   const calls = record(evidence).toolCalls;
-  const labels = (Array.isArray(calls) ? calls : [])
-    .filter((label): label is string => typeof label === "string" && TOOL_IDENTIFIER.test(label));
-  return [...new Set(labels)].slice(0, TOOL_CALLS_MAX);
+  return (Array.isArray(calls) ? calls : [])
+    .filter((label): label is string => typeof label === "string" && TOOL_IDENTIFIER.test(label)).slice(0, TOOL_CALLS_MAX);
 }
 
 /** The run's tool calls as its Runner reports them, and the loss of that Runner while they were open. */
@@ -95,7 +97,8 @@ export function createNativeRunnerLossObservation() {
     },
     /** What to record when the turn has failed; null when no Runner was lost during it. */
     evidence(): NativeRunnerLostEvidence | null {
-      return lost && turnStarted ? { toolCalls: nativeRunnerLostToolCalls({ toolCalls: [...open.values()] }), ...lost } : null;
+      return lost && turnStarted
+        ? { toolCalls: nativeRunnerLostToolCalls({ toolCalls: [...open.values()] }), openCalls: open.size, ...lost } : null;
     },
   };
 }
@@ -108,12 +111,22 @@ export function createNativeRunnerLossObservation() {
  * memory ran out, and do nothing for a command that ends the Runner by itself.
  */
 export function nativeRunnerLostTurnMessage(evidence: unknown): string {
-  const names = nativeRunnerLostToolCalls(evidence).map(name => `"${name}"`);
-  const during = names.length === 0 ? "" : `, during the tool call${names.length > 1 ? "s" : ""} ${names.join(", ")}`;
+  const labels = nativeRunnerLostToolCalls(evidence);
+  const counted = Number(record(evidence).openCalls);
+  const open = Math.max(labels.length, Number.isSafeInteger(counted) ? counted : 0);
+  // Every open call counts: any of them can be the one that lost the Runner, and the last one can be harmless.
+  const names = [...new Set(labels)].slice(0, TOOL_NAMES_SHOWN_MAX);
+  const shown = names.map(name => ({ name, calls: labels.filter(label => label === name).length }));
+  const others = open - shown.reduce((sum, { calls }) => sum + calls, 0);
+  const list = [...shown.map(({ name, calls }) => calls > 1 ? `"${name}" (${calls} calls)` : `"${name}"`),
+    ...(names.length > 0 && others > 0 ? [`and ${others} more`] : [])].join(", ");
+  const during = open === 0 ? "" : open === 1 ? `, during ${list ? `the tool call ${list}` : "a tool call without a known name"}`
+    : `, while ${open} tool calls were open${list ? `: ${list}` : ""}`;
+  const check = `check what ${open === 0 ? "the turn" : open === 1 ? "that tool call" : "each of those tool calls"} left behind`;
   return `The runner was lost in the middle of the turn${during}. `
     + "Paperclip went on with the task on a new runner, but that turn did not finish, so its work may be incomplete. "
     + "Two causes are likely: the box ran out of memory, or a command ended the runner itself, for example pkill or killall by name. "
-    + `Find out which, and check what ${names.length > 0 ? "that tool call" : "the turn"} left behind, before you run the same thing again. `
+    + `Find out which, and ${check}, before you run the same thing again. `
     + "If memory ran out, run heavy work one batch at a time.";
 }
 

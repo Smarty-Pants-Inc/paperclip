@@ -38,6 +38,8 @@ const OPEN = {
   command: [{ method: "item/started", item: { id: "command", type: "commandExecution", command: COMMAND, status: "inProgress" } }],
   "two tools": [{ method: "item/started", item: { id: "command", type: "commandExecution", command: COMMAND, status: "inProgress" } },
     { method: "item/started", item: { id: "report", type: "mcpToolCall", server: "made-up", tool: "read_report", status: "inProgress" } }],
+  "two commands": [{ method: "item/started", item: { id: "command", type: "commandExecution", command: COMMAND, status: "inProgress" } },
+    { method: "item/started", item: { id: "last", type: "commandExecution", command: "true", status: "inProgress" } }],
   "free text": [{ method: "item/started", item: { id: "report", type: "mcpToolCall", server: "made-up", tool: COMMAND, status: "inProgress" } }],
   "no tool": [{ method: "item/started", item: { id: "ended", type: "commandExecution", command: COMMAND, status: "inProgress" } },
     { method: "item/completed", item: { id: "ended", type: "commandExecution", command: COMMAND, status: "completed", exitCode: 0 } }],
@@ -247,8 +249,9 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
 
   const cases = [
     ["command", ', during the tool call "bash". '],
-    ["two tools", ', during the tool calls "bash", "read_report". '],
-    ["free text", ". "],
+    ["two tools", ', while 2 tool calls were open: "bash", "read_report". '],
+    ["two commands", ', while 2 tool calls were open: "bash" (2 calls). '],
+    ["free text", ", during a tool call without a known name. "],
     ["no tool", ". "],
   ] as const;
 
