@@ -1,5 +1,5 @@
 {
-  "id": "595e9b3f-25da-47a2-821a-e3f286bccb6f",
+  "id": "95e3e985-39e9-4442-aab8-2036aeabf09e",
   "prevId": "4d27bf2c-95d3-4cff-a11a-735cf6696fe6",
   "version": "7",
   "dialect": "postgresql",
@@ -22020,6 +22020,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "company_secrets_onepassword_reference_uq": {
+          "name": "company_secrets_onepassword_reference_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "external_ref",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"company_secrets\".\"provider\" = 'onepassword' and \"company_secrets\".\"scope\" = 'company' and \"company_secrets\".\"deleted_at\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -37431,12 +37453,6 @@
         },
         "parent_snapshot_id": {
           "name": "parent_snapshot_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "base_snapshot_id": {
-          "name": "base_snapshot_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false

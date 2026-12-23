@@ -912,6 +912,7 @@ export const SECRET_PROVIDERS = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "onepassword",
 ] as const;
 export type SecretProvider = (typeof SECRET_PROVIDERS)[number];
 
@@ -1172,6 +1173,8 @@ export const RUN_STARTUP_STAGES = [
   "getting_ready",
   "starting_environment",
   "preparing_workspace",
+  // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
+  "saving_last_turn",
   "restoring_session",
   "connecting_tools",
   "starting_agent",

@@ -96,6 +96,7 @@ import {
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
+import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -357,12 +358,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     input.environmentEnv,
     input.managedGitHubCredentials,
   );
+  // Fork: AGENT_HOME names one agent's own directory, so a project or a routine, which many people change, can't set it.
+  const { AGENT_HOME: _projectAgentHome, ...projectValues } = parseObject(input.projectEnv);
+  const { AGENT_HOME: _routineAgentHome, ...routineValues } = parseObject(input.routineEnv);
   const projectEnv = stripForbiddenEnvBindings(
-    input.projectEnv,
+    projectValues,
     input.managedGitHubCredentials,
   );
   const routineEnv = stripForbiddenEnvBindings(
-    input.routineEnv,
+    routineValues,
     input.managedGitHubCredentials,
   );
   const agentEnv = parseObject(executionRunConfig.env);
@@ -2895,6 +2899,21 @@ export async function buildPaperclipWakePayload(input: {
           )
       : Promise.resolve([]),
   ]);
+  // Fork: an interrupted opening can have been taken without an explicit
+  // history read. Only count the source's own input, never an edit since.
+  const previous = readNonEmptyString(input.contextSnapshot.previousRunId);
+  if (comments.length > 1 && previous && isUuidLike(previous) && issueId && input.agentId &&
+      input.contextSnapshot.source === "execution.reconciled") {
+    const taken = await input.db.select({ id: issueComments.id }).from(heartbeatRuns)
+      .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId),
+        inArray(issueComments.id, commentIds), sql`${issueComments.updatedAt} <= ${heartbeatRuns.startedAt}`,
+        sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${issueComments.id}::text
+          or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${issueComments.id}::text)`))
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, previous),
+        sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`));
+    for (const row of taken) readByEarlierTurn.add(row.id);
+  }
   for (const comment of comments) {
     if (typeof comment.id === "string" && readByEarlierTurn.has(comment.id)) {
       comment.readByEarlierTurn = true;
@@ -3139,6 +3158,8 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    runnerLost: issueId && input.agentId
+      ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,

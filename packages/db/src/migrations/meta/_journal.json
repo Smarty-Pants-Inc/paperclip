@@ -4184,8 +4184,15 @@
     {
       "idx": 606,
       "version": "7",
-      "when": 1797978407555,
-      "tag": "0606_workspace_snapshot_base",
+      "when": 1797939586208,
+      "tag": "0606_onepassword_pointer_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 607,
+      "version": "7",
+      "when": 1797994335292,
+      "tag": "0607_workspace_snapshot_base",
       "breakpoints": true
     }
   ]
