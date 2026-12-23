@@ -12,6 +12,7 @@ import { environmentResumeErrorData } from "./environment-resume-error.js";
 import { environmentAcquireErrorData } from "./environment-acquire-error.js";
 import { environmentTaskErrorCodeData, environmentTaskErrorData } from "./environment-task-error.js";
 import { workspaceOperationErrorData } from "./workspace-operation-error.js";
+import { hostCallPolicyRefusalDataFromWorkerError } from "./host-call-refusal.js";
 import { createInvocationTracer } from "./invocation-tracer.js";
 import { createPluginIdleDrain } from "./idle-drain.js";
 /**
@@ -1707,7 +1708,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : method === "environmentStopLease" ? environmentStopErrorData(err)
           : method === "environmentResumeLease" ? environmentResumeErrorData(err)
           : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err) ?? workspaceOperationErrorData(err)
-          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err) : undefined));
+          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err)
+          // An action or data handler whose host call Core refused by policy carries that closed refusal, nothing else.
+          : method === "performAction" || method === "getData" ? hostCallPolicyRefusalDataFromWorkerError(err) : undefined));
     } finally {
       done?.();
     }

@@ -1909,6 +1909,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    */
   onStartupStep?(step: RunnerdStartupStep): void;
   onDiagnostic?: (message: string) => void;
+  /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
+  onRunnerReplaced?: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void;
   onEvidence?: (evidence: Readonly<CapabilityRunnerdProcessEvidence>) => void;
   /** Persist process ownership immediately after spawn, before waiting for
    * provider bootstrap or activating a deferred PRP registration. */
@@ -4335,6 +4337,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #warmRecoveryCompletionInFlight: Promise<void> | null = null;
   #deferredTurnStartEvents: DurableRecoveryCommittedEvent[] = [];
   #recoveryTurnBindingPending = false;
+  #freshRunAttachSnapshot: Record<string, unknown> | null = null;
+  #freshRecoveryThreadRead: {
+    threadId: string;
+    turns: Array<Record<string, unknown>>;
+    highestSourceSeq: number;
+  } | null = null;
   /** The Runner event an exact reattach resumed at, with what the transcript holds of it. */
   #appliedFrontierDelivery: CodexRunnerDelivery | null = null;
   /** The Runner's ACK when an exact reattach resumed before it: the events through it are delivered again. */
@@ -4836,8 +4844,40 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (method === "thread/turns/list" || method === "thread/items/list") {
       if (params.threadId !== this.#threadId) throw new Error("codex_history_identity_mismatch");
-      const snapshot = await this.request("thread/read", { threadId: this.#threadId, includeTurns: false });
-      const turns = record(snapshot.thread).turns as Array<Record<string, unknown>>;
+      const hasInterveningTurnProgress = (sinceSourceSeq: number): boolean => {
+        const committed = this.#core?.store.state.committedEvents ?? [];
+        for (let index = committed.length - 1; index >= 0; index -= 1) {
+          const event = committed[index]!;
+          if (event.sourceSeq <= sinceSourceSeq) break;
+          if (
+            event.eventType === "turn.started" ||
+            event.eventType === "turn.completed" ||
+            event.eventType === "turn.failed" ||
+            event.eventType === "turn.cancelled" ||
+            event.eventType === "turn.interrupted" ||
+            event.eventType === "run.terminal" ||
+            event.eventType === "session.closed" ||
+            event.eventType === "session.destroyed"
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      let turns: Array<Record<string, unknown>>;
+      if (
+        method === "thread/turns/list" &&
+        this.#freshRecoveryThreadRead !== null &&
+        this.#freshRecoveryThreadRead.threadId === this.#threadId &&
+        !hasInterveningTurnProgress(this.#freshRecoveryThreadRead.highestSourceSeq)
+      ) {
+        turns = this.#freshRecoveryThreadRead.turns;
+        this.#freshRecoveryThreadRead = null;
+      } else {
+        this.#freshRecoveryThreadRead = null;
+        const snapshot = await this.request("thread/read", { threadId: this.#threadId, includeTurns: false });
+        turns = record(snapshot.thread).turns as Array<Record<string, unknown>>;
+      }
       let data: Array<Record<string, unknown>>;
       if (method === "thread/turns/list") {
         data = turns.map(turn => ({ ...turn, items: [], itemsView: "notLoaded" }));
@@ -4886,7 +4926,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return { data: data.slice(offset, offset + limit), nextCursor: offset + limit < data.length ? String(offset + limit) : null };
     }
     if (method === "thread/read") {
-      if (this.#core === null) {
+      const resumedJustNow = this.#core === null;
+      if (resumedJustNow) {
         await this.#trackStartup(() => {
           this.#recoveryTurnBindingPending = true;
           return this.#resume();
@@ -4902,11 +4943,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // their journal still holds each question the provider is waiting on.
       const restoreJournalRequests = this.#recoveryTurnBindingPending
         && this.options.adoptExistingRunner !== undefined && this.options.provider !== "acpx";
-      const snapshot = await this.#commandResult("session.snapshot", restoreRuntimeRequests
-        ? { includePendingRuntimeRequests: true } : {});
+      const freshAttachSnapshot = resumedJustNow ? this.#freshRunAttachSnapshot : null;
+      this.#freshRunAttachSnapshot = null;
+      const usedAttachSnapshot =
+        freshAttachSnapshot !== null &&
+        !restoreRuntimeRequests &&
+        !restoreJournalRequests;
+      const snapshot = usedAttachSnapshot
+        ? freshAttachSnapshot
+        : await this.#commandResult("session.snapshot", restoreRuntimeRequests
+            ? { includePendingRuntimeRequests: true } : {});
       this.#confirmCheckpointProviderIdentity(
         snapshot,
-        "authenticated session.snapshot",
+        usedAttachSnapshot ? "authenticated run.attach" : "authenticated session.snapshot",
       );
       const activeProviderTurnId =
         typeof snapshot.activeProviderTurnId === "string" &&
@@ -4967,6 +5016,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (prepared.cwd !== undefined && typeof snapshot.cwd === "string"
         && snapshot.cwd.length > 0 && snapshot.cwd !== prepared.cwd) {
         throw new Error("runner_prepared_launch_working_directory_mismatch");
+      }
+      if (usedAttachSnapshot) {
+        this.#freshRecoveryThreadRead = {
+          threadId: this.#threadId,
+          turns: structuredClone(recoveredTurns),
+          highestSourceSeq: this.#core?.store.state.committedEvents.at(-1)?.sourceSeq ?? 0,
+        };
+      } else {
+        this.#freshRecoveryThreadRead = null;
       }
       return {
         thread: {
@@ -7685,6 +7743,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         preparedContext, preparedInstructions, saved?.prepared, saved?.requirements);
       this.#runAttachTemplate = structuredClone(template);
     }
+    let freshlyQueuedRunAttachId: string | null = null;
     if (rotatedAuthority || sourceAttachmentTarget) {
       if (provider === "acpx" && this.options.acpxAgent === "copilot"
         && typeof this.options.baseInstructions !== "string") {
@@ -7744,7 +7803,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.stageRunAttachment(sourceAttachmentTarget, runAttachTemplate);
       } else {
         core.persistRunAttachTemplate(runAttachTemplate);
-        core.queueCommand("run.attach", runAttachTemplate);
+        const queued = core.queueCommand("run.attach", runAttachTemplate);
+        freshlyQueuedRunAttachId = queued.commandId;
       }
     }
     const committedEvents = core.store.state.committedEvents;
@@ -8147,7 +8207,41 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const reattachment = cutOffRunAttachmentPayload(core.store.state);
         if (!reattachment) throw error;
         const retry = core.queueCommand("run.attach", reattachment, undefined, true);
+        freshlyQueuedRunAttachId = retry.commandId;
         await this.#waitCommand("run.attach", retry.commandId, admissionDeadline, true);
+      }
+    }
+    // Only a newly queued cold run.attach on a freshly launched runner with no
+    // later commands (and explicit post-open snapshot fields including
+    // activeProviderTurnId === null) can satisfy the immediate recovery
+    // thread/read without a redundant session.snapshot round trip.
+    this.#freshRunAttachSnapshot = null;
+    if (
+      freshlyQueuedRunAttachId !== null &&
+      adoptedRunner === undefined &&
+      recoveryProbeCommandId === null &&
+      !sourceAttachmentTarget &&
+      this.#pendingWarmRecoveryCompletion === null &&
+      this.#sourceRecoveryIdentity === null &&
+      core.store.state.commands.at(-1)?.commandId === freshlyQueuedRunAttachId
+    ) {
+      const completedAttach = core.getCommand(freshlyQueuedRunAttachId);
+      const attachResult =
+        completedAttach?.status === "completed" && completedAttach.type === "run.attach"
+          ? record(record(completedAttach.result).result)
+          : null;
+      if (
+        attachResult !== null &&
+        attachResult.status === "resumed" &&
+        typeof attachResult.driverSessionId === "string" &&
+        attachResult.driverSessionId.length > 0 &&
+        typeof attachResult.cwd === "string" &&
+        attachResult.cwd.length > 0 &&
+        attachResult.activeProviderTurnId === null &&
+        (this.#checkpointProviderIdentityExpectation?.providerIdentity == null ||
+          typeof record(attachResult.providerIdentity).kind === "string")
+      ) {
+        this.#freshRunAttachSnapshot = attachResult;
       }
     }
     // A launched runner normally advanced at authentication, before run.attach
@@ -8715,6 +8809,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     payload: Record<string, unknown>,
     correlationId?: string,
   ): Promise<void> {
+    this.#freshRecoveryThreadRead = null;
+    this.#freshRunAttachSnapshot = null;
     this.#assertRunWorkAdmission(type);
     const core = this.#core;
     if (core === null) throw new Error("PRP provider thread is not started");
@@ -8749,6 +8845,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     deadline?: number,
     abortOnClose = false,
   ): Promise<Record<string, unknown>> {
+    this.#freshRecoveryThreadRead = null;
+    this.#freshRunAttachSnapshot = null;
     this.#assertRunWorkAdmission(type);
     const core = this.#core;
     if (core === null) throw new Error("PRP provider thread is not started");
@@ -9166,6 +9264,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, Math.min(event.sourceSeq - 1, core.recoveredSourceSeq));
+      }
+      if (
+        event.eventType === "turn.started" ||
+        event.eventType === "turn.completed" ||
+        event.eventType === "turn.failed" ||
+        event.eventType === "turn.cancelled" ||
+        event.eventType === "turn.interrupted" ||
+        event.eventType === "run.terminal"
+      ) {
+        this.#freshRecoveryThreadRead = null;
       }
       if (!fromDeferredQueue && event.sourceSeq !== this.#eventSourceSeq + 1) {
         throw new Error(
@@ -10131,6 +10239,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     )
       return;
     this.#runnerRecoveryInProgress = true;
+    const replaced = { code: this.#evidence.runnerExitCode, signal: this.#evidence.runnerSignal };
     const graceMs = graceOverrideMs ?? this.options.runnerReconnectGraceMs ?? 0;
     const deadline = Date.now() + graceMs;
     const delays = [250, 500, 1_000, 2_000, 5_000] as const;
@@ -10213,6 +10322,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#diagnostic("runner process restored its durable PRP session");
           this.#lastRunnerRestoreAt = Date.now();
           this.#watchRunner(recoveredHandle);
+          // Reported only once the replacement is watched; a reporting failure never touches recovery.
+          try { this.options.onRunnerReplaced?.(replaced); } catch {}
           return;
         }
         if (recoveredHandle.isExitConfirmed?.() === false) {

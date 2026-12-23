@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { agents, authUsers, authAccounts, companies, companyMemberships, createDb, applyPendingMigrations, closeRegisteredClients, heartbeatRuns, issues, projects, projectWorkspaces, activityLog, issueComments, assets, goals, approvals, documents, documentRevisions, issueDocuments, issueRelations, issueThreadInteractions, connectionIntentDeliveries, toolApplications, toolConnections, toolConnectionInstalls, connectionGrants, toolCatalogEntries, toolProfiles, toolProfileBindings } from "@paperclipai/db";
+import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
 import { documentService } from "../../services/documents.js";
 import { connectionIntentService } from "../../services/connection-intents.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
@@ -26,6 +27,7 @@ export async function startRunnerApiTestServer(options: {
   deploymentMode?: "authenticated" | "local_trusted";
   authPublicBaseUrl?: string;
   humanSessions?: boolean;
+  manualScheduledPosts?: boolean;
   databaseUrl?: string;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "paperclip-api-eval-"));
@@ -51,6 +53,12 @@ export async function startRunnerApiTestServer(options: {
     localPluginDir: join(root, "plugins"), managedPluginAutoInstall: [],
     decisionServiceOptions: { wakeOriginAgent: async () => undefined },
   });
+  if (options.manualScheduledPosts) {
+    // A manual worker skips rows locked by the app's worker. Stop that queue before creating any schedules.
+    const keep = new Set(Object.values(DELIVERY_QUEUES));
+    keep.delete(DELIVERY_QUEUES.scheduledBoardPosts);
+    await app.locals.deliveryWork.stop(keep);
+  }
   const http = createServer(app);
   const sockets = new Set<import("node:net").Socket>();
   http.on("connection", socket => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });

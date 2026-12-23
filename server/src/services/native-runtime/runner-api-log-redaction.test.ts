@@ -33,7 +33,7 @@ describe("API payload persistence redaction", () => {
     const value = { result: { operationId: "get_task_context", data: { title: "Work" } }, text: '{ "ordinary": "output" }' };
     expect(redactRunnerApiPayloads(value)).toEqual(value);
   });
-  it.each(["call_api", "create_case"])("keeps %s denial metadata out of the API-body exception", operationId => {
+  it.each(["call_api", "create_case", "save_api_response"])("keeps %s denial metadata out of the API-body exception", operationId => {
     const payload = {
       provider: "codex", operationId, callId: "schema-denied", code: "semantic_tool_denied",
       paperclipExecuted: false, message: "Provider arguments failed JSON Schema validation.",

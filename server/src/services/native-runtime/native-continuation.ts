@@ -30,6 +30,8 @@ export function buildNativeContinuationPrompt(input: {
   // only it carries the one-time instructions notice, and the compact delta would
   // leave the conversation on its earlier copy for good.
   if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
+  // The same for the one-time notice that the agent's own agent-file change was refused and put back.
+  if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return null;
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.
@@ -72,7 +74,8 @@ export function buildNativeContinuationPrompt(input: {
       .filter((key) => input.issue[key] !== input.previousIssue[key])
       .map((key) => [key, input.issue[key]]),
   );
-  const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
+  // Stop-held answers arrive through the same dispatch seal as fresh and chat turns.
+  const humanResponses = (continuation?.humanResponses ?? []).filter(answer => answer.id === wake.interactionId);
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
   // Compact resumes bypass the full wake renderer. The native wake carries
@@ -100,6 +103,8 @@ export function buildNativeContinuationPrompt(input: {
     // Server-rendered "App context (untrusted)" from the task's MCP Apps widgets:
     // a resumed turn sees the current selection as well as the new comment.
     ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
+    // Server-rendered and bounded: this review's first reads, read when the run started (untrusted provider data).
+    ...(typeof rawWake.githubReviewOpening === "string" && rawWake.githubReviewOpening.trim() ? { pullRequest: rawWake.githubReviewOpening.trim() } : {}),
   };
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);

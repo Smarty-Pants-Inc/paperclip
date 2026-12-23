@@ -1,6 +1,6 @@
 import { redactNativeReplyText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   approvals,
@@ -32,6 +32,30 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+const COMMENT_WAKE_REASONS = ["issue_commented", "issue_reopened_via_comment"];
+
+/** Match only the wake directly admitted for this run, not copied wake context.
+ * A wake that waited first is still that wake: promotion replaces its reason, and
+ * its own saved context keeps the comment reason. A message saved back to the
+ * task's queue (a handed-back one) has the source "issue". */
+export function directBoardWake(binding: Binding, requestId: string | typeof heartbeatRuns.wakeupRequestId) {
+  return and(
+    eq(agentWakeupRequests.id, requestId),
+    eq(agentWakeupRequests.companyId, binding.companyId),
+    eq(agentWakeupRequests.agentId, binding.agentId),
+    eq(agentWakeupRequests.runId, binding.runId),
+    inArray(agentWakeupRequests.source, ["automation", "issue"]),
+    or(
+      inArray(agentWakeupRequests.reason, COMMENT_WAKE_REASONS),
+      and(
+        eq(agentWakeupRequests.reason, "issue_execution_promoted"),
+        inArray(sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeReason'`, COMMENT_WAKE_REASONS),
+      ),
+    ),
+    eq(agentWakeupRequests.requestedByActorType, "user"),
+  );
 }
 
 /** A server-issued decision receipt, never a caller/context-supplied grant. */
@@ -73,18 +97,7 @@ export async function readNativeBoardResponseWaitOrigin(
       contract: completionContracts,
     })
     .from(heartbeatRuns)
-    .innerJoin(
-      agentWakeupRequests,
-      and(
-        eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
-        eq(agentWakeupRequests.companyId, binding.companyId),
-        eq(agentWakeupRequests.agentId, binding.agentId),
-        eq(agentWakeupRequests.runId, binding.runId),
-        eq(agentWakeupRequests.source, "automation"),
-        inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-      ),
-    )
+    .innerJoin(agentWakeupRequests, directBoardWake(binding, heartbeatRuns.wakeupRequestId))
     .innerJoin(
       nativeRunFinalizations,
       and(
@@ -203,17 +216,7 @@ export async function readNativeBoardResponseWaitSource(
   const wakeQuery = db
     .select()
     .from(agentWakeupRequests)
-    .where(
-      and(
-        eq(agentWakeupRequests.id, run.wakeupRequestId),
-        eq(agentWakeupRequests.companyId, binding.companyId),
-        eq(agentWakeupRequests.agentId, binding.agentId),
-        eq(agentWakeupRequests.runId, binding.runId),
-        eq(agentWakeupRequests.source, "automation"),
-        inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-      ),
-    )
+    .where(directBoardWake(binding, run.wakeupRequestId))
     .limit(1);
   const [wake] = await (locked
     ? wakeQuery.for("share", { noWait: true })

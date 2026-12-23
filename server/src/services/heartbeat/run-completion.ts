@@ -40,7 +40,7 @@ import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
-import { buildRunLogExcerptSettlement, runLogContentNotDeletedSql, runLogExcerptsInS3Enabled } from "./run-output.js";
+import { runLogContentNotDeletedSql } from "./run-output.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
@@ -63,6 +63,7 @@ import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure }
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
+import { hasRecordedUserStopRequest, recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -70,10 +71,11 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
+import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, not, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -106,7 +108,7 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, isAccountingContentionError } from "../accounting-transaction.js";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
-import type { getRunLogStore, RunLogFinalizeSummary, RunLogHandle } from "../run-log-store.js";
+import type { getRunLogStore, RunLogHandle } from "../run-log-store.js";
 import type { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
@@ -145,13 +147,22 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
 
 interface RunCompletionOutput {
   handle: RunLogHandle | null;
-  readonly excerptAttemptId?: string;
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
+  /** The run's own native records stopped reaching its log; read after settleDeferredLogRecovery. */
+  readonly nativeLogIncomplete?: boolean;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
+}
+
+/**
+ * A native run whose own records stopped reaching its log holds a short log. Record no size and no digest for it, as for a
+ * stalled final write, so the settled-run repair can still replay the missing records instead of the log reading as complete.
+ */
+function unsealIncompleteNativeLog<T extends { bytes: number | null; sha256?: string | null }>(output: RunCompletionOutput, summary: T): T {
+  return output.nativeLogIncomplete ? { ...summary, bytes: null, sha256: null } : summary;
 }
 
 interface RunCompletionSession {
@@ -208,6 +219,8 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   predecessorRetirementFallback?: PredecessorRetirementFallback | null;
   /** Settle the possible native Retry renewal after this executor's lease cleanup. */
   deferRetirementRetry?: (finish: (cleanupSettled: boolean) => Promise<void>) => void;
+  /** The run was still preparing: a person's Stop recorded on it decides its end, so no failure is written over it. */
+  yieldToRecordedUserStop?: boolean;
 }
 
 export interface FailHeartbeatRunSetupInput {
@@ -221,6 +234,8 @@ export interface FailHeartbeatRunSetupInput {
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
   readFailureReportSecrets: () => string[];
+  /** See FailHeartbeatRunInput.yieldToRecordedUserStop. */
+  yieldToRecordedUserStop?: boolean;
 }
 
 /**
@@ -479,13 +494,18 @@ function controllerLeaseLossResultJson(signal: AbortSignal) {
     : {};
 }
 
-type RunPresentationWrite = { companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision };
+type RunPresentationWrite = {
+  companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision;
+  /** The final a reused reply holds (resolver-proven, ids only); saved only for that same reply. */
+  heldFinal?: { commentId: string; sourceEventId: string };
+};
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresentationWrite) {
   await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision,
+      ...(input.heldFinal && input.heldFinal.commentId === input.decision.commentId ? { presentationHeldFinal: input.heldFinal } : {}) })}::jsonb
       || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
     updatedAt: new Date(),
   }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -720,19 +740,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
 
-    let logSummary: RunLogFinalizeSummary | null = null;
-    const canonicalLogRef = `${run.companyId}/${run.agentId}/${run.id}`;
-    let sealedExcerpts: Pick<RunCompletionOutput, "stdoutExcerpt" | "stderrExcerpt"> | undefined;
+    let logSummary: {
+      bytes: number | null;
+      sha256?: string | null;
+      compressed: boolean;
+    } | null = null;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
-      if (outcome === "succeeded" && handle.store === "s3_segments" && handle.logRef === canonicalLogRef &&
-          handle.attemptId && output.excerptAttemptId === handle.attemptId && runLogExcerptsInS3Enabled()) {
-        sealedExcerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
-      }
-      const excerpts = sealedExcerpts;
-      logSummary = await measureRunPhase("completion.output", () => excerpts
-        ? runLogStore.finalize(handle, { excerpts })
-        : runLogStore.finalize(handle));
+      logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => runLogStore.finalize(handle)));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -847,18 +862,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       adapterResult.summary ?? null,
     ), runErrorCode, runErrorMessage);
 
-    const excerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
-    const { fields, writeCondition } = buildRunLogExcerptSettlement({
-      run, handle, excerptAttemptId: output.excerptAttemptId, excerpts, sealedExcerpts, logSummary, succeeded: status === "succeeded",
-    });
-    const excerptCut = fields.logExcerptRef;
-    const withLiveExcerpts = (row: Run): Run => {
-      const ref = row.logExcerptRef;
-      return excerptCut && ref && ref.attemptId === excerptCut.attemptId && ref.offset === excerptCut.offset &&
-        ref.sha256 === excerptCut.sha256 && row.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null
-        ? { ...row, ...excerpts } : row;
-    };
-
     const ledgerScope = runLedgerScope;
     const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
       // Accounting must acknowledge even a proven pre-provider failure:
@@ -873,20 +876,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       resultJson: persistedResultJson,
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
-      ...fields,
+      stdoutExcerpt: output.stdoutExcerpt,
+      stderrExcerpt: output.stderrExcerpt,
       logBytes: logSummary?.bytes,
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     };
-    const terminalOptions: [options?: { writeCondition: SQL }, terminalStderrExcerpt?: string] = writeCondition
-      ? excerptCut ? [{ writeCondition }, excerpts.stderrExcerpt] : [{ writeCondition }]
-      : [];
     const persistedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(
       run.id,
       status,
       finalRunPatch,
       { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
-      ...terminalOptions,
     ));
     let persistedRun: typeof heartbeatRuns.$inferSelect | null =
       persistedRunWrite.run;
@@ -924,7 +924,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
           })
-          .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
+          .where(and(sameTerminalRun, runLogContentNotDeletedSql))
           .returning()
           .then((rows) => rows[0] ?? null);
         // A person may delete the run's content once it is published terminal.
@@ -984,7 +984,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       });
       persistedRun =
         (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(
-          withLiveExcerpts(persistedRun!),
+          persistedRun!,
           persistedResultJson,
         ))) ?? persistedRun;
     }
@@ -1039,7 +1039,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         );
       }
       const livenessRun = finalizedRun;
-      await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(withLiveExcerpts(livenessRun), agent));
+      await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
       if (await pendingCaseHandoffForRun(db, livenessRun.id, livenessRun.companyId)) {
         // The returning agent must resume its own settled session with the
         // configuration metadata used for this run. Persist before release,
@@ -1056,11 +1056,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
       try {
-        const finalAgentMessage =
+        let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
             livenessRun.id,
             livenessRun.companyId,
           ));
+        // A chat turn parked at its own card never reaches a final: the prose written before the card is the reply, posted once beside it (what the model would write after the
+        // card does not exist in this turn; the answer to the card wakes the chat and that turn carries on). Recovery reads the same prose and finds this comment.
+        if (!finalAgentMessage && issueId && livenessRun.runtimeMode === "native" && livenessRun.status === "succeeded" && isConversation(issueContext) &&
+            chatProseBesideCardEnabled() &&
+            await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
+          finalAgentMessage = await measureRunPhase("response.resolve", () =>
+            findCommentaryBeforeOwnCard(db, { companyId: livenessRun.companyId, runId: livenessRun.id,
+              acknowledgedSteers: acknowledgedSteersOf(livenessRun.resultJson) }));
+        }
         const existingRunComment = issueId
           ? await measureRunPhase("response.resolve", () => findRunIssueComment(
               livenessRun.id,
@@ -1097,6 +1106,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
+          chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
+            && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
@@ -1119,6 +1130,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
         let presentationDecision = resolved.decision;
+        // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
+        const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const candidate = finalAgentMessage?.stopMarker;
         const stopMarker = candidate && presentationDecision.chosenSource === "final_agent_message" &&
           presentationDecision.sourceEventId === candidate.sourceEventId &&
@@ -1152,6 +1165,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
+        if (displayOnly && presentationDecision.commentAction === "reuse") presentationDecision = displayOnlyDecision(presentationDecision);
         if (stopMarker && presentationDecision.commentAction === "reuse") {
           const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
           if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
@@ -1201,13 +1215,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             }));
           const scope = { companyId: livenessRun.companyId, runId: livenessRun.id, issueId };
           const actor = { agentId: agent.id, runId: livenessRun.id };
-          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true };
+          // Prose written before the card is display only: its key tells every "was it answered" reader to skip it.
+          // It is no completion reply (it must not mark a queued completion report delivered) and its decision names no comment.
+          const options = displayOnly && finalAgentMessage?.replyKey
+            ? { authorizationReason: presentationAuthorizationReason, clientRequestId: finalAgentMessage.replyKey }
+            : { authorizationReason: presentationAuthorizationReason, completionReply: true };
           const body = resolved.text;
-          const materialized = (commentId: string): RunPresentationDecision => ({
-            ...presentationDecision,
-            commentId,
-            reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
-          });
+          const materialized = (commentId: string): RunPresentationDecision => displayOnly
+            ? displayOnlyDecision({ ...presentationDecision, reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"] })
+            : ({
+              ...presentationDecision,
+              commentId,
+              reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
+            });
           const comment = await measureRunPhase("response.add_comment", async () => {
             if (!stopMarker) return issuesSvc.addComment(issueId, body, actor, options);
 
@@ -1257,7 +1277,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
             }
           }
-          if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
+          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,
             actorType: "agent",
             actorId: agent.id,
@@ -1292,7 +1312,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
         if (!presentationDecisionRecorded) {
           await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
-            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
+            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision, heldFinal: resolved.heldFinal });
         }
         await appendRunEvent(livenessRun, {
           eventType: "run.presentation.resolved",
@@ -1349,7 +1369,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         agent,
         resolvedPresentationDecision,
       );
-      const conversationSettled = await settleConversationTurn(db, livenessRun);
+      const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: conversationSettled ||
           readNonEmptyString(
@@ -1719,7 +1739,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+        logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => runLogStore.finalize(handle)));
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
@@ -1748,11 +1768,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, false);
-    const { fields, writeCondition } = buildRunLogExcerptSettlement({
-      run, handle, excerptAttemptId: output.excerptAttemptId,
-      excerpts: { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt },
-      succeeded: false,
-    });
+    // Checked in the write itself: a Stop records its request before it ends the run, and may do so at any moment.
+    const stopCondition = input.yieldToRecordedUserStop && failureOutcome === "failed" ? not(recordedUserStopRequestSql()) : undefined;
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
@@ -1791,13 +1808,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : {}),
         },
       }),
-      ...fields,
+      stdoutExcerpt: output.stdoutExcerpt,
+      stderrExcerpt: output.stderrExcerpt,
       logBytes: logSummary?.bytes,
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     }, { error: err, phase: "execute", secretValues: readFailureReportSecrets(),
       ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}) },
-    ...(writeCondition ? [{ writeCondition }] as const : [])));
+      stopCondition ? { writeCondition: stopCondition } : undefined));
     if (
       !failedRunWrite.updated &&
       !(
@@ -1809,8 +1827,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           runId: run.id,
           attemptedStatus: "failed",
           currentStatus: failedRunWrite.run?.status ?? null,
+          stopRecorded: failedRunWrite.run ? hasRecordedUserStopRequest(failedRunWrite.run) : null,
         },
-        "skipping late adapter failure finalization because the run already left running state",
+        "skipping late adapter failure finalization because the status write was not confirmed",
       );
       return;
     }
@@ -2284,7 +2303,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(workspaceStorageRetry ? { workspaceStorageRetry: "pending" as const } : {}),
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
-    }, { setupFailure: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true,
+      ...(input.yieldToRecordedUserStop ? { writeCondition: not(recordedUserStopRequestSql()) } : {}) }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     if (!setupFailureWrite.updated) {
       logger.info(
@@ -2292,8 +2312,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           runId,
           attemptedStatus: "failed",
           currentStatus: setupFailureWrite.run?.status ?? null,
+          stopRecorded: setupFailureWrite.run ? hasRecordedUserStopRequest(setupFailureWrite.run) : null,
         },
-        "skipping late setup failure finalization because the run already left running state",
+        "skipping late setup failure finalization because the status write was not confirmed",
       );
     } else {
       await setWakeupStatus(run.wakeupRequestId, "failed", {

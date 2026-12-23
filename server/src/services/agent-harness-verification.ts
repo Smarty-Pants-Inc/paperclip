@@ -83,7 +83,11 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
     const nativeCheck = result.adapterType === "paperclip_runner"
       ? result.checks.find(check => check.level === "error" && /^codex_hello_probe_/.test(check.code)) : undefined;
     const redactedNativeProbeReason = nativeCheck?.message.split(/[\r\n\u2028\u2029]/u, 1)[0];
+    // A retryable failed check means the test environment, not the configuration: keep which check it was.
+    const environmentCheck = code === "test_environment_unavailable"
+      ? result.checks.find(check => check.level === "error" && check.retryable === true)?.code : undefined;
     throw Object.assign(new Error("The harness test failed"), { code,
+      ...(environmentCheck ? { environmentCheck } : {}),
       ...(redactedNativeProbeReason ? { redactedNativeProbeReason } : {}) });
   }
 }
@@ -233,7 +237,9 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
     try {
-      if (target.fallbackChecks.length) throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable" });
+      // The first refusing check says why; the lifecycle keeps it and names it in fixed words.
+      if (target.fallbackChecks.length) throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable",
+        environmentCheck: target.fallbackChecks[0]!.code });
       const input = { companyId: agent.companyId, adapterType: agent.adapterType, config,
         executionTarget: target.executionTarget, environmentName: target.environmentName };
       const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding },

@@ -79,8 +79,11 @@ function publish(runId: string, entry: RunStartupEntry, stage: RunStartupStage |
   };
   // Listeners run synchronously. The stage is display only, so a failing
   // listener must never interrupt the run step or agent event that moved it.
+  // It is never stored, so it does not wait for a commit: workspace preparation runs inside a
+  // source-lock transaction, and waiting held "starting_environment" back for the whole acquisition.
   try {
-    publishLiveEvent({ companyId: entry.companyId, type: "heartbeat.run.startup_stage", payload: { ...payload } });
+    publishLiveEvent({ companyId: entry.companyId, type: "heartbeat.run.startup_stage", payload: { ...payload } },
+      undefined, { waitForCommit: false });
   } catch (err) {
     logger.warn({ runId, stage, err }, "run startup stage notification failed");
   }

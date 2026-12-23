@@ -1,3 +1,4 @@
+import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -77,7 +78,7 @@ import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/o
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
-import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { firstTurnTakesAllQueuedComments, queuedWakeJoinsFirstTurn, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
@@ -145,6 +146,7 @@ import {
   createIssueThreadInteractionSchema,
   createIssueWorkProductSchema,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
   createAcceptedPlanDecompositionSchema,
   checkoutIssueSchema,
   createDocumentAnnotationCommentSchema,
@@ -335,6 +337,7 @@ import type {
   taskWatchdogService,
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
+import { startTime as httpRequestStartTime } from "pino-http";
 import {
   badRequest,
   conflict,
@@ -419,9 +422,11 @@ import {
 } from "../services/issue-hierarchy.js";
 import {
   authorizationDeniedDetails,
+  authorizationService,
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -3931,6 +3936,13 @@ export function issueRoutes(
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    // Ours: the steered text is masked like every other live-provider copy of a person's input (provider-input-redaction.ts).
+    prepareText: async ({ companyId, issueId, text }) => {
+      const [current] = await db.select({ executionRunId: issueRows.executionRunId }).from(issueRows)
+        .where(and(eq(issueRows.id, issueId), eq(issueRows.companyId, companyId)));
+      const masked = (await providerInputRedactor(db, { companyId, issueId, runId: current?.executionRunId ?? null }))(text);
+      return typeof masked === "string" ? masked : null;
+    },
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",
@@ -4036,6 +4048,9 @@ export function issueRoutes(
     }
     next();
   });
+
+  // Writes under /issues/:id to a person's conversation with their primary agent are gated before every router:
+  // see primaryConversationWriteGate (routes/primary-agent-gates.ts), mounted in app.ts.
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
@@ -7967,9 +7982,10 @@ export function issueRoutes(
       (!runToInterrupt || runToInterrupt.status !== "running") &&
       issue.assigneeAgentId
     ) {
+      // The assignee's running run on this task. Its newest run may belong to another of its tasks.
       const activeRun = options?.queueStateOnly
-        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId)
-        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId);
+        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId, issue.id)
+        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId, issue.id);
       const activeIssueId =
         activeRun &&
         activeRun.contextSnapshot &&
@@ -7989,6 +8005,30 @@ export function issueRoutes(
     }
 
     return runToInterrupt?.status === "running" ? runToInterrupt : null;
+  }
+
+  /**
+   * The running run working this task. The task's binding names the run that checked it out, which may be working
+   * another task (a parent's run that checked out its child): that run is not this task's run, so the assignee's own
+   * running run on this task is looked for instead. The run's task is read as the task API cancel reads it: the
+   * native task, then the run's task, then its context. A bound run that names no task stays the task's run, as before:
+   * the binding is the only evidence, and only a run that names another task is provably not this task's. (The task
+   * API cancel looks at an unbound run, where no binding vouches for it, so it skips one that names no task.)
+   * The assignee's own run that holds this task's lock is working it even when it names another task: a run that
+   * releases its task and checks out another of its agent's tasks keeps its first task (self-checkout makes no new
+   * run), so only another agent's run holding the lock is set aside.
+   */
+  async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null;
+    checkoutRunId?: string | null }) {
+    const bound = await resolveActiveIssueRun(issue);
+    if (!bound) return null;
+    const row = bound as { agentId?: string | null; nativeIssueId?: string | null; issueId?: string | null; contextSnapshot?: unknown };
+    const task = readNonEmptyString(row.nativeIssueId) ?? readNonEmptyString(row.issueId)
+      ?? readNonEmptyString(parseObject(row.contextSnapshot).issueId);
+    if (!task || task === issue.id) return bound;
+    const holdsLock = issue.executionRunId === bound.id || issue.checkoutRunId === bound.id;
+    if (holdsLock && issue.assigneeAgentId && row.agentId === issue.assigneeAgentId) return bound;
+    return resolveActiveIssueRun({ ...issue, executionRunId: null });
   }
 
   async function resolveQueuedOutgoingAssigneeRun(issue: {
@@ -8976,7 +9016,10 @@ export function issueRoutes(
         skipLivenessBackfill: true,
         precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
       }),
-      issueThreadInteractionService(db).listForIssue(issue.id, issue),
+      // An agent's read withholds an answer the person's Stop held, as its prompt does.
+      req.actor.type === "agent"
+        ? issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
+        : issueThreadInteractionService(db).listForIssue(issue.id, issue),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
       presencePromise,
     ]);
@@ -9942,6 +9985,45 @@ export function issueRoutes(
     },
   );
 
+  router.patch(
+    "/labels/:labelId",
+    validate(updateIssueLabelSchema),
+    async (req, res) => {
+      const labelId = req.params.labelId as string;
+      const existing = await getAccessibleResource(
+        req,
+        res,
+        svc.getLabelById(labelId),
+        "Label not found",
+      );
+      if (!existing) return;
+      const updated = await svc.updateLabel(labelId, req.body);
+      if (!updated) {
+        res.status(404).json({ error: "Label not found" });
+        return;
+      }
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: updated.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "label.updated",
+        entityType: "label",
+        entityId: updated.id,
+        details: {
+          name: updated.name,
+          labelKey: updated.labelKey,
+          labelValue: updated.labelValue,
+          color: updated.color,
+        },
+      });
+      res.json(updated);
+    },
+  );
+
   router.delete("/labels/:labelId", async (req, res) => {
     const labelId = req.params.labelId as string;
     const existing = await getAccessibleResource(
@@ -10195,8 +10277,16 @@ export function issueRoutes(
       continuationSummary && redactLowTrust
         ? redactQuarantinedBodyForHigherTrust(continuationSummary)
         : continuationSummary;
+    // Ours: masked before each cut, and with both registries, as the wake masks its text (provider-input-redaction.ts).
+    // The mask on the whole response below comes after the cuts and reads one registry.
+    const maskForProvider = await providerInputRedactor(db, {
+      companyId: issue.companyId,
+      issueId: issue.id,
+      runId: req.actor.type === "agent" ? req.actor.runId ?? null : null,
+    });
     const planReviewContext = await buildPlanReviewContext({
       db,
+      maskForProvider,
       companyId: issue.companyId,
       issueId: issue.id,
       issueWorkMode: issue.workMode,
@@ -10204,6 +10294,7 @@ export function issueRoutes(
     });
     const documentReviewContext = await buildDocumentReviewContext({
       db,
+      maskForProvider,
       companyId: issue.companyId,
       issueId: issue.id,
       includeForIssueComment: wakeCommentId !== null,
@@ -13095,23 +13186,12 @@ export function issueRoutes(
             createInput,
             actor.agentId,
           )
-        : actor.actorType === "agent" && actor.actorSource === "agent_jwt" &&
-            actor.agentId && actor.runId && createdByRunId === actor.runId
-          ? await workProductsSvc.createForIssue(
-              issue.id,
-              issue.companyId,
-              createInput,
-              actor.agentId,
-              // Only a signed run JWT can register a PR as its writer; an
-              // agent key's run id is an unsigned header.
-              { source: "agent_jwt", runId: actor.runId, agentId: actor.agentId },
-            )
-          : await workProductsSvc.createForIssue(
-              issue.id,
-              issue.companyId,
-              createInput,
-              actor.agentId,
-            );
+        : await workProductsSvc.createForIssue(
+            issue.id,
+            issue.companyId,
+            createInput,
+            actor.agentId,
+          );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
         return;
@@ -13470,6 +13550,7 @@ export function issueRoutes(
         return;
       }
       if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      await assertMayWriteConversation(db, req, issue);
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -13565,6 +13646,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -16376,7 +16458,7 @@ export function issueRoutes(
           return;
         }
 
-        const runToInterrupt = await resolveActiveIssueRun(existing);
+        const runToInterrupt = await resolveRunWorkingIssue(existing);
         if (runToInterrupt) {
           const cancelled = await heartbeat.cancelRun(
             runToInterrupt.id,
@@ -16410,7 +16492,7 @@ export function issueRoutes(
 
       const runToCancelForCancelledStatus =
         shouldCancelActiveRunForCancelledStatus
-          ? await resolveActiveIssueRun(existing) ?? await resolvePendingNativeRetryRun(existing)
+          ? await resolveRunWorkingIssue(existing) ?? await resolvePendingNativeRetryRun(existing)
           : null;
 
       if (hiddenAtRaw !== undefined) {
@@ -16925,7 +17007,7 @@ export function issueRoutes(
         });
         const runToStopForTerminalization = goalStopAction ||
           (req.actor.type === "board" && existing.executionRunId)
-          ? await resolveActiveIssueRun(existing)
+          ? await resolveRunWorkingIssue(existing)
           : null;
         // Closing a native task revokes its tool binding. Retire the board's
         // active executor before releasing that binding, even without a goal.
@@ -19137,7 +19219,8 @@ export function issueRoutes(
         savedIntent = pendingInterrupt;
       }
       if (locked.activeRun && !input.issue.conversationAgentId && input.issue.executionRunId === locked.activeRun.id &&
-          deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+          await queuedWakeJoinsFirstTurn(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+            wake: locked.wake, run: locked.activeRun }) &&
           await firstTurnTakesAllQueuedComments(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
             responsibleUserId: locked.activeRun.responsibleUserId,
             commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
@@ -19367,7 +19450,8 @@ export function issueRoutes(
           throw conflict("A targeted interrupt is already in progress", { code: "queued_comment_already_dispatching" });
         }
         if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
-            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+            await queuedWakeJoinsFirstTurn(tx, { companyId: issue.companyId, issueId: issue.id,
+              wake: locked.wake, run: locked.activeRun }) &&
             await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
               responsibleUserId: locked.activeRun.responsibleUserId,
               commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
@@ -19646,8 +19730,10 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
+    const interactions = req.actor.type === "agent"
+      ? await issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
+      : await issueThreadInteractionService(db).listForIssue(issue.id, issue);
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.
@@ -21174,6 +21260,9 @@ export function issueRoutes(
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
       }
+      // A new chat would let its messages wake the agent: not for another person's primary agent.
+      const denial = await authorizationService(db).decidePrimaryAgentControl({ actor: req.actor, action: "agent:wake", companyId, agentId: agent.id });
+      if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
       const issue = await svc.create(companyId, {
         title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
@@ -21191,6 +21280,8 @@ export function issueRoutes(
     // A /swarm request without a request text gets the route's documented refusal; a literalBody (board composer) is stored as sent.
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : req.body?.literalBody === true ? addIssueCommentRouteSchema.extend({ body: z.string().min(1) }) : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
+      // Report-only chat ingress timing: splits Send -> saved into server phases.
+      const routeEnteredAtMs = Date.now();
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
         req,
@@ -21249,6 +21340,8 @@ export function issueRoutes(
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
+        const checksDoneAtMs = Date.now();
+        let resend = false;
         const comment = await db.transaction(async (tx) => {
           const txDb = tx as unknown as Db;
           const [lockedSelection] = await tx.select({
@@ -21274,6 +21367,7 @@ export function issueRoutes(
             !isReset && !sendHold ? and(eq(agents.adapterType, "paperclip_runner"), isNull(issueComments.id)) : sql`false`,
           )).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
           const existing = sendState?.existing;
+          resend = Boolean(existing);
           // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
           if (!existing && sendHold) return null;
           const agent = sendState?.agent;
@@ -21308,6 +21402,7 @@ export function issueRoutes(
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
+        const committedAtMs = Date.now();
         if (!comment && sendHold) {
           sendPausedCommentRefusal(res, issue.id, sendHold);
           return;
@@ -21322,13 +21417,19 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
+        // When the outbox drain returned and how. "delivered" means the drain finished, not that
+        // this message woke a run (a resend finds it empty); the wake is keyed by commentId.
+        let deliveryFinishedAtMs: number | null = null;
+        let delivery: string = sendHold ? "paused" : "skipped";
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);
-            await deliverConversationComments(db, issue, heartbeat.wakeup);
+            delivery = await deliverConversationComments(db, issue, heartbeat.wakeup) ?? "none";
+            deliveryFinishedAtMs = Date.now();
           } catch (error) {
+            delivery = "refused";
             reportRefusal(error, "delivery");
             deliveryRefused = true;
           }
@@ -21343,7 +21444,17 @@ export function issueRoutes(
         }
         const receipt: IssueComment = { ...comment, chatDeliveryIntent: intent,
           ...(intent?.submission?.status === "stale_run" ? { chatInterrupt: { status: "not_applied", reason: "stale_run" } } : {}) };
+        const respondedAtMs = Date.now();
         res.status(201).json(receipt);
+        const receivedAtMs = (res as unknown as Record<symbol, unknown>)[httpRequestStartTime];
+        // Join keys: clientRequestId (the browser's Send) and commentId (the run's wakeCommentId).
+        // insertedAt is the comment's createdAt: the insert statement's statement_timestamp()
+        // (issues.ts addComment), so checksDone -> inserted is the lock and Pi model validation.
+        logger.info({ chatIngress: { schema: "paperclip.chat-ingress-timing.v1", companyId: issue.companyId, issueId: issue.id,
+          commentId: comment.id, clientRequestId: req.body.clientRequestId, resend,
+          receivedAtMs: typeof receivedAtMs === "number" ? receivedAtMs : null, routeEnteredAtMs, checksDoneAtMs,
+          insertedAtMs: new Date(comment.createdAt).getTime(), committedAtMs, delivery, deliveryFinishedAtMs, respondedAtMs } },
+        "chat comment ingress timing");
         return;
       }
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
@@ -22796,6 +22907,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 

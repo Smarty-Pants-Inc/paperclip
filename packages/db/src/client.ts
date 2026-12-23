@@ -984,10 +984,11 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0520_fuzzy_rafael_vega.sql",
   "0521_clear_gargoyle.sql",
   "0522_shallow_luke_cage.sql",
-  "0526_useful_justice.sql",
-  "0527_repair_fork_run_indexes.sql",
-  "0536_github_review_return_indexes.sql",
-  "0539_run_compaction_index.sql",
+  "0524_tired_morbius.sql",
+  "0528_useful_justice.sql",
+  "0529_repair_fork_run_indexes.sql",
+  "0538_github_review_return_indexes.sql",
+  "0541_run_compaction_index.sql",
 ]);
 
 async function applyPendingMigrationsManually(

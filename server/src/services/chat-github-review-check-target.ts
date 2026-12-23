@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 const GITHUB_REVIEW_SETUP_GUIDE_URL = "https://docs.paperclip.ing/connectors/github-review-bot-setup/";
 
 export type GitHubReviewPullHead = {
+  state: string;
+  merged?: boolean;
   head: { sha: string };
   base?: { repo?: { id?: number; private?: boolean; visibility?: string } | null } | null;
 };

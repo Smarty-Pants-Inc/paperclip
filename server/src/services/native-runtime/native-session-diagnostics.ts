@@ -12,7 +12,10 @@ export interface NativeDiagnosticLease {
   sandboxDiskFullObserved(): boolean;
 }
 
-export type NativeIdleDiagnosticKind = "transport_close_requested" | "session_diagnostic";
+export type NativeIdleDiagnosticKind = "transport_close_requested" | "session_diagnostic" | "runner_replaced";
+
+/** How a runnerd replaced in-run ended: bounded fields only, never Runner text. */
+type RunnerReplacedDiagnostic = { exitCode: number | null; signal: string | null };
 
 export type WarmNativeCloseOrigin = "failed_turn" | "turn_release" | "plugin_finish_release"
   | "idle_timer" | "warm_expiry" | "warm_sweep" | "predecessor_retirement" | "instruction_preparation";
@@ -59,7 +62,8 @@ export class NativeSessionDiagnostics {
   constructor(
     private readonly scope: Pick<NativeDiagnosticOwner, "companyId" | "sessionScope">,
     initialOwner: NativeDiagnosticOwner,
-    private readonly reportDiagnostic: (owner: NativeDiagnosticOwner, kind: NativeIdleDiagnosticKind, close?: TransportCloseDiagnostic) => void,
+    private readonly reportDiagnostic: (owner: NativeDiagnosticOwner, kind: NativeIdleDiagnosticKind,
+      detail?: TransportCloseDiagnostic | RunnerReplacedDiagnostic) => void,
     private readonly failed: (owner: NativeDiagnosticOwner) => void,
   ) {
     if (!initialOwner.runId || initialOwner.companyId !== scope.companyId || initialOwner.sessionScope !== scope.sessionScope)
@@ -124,6 +128,23 @@ export class NativeSessionDiagnostics {
     } else if (!epoch?.sink) {
       this.report(() => this.reportDiagnostic(owner, "session_diagnostic"));
     }
+    this.write(chunk);
+  }
+
+  /**
+   * A runnerd replaced in-run, for the run now active here (a retained session's newest run). Exit code and
+   * signal only, so neither the server log nor the disk-full observation ever reads Runner text from it.
+   */
+  runnerReplaced(exit: { code: number | null; signal: string | null }): void {
+    const exitCode = Number.isSafeInteger(exit.code) ? exit.code : null;
+    const signal = typeof exit.signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(exit.signal) ? exit.signal : null;
+    const ended = `${exitCode === null ? "" : ` with code ${exitCode}`}${signal ? ` (signal ${signal})` : ""}`;
+    this.report(() => this.reportDiagnostic(this.active?.owner ?? this.lastOwner, "runner_replaced", { exitCode, signal }));
+    this.write(`[paperclip-runner] runnerd diagnostic: the runnerd this recovery replaced ended${ended || " with no exit code or signal"}\n`);
+  }
+
+  private write(chunk: string): void {
+    const epoch = this.active;
     if (!epoch?.sink) return;
     try {
       void epoch.sink("stderr", chunk).catch(() => this.report(() => this.failed(epoch.owner)));

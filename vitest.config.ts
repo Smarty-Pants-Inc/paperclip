@@ -31,6 +31,7 @@ export default defineConfig({
       "packages/plugins/sdk",
       "packages/plugins/create-paperclip-plugin",
       "packages/plugins/sandbox-providers/daytona",
+      "packages/trace-search",
       "server",
       "ui",
       "cli",

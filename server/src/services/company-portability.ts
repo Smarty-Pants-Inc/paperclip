@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { storedAgentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { isModelPolicyConfigured } from "./model-policy.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -66,11 +66,13 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  effectiveLabelCatalogKey,
   envConfigSchema,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   normalizeAgentUrlKey,
+  normalizeLabelNameToKvKey,
   PERMISSION_KEYS,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
@@ -81,7 +83,7 @@ import {
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
-import { forbidden, notFound, unprocessable } from "../errors.js";
+import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -124,6 +126,7 @@ import {
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
+import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -775,6 +778,8 @@ type ImportBehaviorOptions = {
   pauseAutomations?: boolean;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
+  /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
+  assertMayReplaceAgents?: (companyId: string, agentIds: string[]) => Promise<void>;
 };
 
 type AgentLike = {
@@ -3103,7 +3108,7 @@ function readAgentSkillRefs(frontmatter: Record<string, unknown>) {
 
 /** Uploaded avatars belong to one company/agent; portable packages retain the preset fallback. */
 function portableAgentAppearance(value: unknown, warnings: string[], slug: string) {
-  const appearance = agentAppearanceSchema.parse(value);
+  const appearance = storedAgentAppearanceSchema.parse(value);
   if (appearance.customAvatarAssetId) {
     delete appearance.customAvatarAssetId;
     warnings.push(`Agent ${slug} uploaded avatar was omitted because image assets are instance-local. Upload it again after import.`);
@@ -3675,6 +3680,31 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
   }
 
+  /**
+   * The refusals of `prepareImportedAgentAdapter` that write nothing (runner choice, known and allowed adapter type,
+   * the adapter's own config constraints), so an import can be refused for them before it changes anything.
+   */
+  async function assertImportedAgentAdapterAcceptable(
+    companyId: string,
+    adapterType: string | null | undefined,
+    adapterConfig: Record<string, unknown>,
+    mode: ImportMode,
+    runner?: AgentRunnerChoice,
+    defaultEnvironmentId?: string | null,
+  ) {
+    const resolved = await resolveNewAgentRunnerForCompany(db, companyId, {
+      adapterType, adapterConfig, runner, defaultEnvironmentId,
+    });
+    const effectiveAdapterType = assertKnownImportAdapterType(resolved.adapterType);
+    if (mode === "agent_safe" && IMPORT_FORBIDDEN_ADAPTER_TYPES.has(effectiveAdapterType)) {
+      throw forbidden(`Adapter type "${effectiveAdapterType}" is not allowed in safe imports`);
+    }
+    const config = applyImportAdapterRunDefaults(effectiveAdapterType, resolved.adapterConfig);
+    await assertImportAdapterConfigConstraints(companyId, effectiveAdapterType, config);
+    // The bindings the supplied inputs produce must be persistable (a redacted placeholder, a strict-mode plain secret).
+    await secrets.assertAdapterConfigPersistable?.(config, { strictMode: strictSecretsMode, adapterType: effectiveAdapterType });
+  }
+
   async function prepareImportedAgentAdapter(
     companyId: string,
     adapterType: string | null | undefined,
@@ -3718,6 +3748,21 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
   }
 
+  /** Pure: refuse an import whose required environment values were not given. Writes nothing. */
+  function assertRequiredEnvValues(
+    envInputs: CompanyPortabilityEnvInput[],
+    secretValues: Record<string, string> | null | undefined,
+  ) {
+    const missingRequired = envInputs.filter((input) => {
+      if (input.requirement !== "required") return false;
+      const value = envInputValue(input, secretValues);
+      return value === null || value.trim().length === 0;
+    });
+    if (missingRequired.length > 0) {
+      throw unprocessable(`Required environment values are missing: ${missingRequired.map(envInputScopedKey).join(", ")}`);
+    }
+  }
+
   async function materializeImportEnvInputValues(
     companyId: string,
     manifest: CompanyPortabilityManifest,
@@ -3727,14 +3772,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     createdSecretIds: string[] = [],
   ) {
     if (envInputs.length === 0) return;
-    const missingRequired = envInputs.filter((input) => {
-      if (input.requirement !== "required") return false;
-      const value = envInputValue(input, secretValues);
-      return value === null || value.trim().length === 0;
-    });
-    if (missingRequired.length > 0) {
-      throw unprocessable(`Required environment values are missing: ${missingRequired.map(envInputScopedKey).join(", ")}`);
-    }
+    assertRequiredEnvValues(envInputs, secretValues);
 
     for (const input of envInputs) {
       const value = envInputValue(input, secretValues);
@@ -5326,6 +5364,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     if (options?.assertCanCreateAgents && plan.preview.plan.agentPlans.some((entry) => entry.action === "create")) {
       await options.assertCanCreateAgents();
     }
+    const replacedAgentIds = plan.preview.plan.agentPlans
+      .flatMap((entry) => entry.action === "update" && entry.existingAgentId ? [entry.existingAgentId] : []);
+    if (options?.assertMayReplaceAgents && replacedAgentIds.length > 0 && input.target.mode === "existing_company") {
+      await options.assertMayReplaceAgents(input.target.companyId, replacedAgentIds);
+    }
     if (
       mode === "agent_safe"
       && (
@@ -5340,6 +5383,43 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);
+    // The adapter an imported agent is prepared with: the request's override over the manifest, the runner kept from the
+    // manifest or the existing agent, a retained native Paperclip Runner choice. Pure: it reads, never writes.
+    const selectImportedAgentAdapter = async (
+      planAgent: (typeof plan.preview.plan.agentPlans)[number],
+      manifestAgent: (typeof plan.selectedAgents)[number],
+    ) => {
+      const adapterOverride = input.adapterOverrides?.[planAgent.slug];
+      const baseAdapterConfig = adapterOverride?.adapterConfig
+        ? { ...adapterOverride.adapterConfig }
+        : { ...manifestAgent.adapterConfig } as Record<string, unknown>;
+
+      const existingImportAgent = planAgent.action === "update" && planAgent.existingAgentId
+        ? await agents.getById(planAgent.existingAgentId) : null;
+      let selectedAdapterType = adapterOverride?.adapterType ?? manifestAgent.adapterType;
+      const selectedHarness = agentHarnessType(selectedAdapterType, baseAdapterConfig);
+      let runner = adapterOverride?.runner;
+      if (runner === undefined && adapterOverride?.adapterType !== "paperclip_runner") {
+        if (selectedHarness === agentHarnessType(manifestAgent.adapterType, manifestAgent.adapterConfig)) {
+          runner = manifestAgent.runner;
+        }
+        if (runner === undefined && existingImportAgent
+          && selectedHarness === agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig)) {
+          runner = agentRunner(existingImportAgent.adapterType);
+        }
+      }
+      const retainedNative = runner === "paperclip" && Boolean(paperclipRunnerProfileForHarness(selectedHarness))
+        ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "paperclip_runner"
+          && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
+        : undefined;
+      if (retainedNative) {
+        selectedAdapterType = "paperclip_runner";
+        for (const field of ["provider", "acpxAgent", "acpxMode"]) {
+          if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
+        }
+      }
+      return { adapterOverride, existingImportAgent, selectedAdapterType, baseAdapterConfig, runner };
+    };
     const sourceManifest = plan.source.manifest;
     if (actorAgentId && actorAgentCompanyId) {
       const texts: string[] = [];
@@ -5412,6 +5492,31 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
+    // The environment inputs this import takes (pure: depends on the plan only).
+    const selectImportEnvInputs = () => {
+      const importedAgentEnvSlugs = new Set(
+        plan.preview.plan.agentPlans
+          .filter((entry) => entry.action !== "skip")
+          .map((entry) => entry.slug),
+      );
+      const importedProjectEnvSlugs = new Set(
+        plan.preview.plan.projectPlans
+          .filter((entry) => entry.action !== "skip")
+          .map((entry) => entry.slug),
+      );
+      const importEnvInputs = (sourceManifest.envInputs ?? []).filter((inputValue) => {
+        if (inputValue.agentSlug) {
+          return include.agents && importedAgentEnvSlugs.has(inputValue.agentSlug);
+        }
+        if (inputValue.projectSlug) {
+          return include.projects && importedProjectEnvSlugs.has(inputValue.projectSlug);
+        }
+        return true;
+      });
+      return importEnvInputs;
+    };
+    // The agents of the target company as they were BEFORE this import renamed any (the slug -> id links are built from it).
+    let preRenameAgents: Awaited<ReturnType<typeof agents.list>> | null = null;
     let targetCompany: {
       id: string;
       name: string;
@@ -5480,6 +5585,55 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     } else {
       targetCompany = await companies.getById(input.target.companyId);
       if (!targetCompany) throw notFound("Target company not found");
+      // Every gate that can refuse the import without a write has passed (blobs, runners, required values), so a
+      // refused import leaves every name as it was.
+      assertRequiredEnvValues(selectImportEnvInputs(), input.secretValues);
+      // Every imported agent's adapter is checked the way its own preparation will check it (the refusals that write
+      // nothing), so a refusal there cannot come after the renames.
+      if (include.agents) {
+        // The values supplied through the import's inputs are bound into the agents' configs before their runners are
+        // chosen, so choose on a DETACHED copy that carries the same bindings (a secret as a reference, as it will be).
+        const projected = { agents: plan.selectedAgents.map((agent) => ({ ...agent })), projects: [] } as unknown as CompanyPortabilityManifest;
+        for (const envInput of selectImportEnvInputs()) {
+          const value = envInputValue(envInput, input.secretValues);
+          if (value === null || value.trim().length === 0) continue;
+          writeManifestEnvBinding(projected, envInput, envInput.kind === "plain"
+            ? { type: "plain", value }
+            : { type: "secret_ref", secretId: randomUUID(), version: "latest" });
+        }
+        for (const planAgent of plan.preview.plan.agentPlans) {
+          if (planAgent.action === "skip") continue;
+          const manifestAgent = projected.agents.find((agent) => agent.slug === planAgent.slug);
+          if (!manifestAgent) continue;
+          const chosen = await selectImportedAgentAdapter(planAgent, manifestAgent);
+          await assertImportedAgentAdapterAcceptable(
+            targetCompany.id, chosen.selectedAdapterType, { ...chosen.baseAdapterConfig }, mode, chosen.runner,
+            chosen.existingImportAgent?.defaultEnvironmentId,
+          );
+        }
+      }
+      preRenameAgents = await agents.list(targetCompany.id);
+      // A person's primary agent keeps its name. Every rename of this import is applied together, in one transaction
+      // under the agents' row locks taken in a stable order, before the import's other writes: if the name lock
+      // refuses any of them nothing has changed (no company, skill or agent write, no pause). The later per-agent
+      // update leaves the name alone, so a primary chosen meanwhile cannot refuse it half-way.
+      const renames: Array<{ id: string; data: { name: string } }> = [];
+      for (const entry of plan.preview.plan.agentPlans) {
+        if (entry.action !== "update" || !entry.existingAgentId) continue;
+        const current = await agents.getById(entry.existingAgentId);
+        if (!current || current.name === entry.plannedName) continue;
+        renames.push({ id: current.id, data: { name: entry.plannedName } });
+      }
+      if (renames.length > 0) {
+        await runWithImportRenameAuthority(async () => {
+          if (options?.interactionTransaction) {
+            // The whole import already is one transaction of the caller: a refusal rolls all of it back.
+            for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
+          } else {
+            await agentsLifecycle().updateConfigurations(renames);
+          }
+        });
+      }
       if (include.company && sourceManifest.company && mode === "board_full") {
         const updated = await companies.update(targetCompany.id, {
           name: sourceManifest.company.name,
@@ -5499,25 +5653,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
     if (!targetCompany) throw notFound("Target company not found");
 
-    const importedAgentEnvSlugs = new Set(
-      plan.preview.plan.agentPlans
-        .filter((entry) => entry.action !== "skip")
-        .map((entry) => entry.slug),
-    );
-    const importedProjectEnvSlugs = new Set(
-      plan.preview.plan.projectPlans
-        .filter((entry) => entry.action !== "skip")
-        .map((entry) => entry.slug),
-    );
-    const importEnvInputs = (sourceManifest.envInputs ?? []).filter((inputValue) => {
-      if (inputValue.agentSlug) {
-        return include.agents && importedAgentEnvSlugs.has(inputValue.agentSlug);
-      }
-      if (inputValue.projectSlug) {
-        return include.projects && importedProjectEnvSlugs.has(inputValue.projectSlug);
-      }
-      return true;
-    });
+    const importEnvInputs = selectImportEnvInputs();
     const createdImportSecretIds: string[] = [];
     try {
       await materializeImportEnvInputValues(
@@ -5634,7 +5770,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const preImportExistingSlugToAgentId = new Map<string, string>();
       const preImportExistingAgentIds = new Set<string>();
       const agentStatusById = new Map<string, string | null | undefined>();
-      const existingAgents = await agents.list(targetCompany.id);
+      const existingAgents = preRenameAgents ?? await agents.list(targetCompany.id);
       for (const existing of existingAgents) {
         const slug = normalizeAgentUrlKey(existing.name) ?? existing.id;
         existingSlugToAgentId.set(slug, existing.id);
@@ -5713,37 +5849,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             }
           }
 
-          // Apply adapter overrides from request if present
-          const adapterOverride = input.adapterOverrides?.[planAgent.slug];
-          const baseAdapterConfig = adapterOverride?.adapterConfig
-            ? { ...adapterOverride.adapterConfig }
-            : { ...manifestAgent.adapterConfig } as Record<string, unknown>;
-
+          const { adapterOverride, existingImportAgent, selectedAdapterType, baseAdapterConfig, runner } =
+            await selectImportedAgentAdapter(planAgent, manifestAgent);
           const desiredSkills = (manifestAgent.skills ?? []).map((skillRef) => desiredSkillRefMap.get(skillRef) ?? skillRef);
-          const existingImportAgent = planAgent.action === "update" && planAgent.existingAgentId
-            ? await agents.getById(planAgent.existingAgentId) : null;
-          let selectedAdapterType = adapterOverride?.adapterType ?? manifestAgent.adapterType;
-          const selectedHarness = agentHarnessType(selectedAdapterType, baseAdapterConfig);
-          let runner = adapterOverride?.runner;
-          if (runner === undefined && adapterOverride?.adapterType !== "paperclip_runner") {
-            if (selectedHarness === agentHarnessType(manifestAgent.adapterType, manifestAgent.adapterConfig)) {
-              runner = manifestAgent.runner;
-            }
-            if (runner === undefined && existingImportAgent
-              && selectedHarness === agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig)) {
-              runner = agentRunner(existingImportAgent.adapterType);
-            }
-          }
-          const retainedNative = runner === "paperclip" && Boolean(paperclipRunnerProfileForHarness(selectedHarness))
-            ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "paperclip_runner"
-              && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
-            : undefined;
-          if (retainedNative) {
-            selectedAdapterType = "paperclip_runner";
-            for (const field of ["provider", "acpxAgent", "acpxMode"]) {
-              if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
-            }
-          }
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
@@ -5781,10 +5889,17 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : {};
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
-            if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
-            let updated = await updateImportedAgent(planAgent.existingAgentId, {
-              ...patch,
-            });
+            // The write and the pause are one transaction: a write the name rule refuses (a primary chosen after the
+            // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
+            // The name was applied with the other renames before any write: leave it out of this patch.
+            const { name: _renamedBefore, ...updatePatch } = patch;
+            let updated: Awaited<ReturnType<typeof updateImportedAgent>>;
+            if (pauseAutomations && !options?.interactionTransaction) {
+              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, undefined, undefined, "import");
+            } else {
+              if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
+              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch });
+            }
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
               warnings.push(`Skipped update for missing agent ${planAgent.existingAgentId}.`);
@@ -6062,23 +6177,39 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
           const targetLabels = await issues.listLabels(targetCompany.id);
           const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
+          // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
+          const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
           for (const label of targetLabels) existingTargetLabelIds.add(label.id);
           const keptColorNames: string[] = [];
           for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
-            const existing = targetLabelByName.get(name);
-            if (existing) {
-              labelIdByName.set(name, existing.id);
-              const exportedColor = labelColorByName.get(name);
-              if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
-                keptColorNames.push(name);
+            let existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
+            if (!existing) {
+              try {
+                const created = await issues.createLabel(targetCompany.id, {
+                  name,
+                  color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
+                });
+                labelIdByName.set(name, created.id);
+                // A later bundle name in another form of the same tag reuses this label.
+                if (!created.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(created), created);
+                continue;
+              } catch (error) {
+                // Another request created this tag after the list above: reuse it as it is.
+                // Only a plain tag can stand in: a task's join to a key/value label is not shown
+                // as a tag, so reusing one would drop the tag while the import succeeds.
+                if (!(error instanceof HttpError) || error.status !== 409) throw error;
+                const current = await issues.listLabels(targetCompany.id);
+                existing = current.find((label) => !label.labelValue && label.name === name)
+                  ?? current.find((label) => !label.labelValue && effectiveLabelCatalogKey(label) === normalizeLabelNameToKvKey(name));
+                if (!existing) throw error;
+                targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
               }
-              continue;
             }
-            const created = await issues.createLabel(targetCompany.id, {
-              name,
-              color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
-            });
-            labelIdByName.set(name, created.id);
+            labelIdByName.set(name, existing.id);
+            const exportedColor = labelColorByName.get(name);
+            if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
+              keptColorNames.push(name);
+            }
           }
           if (keptColorNames.length > 0) {
             warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);

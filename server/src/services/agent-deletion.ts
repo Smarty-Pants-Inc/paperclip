@@ -58,6 +58,16 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   if (retainedCost || retainedFinance) throw conflict("Cost history requires this agent record. Keep the agent terminated instead of permanently deleting it", {
     code: "agent_cost_history_retained",
   });
+  // The agent's runs and their events are the record of what it did. Never erase them with the agent.
+  const [retainedRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, id),
+  )).limit(1);
+  const [retainedEvent] = retainedRun ? [] : await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, id),
+  )).limit(1);
+  if (retainedRun || retainedEvent) throw conflict("Saved run history requires this agent record. Keep the agent terminated instead of permanently deleting it.", {
+    code: "agent_run_history_retained",
+  });
   await notifyAttentionRetentionWork(tx, { companyId });
   await notifyExternalConversationSettlement(tx, { companyId });
   await issueThreadInteractionService(tx).cancelPendingForDeletedAddressee(companyId, id);
@@ -78,8 +88,9 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     .where(eq(issues.conversationAgentId, id));
   await tx
     .update(issues)
-    .set({ assigneeAgentId: null, createdByAgentId: null })
-    .where(or(eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)));
+    .set({ assigneeAgentId: null })
+    .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, id)));
+  await tx.update(issues).set({ createdByAgentId: null }).where(and(eq(issues.companyId, companyId), eq(issues.createdByAgentId, id)));
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(

@@ -54,6 +54,7 @@ import {
   waitForBoardEvent,
   type BoardEventFilterInput,
 } from "../services/headless-events-schedules-interactions.js";
+import { assertMayWriteConversation, gatedIssueById, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 
 function toCommaSplitStrings(value: unknown): string[] {
   if (typeof value === "string") {
@@ -564,6 +565,10 @@ export function headlessQueuesEventsRoutes(
     });
     const schedule = await createSchedule(db, companyId, actor, req.body, {
       authActor: req.actor,
+      // A post into a person's chat with their primary agent is theirs to write (asked again at delivery).
+      ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+        assertMayPostToIssue: async (issueId: string) => assertMayWriteConversation(db, req, await gatedIssueById(db, issueId)),
+      }),
     });
     res.status(201).json(schedule);
   });

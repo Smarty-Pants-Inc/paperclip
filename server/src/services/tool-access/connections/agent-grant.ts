@@ -209,7 +209,7 @@ export function createAgentGrantStore(db: Db) {
         eq(agents.companyId, input.companyId),
         inArray(agents.id, requested),
         ne(agents.status, "terminated"),
-      )).for("no key update");
+      )).orderBy(agents.id).for("no key update");
       if (found.length !== requested.length) {
         throw unprocessable("Share a dedicated account only with active agents in this company", { code: "dedicated_account_agent_invalid" });
       }

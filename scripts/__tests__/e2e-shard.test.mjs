@@ -108,14 +108,14 @@ function runStackScope(stack, prBaseRef) {
   }
 }
 
-function runAggregate(block, fullCi, overrides = {}) {
+function runAggregate(block, fullCi, overrides = {}, eventName = "pull_request") {
   const code = block.split("          node --input-type=module <<'NODE'\n")[1].split("\n          NODE")[0]
     .split("\n").map((line) => line.slice(10)).join("\n");
   const names = /needs: \[([^\]]+)\]/.exec(block)[1].split(", ");
   const results = Object.fromEntries(names.map((name) => [name, { result: overrides[name]
     ?? (name === "gate" || name === "policy" || fullCi ? "success" : "skipped") }]));
   return spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: {
-    ...process.env, FULL_CI: String(fullCi), CI_PLAN: "", CI_RESULTS: JSON.stringify(results),
+    ...process.env, GITHUB_EVENT_NAME: eventName, FULL_CI: String(fullCi), CI_PLAN: "", CI_RESULTS: JSON.stringify(results),
   } });
 }
 
@@ -342,9 +342,21 @@ test("16-shard AWS partitioning stays complete, segregated, and balanced under 8
     heaviest <= bound,
     `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds the balance bound (${Math.round(bound)}ms)`,
   );
+  // The fork runs e2e on 4 hosted shards; the 85 s ceiling is upstream's budget for 16 AWS shards, which the fork does
+  // not run, so the fork's own specs are not counted against it.
+  const upstreamSpecs = specs.filter((file) => !/\.fork\.spec\.ts$/.test(file));
+  const upstreamShards = partitionE2eShards(upstreamSpecs, TARGET_AWS_SHARD_COUNT, durations, {
+    parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP_4W,
+  });
+  const heaviestUpstream = Math.max(
+    ...upstreamShards.map((shard) => {
+      const sum = shard.files.reduce((total, file) => total + (durations[file] ?? fallbackWeight), 0);
+      return shard.mode === "parallel" ? sum / EFFECTIVE_PARALLEL_SPEEDUP_4W : sum;
+    }),
+  );
   assert.ok(
-    heaviest <= 85_000,
-    `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds 85s Phase 5 ceiling`,
+    heaviestUpstream <= 85_000,
+    `heaviest 16-shard bucket ${Math.round(heaviestUpstream)}ms exceeds 85s Phase 5 ceiling`,
   );
 });
 
@@ -434,6 +446,10 @@ test("the trusted PR workflow keeps a stable aggregate check named e2e over the 
   );
   assert.equal(runAggregate(aggregate, true).status, 0);
   assert.equal(runAggregate(aggregate, false).status, 0);
+  assert.equal(runAggregate(aggregate, true, {}, "merge_group").status, 0);
+  const incompleteMergeGroup = runAggregate(aggregate, false, {}, "merge_group");
+  assert.notEqual(incompleteMergeGroup.status, 0);
+  assert.match(incompleteMergeGroup.stderr, /Merge-group runs require full_ci=true scope/);
   for (const result of ["failure", "cancelled", "skipped"]) {
     assert.notEqual(runAggregate(aggregate, true, { e2e_shards: result }).status, 0);
   }

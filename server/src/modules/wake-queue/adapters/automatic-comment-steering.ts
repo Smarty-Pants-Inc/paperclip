@@ -1,4 +1,5 @@
 import { and, eq, isNull } from "drizzle-orm";
+import { providerInputRedactor } from "../../../services/provider-input-redaction.js";
 import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { logger } from "../../../middleware/logger.js";
@@ -77,7 +78,7 @@ export async function steerCommittedQueuedComment(
     const manual = await resumePendingManualSteer(db, row.issue, row.run);
     if (manual) return manual;
   }
-  const head = await findAutomaticSteeringHead(db, row.issue, row.run, !split);
+  const head = await findAutomaticSteeringHead(db, row.issue, row.run, true);
   if (!head) return;
   if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
@@ -91,7 +92,7 @@ export async function steerCommittedQueuedComment(
   ));
   if (!wake || wake.payload?.issueId !== scope.issueId ||
       !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (isAnswer && (!answeredByUserId || split || queuedInteractionId(wake.payload) !== head.commentId ||
+  if (isAnswer && (!answeredByUserId || queuedInteractionId(wake.payload) !== head.commentId ||
       wake.payload?.interactionStatus !== "answered")) return;
   if (!isAnswer && wake.payload?.mutation === "interaction") return;
   const comment = isAnswer ? undefined : (await db.select().from(issueComments).where(and(
@@ -125,10 +126,15 @@ export async function steerCommittedQueuedComment(
         entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
   } else if (entry.source?.kind === "interaction") return;
   if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
+  // Ours: an automatic steer goes only when the live run's input can be masked (provider-input-redaction.ts). Otherwise
+  // the message stays queued for the next run, whose preparation masks it or fails; a goal-comment steer refused for
+  // the same reason is not sent here instead.
+  if (!await providerInputRedactor(db, { companyId: scope.companyId, issueId: scope.issueId, runId: row.run.id })
+    .then(() => true, () => false)) return;
   const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
     targetRunId: row.run.id, commentId: head.commentId });
   const accepted = split
-    ? await createAutomaticQueuedCommentSteering(db)(input)
+    ? await createAutomaticQueuedCommentSteering(db, isAnswer ? { automaticAnswer: true } : {})(input)
     : await createBoardQueuedCommentSteering(db, {
       requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
       ...(isAnswer ? { automaticAnswer: true as const } : {}),

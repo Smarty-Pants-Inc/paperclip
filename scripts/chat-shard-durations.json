@@ -5,8 +5,8 @@
     "github-actions:45592683902@57638686dc"
   ],
   "coverage": {
-    "measured": 28,
-    "inventory": 28
+    "measured": 27,
+    "inventory": 27
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
@@ -17,10 +17,13 @@
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
+    "server/src/__tests__/chat-channels/github-review-head-writes.fork.integration.test.ts": 3437,
+    "server/src/__tests__/chat-channels/github-review-opening.fork.integration.test.ts": 25000,
     "server/src/__tests__/chat-channels/github-review-order.integration.test.ts": 191220,
+    "server/src/__tests__/chat-channels/github-review-publications.fork-saved-instructions.integration.test.ts": 10000,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
-    "server/src/__tests__/chat-channels/github-review-release.integration.test.ts": 15595,
     "server/src/__tests__/chat-channels/github-review-return-read.integration.test.ts": 20000,
+    "server/src/__tests__/chat-channels/github-review-response-head-writes.fork.integration.test.ts": 17384,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,

@@ -27,7 +27,8 @@ import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../serv
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
-import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -102,7 +103,9 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "../application/ports.js";
-import type { FreshIssueRunStore } from "../application/fresh-issue-run.js";
+import type { AnswerContinuation, FreshIssueRunStore } from "../application/fresh-issue-run.js";
+import { answerCustody } from "../../../services/question-response-delivery.js";
+import { readTaskRetryIntent } from "../../../services/task-retry.js";
 import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admission.js";
 import type { RunSummary } from "../application/types.js";
 
@@ -265,6 +268,83 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
     getRoutineEnv: deps.getRoutineEnv,
     resolveSessionBeforeForWakeup: deps.resolveSessionBeforeForWakeup,
   };
+}
+
+/** Both fresh admission and release hold the task lock. Answer custody is independent
+ * of the comment batch: even an exact interrupt can take all of this person's answers. */
+async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, continuation?: AnswerContinuation) {
+  const { companyId, agentId, contextSnapshot } = seed;
+  const issueId = readNonEmptyString(contextSnapshot?.issueId);
+  if (issueId && continuation?.retryId) {
+    // Background recovery and budget resumption also dispatch Task Retry on
+    // behalf of a user. Only the original, deliberate click lifts a Stop.
+    const [receipt] = await tx.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.id, continuation.retryId), eq(agentWakeupRequests.requestedByActorId, continuation.userId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    ));
+    const retry = readTaskRetryIntent(receipt?.payload);
+    if (retry?.generationId !== continuation.retryId || retry.initiatedBy || retry.actorId !== continuation.userId ||
+        receipt.idempotencyKey === `task-retry:budget-resume:${retry.sourceRunId}`) continuation = undefined;
+  } else if (issueId && continuation?.commentId &&
+      !(await undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, [continuation.commentId], continuation.userId)).length) {
+    continuation = undefined;
+  }
+  // Stamp the current conversation generation under the caller's issue lock before inserting the run
+  // and reserving held answers, so post-/new sends from the conversation outbox match the new session.
+  let effectiveSeed = seed;
+  if (issueId && typeof contextSnapshot?.conversationSessionGeneration !== "number") {
+    const [chat] = await tx.select({
+      conversationAgentId: issues.conversationAgentId,
+      conversationSessionGeneration: issues.conversationSessionGeneration,
+    }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (chat?.conversationAgentId) {
+      effectiveSeed = {
+        ...seed,
+        contextSnapshot: { ...contextSnapshot, conversationSessionGeneration: chat.conversationSessionGeneration },
+      };
+    }
+  }
+  const [run] = await tx.insert(heartbeatRuns).values(effectiveSeed).returning();
+  if (issueId && run.retryOfRunId && !continuation) {
+    await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, run.retryOfRunId);
+  }
+  if (issueId && continuation && run.wakeupRequestId) {
+    // A model correction excludes unrelated queued comments, not the click's own answer.
+    const ids = await answerCustody.reserve(tx, { companyId, issueId, agentId, runId: run.id },
+      continuation.userId, continuation.retryId ?? run.wakeupRequestId, continuation.commentId);
+    if (ids) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: ids };
+  }
+  if (issueId && run.wakeupRequestId && readNonEmptyString(contextSnapshot?.wakeReason) === "issue_tree_resumed") {
+    const interruptedRunId = readNonEmptyString(contextSnapshot?.interruptedRunId);
+    const holdId = readNonEmptyString(contextSnapshot?.holdId);
+    const reservedIds = [...(Array.isArray(run.contextSnapshot?.stopHeldAnswerIds)
+      ? (run.contextSnapshot.stopHeldAnswerIds as string[]) : [])];
+    if (interruptedRunId && isUuidLike(interruptedRunId) && holdId && isUuidLike(holdId)) {
+      const inherited = await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, interruptedRunId, { pauseHoldId: holdId });
+      if (inherited?.length) for (const answerId of inherited) if (!reservedIds.includes(answerId)) reservedIds.push(answerId);
+    }
+    const carriedIds = queuedCommentIdsFromRunContext(contextSnapshot);
+    if (interruptedRunId && isUuidLike(interruptedRunId) && carriedIds.length) {
+      const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId, commentIds: carriedIds });
+      const undelivered = carriedIds.filter(id => !delivered.has(id));
+      if (undelivered.length) {
+        const carriedComments = await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId })
+          .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+            inArray(issueComments.id, undelivered), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
+            sql`${issueComments.authorUserId} is not null`))
+          .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+        for (const comment of carriedComments) {
+          if (!comment.authorUserId) continue;
+          const ids = await answerCustody.reserve(tx, { companyId, issueId, agentId, runId: run.id },
+            comment.authorUserId, run.wakeupRequestId, comment.id, undefined, { treeResumeFromRunId: interruptedRunId });
+          if (ids?.length) for (const answerId of ids) if (!reservedIds.includes(answerId)) reservedIds.push(answerId);
+        }
+      }
+    }
+    if (reservedIds.length) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: reservedIds };
+  }
+  return run;
 }
 
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
@@ -647,25 +727,21 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
-      const newRun = await tx
-        .insert(heartbeatRuns)
-        .values({
-          companyId: input.deferredAgent.companyId,
-          agentId: input.deferredAgent.id,
-          invocationSource: input.source,
-          triggerDetail: input.triggerDetail,
-          status: "queued",
-          wakeupRequestId: input.wakeId,
-          retryOfRunId: input.authorizedFailedChatRetry
-            ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
-            : null,
-          contextSnapshot: input.contextSnapshot,
-          responsibleUserId: input.responsibleUserId,
-          sessionIdBefore: input.sessionBefore,
-          continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
-        })
-        .returning()
-        .then((rows) => rows[0]);
+      const newRun = await insertIssueRun(tx, {
+        companyId: input.deferredAgent.companyId,
+        agentId: input.deferredAgent.id,
+        invocationSource: input.source,
+        triggerDetail: input.triggerDetail,
+        status: "queued",
+        wakeupRequestId: input.wakeId,
+        retryOfRunId: input.authorizedFailedChatRetry
+          ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
+          : null,
+        contextSnapshot: input.contextSnapshot,
+        responsibleUserId: input.responsibleUserId,
+        sessionIdBefore: input.sessionBefore,
+        continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
+      }, input.answerContinuation);
 
       // `claimDeferredWakeForPromotion` already moved this row off
       // `deferred_issue_execution` inside this same transaction, so no
@@ -839,6 +915,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         })
         .returning()
         .then((rows) => rows[0]);
+      await answerCustody.inherit(tx, { companyId, issueId: issue.id, agentId: recoveryAgent.id, runId: queuedRun.id }, finishingRun.id);
 
       await tx
         .update(agentWakeupRequests)
@@ -905,6 +982,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         })
         .returning()
         .then((rows) => rows[0]);
+      await answerCustody.inherit(tx, { companyId, issueId: issue.id, agentId: recoveryAgent.id, runId: queuedRun.id }, finishingRun.id);
 
       await tx
         .update(agentWakeupRequests)
@@ -1032,6 +1110,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     const [agent] = await tx.select({ lifecycleState: agents.lifecycleState }).from(agents)
       .where(and(eq(agents.id, run.agentId), eq(agents.companyId, issue.companyId)));
     if (agent && !["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return false;
+  }
+  if (await hasActiveAcceptedNativeSuccessResult(tx, { companyId: issue.companyId, issueId: issue.id, runId: run.id })) {
+    return false;
   }
 
   const existing = await tx
@@ -1892,6 +1973,7 @@ export function createFreshIssueRunStore(
         ? await tx.select({
             id: agentWakeupRequests.id,
             reason: agentWakeupRequests.reason,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
           }).from(agentWakeupRequests).where(and(
@@ -1915,12 +1997,9 @@ export function createFreshIssueRunStore(
     notifyRunMilestones(issueId) {
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
-    async insertQueuedRun(seed) {
+    async insertQueuedRun(seed, continuation) {
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
-      const [run] = await tx.insert(heartbeatRuns).values({
-        ...seed, companyId, status: "queued",
-      }).returning();
-      return run;
+      return insertIssueRun(tx, { ...seed, companyId, status: "queued" }, continuation);
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {
       const inCompany = eq(agentWakeupRequests.companyId, companyId);

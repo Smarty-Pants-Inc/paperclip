@@ -3900,6 +3900,23 @@ export function accessRoutes(
       ) {
         throw notFound("Invite not found");
       }
+      if (canReplayHumanInviteAccept && existingJoinRequestForInvite?.requestingUserId) {
+        // Fork: a used invite finishes a join. A person whose access an admin ended comes back only with a new invite.
+        const endedMembership = await db
+          .select({ status: companyMemberships.status })
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.companyId, companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, existingJoinRequestForInvite.requestingUserId),
+            ),
+          )
+          .then((rows) => rows.find((row) => row.status === "archived" || row.status === "suspended"));
+        if (endedMembership) {
+          throw conflict("Your access to this company has ended. Ask an admin for a new invite.");
+        }
+      }
       const replayJoinRequestId = inviteAlreadyAccepted
         ? existingJoinRequestForInvite?.id ?? null
         : null;
@@ -4873,11 +4890,39 @@ export function accessRoutes(
       await assertInstanceAdmin(req);
       assertAccessAdminVisible();
       const userId = req.params.userId as string;
-      await access.setUserCompanyAccess(
+      const changes = await access.setUserCompanyAccess(
         userId,
         req.body.companyIds ?? [],
         { actorUserId: req.actor.userId ?? null },
       );
+      const actorId = req.actor.userId ?? "board";
+      for (const membership of changes.archived) {
+        await logActivity(db, {
+          companyId: membership.companyId,
+          actorType: "user",
+          actorId,
+          action: "company_member.archived",
+          entityType: "company_membership",
+          entityId: membership.id,
+          details: {
+            principalId: membership.principalId,
+          },
+        });
+      }
+      for (const membership of [...changes.reactivated, ...changes.inserted]) {
+        await logActivity(db, {
+          companyId: membership.companyId,
+          actorType: "user",
+          actorId,
+          action: "company_member.updated",
+          entityType: "company_membership",
+          entityId: membership.id,
+          details: {
+            membershipRole: membership.membershipRole,
+            status: membership.status,
+          },
+        });
+      }
       res.json(await loadUserCompanyAccessResponse(db, access, userId));
     }
   );

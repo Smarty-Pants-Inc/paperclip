@@ -26,9 +26,9 @@ export type { LifecycleDriver, LifecycleAgent, LifecycleFailure } from "./applic
 const wakes = new WeakMap<Db, () => void>();
 
 const workers = new WeakMap<Db, ReturnType<typeof createLifecycleWorker>>();
-export function configureAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun = () => true) {
+export function configureAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun = () => true, onSettled?: () => void) {
   assertRootDatabase(db);
-  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun);
+  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun, onSettled);
   workers.set(db, worker);
   return worker;
 }
@@ -139,15 +139,30 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       scheduleAgentLifecycle(db, id);
       return agent;
     },
-    /** `beforeLock` runs first in the transaction, before any agent row lock; it may throw to refuse. */
+    /** Several agents of ONE company configured in ONE transaction, in a stable order (agent id): all are written or
+     * none, and a refusal for any of them changes nothing. */
+    async updateConfigurations(items: Array<{ id: string; data: AgentConfigurationPatch }>, options?: UpdateAgentOptions) {
+      const ordered = [...items].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      const first = ordered[0] ? await records.getById(ordered[0].id) : null;
+      if (!first) return [];
+      const updated = await effects.transaction(db, first.companyId, async (tx, publications) => {
+        const done: Array<Awaited<ReturnType<typeof updateAgentConfiguration>>> = [];
+        for (const item of ordered) done.push(await updateAgentConfiguration(tx, effects, item.id, item.data, options, publications));
+        return done;
+      });
+      for (const item of ordered) scheduleAgentLifecycle(db, item.id);
+      return updated;
+    },
+    /** `beforeLock` runs first in the transaction, before any agent row lock; it may throw to refuse. `reason` names the
+     * hold a pause adds (default "manual"): a refused write leaves no hold behind. */
     async updateAndTransition(id: string, command: "pause" | "resume" | "terminate", data: AgentConfigurationPatch, options?: UpdateAgentOptions,
-      beforeLock?: (tx: Db) => Promise<void>) {
+      beforeLock?: (tx: Db) => Promise<void>, reason?: string) {
       const existing = await records.getById(id);
       if (!existing) return null;
       const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
         await beforeLock?.(tx);
         await updateAgentConfiguration(tx, effects, id, data, options, publications);
-        await createLifecycleStore(tx, effects).change(id, command, { reason: command === "resume" ? "user" : "manual" });
+        await createLifecycleStore(tx, effects).change(id, command, { reason: reason ?? (command === "resume" ? "user" : "manual") });
         return agentRecords(tx, effects).getById(id);
       });
       scheduleAgentLifecycle(db, id);
@@ -162,9 +177,22 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   };
 }
 
+/** The server's delivery registration of the agent lifecycle queue. Its pass starts agents' work without waiting
+ * for it, so one agent's slow step does not hold every other agent's lifecycle work. */
+export function agentLifecycleDeliveryTask(lifecycle: Pick<ReturnType<typeof startAgentLifecycle>, "dispatch" | "hasPending" | "nextRunAt">) {
+  return {
+    retryMs: 1_000,
+    run: () => lifecycle.dispatch(),
+    hasPending: () => lifecycle.hasPending(),
+    nextRunAt: () => lifecycle.nextRunAt(),
+  };
+}
+
 export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun: () => boolean) {
-  const worker = configureAgentLifecycle(db, effects, driver, canRun);
+  // Work a dispatch started wakes the coordinator when it ends, to pick up what is due next.
+  const worker = configureAgentLifecycle(db, effects, driver, canRun, () => wakes.get(db)?.());
   let running: Promise<void> | undefined;
+  let dispatching: Promise<void> | undefined;
   let stopped = false;
   let nextDeadline: number | null = null;
   const recoveryStartedAt = new Date();
@@ -228,11 +256,22 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
         await worker.sweep();
       })().finally(() => { running = undefined; });
     },
+    /** The coordinator's pass: as `sweep`, but it starts the due agents' work and does not wait for it. */
+    dispatch() {
+      if (stopped || !canRun()) return Promise.resolve();
+      return dispatching ??= (async () => {
+        try { await projectCompanyHolds(db, effects); }
+        catch (error) { effects.reportFailure({ stage: "policy_scan" }, error); throw error; }
+        try { await recoverPage(); }
+        catch (error) { effects.reportFailure({ stage: "scan" }, error); throw error; }
+        await worker.dispatch();
+      })().finally(() => { dispatching = undefined; });
+    },
     async stop() {
       stopped = true;
       wakes.delete(db);
       workers.delete(db);
-      try { await running; } finally { await worker.stop(); }
+      try { await running; await dispatching; } finally { await worker.stop(); }
     },
   };
 }

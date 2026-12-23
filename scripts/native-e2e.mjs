@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+// Runs the Playwright configs the e2e shards leave out, as listed in
+// tests/e2e/native-configs.json. A strict config's failure fails the run; a
+// report config's failure is a warning with its recorded reason, so a red
+// suite stays visible without blocking until it is fixed and made strict.
+//
+//   node scripts/native-e2e.mjs --check   only the listing guard: every
+//                                         tests/e2e/playwright-*.config.ts
+//                                         is listed, every listed one exists
+//   node scripts/native-e2e.mjs           the guard, then every config
+//
+// The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
+// native configs add a NODE_OPTIONS loader that the server's own UI build
+// child inherits and cannot run under. Native configs need
+// PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY (doc/composer-stop.md).
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const E2E = path.join(ROOT, "tests/e2e");
+const LIST = path.join(E2E, "native-configs.json");
+const SHARD_CONFIG = "playwright.config.ts";
+
+function readList() {
+  const list = JSON.parse(readFileSync(LIST, "utf8"));
+  if (list.version !== 1 || !Array.isArray(list.configs)) throw new Error(`${LIST}: version 1 with a configs array required`);
+  for (const entry of list.configs) {
+    if (!["strict", "report"].includes(entry.mode)) throw new Error(`${entry.config}: mode must be strict or report`);
+    if (entry.mode === "report" && !entry.reason) throw new Error(`${entry.config}: a report config needs its reason`);
+    if (entry.server && !["local_trusted", "authenticated"].includes(entry.server)) throw new Error(`${entry.config}: unknown server ${entry.server}`);
+    if (entry.server && !Number.isInteger(entry.port)) throw new Error(`${entry.config}: a server config needs its port`);
+  }
+  return list.configs;
+}
+
+function check(configs) {
+  const listed = configs.map((entry) => entry.config);
+  const present = readdirSync(E2E).filter((name) => /^playwright-.+\.config\.ts$/.test(name));
+  const problems = [
+    ...present.filter((name) => !listed.includes(name)).map((name) => `${name} is not listed in tests/e2e/native-configs.json, so no CI job runs it`),
+    ...listed.filter((name) => !present.includes(name)).map((name) => `${name} is listed but missing`),
+    ...listed.filter((name, i) => listed.indexOf(name) !== i).map((name) => `${name} is listed twice`),
+    ...listed.filter((name) => name === SHARD_CONFIG).map((name) => `${name} belongs to the e2e shards`),
+  ];
+  for (const problem of problems) console.error(`::error title=native e2e listing::${problem}`);
+  return problems.length === 0;
+}
+
+function run(command, args, env, label) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd: ROOT, env, stdio: "inherit", detached: label === "server" });
+    child.once("error", (error) => resolve({ code: 1, error }));
+    child.once("close", (code, signal) => resolve({ code: code ?? 1, signal }));
+    if (label === "server") resolve({ child });
+  });
+}
+
+async function waitForHealth(port, seconds) {
+  const deadline = Date.now() + seconds * 1000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (response.ok) return true;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return false;
+}
+
+function stopGroup(child) {
+  try { process.kill(-child.pid, "SIGTERM"); } catch {}
+}
+
+async function runConfig(entry) {
+  const name = entry.config.replace(/^playwright-|\.config\.ts$/g, "");
+  if (entry.server === "authenticated") return { name, outcome: "not run", detail: entry.reason };
+  const env = { ...process.env, PAPERCLIP_E2E_SKIP_LLM: "true" };
+  if (entry.native) {
+    for (const key of ["PAPERCLIP_STOP_FAKE_CODEX", "PAPERCLIP_RUNNER_BINARY"]) {
+      if (!env[key] || !existsSync(env[key])) return { name, outcome: "failed", detail: `${key} must name a built binary` };
+    }
+  }
+  let server = null;
+  if (entry.server) {
+    env.PAPERCLIP_E2E_PORT = String(entry.port);
+    const serverEnv = { ...env, PORT: String(entry.port), PAPERCLIP_INSTANCE_ID: `native-e2e-${name}` };
+    ({ child: server } = await run(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"], serverEnv, "server"));
+    if (!(await waitForHealth(entry.port, 240))) {
+      stopGroup(server);
+      return { name, outcome: "failed", detail: `its ${entry.server} server never answered /api/health on ${entry.port}` };
+    }
+  }
+  console.log(`::group::${entry.config} (${entry.mode})`);
+  // Each config keeps its own HTML report: the reporter empties its folder at
+  // every finish, and the configs share tests/e2e/playwright-report. The
+  // environment value wins over a config's outputFolder.
+  const reportEnv = { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(ROOT, "tests/e2e/playwright-report", `native-${name}`) };
+  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
+  console.log("::endgroup::");
+  if (server) stopGroup(server);
+  return { name, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
+}
+
+const configs = readList();
+if (!check(configs)) process.exit(1);
+if (process.argv.includes("--check")) {
+  console.log(`native e2e listing: ${configs.length} configs, none unlisted`);
+  process.exit(0);
+}
+
+const ordered = [...configs.filter((entry) => entry.mode === "strict"), ...configs.filter((entry) => entry.mode === "report")];
+const rows = [];
+let strictFailed = false;
+for (const entry of ordered) {
+  const result = await runConfig(entry);
+  rows.push({ ...result, mode: entry.mode, reason: entry.reason ?? "" });
+  if (result.outcome === "passed") continue;
+  if (entry.mode === "strict") {
+    strictFailed = true;
+    console.log(`::error title=native e2e strict::${entry.config} ${result.outcome}: ${result.detail}`);
+  } else {
+    const why = result.detail && result.detail !== entry.reason ? ` (${result.detail})` : "";
+    console.log(`::warning title=native e2e report-only::${entry.config} ${result.outcome}${why}; listed reason: ${entry.reason}`);
+  }
+}
+
+const summary = [
+  "| config | mode | result | detail |",
+  "| --- | --- | --- | --- |",
+  ...rows.map((row) => `| ${row.name} | ${row.mode} | ${row.outcome} | ${[...new Set([row.detail, row.mode === "report" ? row.reason : ""])].filter(Boolean).join("; ")} |`),
+].join("\n");
+console.log(summary);
+if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Native e2e\n\n${summary}\n`);
+process.exit(strictFailed ? 1 : 0);

@@ -4540,7 +4540,7 @@ mod tests {
         value["agentServerPackage"] = json!("pi-acp");
         value["agentServerVersion"] = json!("0.0.33");
         value["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-        value["agentRuntimeVersion"] = json!("1.10.0-snapshot.50c8fb1c0bd2");
+        value["agentRuntimeVersion"] = json!("1.10.0-snapshot.3949068b1b48");
         value["piThinkingLevel"] = json!("low");
         value["providerPolicy"] = json!({"readOnly": true});
         value["commandDigest"] = json!(current_digest);

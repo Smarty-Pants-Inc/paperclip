@@ -1,7 +1,16 @@
 import type { PrimaryAgentPreference, UpdatePrimaryAgent } from "@paperclipai/shared";
 import { api } from "./client";
 
+/** conversationIssueId: the owner's one conversation with the agent when the viewer may read it (read only for them), else null. */
+export interface PeoplePrimaryAgent { userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }
+
 export const primaryAgentApi = {
+  listOthers: (companyId: string) => api.get<PeoplePrimaryAgent[]>(`/companies/${companyId}/primary-agents`),
+  /** The agents the operator marks as principals' agents in this company; null while the mark is unset. */
+  listPrincipals: (companyId: string) => api.get<{ agentIds: string[] | null }>(`/companies/${companyId}/principal-agents`),
   get: (companyId: string) => api.get<PrimaryAgentPreference>(`/companies/${companyId}/primary-agent/me`),
+  /** An instance admin sets another named person's main agent. */
+  setForPerson: (companyId: string, userId: string, body: UpdatePrimaryAgent) =>
+    api.put<PrimaryAgentPreference>(`/companies/${companyId}/primary-agents/${encodeURIComponent(userId)}`, body),
   set: (companyId: string, body: UpdatePrimaryAgent) => api.put<PrimaryAgentPreference>(`/companies/${companyId}/primary-agent/me`, body),
 };

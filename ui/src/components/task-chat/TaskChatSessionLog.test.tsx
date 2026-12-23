@@ -67,7 +67,8 @@ describe("one current-run status surface", () => {
   ])("renders one status text during $phase and identity only for content", ({ items, input, label, header }) => {
     render(items, input);
     const line = container.querySelector('[data-testid="task-chat-status-line"]')!;
-    expect(line.textContent).toBe(`${label}9s`);
+    // The live clock trails the browser by one second (answer-clock.ts).
+    expect(line.textContent).toBe(`${label}8s`);
     expect(container.textContent?.split(label)).toHaveLength(2);
     expect(container.querySelectorAll('[aria-label="Elapsed run time"]')).toHaveLength(1);
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
@@ -93,7 +94,7 @@ describe("one current-run status surface", () => {
           status: "queued", execution, items: [], stopping: false, reconnecting: false,
         })} />
       </TaskChatSessionLogContext.Provider></MemoryRouter>));
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`${words}9s`);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`${words}8s`);
       expect(container.textContent?.split(words)).toHaveLength(2);
       expect(container.textContent).not.toMatch(/ahead|Configure/);
       expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
@@ -189,7 +190,7 @@ describe("one current-run status surface", () => {
     for (const [index, items] of [[], [thinking], [tool], [writing], [tool]].entries()) {
       vi.setSystemTime(start + (index + 1) * 10_000);
       render(items, index === 0 ? "Preparing run…" : undefined);
-      expect(container.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe(`${(index + 1) * 10}s`);
+      expect(container.querySelector('[aria-label="Elapsed run time"]')?.textContent).toBe(`${(index + 1) * 10 - 1}s`);
       expect(container.querySelectorAll('[data-clock-key]')).toHaveLength(1);
       expect(container.querySelector('[data-clock-key]')?.getAttribute("data-clock-key")).toBe("run-1");
     }

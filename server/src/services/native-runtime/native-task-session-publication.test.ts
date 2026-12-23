@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { agents, agentTaskSessions, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agents, agentTaskSessions, companies, completionContracts, createDb, heartbeatRuns, issues,
+  nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
   CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -15,7 +16,6 @@ import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { PaperclipControlPlanePort, type PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { nativeTaskSessionPublicationHandled, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
-
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NATIVE_PUBLICATION_TEST_DATABASE_URL");
 describe("accepted native task session publication", () => {
@@ -289,25 +289,17 @@ describe("accepted native task session publication", () => {
     expect((await f.read()).session?.lastRunId).toBe(f.binding.runId);
   });
 
-  it("does not block completeRun's issue KEY SHARE during task-session publication", async () => {
+  it("does not block completeRun's issue KEY SHARE while publishing", async () => {
     const f = await fixture(); let release!: () => void; let locked!: () => void;
     const ready = new Promise<void>(resolve => { locked = resolve; });
     const hold = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.execute(sql`set local lock_timeout = '1s'`);
       await tx.select().from(issues).where(eq(issues.id, f.binding.issueId)).for("key share"); locked(); await hold;
     });
-    void blocker.catch(() => undefined);
-    try {
-      await Promise.race([ready, blocker]);
-      await measured.execute(sql`set lock_timeout = '5s'`);
-      await f.port.checkpointSession(f.snapshot);
-      expect((await f.read()).session?.lastRunId).toBe(f.binding.runId);
-    } finally {
-      release();
-      await Promise.allSettled([blocker]);
-      await measured.execute(sql`set lock_timeout = '0'`);
-    }
+    await ready;
+    try { await f.port.checkpointSession(f.snapshot); }
+    finally { release(); await blocker; }
+    expect((await f.read()).session?.lastRunId).toBe(f.binding.runId);
   });
 
   it("rechecks the owner clock and issue authority after an issue lock wait", async () => {

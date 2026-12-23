@@ -11,7 +11,9 @@ import {
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
   isPrivateToolCallHttpRequest,
+  isPrivateChatMessageHttpRequest,
   shouldSilenceHttpSuccessLog,
+  isPrivatePersonTextHttpRequest,
 } from "./http-log-policy.js";
 import {
   redactSensitive,
@@ -137,6 +139,33 @@ function abortedRequestMessage(req: IncomingMessage, res: ServerResponse) {
   return `${req.method} ${requestLogUrl(req)} — request aborted${res.headersSent ? " during response" : " before response"}`;
 }
 
+/** A V8 stack frame line: "at <function> (<file>:<line>:<column>)" or "at <file>:<line>:<column>". */
+const STACK_FRAME = /^\s+at (?:[^\s()][^()]* \([^()]+:\d+:\d+\)|[^\s()][^()]*:\d+:\d+)$/;
+
+/**
+ * An error's root cause without its message: its type, its code and its stack frames (the stack's first line, which
+ * repeats the message, is dropped). For failures whose message may quote what a person wrote.
+ */
+function contentFreeErrorCause(error: unknown): { name: string; code?: string | number; stack?: string } {
+  if (!error || typeof error !== "object") return { name: "Error" };
+  const record = error as { name?: unknown; message?: unknown; code?: unknown; stack?: unknown };
+  const name = typeof record.name === "string" && record.name ? record.name : "Error";
+  const code = typeof record.code === "string" || typeof record.code === "number" ? record.code : undefined;
+  // The frames come only from what follows the stack's exact "<name>: <message>" header. A message can span lines
+  // (a database error quotes its bound parameters, such as a comment's text) and a line of it can even look like a
+  // frame, so a stack that does not start with that exact header keeps no frames at all. Causes are never read.
+  const message = typeof record.message === "string" ? record.message : "";
+  const header = message ? `${name}: ${message}` : name;
+  let frames = "";
+  if (typeof record.stack === "string" && record.stack.startsWith(header)) {
+    const rest = record.stack.slice(header.length);
+    if (rest.startsWith("\n")) {
+      frames = rest.slice(1).split("\n").filter((line) => STACK_FRAME.test(line)).slice(0, 25).join("\n");
+    }
+  }
+  return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
+}
+
 export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
@@ -219,6 +248,8 @@ export function createHttpLogger(baseLogger: Logger) {
       if (abortedMessage) return abortedMessage;
       if (
         isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -239,6 +270,17 @@ export function createHttpLogger(baseLogger: Logger) {
       if (isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
       }
+      if (isPrivateChatMessageHttpRequest(requestClassificationUrl(req))) {
+        return { ...value, err: { type: "Error", message: "Chat message request failed" } };
+      }
+      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
+        // An Error, so the logger's error serializer keeps its stack and code; its message and stack header are generic.
+        const cause = contentFreeErrorCause(_err ?? (_res as any).err);
+        const err = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
+        err.name = cause.name;
+        err.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
+        return { ...value, err };
+      }
       // pino-http serializes res.err independently of customProps/errorContext.
       // Do not rely on a particular error handler having sanitized an SDK Error.
       return isPrivateWebhook(req)
@@ -254,13 +296,21 @@ export function createHttpLogger(baseLogger: Logger) {
         if (/^\/mcp\/(?:oauth|paperclip)(?:\/|$)/.test(requestClassificationUrl(req) ?? "")) {
           return { reqBody: "[REDACTED]", ...(ctx ? { errorContext: { name: "Error" } } : {}) };
         }
-        if (isPrivateWebhook(req) || isPrivateMuseHttpRequest(requestClassificationUrl(req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))) {
+        if (isPrivateWebhook(req) || isPrivateMuseHttpRequest(requestClassificationUrl(req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))
+          || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+          || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))) {
           // Omit, rather than recursively redact, the entire provider payload.
           // This applies equally before/after parsing and with/without context.
           return {
             reqBody: "[REDACTED]",
             ...(ctx || (res as any).err
-              ? { errorContext: { name: "Error" } }
+              ? {
+                  // A server fault on a person-text route keeps its root cause (type, code, stack frames), never
+                  // its message, which may quote what the person wrote.
+                  errorContext: res.statusCode >= 500 && isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                    ? contentFreeErrorCause((res as any).err ?? ctx?.error)
+                    : { name: "Error" },
+                }
               : {}),
           };
         }

@@ -18,10 +18,12 @@ import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
+import { hireMaySetPrimary } from "../lib/request-attribution.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
 import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { lockAgentWork } from "./hiring-manager.js";
+import { accessService } from "./access.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
@@ -116,8 +118,29 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
     }))).onConflictDoNothing();
   }
   await agentCredentialService(txDb).syncAgentSecretBindings(created, txDb);
-  if (!options?.setupOnly && options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
+  if (!options?.setupOnly && options?.createdByUserId && hireMaySetPrimary(options.createdByUserId) && !readBuiltInAgentMarker(created.metadata)) {
     await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id);
+  }
+}
+
+type HiredAgentMembershipWriter = Pick<ReturnType<typeof accessService>, "ensureMembership" | "setPrincipalPermission">;
+
+/**
+ * The active member membership and tasks:assign grant a hire through the agent
+ * routes gives the new agent, pending approval or not. Pass the access service
+ * bound to the hire's transaction, so they commit or roll back with the agent row.
+ */
+export async function grantHiredAgentMembership(access: HiredAgentMembershipWriter, companyId: string, agentId: string,
+  grantedByUserId: string | null) {
+  await access.ensureMembership(companyId, "agent", agentId, "member", "active");
+  await access.setPrincipalPermission(companyId, "agent", agentId, "tasks:assign", true, grantedByUserId);
+}
+
+/** initializeAgentHire, then the hire's membership and tasks:assign grant in the same transaction. A setup-only draft gets no membership. */
+export async function initializeAgentHireWithMembership(txDb: Db, created: AgentHireRecord, options?: CreateAgentOptions) {
+  await initializeAgentHire(txDb, created, options);
+  if (!options?.setupOnly) {
+    await grantHiredAgentMembership(accessService(txDb), created.companyId, created.id, options?.createdByUserId ?? null);
   }
 }
 

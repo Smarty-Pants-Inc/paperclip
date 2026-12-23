@@ -23,6 +23,7 @@ import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestat
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
+import { chatPinnedMessageBeaconSchema } from "./chat-pinned-message-beacon-schema.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
 import {
@@ -73,6 +74,7 @@ import {
   AGENT_PALETTE_IDS,
   AGENT_AVATAR_SIZES,
   CHARACTER_STATES,
+  CHARACTER_VERSIONS,
   agentAppearanceSchema,
   setAgentAvatarSchema,
   createAgentSchema,
@@ -110,6 +112,7 @@ import {
   updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
   addIssueCommentSchema,
   checkoutIssueSchema,
   linkIssueApprovalSchema,
@@ -426,34 +429,63 @@ const zodDef = (schema: z.ZodTypeAny): ZodDefAny =>
   schema._def as unknown as ZodDefAny;
 const zodTypeName = (schema: z.ZodTypeAny): string => zodDef(schema).type;
 
+// The schema a pipe describes to a client. A `.transform()` or `.pipe()` is a
+// pipe whose `in` is the schema of the value a client sends, so read `in`.
+// `z.preprocess(fn, schema)` is also a pipe, but its `in` is the preprocess
+// function (a `transform`) and its `out` is the schema, so read `out`.
+function pipeDescribedSchema(def: ZodDefAny): z.ZodTypeAny {
+  const input = def.in as z.ZodTypeAny;
+  return zodDef(input).type === "transform"
+    ? (def.out as z.ZodTypeAny)
+    : input;
+}
+
+// `.default()`, `.prefault()` and `.catch()` fill in a missing value, so a
+// client may omit the field. `.prefault()` is Zod 4's default that runs the
+// inner schema on the fallback value.
+const isFallbackWrapper = (type: string): boolean =>
+  type === "optional" ||
+  type === "default" ||
+  type === "prefault" ||
+  type === "catch";
+
 function unwrapSchema(schema: z.ZodTypeAny): z.ZodTypeAny {
   const def = zodDef(schema);
-  if (
-    def.type === "optional" ||
-    def.type === "default" ||
-    def.type === "catch"
-  ) {
+  // `.required()` on an optional field is `nonoptional`: the field is the inner
+  // type, and a client must send it.
+  if (isFallbackWrapper(def.type) || def.type === "nonoptional") {
     return unwrapSchema(def.innerType as z.ZodTypeAny);
   }
-  // A `.transform()` or `.pipe()` becomes a pipe. Read the input schema so the
-  // published contract describes the value a client sends.
   if (def.type === "pipe") {
-    return unwrapSchema(def.in as z.ZodTypeAny);
+    return unwrapSchema(pipeDescribedSchema(def));
   }
   return schema;
 }
 
+// `z.preprocess(fn, schema)` runs `fn` on the value a client sends before
+// `schema` checks it, so `fn` may fill in a field that `schema` requires: the
+// create-issue schemas fill in `status` from the assignee. The converter cannot
+// see which fields `fn` fills, so an object that a preprocess feeds lists none
+// of its fields as required. Listing one would tell a client to send a value
+// the server chooses for it.
+function isFedByPreprocess(schema: z.ZodTypeAny): boolean {
+  const def = zodDef(schema);
+  if (isFallbackWrapper(def.type) || def.type === "nonoptional") {
+    return isFedByPreprocess(def.innerType as z.ZodTypeAny);
+  }
+  if (def.type !== "pipe") return false;
+  return (
+    zodTypeName(def.in as z.ZodTypeAny) === "transform" ||
+    isFedByPreprocess(pipeDescribedSchema(def))
+  );
+}
+
 function isOptionalSchema(schema: z.ZodTypeAny): boolean {
   const def = zodDef(schema);
-  if (
-    def.type === "optional" ||
-    def.type === "default" ||
-    def.type === "catch"
-  ) {
-    return true;
-  }
+  if (isFallbackWrapper(def.type)) return true;
+  if (def.type === "nonoptional") return false;
   if (def.type === "pipe") {
-    return isOptionalSchema(def.in as z.ZodTypeAny);
+    return isOptionalSchema(pipeDescribedSchema(def));
   }
   if (def.type === "nullable") {
     return isOptionalSchema(def.innerType as z.ZodTypeAny);
@@ -610,7 +642,9 @@ function zodToOpenApiSchema(schema: z.ZodTypeAny): JsonSchema {
       if (!isOptionalSchema(value)) required.push(key);
     }
     const jsonSchema: JsonSchema = { type: "object", properties };
-    if (required.length > 0) jsonSchema.required = required;
+    if (required.length > 0 && !isFedByPreprocess(schema)) {
+      jsonSchema.required = required;
+    }
     // A `.strict()` Zod object forbids an unknown key. Zod 4 records that as a
     // `never` catchall. Publish the constraint as `additionalProperties: false`,
     // so a client, a gateway, or a handler that treats the contract as
@@ -666,6 +700,24 @@ function normalizeResponses(responses: Record<string, OpenApiResponse> = {}) {
   );
 }
 
+// `.describe()` returns a new schema that holds the text, so on
+// `z.string().optional().describe("...")` the text sits on the `optional`
+// wrapper, and on `z.string().describe("...").optional()` it sits on the inner
+// string. Read each wrapper from the outside in and take the first text.
+function describedSchemaText(schema: z.ZodTypeAny): string | undefined {
+  let current: z.ZodTypeAny | undefined = schema;
+  while (current) {
+    if (typeof current.description === "string" && current.description.length > 0) {
+      return current.description;
+    }
+    const def = zodDef(current);
+    current = (def.type === "pipe" ? def.in : def.innerType) as
+      | z.ZodTypeAny
+      | undefined;
+  }
+  return undefined;
+}
+
 function parametersFromSchema(
   schema: z.ZodTypeAny,
   location: "path" | "query" | "header",
@@ -673,12 +725,20 @@ function parametersFromSchema(
   const objectSchema = unwrapSchema(schema);
   if (zodTypeName(objectSchema) !== "object") return [];
   const shape = zodDef(objectSchema).shape as Record<string, z.ZodTypeAny>;
-  return Object.entries(shape).map(([name, value]) => ({
-    name,
-    in: location,
-    required: location === "path" ? true : !isOptionalSchema(value),
-    schema: zodToOpenApiSchema(value),
-  }));
+  const fedByPreprocess = isFedByPreprocess(schema);
+  return Object.entries(shape).map(([name, value]) => {
+    const description = describedSchemaText(value);
+    return {
+      name,
+      in: location,
+      required:
+        location === "path"
+          ? true
+          : !fedByPreprocess && !isOptionalSchema(value),
+      ...(description ? { description } : {}),
+      schema: zodToOpenApiSchema(value),
+    };
+  });
 }
 
 class OpenAPIRegistry {
@@ -1604,6 +1664,8 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/primary-agents",
+  "GET /api/companies/{companyId}/principal-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
@@ -1704,6 +1766,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
+  "PUT /api/companies/{companyId}/primary-agents/{userId}",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -3498,10 +3561,10 @@ registry.registerPath({
   path: "/api/agent-avatars/{version}/{palette}/{file}",
   tags: ["agents"],
   summary: "Render or retrieve a public preset agent portrait",
-  description: "On-demand PNG artwork; no agent or company lookup. Logical size determines face detail independently of density. View defaults to front; portrait tilts the character upward and slightly to the side for larger card artwork. Background defaults to transparent; paperclip-dark supplies the opaque Paperclip dark-mode background for Slack exports. Successful URLs are immutable for one year and return a content-derived ETag. Cache entries regenerate after deletion.",
+  description: "On-demand PNG artwork; no agent or company lookup. Logical size determines face detail independently of density. Version is cap-v1, or a character set added by this server's character pack; any other version returns 400. View defaults to front; for cap-v1, portrait tilts the character upward and slightly to the side for larger card artwork, and a pack's set serves its front still for both views. Background defaults to transparent; paperclip-dark supplies the opaque Paperclip dark-mode background for Slack exports. Successful URLs are immutable for one year and return a content-derived ETag. Cache entries regenerate after deletion.",
   request: {
     params: z.object({
-      version: z.literal("cap-v1"),
+      version: z.enum(CHARACTER_VERSIONS),
       palette: z.enum([...AGENT_PALETTE_IDS, "muted-dream"]),
       file: z.enum(CHARACTER_STATES.map(pose => `${pose}.png`)),
     }),
@@ -4760,17 +4823,52 @@ registry.registerPath({
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({
-      view: z.enum(["compact", "index", "rows"]).optional(),
+      view: z.enum(["compact", "index", "rows"]).optional().describe("Response projection: index (membership and order only), rows (visible rows without task bodies) or compact (board row contract). Omit for the full compatibility response."),
       ids: z.string().optional().describe("One to 100 comma-separated task UUIDs; requires index or rows without attention."),
       parentIds: z.string().optional().describe("One to 100 comma-separated parent UUIDs; requires index or rows without attention."),
-      oneChildPerParent: z.boolean().optional().describe("Return at most one readable child per parent; requires view=index and parentIds."),
-      limit: z.number().int().min(1).max(1000).optional().describe("Page size; defaults to 500, at most 1000. Check X-Paperclip-Has-More (call_api: pagination.hasMore) for more results."),
+      oneChildPerParent: z.boolean().optional().describe("Return at most one readable child per parent; requires view=index and parentIds. The child kept for a parent is the first one in the requested order. Rows are ordered by parent id first, and limit and offset count these rows (one per parent). Page with offset: X-Paperclip-Next-After-Id is not set."),
+      limit: z.number().int().min(1).max(1000).optional().describe("Page size; defaults to 500, at most 1000. Check X-Paperclip-Has-More (call_api: pagination.hasMore) for more results. An actor without company-wide read access gets no pagination headers."),
       offset: z.number().int().min(0).optional().describe("Rows to skip; use X-Paperclip-Next-Offset (call_api: pagination.nextOffset) from the previous page."),
-      sortField: z.enum(["updated", "created", "id"]).optional(),
-      sortDir: z.enum(["asc", "desc"]).optional(),
+      sortField: z.enum(["updated", "created", "id"]).optional().describe("Sort by last update, creation time or task id. id and created are not allowed with attention=blocked. id with sortDir=asc enables afterId cursor paging, except with oneChildPerParent."),
+      sortDir: z.enum(["asc", "desc"]).optional().describe("Sort direction for sortField."),
       afterId: z.string().uuid().optional().describe("Cursor paging: return rows after this task UUID; requires sortField=id, sortDir=asc and no offset. Use X-Paperclip-Next-After-Id (call_api: pagination.nextAfterId)."),
       channel: z.string().max(140).optional().describe("Filter by channel UUID, exact path ('build/auth' or '#build/auth'), or subtree prefix ('build/' or 'build/*'). Inaccessible private channels are excluded."),
       kvLabel: z.union([z.string().max(256), z.array(z.string().max(256)).max(16)]).optional().describe("Filter by key-value label expression ('key', 'key=value', or 'key=v1|v2'). Repeat to combine with AND."),
+      status: z.union([z.string(), z.array(z.string())]).optional().describe("Filter by task status: one value, a comma-separated list, or a repeated parameter. Statuses: backlog, todo, in_progress, in_review, done, blocked, cancelled."),
+      displayStatus: z.union([z.string(), z.array(z.string())]).optional().describe("Filter by display status (status as shown, with monitoring): one value, a comma-separated list, or a repeated parameter. Values: backlog, todo, in_progress, monitoring, in_review, done, blocked, cancelled."),
+      assigneeAgentId: z.string().optional().describe("Filter by assignee agent UUID, or the word null for tasks with no assignee agent. An empty value is ignored; anything else is refused with 422."),
+      assigneeUserId: z.string().optional().describe("Filter by assignee user id. The value me means the signed-in user and is Board only (403 for other actors)."),
+      participantAgentId: z.string().uuid().optional().describe("Filter to tasks the agent with this UUID participated in."),
+      touchedByUserId: z.string().optional().describe("Filter to tasks the user touched (inbox participation). The value me means the signed-in user and is Board only (403 for other actors)."),
+      unreadForUserId: z.string().optional().describe("Filter to tasks with unread activity for the user. The value me means the signed-in user and is Board only (403 for other actors)."),
+      inboxArchivedByUserId: z.string().optional().describe("Filter to tasks that are visible in the user's inbox (not archived for that user). The value me means the signed-in user and is Board only (403 for other actors)."),
+      inboxArchive: z.enum(["include", "archived"]).optional().describe("Board only: with include, every matching row is returned and each carries isArchivedForMe (whether the signed-in user archived it in the inbox); with archived, only rows archived for that user. Cannot be combined with attention. Other actors get 403."),
+      projectId: z.string().uuid().optional().describe("Filter by project UUID. Also lifts the default hiding of plugin-operation tasks."),
+      workspaceId: z.string().uuid().optional().describe("Filter by workspace UUID: matches the task's project workspace or its execution workspace."),
+      executionWorkspaceId: z.string().uuid().optional().describe("Filter by execution workspace UUID."),
+      parentId: z.string().uuid().optional().describe("Filter to direct children of this task UUID. Takes precedence over parentIssueId."),
+      parentIssueId: z.string().uuid().optional().describe("Alias of parentId; used only when parentId is absent."),
+      descendantOf: z.string().uuid().optional().describe("Filter to all descendants (children, grandchildren and so on) of this task UUID."),
+      createdFromIssueId: z.string().uuid().optional().describe("Filter to tasks created from this source task UUID."),
+      labelId: z.string().uuid().optional().describe("Filter by label UUID: tasks that carry that label (for a key-value label, with that value). An unknown label returns no tasks."),
+      originKind: z.string().optional().describe("Filter by exact task origin kind, for example routine_execution. Also lifts the default hiding of plugin-operation tasks."),
+      originKindPrefix: z.string().optional().describe("Filter by task origin kind prefix. Also lifts the default hiding of plugin-operation tasks."),
+      originId: z.string().optional().describe("Filter by task origin id. Also lifts the default hiding of plugin-operation tasks."),
+      q: z.string().optional().describe("Search text. The first 200 characters are split into terms at spaces; text in double quotes is one term. Unquoted a, an, the, and, of, to, for, in, on and with are dropped when the text has other words, a repeated term counts once, and terms after the eighth are ignored, so a row need not contain a dropped or ignored word. A row matches when each remaining term is in its identifier, title, description, comments or documents, or when its identifier starts with the text; a term of one to three letters must start a word. If no row matches, titles with a close spelling can match. With sortField omitted or updated, rows are ordered by match score first; with created or id, only by that field. With attention=blocked, q is a plain text filter and the blocked list keeps its own order."),
+      attention: z.literal("blocked").optional().describe("Return the blocked-attention list (blocked tasks that need action). The only accepted value is blocked. Cannot be combined with ids, parentIds or inboxArchive, or with sortField id or created."),
+      scope: z.union([z.string(), z.array(z.string())]).optional().describe("Filter by task scope: one value, a comma-separated list, or a repeated parameter. Scopes: board, channel, agent, chat. Any other value is refused with 400."),
+      hasPlanDocument: z.boolean().optional().describe("Filter by whether the task has a plan document. Accepts true, false, 1 or 0."),
+      updatedSince: z.string().optional().describe("Only tasks updated after this ISO 8601 timestamp."),
+      updatedBefore: z.string().optional().describe("Only tasks updated before this ISO 8601 timestamp."),
+      includeRoutineExecutions: z.boolean().optional().describe("Accepts true or 1. Has no filtering effect on this list: routine-execution tasks are returned unless excludeRoutineExecutions is set."),
+      excludeRoutineExecutions: z.boolean().optional().describe("Accepts true or 1: omit routine-execution tasks. Ignored when originKind or originId is set."),
+      includePluginOperations: z.boolean().optional().describe("Accepts true or 1: include plugin-operation tasks, which are hidden by default."),
+      includeBlockedBy: z.boolean().optional().describe("Accepts true or 1: add blockedBy (the tasks that block each row) to each row."),
+      includeBlockedInboxAttention: z.boolean().optional().describe("Accepts true or 1: add blockedInboxAttention to each row."),
+      includeAgentCreatedTasks: z.boolean().optional().describe("Accepts true, false, 1 or 0. With false, tasks not in board scope are omitted unless a scope filter is given; see includeParticipatedTasks."),
+      includeParticipatedTasks: z.boolean().optional().describe("Board only: with true (and includeAgentCreatedTasks=false), tasks the signed-in user touched stay in the list even when they are not in board scope. Accepts true, false, 1 or 0. Other actors get 403 when it is true."),
+      includeLiveDescendantSummary: z.boolean().optional().describe("Accepts true, false, 1 or 0. With true, add liveDescendantCount and runningDescendantCount to each row."),
+      includeReadState: z.boolean().optional().describe("Board only: with true, add read state to each row: isUnreadForMe, myLastTouchAt and lastExternalCommentAt. They are for the signed-in user, or for the user that unreadForUserId, touchedByUserId or inboxArchivedByUserId names when one of these is set. Accepts only true or false (400 otherwise); other actors get 403 when it is true."),
     }).passthrough(),
   },
   responses: {
@@ -4835,6 +4933,19 @@ registry.registerPath({
     401: r.unauthorized,
     422: r.unprocessable,
   },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/issues/{issueId}/pinned-message-beacon",
+  tags: ["issues"],
+  summary: "Record a content-free diagnostic for a chat message that stays pinned",
+  description: "Board only, with access to companyId. Ids and flags only; the server writes one log line and stores nothing. At most 20 per person per minute.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), issueId: z.string().uuid() }),
+    body: jsonBody(chatPinnedMessageBeaconSchema),
+  },
+  responses: { 204: { description: "Recorded" }, 400: r.badRequest, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
 });
 
 registry.registerPath({
@@ -5537,6 +5648,18 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "patch",
+  path: "/api/labels/{labelId}",
+  tags: ["issues"],
+  summary: "Update a label",
+  request: {
+    params: z.object({ labelId: z.string() }),
+    body: jsonBody(updateIssueLabelSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "delete",
   path: "/api/labels/{labelId}",
   tags: ["issues"],
@@ -5651,7 +5774,15 @@ registry.registerPath({
   path: "/api/companies/{companyId}/projects",
   tags: ["projects"],
   summary: "List projects in a company",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({
+      view: z.enum(["summary"]).optional().describe("Set to summary for compact rows (id, name, status, description, descriptionTruncated, archivedAt, taskCount) in pages; omit it for full project rows."),
+      limit: z.coerce.number().int().min(1).max(50).optional().describe("Page size, 1 to 50 (default 50). Summary view only."),
+      cursor: z.string().uuid().optional().describe("The nextCursor of the previous page. Summary view only."),
+      includeArchived: z.enum(["true", "false"]).optional().describe("Include archived projects (default false)."),
+    }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -7735,6 +7866,60 @@ for (const method of ["get", "put"] as const) {
   });
 }
 
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/primary-agents",
+  tags: ["agents"],
+  summary: "List other people's primary agents",
+  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. When the instance operator has set experimental.principalAgentIds, only listed agents are returned. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. A signed-in company member or a full board API key for this company may read the list; a scoped or restricted key is refused. Agent credentials and profile-locked, channel-scoped or action-restricted board keys are refused. A wildcard action (*) allows this read only if the key has no profile lock or channel scope.",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(z.array(z.object({
+      userId: z.string(),
+      userName: z.string().nullable(),
+      agentId: z.string().uuid(),
+      conversationIssueId: z.string().uuid().nullable(),
+    }))),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/principal-agents",
+  tags: ["agents"],
+  summary: "List the agents marked as principals' agents",
+  description: "For the sidebar. agentIds lists the agents of this company that the instance operator marks in experimental.principalAgentIds and that the caller can read. It is null when the setting is unset. While the initial request is pending, the sidebar waits to show chat pins and recent chats. If the request succeeds with a list, it excludes chats with unlisted agents from pins and Recents. If the initial read ultimately fails, the sidebar restores the usual rows as if the setting were unset and offers Retry. If a later refresh fails, it keeps the last successful filter. Chats remain accessible on the chats page. A signed-in company member or a full board API key for this company may read the list. Agent credentials and profile-locked, channel-scoped or action-restricted board keys are refused even when the setting is unset. A wildcard action (*) allows this read only if the key has no profile lock or channel scope.",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(z.object({ agentIds: z.array(z.string().uuid()).nullable() })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agents/{userId}",
+  tags: ["agents"],
+  summary: "Set another person's primary agent",
+  description: "Instance admins (and the local board) only, and only for a company they have access to. Sets the primary agent of the named person, who must be an active member of the company. The agent must be an approved, non-terminated agent of the company that is not held in setup, and not another active member's primary agent (one agent belongs to one person). The write is refused with 409 when the person's primary agent changed since it was read. The person follows the agent, and the activity names the admin and the person, not the agent. A person's own choice (PUT /api/companies/{companyId}/primary-agent/me) is limited to an agent they created, and only while they have none.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(updatePrimaryAgentSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
 // ─── Announcements ───────────────────────────────────────────────────────────
 
 const announcementResponseHeaders = {
@@ -7878,6 +8063,7 @@ registry.registerPath({
   path: "/api/instance/settings",
   tags: ["instance"],
   summary: "Get instance settings",
+  description: "Only instance admins receive experimental.principalAgentIds, which can span companies.",
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -7912,7 +8098,7 @@ registry.registerPath({
   path: "/api/instance/settings/experimental",
   tags: ["instance"],
   summary: "Get experimental instance settings",
-  description: `${EXPERIMENTAL_SETTINGS_PAGE} Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
+  description: `${EXPERIMENTAL_SETTINGS_PAGE} Only instance admins receive principalAgentIds. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -7921,7 +8107,7 @@ registry.registerPath({
   path: "/api/instance/settings/experimental",
   tags: ["instance"],
   summary: "Update experimental instance settings",
-  description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
+  description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   request: { body: jsonBody(patchInstanceExperimentalSettingsSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
@@ -11008,7 +11194,7 @@ registry.registerPath({
 const linkPreviewResultSchema = z.object({
   preview: z.object({
     target: z.object({ provider: z.string(), kind: z.string(), canonicalUrl: z.string(), label: z.string() }),
-    title: z.string(), state: z.enum(["unknown", "open", "draft", "merged", "closed", "conflicts"]),
+    title: z.string(), state: z.enum(["unknown", "open", "draft", "queued", "merged", "closed", "conflicts"]),
     author: z.string().nullable(), updatedAt: z.string().nullable(),
   }).nullable(),
   maxAgeMs: z.number(),

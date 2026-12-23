@@ -2,12 +2,13 @@ import { redactNativeReplyText } from "../../redaction.js";
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { heldAndNotSettled, pendingAnswerDelivery } from "../question-response-delivery.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -126,11 +127,13 @@ export async function buildNativeSessionHandoff(input: {
     // connection authorization payload, credentials, or approval as live authority.
     db.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
       title: sql<string>`left(coalesce(${issueThreadInteractions.title}, ''), 256)`,
-      body: excerpt(sql`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`),
-      truncated: sql<boolean>`length(coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')) > ${ENTRY_MAX_CHARS}`,
+      body: sql<string>`case when ${heldAndNotSettled} then 'Answered; arrives with the person’s next message.' else
+        ${excerpt(sql`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`)} end`,
+      truncated: sql<boolean>`not ${heldAndNotSettled} and length(coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')) > ${ENTRY_MAX_CHARS}`,
     }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
+      sql`not ${pendingAnswerDelivery}`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
       lte(issueThreadInteractions.resolvedAt, input.before), afterBoundary(issueThreadInteractions.createdAt),
       cutoff ? and(lte(issueThreadInteractions.createdAt, cutoff.createdAt), lte(issueThreadInteractions.resolvedAt, cutoff.createdAt)) : undefined,
@@ -225,7 +228,9 @@ export async function buildNativeSessionHandoff(input: {
     entries.find(entry => entry.kind === "resolved_interaction"), entries.find(entry => entry.kind === "document"), entries.find(entry => entry.kind === "run_summary"), entries.find(entry => entry.kind === "agent_reply")]
     .filter((entry): entry is HandoffEntry => entry !== undefined);
   const prioritized = [...new Set([...priority, ...entries])];
-  const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, [...prioritized, ...earlier]);
+  // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
+  // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
+  const redacted = (await providerInputRedactor(db, { companyId, issueId }))([...prioritized, ...earlier]);
   return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),

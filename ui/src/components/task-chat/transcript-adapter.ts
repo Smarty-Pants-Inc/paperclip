@@ -384,6 +384,57 @@ function clip(text: string, max: number): string {
   return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
 
+const API_VERBS: Record<string, string> = { GET: "Reading", POST: "Creating", PUT: "Updating", PATCH: "Updating", DELETE: "Deleting" };
+const API_NOUNS: Record<string, [singular: string, plural: string]> = {
+  issues: ["task", "tasks"], comments: ["comment", "comments"], documents: ["document", "documents"],
+  companies: ["company", "companies"], agents: ["agent", "agents"], projects: ["project", "projects"],
+  approvals: ["approval", "approvals"], activity: ["activity", "activity"], runs: ["run", "runs"],
+  "heartbeat-runs": ["run", "runs"], goals: ["goal", "goals"], attachments: ["attachment", "attachments"],
+  "ai-connections": ["AI connection", "AI connections"],
+};
+
+function isRedactedApiCall(record: Record<string, unknown>): record is Record<string, unknown> & { operationId: string } {
+  return record.apiPayloadRedacted === true && typeof record.operationId === "string" && record.data === "***REDACTED***";
+}
+
+/**
+ * A redacted Paperclip API call's identity for retry matching, never shown: its raw operation and the digest the
+ * redaction kept of the request, so only the same request matches, not the same route for another task.
+ */
+function redactedApiCallIdentity(input: unknown): string | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input) || !isRedactedApiCall(input as Record<string, unknown>)) return undefined;
+  const { operationId, apiPayloadSha256 } = input as { operationId: string; apiPayloadSha256?: unknown };
+  return `api\u0000${operationId}\u0000${typeof apiPayloadSha256 === "string" ? apiPayloadSha256 : ""}`;
+}
+
+/**
+ * A Paperclip API call reaches the page only as its redacted receipt: the operation, a redaction marker and a
+ * digest (the server's runner-api-log-redaction). Its fields are not words for a person, so the row names the
+ * operation in plain words ("GET /api/issues/{id}/comments" reads "Reading task comments"), and an operation
+ * outside that small vocabulary reads "Calling the Paperclip API". Any other input returns undefined here.
+ */
+function redactedApiCallTarget(record: Record<string, unknown>): string | undefined {
+  if (!isRedactedApiCall(record)) return undefined;
+  const fallback = "Calling the Paperclip API";
+  const match = /^(GET|POST|PUT|PATCH|DELETE) \/api\/([a-z0-9{}\/_-]+)$/i.exec(record.operationId.trim());
+  const verb = match ? API_VERBS[match[1]!.toUpperCase()] : undefined;
+  if (!match || !verb) return fallback;
+  const segments = match[2]!.split("/").filter(Boolean);
+  const words: string[] = [];
+  for (const [index, segment] of segments.entries()) {
+    if (segment.startsWith("{")) continue;
+    const noun = Object.hasOwn(API_NOUNS, segment) ? API_NOUNS[segment] : undefined;
+    if (!noun) return fallback;
+    const last = !segments.slice(index + 1).some(next => !next.startsWith("{"));
+    const item = segments[index + 1]?.startsWith("{") || (last && verb === "Creating");
+    words.push(last ? (item ? noun[0] : noun[1]) : noun[0]);
+  }
+  if (!words.length) return fallback;
+  const lastIsItem = segments.at(-1)!.startsWith("{") || verb === "Creating";
+  const phrase = words.join(" ");
+  return `${verb} ${lastIsItem ? (/^[aeiou]/i.test(phrase) ? "an " : "a ") : ""}${phrase}`;
+}
+
 /**
  * Summarize a tool call's input into the v7 toolrow target: the most
  * identifying parameter when the input is a keyed object, else a clipped
@@ -395,6 +446,8 @@ export function summarizeToolInput(input: unknown): string | undefined {
     return input.trim() && !isOpaqueId(input) ? clip(input, TARGET_MAX) : undefined;
   if (typeof input !== "object") return clip(String(input), TARGET_MAX);
   const record = input as Record<string, unknown>;
+  const apiCall = redactedApiCallTarget(record);
+  if (apiCall) return apiCall;
   for (const key of TARGET_KEYS) {
     const value = record[key];
     if (typeof value === "string" && value.trim() && !isOpaqueId(value))
@@ -933,6 +986,15 @@ export function transcriptToTaskChatItems(
   let messageIndex = -1;
   let messageChannel: "progress" | "final" | "unknown" | undefined;
   let messageItemId: string | undefined;
+  // How many messages this provider item has already drawn: its n-th message keeps one id for as long as the
+  // run is drawn, whichever source (native events or the run log) supplied the entries.
+  const messagesOfItem = new Map<string, number>();
+
+  const nthMessageOfItem = (itemId: string) => {
+    const n = messagesOfItem.get(itemId) ?? 0;
+    messagesOfItem.set(itemId, n + 1);
+    return n;
+  };
 
   const finishThinking = () => {
     if (thinkingIndex >= 0) {
@@ -1042,7 +1104,10 @@ export function transcriptToTaskChatItems(
           finishThinking();
           const atMs = Date.parse(entry.completedAt ?? entry.ts);
           items.push({
-            id: `${runId}:msg:${entry.itemId ?? "anonymous"}:${entry.eventSeq ?? i}`,
+            // Only the native events carry an event sequence, and the run's drawn source can change while it
+            // runs: an id built from it (or from the entry's position) would change under the reader.
+            id: entry.itemId ? `${runId}:msg:${entry.itemId}:${nthMessageOfItem(entry.itemId)}`
+              : `${runId}:msg:anonymous:${entry.eventSeq ?? i}`,
             kind: "message",
             author: "agent",
             authorName: agentName,
@@ -1103,6 +1168,7 @@ export function transcriptToTaskChatItems(
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
             target: summarizeToolInput(entry.input),
+            ...(redactedApiCallIdentity(entry.input) ? { retryIdentity: redactedApiCallIdentity(entry.input) } : {}),
             ...(toolInputTaskRef(entry.input) ? { taskRefId: toolInputTaskRef(entry.input) } : {}),
             ...(wrappedAppToolName(entry.name, entry.input) ? { appToolName: wrappedAppToolName(entry.name, entry.input) } : {}),
             status: "in_progress",
@@ -1773,7 +1839,7 @@ function retryKey(item: TaskChatItem): string | null {
     const subject = target?.trim();
     return name && subject && !subject.endsWith("…") ? `${name.toLowerCase()}\u0000${subject}` : null;
   };
-  if (item.kind === "tool") return item.blockedReason ? null : key(item.rawName ?? item.name, item.target);
+  if (item.kind === "tool") return item.blockedReason ? null : key(item.rawName ?? item.name, item.retryIdentity ?? item.target);
   if (item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution") {
     return key(providerItemDetail(item, "Name"), providerItemDetail(item, "Subject") ?? providerItemDetail(item, "Target"));
   }

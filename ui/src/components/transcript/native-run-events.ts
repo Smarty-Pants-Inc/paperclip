@@ -41,6 +41,14 @@ function normalizedItemText(payload: Record<string, unknown>): string | null {
   return canonicalRunnerItemText(payload) || null;
 }
 
+function isTruncatedAssistantSnapshot(
+  payload: Record<string, unknown>,
+  completedText: string | null,
+): boolean {
+  return payload.truncated === true
+    || (completedText !== null && completedText.endsWith("…[truncated]"));
+}
+
 function providerMessageId(payload: Record<string, unknown>): string | null {
   return text(payload.providerItemId) ?? text(record(payload.update)?.providerItemId);
 }
@@ -810,10 +818,10 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const envelope = record(event.payload?.prpEvent);
       const payload = record(envelope?.payload);
       if (!envelope || envelope.eventType !== event.eventType
-        || !/^(item|turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType)
+        || !(/^(item|turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType) || event.eventType === "item.delta")
         || !Array.isArray(payload?.outputTails)) return [event];
-      // Redaction can hold a possible key prefix until the item/turn ends.
-      // Project its settled tail as display-only deltas before the terminal.
+      // Redaction can hold a possible key prefix until the item/turn ends, or until the item's next provider message
+      // starts. Project its settled tail as display-only deltas before the event that settles it.
       const tails = payload.outputTails.flatMap((value, index): HeartbeatRunEvent[] => {
         const tail = record(value);
         const tailPayload = record(tail?.payload);
@@ -861,6 +869,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   const completedReasoning = new Map<string, CompletedContent>();
   const emittedCompletedItems = new Set<string>();
   const structuredFinalItemIds = new Set<string>();
+  const truncatedFinalAgentMessageIds = new Set<string>();
+  const assistantDeltaItemIds = new Set<string>();
   const completionItemIdentityById = new Map<string, ItemIdentity>();
   const nativeToolItemsById = new Map<string, NativeToolItemDetails>();
   // An edit call reports an optimistic patch when it starts and the exact one
@@ -935,17 +945,25 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       completionItemIdentityById.get(itemId),
     );
     if (identity.kind) completionItemIdentityById.set(itemId, identity);
-    if (event.eventType !== "item.completed") continue;
     const kind = identity.kind;
-    if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
-      const turnId = text(envelope.turnId);
-      completedAgentMessages.set(itemId, {
-        payload, ts: timestamp(event, envelope), contentVersion: canonicalRunnerContentVersion(envelope),
-        ...(envelope.sourceKind === "runner" && envelope.itemId === itemId &&
-          text(envelope.sourceEventId)?.trim() && turnId?.trim() ? { prpItemTurnId: turnId } : {}),
-      });
+    if (event.eventType === "item.delta" && isAssistantItemKind(kind) && normalizedItemText(payload)) {
+      assistantDeltaItemIds.add(itemId);
     }
-    if (kind === "reasoning" && itemId && normalizedItemText(payload)) {
+    if (event.eventType !== "item.completed") continue;
+    const completedText = normalizedItemText(payload);
+    if (isAssistantItemKind(kind)) {
+      if (isTruncatedAssistantSnapshot(payload, completedText)) {
+        if (identity.assistantChannel === "final") truncatedFinalAgentMessageIds.add(itemId);
+      } else if (completedText) {
+        const turnId = text(envelope.turnId);
+        completedAgentMessages.set(itemId, {
+          payload, ts: timestamp(event, envelope), contentVersion: canonicalRunnerContentVersion(envelope),
+          ...(envelope.sourceKind === "runner" && envelope.itemId === itemId &&
+            text(envelope.sourceEventId)?.trim() && turnId?.trim() ? { prpItemTurnId: turnId } : {}),
+        });
+      }
+    }
+    if (kind === "reasoning" && completedText) {
       completedReasoning.set(itemId, { payload, ts: timestamp(event, envelope), contentVersion: canonicalRunnerContentVersion(envelope) });
     }
   }
@@ -969,6 +987,13 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let lastAssistantDeltaIndex = -1;
   let lastAssistantDeltaItemId: string | null = null;
   let lastAssistantDeltaMessageId: string | null = null;
+  // The last entry of each streamed provider message (item and message id), so a settled tail joins its own message.
+  const lastMessageEntryIndex = new Map<string, number>();
+  // A streamed provider message whose text so far was all held (its deltas are empty): where its first entry would have
+  // gone, so its settled tail is placed there, before what followed it.
+  const heldMessageAnchors = new Map<string, { index: number; ts: TranscriptEntry["ts"]; eventSeq: number; contentVersion: TranscriptEntry["contentVersion"];
+    /** The message began right after another message of its item: its text starts a new paragraph. */
+    separate: boolean }>();
   for (const event of orderedEvents) {
     const envelope = record(event.payload?.prpEvent);
     if (
@@ -1104,17 +1129,28 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       (event.eventType === "item.started" && (itemKind === "reasoning" || normalizedItemText(payload)))) &&
       (isAssistantItemKind(itemKind) || itemKind === "reasoning")) {
       if (event.eventType === "item.delta" && !itemId) continue;
-      // Hidden structured-final deltas never establish a visible position.
-      if (isAssistantItemKind(itemKind) && event.eventType === "item.delta" && itemId &&
-        suppressStructuredFinalDelta(normalizedItemText(payload) ?? "", itemIdentity.assistantChannel, itemId, structuredFinalItemIds)) continue;
+      const assistant = isAssistantItemKind(itemKind);
+      const itemText = normalizedItemText(payload);
       const completion = itemId ? (itemKind === "reasoning" ? completedReasoning : completedAgentMessages).get(itemId) : undefined;
+      // A clipped snapshot can identify the final channel without owning the text.
+      const truncatedFinal = assistant && itemId !== null && truncatedFinalAgentMessageIds.has(itemId);
+      // If a clipped final completion is the only saved text, let that row own
+      // the message rather than promoting the earlier start into a duplicate.
+      if (assistant && event.eventType === "item.started" && truncatedFinal && itemId &&
+        !completion && !assistantDeltaItemIds.has(itemId)) continue;
+      if (assistant && event.eventType === "item.completed" && itemId &&
+        (completion || assistantDeltaItemIds.has(itemId)) && isTruncatedAssistantSnapshot(payload, itemText)) continue;
+      // Hidden structured-final deltas never establish a visible position.
+      if (assistant && event.eventType === "item.delta" && itemId &&
+        suppressStructuredFinalDelta(itemText ?? "", truncatedFinal ? "final" : itemIdentity.assistantChannel, itemId, structuredFinalItemIds)) continue;
       const contentIdentity = completion ? resolveItemIdentity(completion.payload, itemIdentity) : itemIdentity;
-      const inline = itemKind === "reasoning" || contentIdentity.assistantChannel !== "final";
+      const channel = truncatedFinal ? "final" : contentIdentity.assistantChannel;
+      const inline = itemKind === "reasoning" || channel !== "final";
       if (!inline && completion && itemId && emittedCompletedItems.has(itemId)) continue;
-      let raw = normalizedItemText(completion?.payload ?? payload) ?? "";
+      let raw = (completion ? normalizedItemText(completion.payload) : itemText) ?? "";
       if (inline && itemId) {
         const offset = inlineOffsets.get(itemId) ?? 0;
-        const length = event.eventType === "item.completed" ? raw.length - offset : (normalizedItemText(payload) ?? "").length;
+        const length = event.eventType === "item.completed" ? raw.length - offset : (itemText ?? "").length;
         raw = completion ? raw.slice(offset, offset + Math.max(0, length)) : raw;
         inlineOffsets.set(itemId, offset + raw.length);
         if (event.eventType === "item.completed" && !raw) {
@@ -1125,15 +1161,46 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           }
         }
       }
-      const summary = isAssistantItemKind(itemKind) && contentIdentity.assistantChannel === "final" ? structuredResultSummary(raw) : null;
+      const summary = assistant && channel === "final" ? structuredResultSummary(raw) : null;
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : summary ?? raw;
+      // One streamed item can carry several provider messages. Until its
+      // completion supplies the canonical text, each starts its own paragraph.
+      const streamedMessage = assistant && event.eventType === "item.delta" && !completion;
+      const messageId = streamedMessage ? providerMessageId(payload) : null;
+      // A held tail's place is its own message: the provider message when it has an id, else the item. It is kept by the
+      // message's deltas whether or not the item's completion is known yet, so the transcript reads the same live and on
+      // replay.
+      const anchoredDelta = isAssistantItemKind(itemKind) && event.eventType === "item.delta" && !!itemId;
+      const messageKey = anchoredDelta ? `${itemId}\u0000${providerMessageId(payload) ?? ""}` : null;
+      const settledTail = /:output-tail:\d+$/.test(text(envelope.sourceEventId) ?? "");
+      if (!value && messageKey && !settledTail && !lastMessageEntryIndex.has(messageKey) && !heldMessageAnchors.has(messageKey)) {
+        heldMessageAnchors.set(messageKey, { index: entries.length, ts, eventSeq: event.seq, contentVersion,
+          separate: lastAssistantDeltaIndex === entries.length - 1 && lastAssistantDeltaItemId === itemId
+            && lastAssistantDeltaMessageId !== null && lastAssistantDeltaMessageId !== messageId });
+      }
       if (!value && (itemKind !== "reasoning" || event.eventType !== "item.started")) continue;
       if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
       const delta = inline || (!completion && event.eventType === "item.delta");
-      // One streamed item can carry several provider messages. Until its
-      // completion supplies the canonical text, each starts its own paragraph.
-      const streamedMessage = isAssistantItemKind(itemKind) && event.eventType === "item.delta" && !completion;
-      const messageId = streamedMessage ? providerMessageId(payload) : null;
+      // A held tail settled later (after a tool call or when the next message starts) belongs at the end of its own
+      // message: it is placed right after that message's last entry, or where the message began when all its text so far
+      // was held, never in a later row.
+      const ownMessageIndex = messageKey && settledTail ? lastMessageEntryIndex.get(messageKey) : undefined;
+      const heldAnchor = messageKey && settledTail && ownMessageIndex === undefined ? heldMessageAnchors.get(messageKey) : undefined;
+      const anchor = ownMessageIndex !== undefined ? { index: ownMessageIndex + 1, ...entries[ownMessageIndex]! } : heldAnchor;
+      if (anchor && anchor.index < entries.length && itemKind !== "reasoning") {
+        const at = anchor.index;
+        // It takes its message's time and position, so placement beside steers and turns is unchanged.
+        const separate = heldAnchor?.separate === true && !value.startsWith("\n");
+        entries.splice(at, 0, { kind: "assistant", ts: anchor.ts, text: separate ? `\n\n${value}` : value, delta: true,
+          channel: contentIdentity.assistantChannel,
+          eventSeq: anchor.eventSeq, contentVersion: anchor.contentVersion, ...(itemId ? { itemId } : {}) });
+        for (const [key, index] of lastMessageEntryIndex) if (index >= at) lastMessageEntryIndex.set(key, index + 1);
+        for (const held of heldMessageAnchors.values()) if (held.index > at) held.index += 1;
+        heldMessageAnchors.delete(messageKey!);
+        lastMessageEntryIndex.set(messageKey!, at);
+        if (lastAssistantDeltaIndex >= at) lastAssistantDeltaIndex += 1;
+        continue;
+      }
       const startsNewMessage = lastAssistantDeltaIndex === entries.length - 1 && lastAssistantDeltaItemId === itemId
         && messageId !== null && lastAssistantDeltaMessageId !== null && messageId !== lastAssistantDeltaMessageId;
       append(itemKind === "reasoning" ? {
@@ -1144,11 +1211,15 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       } : {
         kind: "assistant", ts, text: startsNewMessage && !value.startsWith("\n") ? `\n\n${value}` : value,
         ...(delta ? { delta: true } : {}), completedAt: completion?.ts, contentVersion: completion?.contentVersion,
-        channel: contentIdentity.assistantChannel,
-        // Do not lend completion ownership to a delta or a rendered summary.
-        ...(!delta && value === raw && completion?.prpItemTurnId ? { prpItemTurnId: completion.prpItemTurnId } : {}),
+        channel,
+        // Do not lend completion ownership to a delta, a rendered summary, or promoted progress.
+        ...(!delta && contentIdentity.assistantChannel === "final" && value === raw && completion?.prpItemTurnId ? { prpItemTurnId: completion.prpItemTurnId } : {}),
         ...(itemId ? { itemId } : {}),
       });
+      if (messageKey) {
+        lastMessageEntryIndex.set(messageKey, entries.length - 1);
+        heldMessageAnchors.delete(messageKey);
+      }
       if (streamedMessage) {
         lastAssistantDeltaIndex = entries.length - 1;
         lastAssistantDeltaItemId = itemId ?? null;

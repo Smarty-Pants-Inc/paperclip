@@ -1,3 +1,4 @@
+import { heldAndNotSettled } from "../question-response-delivery.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
@@ -178,13 +179,16 @@ export async function materializeNativeInteractionResponses(input: {
 }): Promise<NativeInteractionResponseEnvelope[]> {
   const requestedIds = new Set(input.interactionIds.filter(Boolean));
   if (requestedIds.size === 0) return [];
-  const [interactions, issue] = await Promise.all([
+  const [interactions, issue, withheld] = await Promise.all([
     issueThreadInteractionService(input.db).listForIssue(input.issueId),
     input.db.select().from(issues).where(and(
       eq(issues.id, input.issueId),
       eq(issues.companyId, input.companyId),
     )).limit(1).then((rows) => rows[0] ?? null),
+    input.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), heldAndNotSettled)),
   ]);
+  for (const { id } of withheld) requestedIds.delete(id);
   if (!issue) throw new NativeInteractionBridgeError("native_interaction_binding_mismatch", "Issue binding not found");
   const responses: NativeInteractionResponseEnvelope[] = [];
 

@@ -1948,5 +1948,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "WORKER_ERROR",
   "TIMEOUT",
   "UNKNOWN",
+  /** The person may not do this: Core refused a host call the action or data handler made for them. */
+  "ACCESS_DENIED",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

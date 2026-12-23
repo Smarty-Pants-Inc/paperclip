@@ -275,6 +275,7 @@ export const experimentalApiMetadata: Record<string, { successStatuses: number[]
   },
   "POST /api/companies/{companyId}/responsibilities": {
     "successStatuses": [
+      200,
       201
     ],
     "boardOnly": false,

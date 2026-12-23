@@ -33,12 +33,16 @@ export function publishLiveEvent(input: {
   companyId: string;
   type: LiveEventType;
   payload?: LiveEventPayload;
-}, source?: LiveEventSource) {
+}, source?: LiveEventSource, options: { waitForCommit?: boolean } = {}) {
   const event = toLiveEvent(input);
   emitter.emit(input.companyId, event);
   emitter.emit(allCompanyEvents, event);
   if (publicationEmitter) {
-    afterTransactionCommit(() => publicationEmitter?.emit("publication", event, source));
+    const publish = () => publicationEmitter?.emit("publication", event, source);
+    // Other processes see an event once the rows it names are committed. An event that names no stored row
+    // (waitForCommit false) goes now: an open transaction around the work would otherwise hold it back.
+    if (options.waitForCommit === false) publish();
+    else afterTransactionCommit(publish);
   }
   return event;
 }

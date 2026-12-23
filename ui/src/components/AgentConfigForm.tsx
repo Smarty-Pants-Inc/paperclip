@@ -134,6 +134,7 @@ import {
   type CreateConfigValues,
 } from "@paperclipai/adapter-utils";
 import { Badge } from "@/components/ui/badge";
+import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 
 /* ---- Props ---- */
@@ -428,6 +429,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Pending binding proposals targeting this agent (PAP-14731). Board-only route;
   // non-permitted viewers simply get an empty list.
   const editAgentId = !isCreate ? props.agent.id : null;
+  const nameFixed = useAgentNameFixed(!isCreate ? props.agent : null);
   const { data: pendingProposals = [] } = useQuery({
     queryKey: selectedCompanyId
       ? queryKeys.secrets.proposals(selectedCompanyId, "pending")
@@ -1971,13 +1973,15 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             : <div className="px-4 py-2 text-xs font-medium text-muted-foreground">Identity</div>
           }
           <div data-agent-tile={panels ? "" : undefined} className={cn(cards ? cardBody : "px-4 pb-3 space-y-3")}>
-            <Field label="Name" hint={help.name}>
+            <Field label="Name" hint={nameFixed ? AGENT_NAME_FIXED_REASON : help.name}>
               <DraftInput
                 value={eff("identity", "name", props.agent.name)}
                 onCommit={(v) => mark("identity", "name", v)}
                 immediate
-                className={inputClass}
+                className={cn(inputClass, nameFixed && "cursor-not-allowed opacity-70")}
                 placeholder="Agent name"
+                disabled={nameFixed}
+                aria-label={nameFixed ? `Name. ${AGENT_NAME_FIXED_REASON}` : undefined}
               />
             </Field>
             <Field label="Title" hint={help.title}>

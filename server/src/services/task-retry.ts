@@ -26,6 +26,7 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
+import { answerCustody } from "./question-response-delivery.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
@@ -603,6 +604,16 @@ function admitTaskRetry(input: TaskRetryRequest) {
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
       payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+    if (busy && !input.initiatedBy && (!active?.runId || active.runId === latest.id) && latest.agentId === issue.assigneeAgentId &&
+        latest.retryOfRunId && key !== `task-retry:budget-resume:${latest.id}`) {
+      const [open] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+        inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
+        sql`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput' is null and ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is null
+          and ${heartbeatRuns.usageJson}#>>'{budgetDispatch,handedOffAt}' is null`)).for("update");
+      if (open) await answerCustody.reserve(tx, { companyId: issue.companyId, issueId: issue.id,
+        agentId: latest.agentId, runId: latest.id }, input.actorId, id);
+    }
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",

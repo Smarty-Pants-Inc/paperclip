@@ -1,4 +1,4 @@
-import { redactCommandText } from "@paperclipai/adapter-utils";
+import { COMMAND_SECRET_HINTS, redactCommandText } from "@paperclipai/adapter-utils";
 import {
   containsStandaloneSecretToken,
   isOrdinaryDiagnosticEnvSetting,
@@ -30,8 +30,8 @@ export interface RedactionOptions {
   preserveNotionUploadGrant?: boolean;
 }
 
-const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
-const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
+export const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
+export const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
 
 const SECRET_PAYLOAD_KEY_RE = new RegExp(`^(?:${SECRET_FIELD_NAME_PATTERN})(?:_plain|_ref)?$`, "i");
 // Authorization reasons are policy decision codes, not credentials. They must
@@ -419,40 +419,8 @@ const ESCAPED_JSON_SECRET_FIELD_TEXT_RE = new RegExp(
   String.raw`((?:\\")?${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?:\\")?\s*:\s*(?:\\"))[^\\\r\n]+((?:\\"))`,
   "gi",
 );
-const SECRET_TEXT_HINTS = [
-  "api",
-  "key",
-  "token",
-  "auth",
-  "bearer",
-  "secret",
-  "pass",
-  "credential",
-  "jwt",
-  "private",
-  "cookie",
-  "connectionstring",
-  "sk-",
-  "sk_live_",
-  "sk_test_",
-  "rk_live_",
-  "rk_test_",
-  "ghp_",
-  "gho_",
-  "ghu_",
-  "ghs_",
-  "ghr_",
-  "github_pat_",
-  "xoxb-",
-  "xoxp-",
-  "xoxa-",
-  "xoxr-",
-  "xoxs-",
-  "akia",
-  "asia",
-  "aiza",
-  "glpat-",
-] as const;
+// The one shared list (adapter-utils), so this masker and the command masker look for the same hints.
+const SECRET_TEXT_HINTS = COMMAND_SECRET_HINTS;
 export const REDACTED_EVENT_VALUE = "***REDACTED***";
 
 function maybeContainsSecretText(input: string) {
@@ -1184,12 +1152,33 @@ function maskNativeResultValue<T>(value: T): T {
     ? Object.fromEntries(entries.map(([key, , masked]) => [key, masked])) : value) as T;
 }
 
+/**
+ * The key of a stored native event's held output: the text its streams held back, encrypted, which a restarted control
+ * plane restores (paperclip-control-plane-port.ts). Never served.
+ */
+export const HELD_OUTPUT_KEY = "paperclipHeldOutput";
+/**
+ * The key of a stored native event's source digest: a keyed hash of the event as the runner sent it, so a restarted
+ * control plane can tell a repeated delivery of the event from a changed one. Never served.
+ */
+export const SOURCE_DIGEST_KEY = "paperclipSourceDigest";
+const RECOVERY_KEYS = new Set([HELD_OUTPUT_KEY, SOURCE_DIGEST_KEY]);
+
+/** A value with every held output and source digest removed, at any depth (an event row, or one inside a wrapper). */
+export function withoutHeldOutput<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(withoutHeldOutput) as T;
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !RECOVERY_KEYS.has(key))
+    .map(([key, entry]) => [key, withoutHeldOutput(entry)])) as T;
+}
+
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
   options?: RedactionOptions,
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
+  payload = withoutHeldOutput(payload);
   const sanitized = sanitizeRecord(payload, options);
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 
@@ -1264,8 +1253,12 @@ export function redactAgentAdapterConfig(
 // never ends on the backslash of an escaped quote, so a serialized record keeps both delimiters and stays parseable.
 // A name starts after a non-word character, or right after an escaped line break or tab (\n, \r, \t in serialized
 // text: the next line of a multi-line command).
-const ENV_SECRET_ASSIGNMENT_RE =
-  /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'`;&|)\\]|\\+(?![\\"']))+))/g;
+/** An upper-case environment name holding a secret word: its `NAME=value` assignment is masked. */
+export const ENV_SECRET_NAME_SOURCE = String.raw`[A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}`;
+const ENV_SECRET_ASSIGNMENT_RE = new RegExp(
+  String.raw`(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(${ENV_SECRET_NAME_SOURCE}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'` + "`" + String.raw`;&|)\\]|\\+(?![\\"']))+))`,
+  "g",
+);
 // A value longer than this is masked whole without being classified as a public setting.
 const SECRET_ASSIGNMENT_CLASSIFY_MAX = 4096;
 

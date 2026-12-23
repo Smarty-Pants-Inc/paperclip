@@ -15,11 +15,6 @@ export interface GitHubReviewPolicy {
   /** Opt-in issue intake; older saved policies leave this disabled. */
   issueOpened?: boolean;
   issueOpenedInstructions?: string;
-  /**
-   * Opt-in: return this repository's published review failures to the
-   * pull request's registered writer task, as untrusted data. Absent means off.
-   */
-  returnFailuresToRegisteredTask?: boolean;
   reviewDrafts: boolean;
   reviewBotAuthors: boolean;
   includeAuthors: string[];
@@ -38,28 +33,6 @@ export interface GitHubReviewPolicy {
   allowApprove: boolean;
   allowRequestChanges: boolean;
   ratingThreshold: 1 | 2 | 3 | 4 | 5 | null;
-  /**
-   * Native release step. Absent means `off`: Paperclip Review behaves exactly
-   * as without it. Set only on a repository's own policy.
-   */
-  release?: GitHubReviewReleasePolicy;
-}
-
-export const GITHUB_REVIEW_RELEASE_MODES = ["off", "watch", "release"] as const;
-export type GitHubReviewReleaseMode = (typeof GITHUB_REVIEW_RELEASE_MODES)[number];
-
-export interface GitHubReviewReleasePolicy {
-  mode: GitHubReviewReleaseMode;
-  /** Relative path of the release-policy projection on the default branch. */
-  policyFile: string;
-  /** The (base, path) entries the step is switched on for. Required non-empty for `release`. */
-  paths: Array<{ base: string; path: string }>;
-  /**
-   * Ready and draft marks are sent only when this is true. Until the App's
-   * current grant is shown to mark a draft ready, a release stands on its
-   * record, check run and labels alone.
-   */
-  readyMarks?: boolean;
 }
 
 export type GitHubAllowedPerson = {

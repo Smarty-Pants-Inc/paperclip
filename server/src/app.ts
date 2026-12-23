@@ -6,6 +6,7 @@ import { startMcpRevocationIndexSync } from "./services/public-mcp/revocation-in
 import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-handoff-expiry.js";
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
+import { primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -22,6 +23,7 @@ import { useCommitBoundDatabaseWorkSignals } from "@paperclipai/db/work-signals"
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { createLifecycleDriver } from "./services/agent-lifecycle-driver.js";
 import { startAgentLifecycle } from "./services/agent-lifecycle.js";
+import { agentLifecycleDeliveryTask } from "./modules/agent-lifecycle/index.js";
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "./middleware/idle-admission.js";
 import { databaseOperationMiddleware } from "./middleware/database-operation.js";
 import { staticUiFiles } from "./middleware/static-ui.js";
@@ -86,6 +88,7 @@ import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
+import { requestAttribution } from "./lib/request-attribution.js";
 import {
   privateHostnameGuard,
   resolvePrivateHostnameAllowSet,
@@ -109,6 +112,7 @@ import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js
 import { cloudRoutes } from "./routes/cloud.js";
 import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
 import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
+import { chatPinnedMessageBeaconRoutes } from "./routes/chat-pinned-message-beacon.js";
 import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
@@ -237,7 +241,7 @@ import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
-import { applyUiBranding } from "./ui-branding.js";
+import { applyUiBranding, uiThemeMarker } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
   DEFAULT_LOCAL_PLUGIN_DIR,
@@ -562,6 +566,12 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
+  // A page that lists themes gets the list and the instance's choice. A plain page is returned as it is. An unclaimed
+  // standby page gets the list alone, with no settings read; a settings read failure serves the build's own look.
+  const withUiTheme = async (html: string) => {
+    const mark = uiThemeMarker(html);
+    return mark ? mark(isWarmStandby() ? null : await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+  };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
   const canReconcileControllerWork = mayOwnRuns ? () => !isWarmStandby() : () => false;
@@ -739,6 +749,9 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  // What the actor is (a signed-in person, an instance admin) for the writers deep in a service: a primary agent
+  // is made only on a signed-in person's hire, and only an instance admin renames one.
+  app.use(requestAttribution());
   app.use(authorizationReadScope);
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
@@ -827,11 +840,14 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
   api.use(boardMutationGuard());
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
+  api.use(primaryConversationWriteGate(db));
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
+  api.use(chatPinnedMessageBeaconRoutes(db));
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(headlessChannelsSchemasRoutes(db, {
@@ -1292,8 +1308,8 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (_req, res) => {
-        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
+      staticUi.get(["/", "/index.html"], async (_req, res) => {
+        res.type("html").set("Cache-Control", "no-cache").send(await withUiTheme(readBrandedStaticIndexHtml(uiDist)));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1316,7 +1332,7 @@ export async function createApp(
       // with a MIME-type error, and cache that broken response. Return 404
       // instead. The index.html response itself is no-cache so a subsequent
       // deploy's updated asset hashes are picked up on next load.
-      staticUi.get(/.*/, (req, res) => {
+      staticUi.get(/.*/, async (req, res) => {
         if (req.path.startsWith("/assets/")) {
           res.status(404).end();
           return;
@@ -1325,7 +1341,7 @@ export async function createApp(
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist));
+          .end(await withUiTheme(readBrandedStaticIndexHtml(uiDist)));
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1416,7 +1432,7 @@ export async function createApp(
         return;
       }
       try {
-        const html = await renderViteHtml.render(req.originalUrl);
+        const html = await withUiTheme(await renderViteHtml.render(req.originalUrl));
         res.status(200).set({ "Content-Type": "text/html" }).end(html);
       } catch (err) {
         next(err);
@@ -1444,12 +1460,7 @@ export async function createApp(
   });
   app.locals.deliveryWork = deliveryWork;
   if (mayOwnRuns) await scheduler.start(deliveryWork);
-  const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
-    retryMs: 1_000,
-    run: () => agentLifecycle.sweep(),
-    hasPending: () => agentLifecycle.hasPending(),
-    nextRunAt: () => agentLifecycle.nextRunAt(),
-  });
+  const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(agentLifecycle));
   agentLifecycle.setWake(agentLifecycleDelivery.wake);
   const clientMirror = startMcpClientMirrorSync(db, deliveryWork, () => mcpConfig?.origin, { authorizationOrigin: mcpConfig?.authorizationOrigin });
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
@@ -1510,7 +1521,6 @@ export async function createApp(
   chatChannels.registerInteractionContinuationWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerGitHubReviewProjectionWork(db, deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubReviewCheckWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
-  chatChannels.registerGitHubReleaseWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubTerminalResponseWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubAcknowledgementWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerTerminalConfirmationWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
@@ -1527,7 +1537,7 @@ export async function createApp(
     resolveDefaultImportTransferSpoolRoot(), () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
   deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
-  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
+  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db, { deploymentMode: opts.deploymentMode }).deliveryTask);
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
     createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,

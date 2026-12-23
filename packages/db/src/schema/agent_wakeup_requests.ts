@@ -91,12 +91,6 @@ export const agentWakeupRequests = pgTable(
     connectionIntentDeliveryIdempotencyUq: uniqueIndex("agent_wakeup_requests_connection_intent_delivery_idempotency_uq")
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} LIKE 'connection-intent:%' AND ${table.status} NOT IN ('skipped', 'failed', 'cancelled')`),
-    // One live wake per review-return attempt. No earlier release
-    // writes this key prefix.
-    githubReviewReturnIdempotencyUq: uniqueIndex("agent_wakeup_requests_github_review_return_uq")
-      .on(table.companyId, table.idempotencyKey)
-      .concurrently()
-      .where(sql`${table.idempotencyKey} LIKE 'github-review-return:%' AND ${table.status} NOT IN ('skipped', 'failed', 'cancelled')`),
     toolActionDeliveryIdempotencyUq: uniqueIndex("agent_wakeup_requests_tool_action_delivery_uq")
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} LIKE 'tool-action-response:%' AND ${table.status} NOT IN ('skipped', 'failed', 'cancelled')`),

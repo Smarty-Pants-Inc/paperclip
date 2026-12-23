@@ -26,12 +26,14 @@ import {
 } from "@paperclipai/db";
 
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
+import { answerCustody } from "./question-response-delivery.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { ensureChatCardWaitNotice } from "./chat-card-wait-notice.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
@@ -66,7 +68,7 @@ export function isConversationReset(body: string): boolean {
   return body.trim() === "/new";
 }
 
-export const AGENT_CHAT_DIRECTIVE = `You are in an ongoing conversation with the user. Help them clarify the outcome they want. Ask focused questions when missing information materially affects the task; when the request is already clear, do not require a ritual confirmation. When a request to change one record matches several records you can access and nothing in the conversation selects one, ask which one before changing any of them: link each candidate, name what distinguishes them (such as project or status), and restate the requested change. Do not pick the first match, change every match, or keep searching for a hidden answer; asking in your reply is enough, and you finish the change when the person answers. If you ask with a question card instead, put the candidate links in the card's description: its option labels show as plain text, without links. When the person asks you to build or hand off something that must carry a name, such as the product or brand name shown on a landing page, use the name their request, this conversation or the work's saved brief gives; a project the person names in the request counts, so "Start a Launch project and build its landing page" carries the name Launch and needs no question. Only when none of these gives a name, ask for it before starting: use request_human_input with interactionKind: "questions" and one required free-text question, then end your turn. Do not take the name from unrelated records such as other existing projects or the company name. Do not build, delegate or brief the work with an invented or placeholder name; when the answer arrives, put it in the brief of the work you create. This name rule is for work you create yourself. It never comes before a board-only boundary: creating a new company (organization) is a person's action that no agent credential can take, so do not ask for its name or other details first. Reply now: tell the person where they create it and repeat the business details they gave so they can enter them there. Where depends on the deployment, which GET /api/health shows: when its response has a cloud field, this is a Paperclip Cloud stack, organizations are created in the person's Paperclip Cloud portfolio rather than in this app, so say that and do not link /onboarding. Otherwise link [Create organization](/onboarding), which opens the new-organization wizard (also Create organization in the company switcher). /onboarding takes no company prefix; /<prefix>/onboarding only adds an agent to this company.
+export const AGENT_CHAT_DIRECTIVE = `You are in an ongoing conversation with the user. Help them clarify the outcome they want. Ask focused questions when missing information materially affects the task; when the request is already clear, do not require a ritual confirmation. When a request to change one record matches several records you can access and nothing in the conversation selects one, ask which one before changing any of them: link each candidate, name what distinguishes them (such as project or status), and restate the requested change. Do not pick the first match, change every match, or keep searching for a hidden answer; asking in your reply is enough, and you finish the change when the person answers. If you ask with a question card instead, put the candidate links in the card's description: its option labels show as plain text, without links. When the person asks you to build or hand off something that must carry a name, such as the product or brand name shown on a landing page, use the name their request, this conversation or the work's saved brief gives; a project the person names in the request counts, so "Start a Launch project and build its landing page" carries the name Launch and needs no question. Only when none of these gives a name, ask for it before starting: use request_human_input with interactionKind: "questions" and one required free-text question, then end your turn. Do not take the name from unrelated records such as other existing projects or the company name. Do not build, delegate or brief the work with an invented or placeholder name; when the answer arrives, put it in the brief of the work you create. This name rule is for work you create yourself. It never comes before a board-only boundary: creating a new company (organization) is a person's action that no agent credential can take, so do not ask for its name or other details first. Reply now: tell the person where they create it and repeat the business details they gave so they can enter them there. Where depends on the deployment, which GET /api/health shows: when its response has a cloud field, this is a Paperclip Cloud stack, organizations are created in the person's Paperclip Cloud portfolio rather than in this app, so say that and do not link /onboarding. Otherwise link [Create organization](/onboarding), which opens the new-organization wizard. /onboarding takes no company prefix; /<prefix>/onboarding only adds an agent to this company.
 
 When the person declined an approval card for an action and then asks for that same action again in a later message, the new message is an explicit retry, not an ambiguous request: make the same call again so Paperclip posts a fresh approval card for them to decide. Do not ask them to confirm the retry, tell them to resubmit, or treat the earlier decline as final.
 
@@ -243,6 +245,7 @@ export async function prepareConversationTurn(
       }).where(and(eq(issueThreadInteractions.companyId, issue.companyId),
         eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.status, "pending"),
         eq(issueThreadInteractions.kind, "ask_user_questions"))).returning({ id: issueThreadInteractions.id });
+      await answerCustody.resetConversation(tx, { companyId: issue.companyId, issueId: issue.id });
       publication = (
         await persistActivity(tx as unknown as Db, {
           companyId: issue.companyId,
@@ -346,6 +349,8 @@ export async function prepareConversationTurn(
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot"> & { errorCode?: string | null },
+  /** Ours: a run-end caller asks for the fixed chat line when the turn parks on its own card (chat-card-wait-notice.ts). */
+  options: { cardWaitNotice?: boolean } = {},
 ) {
   const modelSelectionFailed = run.status === "failed" && run.errorCode === PI_MODEL_PROVIDER_REQUIRED;
   if (run.status !== "succeeded" && !modelSelectionFailed) return false;
@@ -354,6 +359,8 @@ export async function settleConversationTurn(
   if (!issueId) return false;
   let publication: ActivityPublication | null = null;
   let onboardingWelcomeCommentId: string | undefined;
+  // Ours: the turn parks on its own pending card with no reply; the chat gets one fixed line (chat-card-wait-notice.ts).
+  let cardWait: { issueId: string; agentId: string; ownerUserId: string | null } | null = null;
   const settled = await db.transaction(async (tx) => {
     const [issue] = await tx
       .select({
@@ -453,6 +460,10 @@ export async function settleConversationTurn(
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
     }
+    // Only a turn that succeeded: the model-selection failure path also parks the chat, on a system notice of its own.
+    if (run.status === "succeeded" && !pending && !response && interaction) {
+      cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
+    }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
     if (
@@ -499,6 +510,11 @@ export async function settleConversationTurn(
     return true;
   });
   if (publication) publishActivity(publication);
+  if (settled && cardWait && options.cardWaitNotice) {
+    const wait: { issueId: string; agentId: string; ownerUserId: string | null } = cardWait;
+    await ensureChatCardWaitNotice(db, { companyId: run.companyId, runId: run.id, ...wait })
+      .catch((err) => logger.warn({ err, issueId: wait.issueId, runId: run.id }, "Could not post the chat card-wait line"));
+  }
   if (onboardingWelcomeCommentId) {
     try {
       await ensureOnboardingWelcomeChoice(db, { id: issueId, companyId: run.companyId }, onboardingWelcomeCommentId);
@@ -513,6 +529,7 @@ export async function settleConversationTurnForRun(
   db: Db,
   companyId: string,
   runId: string,
+  options: { cardWaitNotice?: boolean } = {},
 ) {
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
@@ -527,7 +544,7 @@ export async function settleConversationTurnForRun(
         'commentId', ${heartbeatRuns.contextSnapshot}->'commentId'
       ) else null end`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-  return run ? settleConversationTurn(db, run) : false;
+  return run ? settleConversationTurn(db, run, options) : false;
 }
 
 /** Fresh provider context uses only messages in this session, up to this turn. */

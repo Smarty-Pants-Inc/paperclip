@@ -1,3 +1,4 @@
+import { runWithoutAutomaticPrimary } from "../../../lib/request-attribution.js";
 import { agentAppearanceSchema } from "@paperclipai/shared";
 import { approvals, type Db } from "@paperclipai/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
@@ -68,7 +69,8 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
           if (approval && !activated?.activated) throw unprocessable("The proposed hire is no longer pending.");
           if (!approval) applied = activated?.activated ?? false;
         } else {
-          const created = await records.create(companyId, {
+          // An approval decision creates this hire for the requester: it never becomes their automatic main agent.
+          const created = await runWithoutAutomaticPrimary(() => records.create(companyId, {
             name: String(payload.name ?? "New Agent"),
             appearance: payload.appearance == null ? undefined : agentAppearanceSchema.parse(payload.appearance),
             role: String(payload.role ?? "general"),
@@ -90,7 +92,7 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
             spentMonthlyCents: 0,
             permissions: undefined,
             lastHeartbeatAt: null,
-          }, { runnerResolved: true, createdByUserId: approval!.requestedByAgentId ? null : approval!.requestedByUserId, responsibleUserId: approval!.requestedByUserId });
+          }, { runnerResolved: true, createdByUserId: approval!.requestedByAgentId ? null : approval!.requestedByUserId, responsibleUserId: approval!.requestedByUserId }));
           agentId = created.id;
         }
         if (approval && agentId && typeof payload.budgetMonthlyCents === "number" && payload.budgetMonthlyCents > 0) {

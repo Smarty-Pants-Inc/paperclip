@@ -27,6 +27,7 @@ import {
   principalPermissionGrants,
   projectAccessMembers,
   projects,
+  userCompanyPreferences,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
 import type {
@@ -177,6 +178,9 @@ export type AuthorizationDecision = {
     | "deny_issue_private"
     | "deny_dashboard_conversation_private"
     | "deny_project_private"
+    | "deny_primary_agent_owner"
+    | "deny_primary_agent_choice"
+    | "deny_primary_agent_assignment"
     | "deny_scope"
     | "deny_unsupported_action";
   grant?: {
@@ -232,6 +236,9 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_issue_private: (subject) => `${subject} cannot see this private task.`,
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
   deny_project_private: (subject) => `${subject} cannot see this private project.`,
+  deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: only its owner or an instance admin can change, wake or assign work to another person's primary agent.`,
+  deny_primary_agent_choice: (subject) => `${subject} cannot choose this primary agent: a person picks only an agent they created, and only while they have none; after that only an instance admin sets one.`,
+  deny_primary_agent_assignment: (subject) => `${subject} cannot set another person's primary agent: only an instance admin can.`,
   inbox_target_user_unresolved: () => "Paperclip could not tell whose inbox this is.",
   inbox_management_disabled: () => "This person has turned off agent management of their inbox.",
   inbox_agent_not_allowed: () => "This agent is not on the list of agents this person allows to manage their inbox.",
@@ -803,6 +810,63 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     .then((rows) => rows.length > 0);
 }
 
+async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId: string, agentId: string, statuses: string[]) {
+  const rows = await db.select({
+    userId: userCompanyPreferences.userId,
+    name: authUsers.name,
+    status: companyMemberships.status,
+  })
+    .from(userCompanyPreferences)
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+      inArray(companyMemberships.status, statuses)))
+    .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+  // Only an active member's name may appear in a refusal; inactive owners keep their id for protection.
+  return rows.map(({ userId, name, status }) => ({ userId, name: status === "active" ? name : null }));
+}
+
+/** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
+export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
+  return primaryAgentOwnersWithStatuses(db, companyId, agentId, ["active"]);
+}
+
+/** The members whose membership is active, suspended or pending and whose primary agent this is. A suspended or pending owner still owns their main agent for protection; an archived owner does not. */
+export async function primaryAgentProtectionOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
+  return primaryAgentOwnersWithStatuses(db, companyId, agentId, ["active", "suspended", "pending"]);
+}
+
+/**
+ * The actors the primary-agent rule always lets through, known from the actor alone: no actor (the route answers),
+ * an agent under its own grants with no person behind it, the local board, and a signed-in instance admin. The
+ * rule's decisions below return null for each of them; routes ask this first so they look nothing up for them.
+ * (An instance admin without the flag on the actor is found by the decisions' own lookup.)
+ */
+export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean {
+  if (actor.type === "none") return true;
+  if (actor.type === "agent") return !actor.onBehalfOfUserId?.trim();
+  if (actor.type !== "board") return false;
+  if (actor.source === "local_implicit") return true;
+  return !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && actor.isInstanceAdmin === true;
+}
+
+/** "Maya Chen's" for one owner with a display name (never an email address), else "another person's". */
+function primaryAgentOwnerPossessive(owners: Array<{ name: string | null }>) {
+  const name = owners.length === 1 ? owners[0]!.name?.trim() : null;
+  return name && !name.includes("@") ? `${name}'s` : "another person's";
+}
+
+const PRIMARY_AGENT_CONTROL_ACTIONS = new Set<AuthorizationAction>([
+  "agent_config:update", "agent_instructions:update", "skill_config:update", "agent:wake",
+]);
+
+/** The agent an action changes, wakes or assigns work to, when the primary-agent rule covers that action. */
+function primaryAgentControlTarget(action: AuthorizationAction, resource: AuthorizationResource): string | null {
+  if (resource.type === "agent" && resource.agentId && PRIMARY_AGENT_CONTROL_ACTIONS.has(action)) return resource.agentId;
+  if (action === "tasks:assign" && resource.type === "issue" && resource.assigneeAgentId) return resource.assigneeAgentId;
+  return null;
+}
+
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
@@ -1000,6 +1064,101 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
     if (!userId) return false;
     return batchRead(`admin:${userId}`, () => readOncePerRequest(`admin:${userId}`, () => readInstanceAdmin(db, userId)));
+  }
+
+  /** The same instance-admin and local-board elevation decideBase gives a board actor. */
+  async function exemptFromPrimaryAgentRule(actor: AuthorizationActor) {
+    if (actor.type !== "board") return false;
+    if (actor.source === "local_implicit") return true;
+    return !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" &&
+      (actor.isInstanceAdmin === true || (actor.source !== "cloud_tenant" && await isInstanceAdmin(actor.userId)));
+  }
+
+  /** The person an actor acts as: a signed-in user, or the person an agent acts for (none: its own grants). */
+  function primaryAgentRulePerson(actor: AuthorizationActor): string | null {
+    if (actor.type === "board") return actor.userId ?? null;
+    if (actor.type === "agent") return actor.onBehalfOfUserId?.trim() || null;
+    return null;
+  }
+
+  /**
+   * Another person's primary agent: only its owner and instance admins may change, pause, wake or assign
+   * work to it. Returns the denial, or null where the rule allows the actor or does not apply: the agent is
+   * nobody's primary agent, it acts on itself, or an agent acts under its own grants with no person behind it.
+   */
+  async function decidePrimaryAgentControl(input: {
+    actor: AuthorizationActor;
+    action: AuthorizationAction;
+    companyId: string;
+    agentId: string;
+  }): Promise<AuthorizationDecision | null> {
+    if (input.actor.type === "none") return null;
+    if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
+    const person = primaryAgentRulePerson(input.actor);
+    if (input.actor.type === "agent" && !person) return null;
+    if (await exemptFromPrimaryAgentRule(input.actor)) return null;
+    const owners = await primaryAgentProtectionOwners(db, input.companyId, input.agentId);
+    if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
+    return deny({
+      action: input.action,
+      reason: "deny_primary_agent_owner",
+      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
+    });
+  }
+
+  /**
+   * Choosing one's own primary agent: a person picks only an agent they created, and only while they have
+   * none; once they have one, only an instance admin sets or changes it, and only their own. Instance admins
+   * (and the local board) pick any agent. Returns the denial, or null.
+   */
+  async function decidePrimaryAgentChoice(input: {
+    actor: AuthorizationActor;
+    agent: { createdByUserId: string | null };
+    currentPrimaryAgentId: string | null;
+  }): Promise<AuthorizationDecision | null> {
+    if (await exemptFromPrimaryAgentRule(input.actor)) return null;
+    const person = input.actor.type === "board" ? input.actor.userId ?? null : null;
+    const explanation = input.currentPrimaryAgentId
+      ? "You already have a primary agent. Only an instance admin can change it."
+      : !person || input.agent.createdByUserId !== person
+        ? "You can choose as your primary agent only an agent you created."
+        : null;
+    return explanation ? deny({ action: "agent_config:update", reason: "deny_primary_agent_choice", explanation }) : null;
+  }
+
+  /**
+   * Setting ANOTHER person's primary agent: only an instance admin (and the local board). Returns the denial, or null.
+   */
+  async function decidePrimaryAgentAssignment(input: { actor: AuthorizationActor }): Promise<AuthorizationDecision | null> {
+    if (await exemptFromPrimaryAgentRule(input.actor)) return null;
+    return deny({
+      action: "agent_config:update",
+      reason: "deny_primary_agent_assignment",
+      explanation: "Only an instance admin can set another person's primary agent. Ask an instance admin to set it.",
+    });
+  }
+
+  /**
+   * A person's conversation with their own primary agent: company members may read it (subject to the
+   * ordinary issue:read and privacy decision); only that person and instance admins may write to it.
+   */
+  async function decidePrimaryConversationWrite(
+    actor: AuthorizationActor,
+    conversation: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
+  ): Promise<AuthorizationDecision | null> {
+    const { companyId, conversationAgentId, conversationUserId } = conversation;
+    if (!conversationAgentId || !conversationUserId || actor.type === "none") return null;
+    if (actor.type === "agent" && actor.agentId === conversationAgentId) return null;
+    const person = primaryAgentRulePerson(actor);
+    if (person === conversationUserId || (actor.type === "agent" && !person)) return null;
+    if (await exemptFromPrimaryAgentRule(actor)) return null;
+    const owner = (await primaryAgentProtectionOwners(db, companyId, conversationAgentId)).find((row) => row.userId === conversationUserId);
+    if (!owner) return null;
+    return deny({
+      action: "issue:mutate",
+      reason: "deny_primary_agent_owner",
+      explanation: `This is ${primaryAgentOwnerPossessive([owner])} conversation with their primary agent. You can read it, but only they can write in it.`,
+    });
   }
 
   async function getActiveMembership(
@@ -2183,6 +2342,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "Allowed because the actor is an instance admin.",
         });
       }
+      const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
+      if (primaryAgentId) {
+        const denial = await decidePrimaryAgentControl({ actor: input.actor, action: input.action, companyId, agentId: primaryAgentId });
+        if (denial) return denial;
+      }
       if (input.action === "attention:route") {
         const membership = await getActiveMembership(companyId, "user", input.actor.userId ?? "");
         if (membership?.membershipRole === "owner" || membership?.membershipRole === "admin") {
@@ -2983,7 +3147,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       responsibleUserId,
     }, "responsible-user authorization intersection denied");
 
-    return input.action !== "agent_instructions:update" && !isConnectionManagementAction(input.action) && responsibleUserAuthzShadowMode() ? agentDecision : denied;
+    // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
+    const alwaysEnforced = input.action === "agent_instructions:update" || isConnectionManagementAction(input.action)
+      || userDecision.reason === "deny_primary_agent_owner";
+    return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }
 
   async function applyAuthorizingUserIntersection(
@@ -3179,6 +3346,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     decideReadsForActors,
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
+    decidePrimaryAgentControl,
+    decidePrimaryAgentChoice,
+    exemptFromPrimaryAgentRule,
+    decidePrimaryAgentAssignment,
+    decidePrimaryConversationWrite,
   };
 }
 

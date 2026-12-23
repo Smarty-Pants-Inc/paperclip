@@ -56,6 +56,7 @@ import {
   type IssueUpdatedFilter,
 } from "../lib/issue-filters";
 import {
+  collectReferencedExecutionWorkspaceIds,
   DEFAULT_INBOX_ISSUE_COLUMNS,
   getAvailableInboxIssueColumns,
   normalizeInboxIssueColumns,
@@ -122,6 +123,32 @@ type IssuesListNavEntry =
   | { type: "group"; key: string; collapsed: boolean }
   | { type: "issue"; issue: Issue; hasChildren: boolean; expanded: boolean; budgetOrdinal: number };
 
+type ExecutionWorkspaceRow = {
+  name: string;
+  mode: "shared_workspace" | "isolated_workspace" | "operator_branch" | "adapter_managed" | "cloud_sandbox";
+  projectWorkspaceId: string | null;
+  projectId: string | null;
+};
+
+function addExecutionWorkspaceRows(
+  map: Map<string, ExecutionWorkspaceRow>,
+  workspaces: ReadonlyArray<import("@paperclipai/shared").ExecutionWorkspaceSummary>,
+  projectWorkspaceById: ReadonlyMap<string, { projectId: string }>,
+) {
+  for (const workspace of workspaces) {
+    const projectWorkspace = workspace.projectWorkspaceId
+      ? projectWorkspaceById.get(workspace.projectWorkspaceId) ?? null
+      : null;
+    map.set(workspace.id, {
+      name: workspace.name,
+      mode: workspace.mode,
+      projectWorkspaceId: workspace.projectWorkspaceId ?? null,
+      projectId: projectWorkspace?.projectId ?? null,
+    });
+  }
+  return map;
+}
+
 function issuesListNavEntryKey(entry: IssuesListNavEntry): string {
   return entry.type === "group" ? `group:${entry.key}` : `issue:${entry.issue.id}`;
 }
@@ -150,6 +177,8 @@ function findIssuesScrollContainer(element: HTMLElement | null): HTMLElement | n
   return null;
 }
 const boardIssueStatuses = [...ISSUE_STATUSES, "monitoring"] as const;
+const EMPTY_ISSUE_LIST: Issue[] = [];
+const EMPTY_EXECUTION_WORKSPACES: import("@paperclipai/shared").ExecutionWorkspaceSummary[] = [];
 
 /* ── View state ── */
 
@@ -953,7 +982,7 @@ function StreamlinedIssuesList({
   }, [issues]);
 
   const creationRequestFilters = issueCreationRequestFilters(viewState, enableAgentCreatedVisibilityFilter);
-  const { data: searchedIssues = [] } = useQuery({
+  const { data: searchedIssues = EMPTY_ISSUE_LIST } = useQuery({
     queryKey: [
       ...queryKeys.issues.search(selectedCompanyId!, normalizedIssueSearch, projectId),
       searchFilters ?? {},
@@ -1000,12 +1029,51 @@ function StreamlinedIssuesList({
       placeholderData: (previousData: Issue[] | undefined) => previousData,
     })),
   });
-  const { data: executionWorkspaces = [] } = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.executionWorkspaces.summaryList(selectedCompanyId)
-      : ["execution-workspaces", "__disabled__"],
-    queryFn: () => executionWorkspacesApi.listSummaries(selectedCompanyId!),
-    enabled: !!selectedCompanyId && isolatedWorkspacesEnabled,
+  const boardColumnsSnapshotRef = useRef<{
+    columns: ReadonlyArray<Issue[] | undefined>;
+    isPending: boolean;
+  }>({ columns: [], isPending: false });
+  const nextBoardIsPending = boardIssueQueries.some((query) => query.isPending);
+  const nextBoardColumns = boardIssueQueries.map((query) => query.data);
+  if (
+    boardColumnsSnapshotRef.current.isPending !== nextBoardIsPending ||
+    boardColumnsSnapshotRef.current.columns.length !== nextBoardColumns.length ||
+    nextBoardColumns.some((column, index) => column !== boardColumnsSnapshotRef.current.columns[index])
+  ) {
+    boardColumnsSnapshotRef.current = {
+      columns: nextBoardColumns,
+      isPending: nextBoardIsPending,
+    };
+  }
+  const boardColumnsSnapshot = boardColumnsSnapshotRef.current;
+
+  const boardIssues = useMemo(() => {
+    if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
+    const merged = new Map<string, Issue>();
+    for (const columnIssues of boardColumnsSnapshot.columns) {
+      for (const issue of columnIssues ?? EMPTY_ISSUE_LIST) {
+        merged.set(issue.id, issue);
+      }
+    }
+    if (merged.size > 0) return [...merged.values()];
+    return boardColumnsSnapshot.isPending ? issues : EMPTY_ISSUE_LIST;
+  }, [boardColumnsSnapshot, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
+
+  const referencedExecutionWorkspaceIds = useMemo(
+    () => collectReferencedExecutionWorkspaceIds(issues, searchedIssues, boardIssues ?? EMPTY_ISSUE_LIST),
+    [boardIssues, issues, searchedIssues],
+  );
+  const referencedExecutionWorkspaceIdsKey = referencedExecutionWorkspaceIds.join(",");
+  const workspaceLookupEnabled =
+    !!selectedCompanyId && isolatedWorkspacesEnabled && referencedExecutionWorkspaceIds.length > 0;
+  const { data: executionWorkspaces = EMPTY_EXECUTION_WORKSPACES } = useQuery({
+    queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
+      ids: referencedExecutionWorkspaceIdsKey,
+    }),
+    queryFn: () => executionWorkspacesApi.listSummariesByIds(selectedCompanyId!, referencedExecutionWorkspaceIds),
+    enabled: workspaceLookupEnabled,
+    placeholderData: (previous, previousQuery) =>
+      workspaceLookupEnabled && previousQuery?.queryKey[1] === selectedCompanyId ? previous : undefined,
   });
 
   const agentName = useCallback((id: string | null) => {
@@ -1056,26 +1124,10 @@ function StreamlinedIssuesList({
     [defaultProjectWorkspaceIdByProjectId],
   );
 
-  const executionWorkspaceById = useMemo(() => {
-    const map = new Map<string, {
-      name: string;
-      mode: "shared_workspace" | "isolated_workspace" | "operator_branch" | "adapter_managed" | "cloud_sandbox";
-      projectWorkspaceId: string | null;
-      projectId: string | null;
-    }>();
-    for (const workspace of executionWorkspaces) {
-      const projectWorkspace = workspace.projectWorkspaceId
-        ? projectWorkspaceById.get(workspace.projectWorkspaceId) ?? null
-        : null;
-      map.set(workspace.id, {
-        name: workspace.name,
-        mode: workspace.mode,
-        projectWorkspaceId: workspace.projectWorkspaceId ?? null,
-        projectId: projectWorkspace?.projectId ?? null,
-      });
-    }
-    return map;
-  }, [executionWorkspaces, projectWorkspaceById]);
+  const executionWorkspaceById = useMemo(
+    () => addExecutionWorkspaceRows(new Map(), executionWorkspaces, projectWorkspaceById),
+    [executionWorkspaces, projectWorkspaceById],
+  );
   const issueFilterWorkspaceContext = useMemo(() => ({
     executionWorkspaceById,
     defaultProjectWorkspaceIdByProjectId,
@@ -1194,25 +1246,12 @@ function StreamlinedIssuesList({
     return map;
   }, [issues]);
 
-  const boardIssues = useMemo(() => {
-    if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
-    const merged = new Map<string, Issue>();
-    let isPending = false;
-    for (const query of boardIssueQueries) {
-      isPending ||= query.isPending;
-      for (const issue of query.data ?? []) {
-        merged.set(issue.id, issue);
-      }
-    }
-    if (merged.size > 0) return [...merged.values()];
-    return isPending ? issues : [];
-  }, [boardIssueQueries, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
   const boardColumnLimitReached = useMemo(
     () =>
       viewState.viewMode === "board" &&
       !searchWithinLoadedIssues && !pagedIssuesProvided &&
-      boardIssueQueries.some((query) => (query.data?.length ?? 0) === ISSUE_BOARD_COLUMN_RESULT_LIMIT),
-    [boardIssueQueries, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
+      boardColumnsSnapshot.columns.some((columnIssues) => (columnIssues?.length ?? 0) === ISSUE_BOARD_COLUMN_RESULT_LIMIT),
+    [boardColumnsSnapshot, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
   );
 
   const sourceIssues = useMemo(() => {
@@ -1243,11 +1282,21 @@ function StreamlinedIssuesList({
     selectedCompanyId,
     issueIdsForExternalObjectSummaries,
   );
+  const { data: labels } = useQuery({
+    queryKey: queryKeys.issues.labels(selectedCompanyId!),
+    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+  });
+  const labelCatalogById = useMemo(
+    () => new Map((labels ?? []).map((label) => [label.id, label])),
+    [labels],
+  );
   const issueFilterContext = useMemo(() => ({
     ...issueFilterWorkspaceContext,
     externalObjectSummaryByIssueId,
     externalObjectSummariesReady: externalObjectSummariesReady && !externalObjectSummariesLoading,
-  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, issueFilterWorkspaceContext]);
+    labelCatalogById,
+  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, issueFilterWorkspaceContext, labelCatalogById]);
   const externalObjectFilterLoading = hasExternalObjectStatusFilters
     && externalObjectSummariesLoading
     && !externalObjectSummariesReady;
@@ -1335,12 +1384,6 @@ function StreamlinedIssuesList({
     };
   }, [checklistAffordanceEnabled, filtered, issueById, viewState.nestingEnabled]);
 
-  const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
-
   const activeFilterCount = countActiveIssueFilters(viewState, enableAgentCreatedVisibilityFilter);
   const boardHighVolume = viewState.viewMode === "board" && filtered.length > KANBAN_BOARD_HIGH_VOLUME_THRESHOLD;
   const boardCompactCards =
@@ -1365,6 +1408,33 @@ function StreamlinedIssuesList({
     hierarchyEnabled,
     hierarchyRowBudget,
   );
+  // Rows the hierarchy adds (a matched task's parents and children) can reference workspaces no page row does.
+  // Read just those, so such a row shows its workspace name and filter button.
+  const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
+  const hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchyEnabled ? hierarchy.issues : EMPTY_ISSUE_LIST)
+    .filter((id) => !pageWorkspaceIds.has(id));
+  const hierarchyOnlyWorkspaceIdsKey = hierarchyOnlyWorkspaceIds.join(",");
+  const hierarchyWorkspaceLookupEnabled =
+    !!selectedCompanyId && isolatedWorkspacesEnabled && hierarchyOnlyWorkspaceIds.length > 0;
+  const { data: hierarchyExecutionWorkspaces } = useQuery({
+    queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
+      ids: hierarchyOnlyWorkspaceIdsKey,
+    }),
+    queryFn: () => executionWorkspacesApi.listSummariesByIds(selectedCompanyId!, hierarchyOnlyWorkspaceIds),
+    enabled: hierarchyWorkspaceLookupEnabled,
+    placeholderData: (previous, previousQuery) =>
+      hierarchyWorkspaceLookupEnabled && previousQuery?.queryKey[1] === selectedCompanyId ? previous : undefined,
+  });
+  const rowExecutionWorkspaceById = useMemo(
+    () => hierarchyWorkspaceLookupEnabled && hierarchyExecutionWorkspaces?.length
+      ? addExecutionWorkspaceRows(new Map(executionWorkspaceById), hierarchyExecutionWorkspaces, projectWorkspaceById)
+      : executionWorkspaceById,
+    [executionWorkspaceById, hierarchyExecutionWorkspaces, hierarchyWorkspaceLookupEnabled, projectWorkspaceById],
+  );
+  const rowWorkspaceContext = useMemo(() => ({
+    executionWorkspaceById: rowExecutionWorkspaceById,
+    defaultProjectWorkspaceIdByProjectId,
+  }), [defaultProjectWorkspaceIdByProjectId, rowExecutionWorkspaceById]);
   // Resolve the initial tree before reveal: inserting ancestors/children later would move rows.
   // Hierarchy queries retain existing context during subsequent reads.
   const collectionLoading = Boolean(isLoading || externalObjectFilterLoading || (hierarchyEnabled && hierarchy.isLoading));
@@ -2033,7 +2103,7 @@ function StreamlinedIssuesList({
             agents={agents}
             creators={creatorOptions}
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
-            labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
+            labels={labels}
             currentUserId={currentUserId}
             enableExternalObjectFilters={externalObjectsEnabled}
             enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
@@ -2474,9 +2544,9 @@ function StreamlinedIssuesList({
                               columns={visibleTrailingIssueColumns}
                               projectName={issueProject?.name ?? null}
                               projectColor={issueProject?.color ?? null}
-                              workspaceId={resolveIssueFilterWorkspaceId(issue, issueFilterWorkspaceContext)}
+                              workspaceId={resolveIssueFilterWorkspaceId(issue, rowWorkspaceContext)}
                               workspaceName={resolveIssueWorkspaceName(issue, {
-                                executionWorkspaceById,
+                                executionWorkspaceById: rowExecutionWorkspaceById,
                                 projectWorkspaceById,
                                 defaultProjectWorkspaceIdByProjectId,
                               })}

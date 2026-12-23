@@ -48,6 +48,9 @@ if (!support.supported) console.warn(`Primary agent database tests unavailable: 
   }, { createdByUserId: userId });
   const get = (companyId: string, userId = "user-a") => primaryAgentService(db).get(companyId, userId);
   const url = (companyId: string) => `/api/companies/${companyId}/primary-agent/me`;
+  const assignAsAdmin = (companyId: string, userId: string, primaryAgentId: string) =>
+    request(app({ ...actor(companyId, "user-b"), isInstanceAdmin: true }))
+      .put(`/api/companies/${companyId}/primary-agents/${userId}`).send({ primaryAgentId });
 
   it("automatically crowns the first human creation, ignoring provisioned and agent-authored creations", async () => {
     const c = await company();
@@ -65,7 +68,7 @@ if (!support.supported) console.warn(`Primary agent database tests unavailable: 
     expect(created.map(a => a.id)).toContain(preference.primaryAgentId);
     expect(await db.select().from(userCompanyPreferences).where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, "user-a")))).toHaveLength(1);
     const selected = created.find(a => a.id !== preference.primaryAgentId)!;
-    await request(app(actor(c))).put(url(c)).send({ primaryAgentId: selected.id }).expect(200);
+    await assignAsAdmin(c, "user-a", selected.id).expect(200);
     await create(c, "Later", "user-a");
     expect((await get(c)).primaryAgentId).toBe(selected.id);
   });
@@ -137,12 +140,15 @@ if (!support.supported) console.warn(`Primary agent database tests unavailable: 
     expect((await memberships.listForUser(c, "user-a", actor(c))).agentMemberships[a.id]).toBe("joined");
     await memberships.updateAgent({ companyId: c, userId: "user-a", agentId: a.id, starred: true, actor: actor(c) });
     const b = await create(c, "Alex");
-    await request(app(actor(c))).put(url(c)).send({ primaryAgentId: b.id }).expect(200);
+    await assignAsAdmin(c, "user-a", b.id).expect(200);
     expect((await memberships.listForUser(c, "user-a", actor(c))).starredAgentIds).toContain(a.id);
   });
 
   it("allows viewers to choose their own primary without granting company write permissions", async () => {
-    const c = await company(); const a = await create(c, "Maia");
+    const c = await company(); const a = await create(c, "Maia", "user-a");
+    // Clear the automatic selection so the viewer makes a first choice, not a replacement.
+    await db.update(userCompanyPreferences).set({ primaryAgentId: null })
+      .where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, "user-a")));
     await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "user-a")));
     const viewer = { ...actor(c), memberships: [{ companyId: c, membershipRole: "viewer" as const, status: "active" as const }] };
     await request(app(viewer)).put(url(c)).send({ primaryAgentId: a.id }).expect(200);
@@ -190,7 +196,7 @@ if (!support.supported) console.warn(`Primary agent database tests unavailable: 
     for (const [actorId, entityId, actorType, day] of events) await db.insert(activityLog).values({
       companyId: c, actorId, actorType, entityId, entityType: "agent", action: "agent.created", createdAt: new Date(2020, 0, day + 1),
     });
-    await request(app(actor(c, "explicit"))).put(url(c)).send({ primaryAgentId: later.id }).expect(200);
+    await assignAsAdmin(c, "explicit", later.id).expect(200);
     const migration = await readFile(new URL("../../../packages/db/src/migrations/0315_rapid_emma_frost.sql", import.meta.url), "utf8");
     // Replay the whole migration twice: an already migrated preview instance
     // must retain its explicit preferences when upgrading to the merged build.

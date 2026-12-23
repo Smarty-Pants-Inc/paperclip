@@ -1,4 +1,5 @@
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -1377,6 +1378,7 @@ export function issueTreeControlService(db: Db) {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+        notStopHeldAnswer,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.

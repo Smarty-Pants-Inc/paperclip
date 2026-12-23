@@ -1,6 +1,7 @@
 import { heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { isUuidLike, type LiveEvent } from "@paperclipai/shared";
 import { sql, type SQL } from "drizzle-orm";
+import { withoutHeldOutput } from "../redaction.js";
 import type { LiveEventSource } from "../services/live-events.js";
 
 const runFields = {
@@ -101,8 +102,9 @@ export function materializeLiveEvent(entry: RowEntry, rows: LiveEventSourceRows)
   for (const [index, field] of knownRunFields.entries()) {
     if (!(entry[5] & (1 << index))) continue;
     const value = stored[runFields[field]];
+    // A stored native event's held output is the control plane's recovery state, never delivered.
     payload[field] = field === "payload" && value != null
-      ? heartbeatRunEvents.payload.mapFromDriverValue(value as string)
+      ? withoutHeldOutput(heartbeatRunEvents.payload.mapFromDriverValue(value as string))
       : value;
   }
   return { id, companyId, createdAt, type: "heartbeat.run.event", payload };

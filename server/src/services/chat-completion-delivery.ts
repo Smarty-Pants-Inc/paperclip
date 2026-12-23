@@ -13,6 +13,7 @@ import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./nati
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -247,6 +248,8 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
     eq(issueComments.authorAgentId, handoff.agentId), isNull(issueComments.deletedAt),
     isNotNull(issueComments.createdByRunId), runId ? ne(issueComments.createdByRunId, runId) : undefined,
     gte(issueComments.createdAt, task.completedAt), readThisCompletion,
+    // Prose shown beside a card is display only: it reports no completion.
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
   )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(20);
   const identifier = task.identifier.toUpperCase();
   return replies.find(reply => extractIssueReferenceMatches(reply.body)

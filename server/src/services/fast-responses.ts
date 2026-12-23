@@ -102,6 +102,7 @@ import {
   type FastResponseOutcome,
   type FastResponsePromptInput,
 } from "./fast-response-provider.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 type Request = typeof fastResponseRequests.$inferSelect;
 export type FastResponseSource = Pick<
@@ -491,6 +492,7 @@ export async function fastResponseSourceCurrent(
         eq(issueComments.origin, "comment"),
         isNull(issueComments.deletedAt),
         gt(issueComments.createdAt, source?.createdAt ?? request.acceptedAt),
+        sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
         request.agentId
           ? eq(issueComments.authorAgentId, request.agentId)
           : eq(issueComments.authorUserId, "board-concierge"),

@@ -237,12 +237,14 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      uiTheme: parsed.data.uiTheme ?? null,
     };
   }
   return {
     censorUsernameInLogs: false,
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
+    uiTheme: null,
   };
 }
 
@@ -310,73 +312,21 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
+      // Absent while unset, so the settings object stays as it was before the key existed.
+      ...(parsed.data.principalAgentIds ? { principalAgentIds: parsed.data.principalAgentIds } : {}),
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
     };
   }
+  // Every default, as an empty object parses.
   return {
-    enableEnvironments: false,
-    enableNativeRunner: true,
-    enableAiConnectionRouters: false,
-    enableManagedSandboxOnly: false,
-    enableIsolatedWorkspaces: false,
+    ...normalizeExperimentalSettings({}),
     // An unrelated malformed field must not erase an explicit enrollment opt-out.
     remoteWorkspaceStorageEnabled: !(
       raw !== null && typeof raw === "object" && !Array.isArray(raw)
       && "remoteWorkspaceStorageEnabled" in raw && raw.remoteWorkspaceStorageEnabled === false
     ),
-    enableIsolatedWorkspacesByDefault: false,
-    enableStreamlinedLeftNavigation: true,
-    enableStreamlinedUi: true,
-    enableApps: true,
-    enableMcpAggregators: true,
-    enablePublicMcp: true,
-    enableOpenAiDot: false,
-    enableMuse: false,
-    enableGrokBot: false,
-    enableChatConnectors: false,
-    enableGitHubReviewBots: true,
-    enableMemoryConnectors: false,
-    enablePaperclipNotebook: false,
-    enableGoogleWorkspaceConnector: false,
-    enableAwsConnector: true,
-    enableCases: false,
-    enableAgentChat: true,
-    enableCombinedInboxTasks: false,
-    enableArtifactsV1: true,
-    enableConferenceRoomChat: false,
-    enableClassicTaskInterface: false,
-    enableLegacyComposerSubmit: false,
-    enableIssuePlanDecompositions: false,
-    enableExperimentalFileViewer: false,
-    enableExternalObjects: false,
-    enableSmokeLab: false,
-    enableBuiltInAgents: false,
-    enableBetaSkills: false,
-    enableSummaries: false,
-    enableStatusCards: false,
-    enableResponsibilities: false,
-    enableDecisions: false,
-    enableFastResponses: false,
-    enableGoalsSidebarLink: false,
-    enableServerInfoDebugView: false,
-    enablePaperclipDeveloperMode: false,
-    enableSimplifiedEnglishInteractions: false,
-    enableFirstTaskPlanProposal: false,
-    enableCloudTrialInference: false,
-    enableQueuedMessageSteerCountdown: false,
-    autoRestartDevServerWhenIdle: false,
-    enableWorkspaceBranchReconcileForward: true,
-    enableWorkspaceDirtyQuarantineRepair: true,
-    enableOwnerInstanceAdmin: false,
-    enableSandboxDuplexBridge: false,
-    enableMcpTasks: false,
-    enableAntigravitySwarm: false,
-    enableRunnerPreviewIngress: false,
-    enableWorktreeRunExecution: false,
-    worktreeRunExecutionActivatedAt: null,
-    worktreeRunExecutionActivationInstanceId: null,
   };
 }
 

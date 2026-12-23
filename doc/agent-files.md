@@ -3,8 +3,9 @@
 Each managed agent has one current directory, scoped by company and agent. The
 Instructions Editor reads and writes this directory. `AGENTS.md` (or the
 configured entry) is one file in it. Agents may create ordinary files and nested
-folders for notes, memory, and other personal working material. Files in the
-task working directory remain task files.
+folders for personal working material. An agent with a memory connection keeps
+its notes there, not in these files. Files in the task working directory remain
+task files.
 
 Agents can edit their own managed files under the responsible user’s current
 target permissions. Access to another agent’s files additionally requires the

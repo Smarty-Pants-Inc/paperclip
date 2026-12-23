@@ -5,6 +5,7 @@ name: Fork migration snapshots
 # Verified fork renumbers must also pass the migration snapshot chain check and the schema/snapshot drift test.
 # The label events re-run it when `upstream-merge` is added or removed.
 # Pull requests: it runs only after review marks the exact head ready (see pr.yml).
+# It also runs the fork test-layout check (scripts/ci/fork-test-layout.mjs): an existing hosted job, so no new runner lane.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
@@ -22,9 +23,12 @@ jobs:
     # Drafts create no job here; ci-base/ and ci-tip/ baseline drafts keep it.
     # On a ready PR every label event re-runs it, as before: a skipped run would
     # replace the passing check that Mergify requires for migration PRs.
+    # A new head on a ready PR (synchronize) runs it too: Mergify's in-place branch update keeps the PR ready
+    # (pr.yml's back-to-draft exempts it), and every fix-line/future-line PR needs this check on its head.
     if: >-
       (!github.event.pull_request.draft &&
-       (github.event.action == 'ready_for_review' ||
+       (github.event.action == 'opened' || github.event.action == 'reopened' ||
+        github.event.action == 'ready_for_review' || github.event.action == 'synchronize' ||
         github.event.action == 'labeled' || github.event.action == 'unlabeled')) ||
       startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
       startsWith(github.event.pull_request.head.ref, 'ci-tip/')
@@ -37,14 +41,66 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # GitHub refreshes pull_request.base.sha only when the head is pushed, so an older head carries a stale
+      # base: it is then judged on changes that are already on the base branch. The checks below compare from the
+      # merge base of the head and the base branch's CURRENT tip, and take the layout check and its switch from
+      # that tip. Runs before the upstream fetch, whose FETCH_HEAD the later steps read.
+      - name: Resolve the base
+        id: base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          STORED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --quiet origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          tip=$(git rev-parse "refs/remotes/origin/$BASE_REF")
+          merge_base=$(git merge-base "$tip" "$HEAD_SHA")
+          { echo "tip=$tip"; echo "merge_base=$merge_base"; } >> "$GITHUB_OUTPUT"
+          echo "$BASE_REF tip $tip; merge base with the head $merge_base (the pull request's stored base is $STORED_BASE_SHA)."
+
       - name: Fetch upstream master
         run: git fetch --no-tags --quiet https://github.com/paperclipai/paperclip.git master
+
+      - name: Fork test layout (no new unit-shaped test files)
+        env:
+          TIP_SHA: ${{ steps.base.outputs.tip }}
+          BASE_SHA: ${{ steps.base.outputs.merge_base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # 1 reports and passes; 0 refuses. The one switch for both the check and a base without it. The step reads
+          # it from the base branch tip's copy of this file, so a pull request cannot switch the check that judges it.
+          REPORT_ONLY: "0"
+        # The check and its switch come from the base branch's tip, so a pull request cannot change the check that
+        # judges it; it judges the head's own changes (merge base to head). A tip without the check judges nothing
+        # and passes only while report-only. It does not touch FETCH_HEAD, which the preservation step below reads.
+        run: |
+          set -o pipefail
+          tip_switch=$(git show "$TIP_SHA:.github/workflows/fork-migration-snapshots.yml" 2>/dev/null \
+            | sed -n 's/^ *REPORT_ONLY: "\([01]\)".*/\1/p' | head -n 1)
+          REPORT_ONLY=${tip_switch:-1}
+          # When the tip refuses, a pull request that edits this workflow or the check itself changes its own judge:
+          # it fails here and lands by hand under the merge owner's read.
+          judge=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- .github/workflows/fork-migration-snapshots.yml scripts/ci/fork-test-layout.mjs)
+          if [ -n "$judge" ]; then
+            echo "This pull request changes the check that judges it: $(echo $judge)" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$REPORT_ONLY" = 0 ]; then
+              echo "::error title=Fork test layout::This pull request changes the check that judges it; it lands by hand."
+              exit 1
+            fi
+          fi
+          if ! git cat-file -e "$TIP_SHA:scripts/ci/fork-test-layout.mjs" 2>/dev/null; then
+            echo "The base tip $TIP_SHA has no scripts/ci/fork-test-layout.mjs, so this head is not judged." | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$REPORT_ONLY" = 1 ]; then exit 0; else exit 1; fi
+          fi
+          git show "$TIP_SHA:scripts/ci/fork-test-layout.mjs" > "$RUNNER_TEMP/fork-test-layout.mjs"
+          node "$RUNNER_TEMP/fork-test-layout.mjs" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --upstream-ref FETCH_HEAD $([ "$REPORT_ONLY" = 1 ] && echo --report-only) | tee "$RUNNER_TEMP/test-layout.txt"
+          { echo '### Fork test layout'; echo '```'; cat "$RUNNER_TEMP/test-layout.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check migration snapshot preservation
         id: preservation
         run: >-
           node .github/scripts/check-pr-migration-snapshots.mjs
-          "${{ github.event.pull_request.base.sha }}"
+          "${{ steps.base.outputs.merge_base }}"
           "${{ github.event.pull_request.head.sha }}"
           "$(git rev-parse FETCH_HEAD)"
 

@@ -1660,7 +1660,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision } = {},
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision; serverRead?: boolean } = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
     const result = await decideInternal(input, options, consumedRateAdmissions);
@@ -1671,7 +1671,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision; serverRead?: boolean },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
     // A decision that consumes a rate limit can also record a trust-rule hit
@@ -1764,6 +1764,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             [policy.id],
             { redactionPlan: redaction.redactionPlan, policyExplanation },
           );
+        }
+        // A read Paperclip makes on a run's behalf (a GitHub review's opening) never spends the run's rate-limited
+        // allowance: that belongs to the reviewer's own calls. It is refused here, before any slot is counted.
+        if (options.serverRead) {
+          return decision("deny", "deny_policy_block", "A read Paperclip makes on the run's behalf never uses the run's rate-limited tool allowance.",
+            effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         const versionHash = ratePolicyVersionHash(policy);
         if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;

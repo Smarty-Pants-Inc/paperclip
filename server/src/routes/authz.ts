@@ -172,6 +172,10 @@ export function assertBoard(req: Request, controlPage?: BoardControlPage) {
   }
 }
 
+export function isProfileLockedBoardKey(req: Request): boolean {
+  return req.actor.source === "board_key" && Boolean(req.actor.keyLockedProfile);
+}
+
 export function hasBoardOrgAccess(req: Request) {
   if (req.actor.type !== "board") {
     return false;

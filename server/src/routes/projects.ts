@@ -1,8 +1,10 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertAgentActorHoldsAddedEnvSecretRefs } from "../services/agent-held-secrets.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -370,7 +372,7 @@ export function projectRoutes(db: Db) {
         limit: req.query.limit, cursor: req.query.cursor,
       });
       const candidateIds = await access.projectDiscoveryCandidateIds(req.actor, companyId);
-      const visible: ProjectDiscoveryPage["projects"] = [];
+      const visible: Array<Omit<ProjectDiscoveryPage["projects"][number], "taskCount">> = [];
       let cursor = page.cursor;
       // Scan bounded projections; authorization runs before selecting the public
       // page/cursor so denied projects neither fill pages nor leak their IDs.
@@ -382,10 +384,17 @@ export function projectRoutes(db: Db) {
         cursor = batch.at(-1)!.id;
       }
       const selected = visible.slice(0, page.limit);
-      res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
+      // One count for the page's own ids, after authorization. It counts only the
+      // tasks this caller may read, the same predicate as the task list.
+      const taskCounts = await svc.taskCountsByProjectId(companyId, selected.map(project => project.id),
+        await issueReadSqlCondition(db, req.actor));
+      res.json({
+        projects: selected.map(project => ({ ...project, taskCount: taskCounts.get(project.id) ?? 0 })),
+        nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null,
+      } satisfies ProjectDiscoveryPage);
       return;
     }
-    const result = await svc.list(companyId, { includeArchived });
+    const result = await svc.list(companyId, { includeArchived, readCondition: await issueReadSqlCondition(db, req.actor) });
     res.json(await filterProjectsForActor(req, result));
   });
 
@@ -453,6 +462,9 @@ export function projectRoutes(db: Db) {
         projectData.env,
         { strictMode: strictSecretsMode, fieldPath: "env" },
       );
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId, nextEnv: projectData.env, previousEnv: null, target: "project",
+      });
     }
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
@@ -583,6 +595,9 @@ export function projectRoutes(db: Db) {
       body.env = await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, body.env, {
         strictMode: strictSecretsMode,
         fieldPath: "env",
+      });
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId: existing.companyId, nextEnv: body.env, previousEnv: existing.env, target: "project",
       });
     }
     const configurationWarnings = body.env !== undefined

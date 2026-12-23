@@ -332,6 +332,9 @@ export function connectRunnerPrpIngress(input: {
     state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed",
     failureCode?: RunnerIngressFailureCode,
   ) => void;
+  /** An authenticated connection was lost (not closed by us): called once per loss, before any redial, with the lease
+   * cause when the runner's lease lapsed. */
+  onConnectionLost?: (failureCode?: RunnerIngressFailureCode) => void;
 }): RunnerPrpOutboundHandle {
   const abort = new AbortController();
   const ownedWires = new Set<WsJsonWireConnection>();
@@ -419,6 +422,7 @@ export function connectRunnerPrpIngress(input: {
           leaseFailureCode = "runner_connection_lease_expired";
           input.onStateChange?.("reconnecting", leaseFailureCode);
         }
+        input.onConnectionLost?.(leaseFailureCode ?? undefined);
       } catch (error) {
         // close() owns intentional shutdown. openEndpoint rejects its pending
         // handshake when the abort signal fires, but that cancellation is not

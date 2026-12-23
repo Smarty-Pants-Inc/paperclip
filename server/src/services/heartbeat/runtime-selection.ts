@@ -29,7 +29,8 @@ import {
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import type { CaseExecutionContext } from "../case-context.js";
-import type { buildExecutionContinuation } from "../execution-continuation.js";
+import { projectHumanInteractionResponse, type buildExecutionContinuation } from "../execution-continuation.js";
+import { nativeSha256 } from "../native-runtime/canonical.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -41,6 +42,7 @@ import {
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueThreadInteractions,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
@@ -96,6 +98,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessage
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -330,8 +333,45 @@ export async function prepareAndSelectHeartbeatRuntime(
 export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
   const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
-  const { issueRef, issueContext, context, executionContinuation, safeWakeComments, safeWakeCommentContext,
-    paperclipWakePayload, acceptedPlanContinuationWake } = input.task;
+  const { issueContext, context, acceptedPlanContinuationWake } = input.task;
+  // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
+  // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
+  // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
+  // answers keep their text, and ids and revision receipts are not text a value can match.
+  const maskForProvider = await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
+  const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
+    executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
+    safeWakeCommentContext: input.task.safeWakeCommentContext, paperclipWakePayload: input.task.paperclipWakePayload,
+  });
+  // The task row: only its text (title, description); its ids, mode and status are read as they are.
+  const issueRef = input.task.issueRef && { ...input.task.issueRef, title: maskForProvider(input.task.issueRef.title),
+    description: maskForProvider(input.task.issueRef.description) };
+  /**
+   * The opening witness (nativeOpeningHumanResponses) of each answer the bootstrap or resume rendered. The input builder
+   * hashes the masked rendering; the settling side (queued-interaction-response.ts, question-response-delivery.ts)
+   * hashes the stored original. Where the rendering is exactly the masked original, record the original's revision, so
+   * an answer that holds a registered value is still recognised as delivered. A bounded rendering keeps its own hash.
+   */
+  const originalOpeningWitness = async (executor: Db, witness: Record<"bootstrap" | "resume", Record<string, string>> | null) => {
+    if (!witness || !issueRef) return witness;
+    const ids = [...new Set([...Object.keys(witness.bootstrap ?? {}), ...Object.keys(witness.resume ?? {})])];
+    if (ids.length === 0) return witness;
+    const rows = await executor.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, agent.companyId),
+      eq(issueThreadInteractions.issueId, issueRef.id), inArray(issueThreadInteractions.id, ids)));
+    const stripControl = (value: unknown) => JSON.parse(JSON.stringify(value, (_key, item) =>
+      typeof item === "string" ? item.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : item));
+    const out = { bootstrap: { ...(witness.bootstrap ?? {}) }, resume: { ...(witness.resume ?? {}) } };
+    for (const row of rows) {
+      const original = projectHumanInteractionResponse(row);
+      if (!original) continue;
+      const masked = maskForProvider(original);
+      for (const branch of ["bootstrap", "resume"] as const) {
+        const revision = (value: unknown) => nativeSha256(branch === "bootstrap" ? stripControl(value) : value);
+        if (out[branch][row.id] === revision(masked)) out[branch][row.id] = revision(original);
+      }
+    }
+    return out;
+  };
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
@@ -701,7 +741,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
     } else {
       const interactionId = readNonEmptyString(context.interactionId);
-      const interactionResponses = context[
+      const interactionResponses = maskForProvider(context[
         EXTERNAL_CHAT_QUESTION_RESPONSE_KEY
       ]
         ? await measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
@@ -732,7 +772,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : interactionId
                 ? [interactionId]
                 : [],
-          }));
+          })));
       const runnerAdapterConfig = parseObject(agent.adapterConfig);
       const managedProfile =
         nativeRuntimeResolution.profile.backend ===
@@ -795,13 +835,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         executionMode === "plan"
           ? await buildPlanReviewContext({
               db,
+              maskForProvider,
               companyId: agent.companyId,
               issueId: issueRef.id,
               issueWorkMode: issueRef.workMode,
               interactionId: readNonEmptyString(context.interactionId),
             })
           : null;
-      const pinnedPlanMarkdown = pinnedPlan?.body ?? "";
+      // The plan's text and its review context (a person's annotations, selected text, rejection reasons) are masked;
+      // planningContext.sha256 below stays the stored plan's receipt.
+      const storedPlanMarkdown = pinnedPlan?.body ?? "";
+      const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
       const museBinding = nativeRuntimeResolution.profile.backend === "muse_external"
         ? await museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(parseObject(agent.adapterConfig).museBindingId ?? "")) : undefined;
       const dotBinding = ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
@@ -820,6 +864,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         runtimeSkillEntries,
         instructionWorkingCopy: instructionCopy ? { rootPath: instructionCopy.executionRoot, entryPath: instructionCopy.entryFile, ...(isAgentDirectoryCopy(instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       }));
+      // The handoff masks its own text with the same strict union (native-session-handoff.ts).
       getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
@@ -883,21 +928,22 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               runId: run.id,
               issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
               taskPrompt: [
-                nativeReviewRequest ?? readNonEmptyString(
+                nativeReviewRequest ?? readNonEmptyString(maskForProvider(
                   selectPaperclipTaskMarkdown(context, {
                     resumedSession: false,
                     includeCommunicationGuidance: false,
                   }),
-                ) ??
+                )) ??
                 `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`,
                 !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n"),
-              initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
-              wakePayload: context.paperclipWake,
-              caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
+              initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
+              // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
+              wakePayload: maskForProvider(context.paperclipWake),
+              caseContext: nativeReviewRequest ? null : maskForProvider(context.paperclipCase) as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
@@ -949,12 +995,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                         pinnedPlan?.latestRevisionNumber ?? 0,
                       markdown: pinnedPlanMarkdown,
                       sha256: createHash("sha256")
-                        .update(pinnedPlanMarkdown)
+                        .update(storedPlanMarkdown)
                         .digest("hex"),
                       reviewContext: pinnedReviewContext
-                        ? (structuredClone(
+                        ? (maskForProvider(structuredClone(
                             pinnedReviewContext,
-                          ) as unknown as Record<string, unknown>)
+                          )) as unknown as Record<string, unknown>)
                         : {},
                     }
                   : null,
@@ -1125,6 +1171,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      const openingWitness = lockedProfile.nativeExecutionInput ? null
+        : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
       const runtimeSkillPreservation = await bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
         companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
         execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
@@ -1213,7 +1261,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
             nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeOpeningHumanResponses ?? null
-              : openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null,
+              : openingWitness,
             nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
             ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"

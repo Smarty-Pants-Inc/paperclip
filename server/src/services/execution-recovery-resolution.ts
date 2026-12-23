@@ -62,6 +62,27 @@ export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELI
 const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** The system stopped this GitHub review because a newer review of the current head was queued
+ * (`stopSupersededGitHubReviewRun`). Continuing it would review an old head again. */
+function isSupersededGitHubReviewRun(run: { status: string; errorCode: string | null }): boolean {
+  return run.status === "cancelled" && run.errorCode === "github_review_superseded";
+}
+
+/** SQL, for the run joined as `heartbeat_runs`: a later run of its task follows it, by the fresh-continuation fallback's
+ * own rule (`continueFreshInTransaction`, "something already follows this run"): a live run of the task, or one created
+ * after it, except a run the execution gate cancelled before it started. The fallback then leaves the hold, so a completed
+ * save in that state is not selected: it would only be taken and left again on every pass. */
+function laterTaskRunFollowsSql() {
+  return sql`exists (select 1 from heartbeat_runs later_run
+    where later_run.company_id = ${heartbeatRuns.companyId} and later_run.id <> ${heartbeatRuns.id}
+      and (later_run.native_issue_id = ${issueRecoveryActions.sourceIssueId} or later_run.issue_id = ${issueRecoveryActions.sourceIssueId}
+        or later_run.context_snapshot->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text)
+      and not coalesce(later_run.status = 'cancelled' and later_run.started_at is null
+        and later_run.error_code = 'execution_reconciliation_required', false)
+      and (later_run.status in ('queued', 'running', 'scheduled_retry')
+        or (later_run.created_at, later_run.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id})))`;
+}
+
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 /**
  * The user-facing note for a settled recovery hold. A restart-recovery hold
@@ -732,7 +753,22 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .where(
       and(
         not(conversationRecoveryActionPredicate()!),
-        sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+        // Saved-work recovery owns its hold until the save is complete. After that this pass decides the hold when
+        // that leaves a route (the same rule the pass applies under its locks): the task's owner continues from the
+        // saved work. Any other completed save stays with its owner and is not selected, so it never takes a place in
+        // the batch or schedules the pass again.
+        sql`(not (${issueRecoveryActions.evidence} ? 'systemRecovery')
+          or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+            and ${issueRecoveryActions.evidence}->'freshContinuation' is null
+            and ((${issueRecoveryActions.returnOwnerAgentId} is not null
+                and not (${heartbeatRuns.status} = 'cancelled' and coalesce(${heartbeatRuns.errorCode}, '') = 'github_review_superseded')
+                and exists (select 1 from issues held_task
+                where held_task.company_id = ${issueRecoveryActions.companyId} and held_task.id = ${issueRecoveryActions.sourceIssueId}
+                  and held_task.assignee_agent_id = ${issueRecoveryActions.returnOwnerAgentId}
+                  and held_task.status not in ('done', 'cancelled')
+                  and (held_task.execution_run_id is null or held_task.execution_run_id = ${heartbeatRuns.id})
+                  and (held_task.checkout_run_id is null or held_task.checkout_run_id = ${heartbeatRuns.id}))
+                and not ${laterTaskRunFollowsSql()}))))`,
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
@@ -923,7 +959,8 @@ export async function settleUnrecoverableExecutions(
         // Adoption transfers maintenance to the retained-workspace owner.
         // This compatibility resolver must not close its hold or relabel it
         // as a user repair merely because old return-owner metadata is absent.
-        if (readSystemRecovery(action.evidence)) return;
+        const save = readSystemRecovery(action.evidence);
+        if (save && (save.state !== "complete" || action.evidence.freshContinuation)) return;
         // Give durable native recovery its chance; never preempt a resume,
         // replacement, result finalizer, or still-owned execution.
         if (
@@ -936,13 +973,20 @@ export async function settleUnrecoverableExecutions(
             !coordinator.failureDetail?.replacementDenied)
         )
           return;
+        // A GitHub review the system stopped as superseded is never continued automatically: a continuation would
+        // carry the old review's GitHub delivery to an old head. Its hold is settled under the no-replay policy.
         const current =
           !isSupersededConversationRun(task, run) &&
+          !isSupersededGitHubReviewRun(run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
           !["done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
+        // A completed save is decided here only when that leaves a route: the run continues from its saved work.
+        // Settling any other completed save would only trade the hold for a Blocked task that nothing continues, so it
+        // stays with its owner.
+        if (save && !current) return;
         // Exact recovery is ruled out. Unless the cause is the person's, the
         // task continues in a fresh run from its last saved work instead of
         // waiting for a person.

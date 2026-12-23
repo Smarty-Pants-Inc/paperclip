@@ -2,6 +2,33 @@ import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, PaperclipQuestion
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+function parserQuestionSets(questionSet: PaperclipQuestionSetPayload, storageQuestions: AskUserQuestionsPayload["questions"]) {
+  // Historical dual forms may offer a written answer only in storage. Keep
+  // that pending answer path usable; new creation rejects this mismatch.
+  const answerableQuestionSet = {
+    ...questionSet,
+    questions: questionSet.questions.map((question) => {
+      const storage = storageQuestions.find((entry) => entry.id === question.id);
+      if (question.answerMode !== "text" && !question.customAnswer
+        && (storage?.allowOther === true || storage?.options.some((option) => option.freeText))) {
+        return { ...question, customAnswer: { enabled: true as const } };
+      }
+      return question;
+    }),
+  };
+  // The portable parser uses JavaScript regexes. Validate all other fields
+  // there, but run pattern matching only in a bounded, isolated worker.
+  const withoutPatterns = {
+    ...answerableQuestionSet,
+    questions: answerableQuestionSet.questions.map((question) => {
+      if (!question.textValidation) return question;
+      const { pattern: _pattern, ...textValidation } = question.textValidation;
+      return { ...question, textValidation };
+    }),
+  };
+  return { answerableQuestionSet, withoutPatterns };
+}
+
 function prepareQuestionInteractionAnswers(
   questionSet: PaperclipQuestionSetPayload,
   answers: readonly AskUserQuestionsAnswer[],
@@ -32,29 +59,7 @@ function prepareQuestionInteractionAnswers(
       };
     }
   }
-  // Historical dual forms may offer a written answer only in storage. Keep
-  // that pending answer path usable; new creation rejects this mismatch.
-  const answerableQuestionSet = {
-    ...questionSet,
-    questions: questionSet.questions.map((question) => {
-      const storage = storageQuestions.find((entry) => entry.id === question.id);
-      if (question.answerMode !== "text" && !question.customAnswer
-        && (storage?.allowOther === true || storage?.options.some((option) => option.freeText))) {
-        return { ...question, customAnswer: { enabled: true as const } };
-      }
-      return question;
-    }),
-  };
-  // The portable parser uses JavaScript regexes. Validate all other fields
-  // there, but run pattern matching only in a bounded, isolated worker.
-  const withoutPatterns = {
-    ...answerableQuestionSet,
-    questions: answerableQuestionSet.questions.map((question) => {
-      if (!question.textValidation) return question;
-      const { pattern: _pattern, ...textValidation } = question.textValidation;
-      return { ...question, textValidation };
-    }),
-  };
+  const { answerableQuestionSet, withoutPatterns } = parserQuestionSets(questionSet, storageQuestions);
   const parsed = parsePaperclipQuestionResponse(withoutPatterns, response);
   const checks = answerableQuestionSet.questions.flatMap((question) => {
     const pattern = question.textValidation?.pattern;
@@ -74,6 +79,31 @@ export async function parseQuestionInteractionAnswers(
   const { parsed, checks } = prepareQuestionInteractionAnswers(questionSet, answers, storageQuestions);
   await validateQuestionPatterns(checks);
   return parsed;
+}
+
+/** The Codex provider's limit on one answer text, in bytes (the Runner's Codex question response refuses a longer one). OpenCode
+ * answers are bound by the portable contract only (the parser below). */
+export const CODEX_ANSWER_TEXT_MAX_BYTES = 4_000;
+
+/**
+ * Whether a response, as it will be SENT (after masking, which can make a text longer), is still within the bound
+ * provider's limits: the portable parser's checks without the person's patterns (they were checked on what the
+ * person wrote), and, for every provider but OpenCode, the Codex byte limit on each text (the Runner applies it to
+ * every question response that is not OpenCode's).
+ */
+export function deliveredQuestionResponseFits(questionSet: PaperclipQuestionSetPayload, storageQuestions: AskUserQuestionsPayload["questions"],
+  response: PaperclipQuestionResponse, options: { codexTextLimit: boolean }): boolean {
+  const { withoutPatterns } = parserQuestionSets(questionSet, storageQuestions);
+  try {
+    const parsed = parsePaperclipQuestionResponse(withoutPatterns, response);
+    if (!options.codexTextLimit) return true;
+    return Object.values(parsed.answers).every((answer) => {
+      const texts = [(answer as { text?: unknown }).text, (answer as { customText?: unknown }).customText];
+      return texts.every((text) => typeof text !== "string" || Buffer.byteLength(text, "utf8") <= CODEX_ANSWER_TEXT_MAX_BYTES);
+    });
+  } catch {
+    return false;
+  }
 }
 
 /** Saved answers already passed pattern validation; delivery must not depend on worker capacity. */

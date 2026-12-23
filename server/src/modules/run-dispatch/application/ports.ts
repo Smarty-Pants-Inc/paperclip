@@ -52,7 +52,7 @@ export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
    * No deferred check is returned. Omitting lockIssue throws before dispatch.
    * The opaque transaction must not escape or perform provider I/O. */
   configurationFence?: (transaction: unknown, ownershipIssueId: string | null, lockIssue: () => Promise<void>) => Promise<void>;
-  dispatch: (markDispatchStarted: () => void) => Promise<T>;
+  dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>;
 };
 
 export type DispatchResolvedInteractionOutcome<T> =

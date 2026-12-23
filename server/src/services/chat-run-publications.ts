@@ -24,7 +24,7 @@ import { safeChatTaskUrl } from "./chat-task-url.js";
 import { hasChatRunOwnedProviderInteraction } from "./chat-interaction-arbitration.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "./heartbeat-run-summary.js";
 import { resolveChatOriginPublicationBindings } from "./issues.js";
-import { CHAT_MILESTONE_RUN_STATUSES, chatMilestoneRunColumns, chatRunMilestoneSource } from "./chat-run-milestone-candidates.js";
+import { CHAT_MILESTONE_RUN_STATUSES, chatMilestoneRunColumns, chatRunMilestoneSweepSource } from "./chat-run-milestone-candidates.js";
 import { authorizeNativeChatReviewPresentation } from "./native-runtime/native-chat-review-presentation.js";
 
 type SafeRunMilestone =
@@ -470,7 +470,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         conversationId: chatConversations.id,
         agentName: agents.name,
       })
-      .from(chatRunMilestoneSource(since, scope))
+      .from(chatRunMilestoneSweepSource(since, scope))
       .innerJoin(
         chatConversations,
         and(
@@ -592,11 +592,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
               where ${chatMessageLinks.companyId} = ${heartbeatRuns.companyId}
                 and ${chatMessageLinks.conversationId} = ${chatConversations.id}
                 and ${chatMessageLinks.direction} = 'inbound'
-                and (
-                  ${chatMessageLinks.commentId}::text = ${run.contextWakeCommentId}
-                  or ${chatMessageLinks.commentId}::text = ${run.contextCommentId}
-                  or ${run.contextWakeCommentIds} ? ${chatMessageLinks.commentId}::text
-                )
+                and ${chatMessageLinks.commentId} = any(${run.contextCommentIds})
             )`,
             sql`exists (
               select 1

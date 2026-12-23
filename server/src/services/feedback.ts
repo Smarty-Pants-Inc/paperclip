@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -49,8 +49,8 @@ import {
   sha256Digest,
 } from "./feedback-redaction.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { withoutHeldOutput } from "../redaction.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
-import { readRunSpanEvents, runSpanEventSnapshotColumns } from "./heartbeat/run-span-events.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
@@ -1509,7 +1509,9 @@ async function buildFeedbackTraceBundleFromRow(
   } else {
     const run = await db
       .select({
-        ...runSpanEventSnapshotColumns,
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
         invocationSource: heartbeatRuns.invocationSource,
         status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt,
@@ -1524,6 +1526,8 @@ async function buildFeedbackTraceBundleFromRow(
         sessionIdAfter: heartbeatRuns.sessionIdAfter,
         externalRunId: heartbeatRuns.externalRunId,
         contextSnapshot: heartbeatRuns.contextSnapshot,
+        logStore: heartbeatRuns.logStore,
+        logRef: heartbeatRuns.logRef,
         logBytes: heartbeatRuns.logBytes,
         logSha256: heartbeatRuns.logSha256,
         agentName: agents.name,
@@ -1562,27 +1566,11 @@ async function buildFeedbackTraceBundleFromRow(
     } else {
       adapterType = run.adapterType;
       runSecretValues = await createRunSecretRedactionRegistry(db).redactionValuesForRun(run.companyId, run.id);
-      const hasIndexedSpans = Boolean(run.logSpanIndex?.ranges.length);
       const events = await db
         .select()
         .from(heartbeatRunEvents)
-        .where(and(
-          eq(heartbeatRunEvents.runId, run.id),
-          hasIndexedSpans ? lt(heartbeatRunEvents.seq, run.nextEventSeq) : undefined,
-        ))
+        .where(eq(heartbeatRunEvents.runId, run.id))
         .orderBy(asc(heartbeatRunEvents.seq));
-      if (hasIndexedSpans) {
-        const limit = 1000;
-        const throughSeq = run.nextEventSeq - 1;
-        let afterSeq = 0;
-        while (true) {
-          const spans = await readRunSpanEvents(run, { afterSeq, throughSeq, limit });
-          events.push(...spans);
-          if (spans.length < limit) break;
-          afterSeq = spans[spans.length - 1]!.seq;
-        }
-        events.sort((a, b) => a.seq - b.seq);
-      }
       const logText = redactRun(await readFullRunLog(db, run));
       const logEntries = parseRunLogEntries(logText);
       const stdoutText = logEntries
@@ -1632,7 +1620,8 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        redactRun(events),
+        // A stored native event's held output is the control plane's recovery state, never bundled.
+        redactRun(withoutHeldOutput(events)),
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,

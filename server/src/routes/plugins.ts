@@ -66,7 +66,7 @@ import type { PluginStreamBus } from "../services/plugin-stream-bus.js";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import type { PluginPerformActionActorContext, ToolRunContext } from "@paperclipai/plugin-sdk";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { findPluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import {
   assertAuthenticated,
@@ -1401,6 +1401,28 @@ export function pluginRoutes(
     };
   }
 
+  /**
+   * A worker action or data call that failed because Core refused one of its host calls for this person (the
+   * primary-agent rule): answer 403, not a worker fault, and log the failure content-free (status, route and a type
+   * marker; no request body, parameters text or refusal wording). Returns whether it answered.
+   */
+  function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
+    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
+    (res as any).__errorContext = {
+      error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
+      method: req.method,
+      url: req.originalUrl,
+      reqBody: "[REDACTED]",
+      reqParams: req.params,
+    };
+    const body: PluginBridgeErrorResponse = {
+      code: "ACCESS_DENIED",
+      message: "Only the owner of that primary agent or an instance admin can do this.",
+    };
+    res.status(403).json(body);
+    return true;
+  }
+
   function attachPluginBridgeErrorContext(
     req: Request,
     res: Response,
@@ -1511,6 +1533,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -1604,6 +1627,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -1698,6 +1722,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -1788,6 +1813,7 @@ export function pluginRoutes(
       );
       res.json({ data: result });
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       attachPluginBridgeErrorContext(req, res, err, bridgeError, {
         pluginId: plugin.id,
@@ -2611,6 +2637,7 @@ export function pluginRoutes(
       }
 
       // Worker unavailable or other RPC errors
+      if (respondToHostCallRefusal(req, res, err)) return;
       const bridgeError = mapRpcErrorToBridgeError(err);
       res.status(502).json(bridgeError);
     }

@@ -17,13 +17,14 @@ import {
   type PaperclipQuestionSet,
 } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
+import { PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_UNMASKABLE, providerInputFailureCode, providerInputRedactor } from "../provider-input-redaction.js";
 import { unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import type { NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 
-import { parseQuestionInteractionAnswers, parseSavedQuestionInteractionAnswers } from "../question-interaction-answers.js";
+import { deliveredQuestionResponseFits, parseQuestionInteractionAnswers, parseSavedQuestionInteractionAnswers } from "../question-interaction-answers.js";
 
 const QUESTION_KEY_PREFIX = "paperclip-runner-question:";
 
@@ -110,6 +111,7 @@ async function authorizedNativeRun(
     agentId: heartbeatRuns.agentId,
     runtimeMode: heartbeatRuns.runtimeMode,
     status: heartbeatRuns.status,
+    providerKind: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'`,
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, interaction.sourceRunId),
     eq(heartbeatRuns.companyId, interaction.companyId),
@@ -309,10 +311,31 @@ export async function deliverNativeQuestionResponse(
   ) {
     return "pending";
   }
+  // Ours: the answers reach the provider masked like any other live-provider copy of a person's input
+  // (provider-input-redaction.ts). When they cannot be masked nothing is sent, and the delivery fails with
+  // PROVIDER_INPUT_UNMASKABLE: it retries a bounded number of times, then tells the person (question-response-delivery.ts).
+  let masked: Record<string, unknown>;
+  try {
+    masked = (await providerInputRedactor(db, { companyId: run.companyId, runId: run.id, issueId: run.issueId }))(
+      response as unknown as Record<string, unknown>);
+  } catch (error) {
+    logger.warn({ reason: providerInputFailureCode(error), runId: run.id, interactionId: interaction.id },
+      "native question response not sent: its answers could not be masked");
+    throw new Error(PROVIDER_INPUT_UNMASKABLE);
+  }
+  // The mask can make a text longer than the provider takes: the size is checked on what is SENT. Too long, it is not
+  // sent; its delivery fails (bounded) and the person is told (question-response-delivery.ts).
+  if (!deliveredQuestionResponseFits(interaction.payload.questionSet, interaction.payload.questions, masked as unknown as typeof response,
+    // The Runner applies the Codex limits to every question response except OpenCode's, which follows the portable contract.
+    { codexTextLimit: run.providerKind !== "opencode" })) {
+    logger.warn({ reason: PROVIDER_INPUT_MASKED_TOO_LONG, runId: run.id, interactionId: interaction.id },
+      "native question response not sent: masked, it is longer than the provider takes");
+    throw new Error(PROVIDER_INPUT_MASKED_TOO_LONG);
+  }
   try {
     await target.queueCommand(
       "request.resolve",
-      { requestId: run.requestId, response: response as unknown as Record<string, unknown> },
+      { requestId: run.requestId, response: masked },
       `question_${interaction.id}`,
     );
     return "queued";

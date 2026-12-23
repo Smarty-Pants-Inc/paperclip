@@ -29,6 +29,7 @@ import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
   DRAFT_DEBOUNCE_MS,
   clearDraft,
+  draftOwnerChangedSinceRead,
   loadDraft,
   loadDraftAttachments,
   saveDraft,
@@ -745,6 +746,19 @@ export function TaskChatComposer({
         saveDraft(draftKey, bodyRef.current);
     };
   }, [draftKey]);
+
+  useEffect(() => {
+    // Another account now owns this browser's data (switched here or in another
+    // tab): the pending save of the previous account's text is dropped, and
+    // the editor shows what the new owner's read returns.
+    if (!draftKey || queuedEdit || draftOwner === undefined || !draftOwnerChangedSinceRead(draftKey)) return;
+    if (draftTimer.current) {
+      clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+    }
+    bodyRef.current = loadDraft(draftKey);
+    setBody(bodyRef.current);
+  }, [draftKey, draftOwner, queuedEdit]);
 
   useEffect(() => {
     if (!draftKey) return;

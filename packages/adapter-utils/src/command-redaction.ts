@@ -198,7 +198,11 @@ export function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
-const COMMAND_SECRET_HINTS = [
+/**
+ * Words and token prefixes the credential maskers look for: the one list both this masker and the server's use, and
+ * what streamed output is held back for until the masker can see it whole.
+ */
+export const COMMAND_SECRET_HINTS = [
   "api",
   "key",
   "token",

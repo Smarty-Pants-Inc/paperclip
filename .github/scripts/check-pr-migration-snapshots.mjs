@@ -208,15 +208,21 @@ export function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, h
   }
   const forkTail = baseJournal.entries.slice(prefix.length);
   const upstreamTail = upstreamJournal.entries.slice(prefix.length);
-  const shift = upstreamTail.length;
-  if (!shift || !forkTail.length) return fail('No new upstream migrations or no fork tail to renumber.');
+  // A journal may skip numbers: Paperclip's own does (0125 -> 0127, 0129 -> 0131, 0176 -> 0178), and its
+  // runner orders by idx (packages/db/src/client.ts, listJournalMigrationEntries). So every tail entry needs
+  // an idx above the one before it, named by its tag, and the fork tail shifts by upstream's idx distance.
   const lastCommonIdx = prefix.at(-1)?.idx ?? -1;
+  const shift = (upstreamTail.at(-1)?.idx ?? lastCommonIdx) - lastCommonIdx;
+  if (!upstreamTail.length || !forkTail.length) return fail('No new upstream migrations or no fork tail to renumber.');
+  const increasing = (entries, after, valid) => entries.every((entry) => {
+    const ok = Number.isInteger(entry.idx) && entry.idx > after && typeof entry.tag === 'string'
+      && entry.tag.startsWith(`${numberPrefix(entry.idx)}_`) && valid(entry);
+    after = entry.idx;
+    return ok;
+  });
   const validTail = (tail, paths) => {
     const addedSql = new Set([...paths].filter((path) => SQL_FILE_PATTERN.test(path) && !commonPaths.has(path)));
-    return addedSql.size === tail.length && tail.every((entry, i) => {
-      const idx = lastCommonIdx + i + 1;
-      return entry.idx === idx && entry.tag.startsWith(`${numberPrefix(idx)}_`) && addedSql.delete(sqlPath(entry));
-    });
+    return addedSql.size === tail.length && increasing(tail, lastCommonIdx, (entry) => addedSql.delete(sqlPath(entry)));
   };
   if (!validTail(forkTail, basePaths) || !validTail(upstreamTail, upstreamPaths)) {
     return fail('Migration journal tails do not match the SQL files added since common upstream ancestry.');
@@ -233,11 +239,10 @@ export function verifyForkRenumber({ upstream, upstreamSha, labelled, baseSha, h
   // An appended entry cannot make a fork snapshot eligible for pruning unless that entry
   // also has the expected journal index/tag and a corresponding SQL file.
   const lastUpstreamIdx = upstreamEntries.at(-1).idx;
-  if (!headEntries.slice(upstreamEntries.length).every((entry, i) => {
-    const idx = lastUpstreamIdx + i + 1;
-    return entry.idx === idx && typeof entry.tag === 'string' && entry.tag.startsWith(`${numberPrefix(idx)}_`)
-      && SQL_FILE_PATTERN.test(sqlPath(entry)) && headPaths.has(sqlPath(entry));
-  })) return fail('Invalid merged migration journal tail.');
+  if (!increasing(headEntries.slice(upstreamEntries.length), lastUpstreamIdx,
+    (entry) => SQL_FILE_PATTERN.test(sqlPath(entry)) && headPaths.has(sqlPath(entry)))) {
+    return fail('Invalid merged migration journal tail.');
+  }
   // prune:snapshots counts files, not journal entries (SQL-only migrations can lack snapshots).
   const presentSnapshots = headEntries.map((entry) => snapshotPath(entry.idx)).filter((path) => headPaths.has(path));
   const pruneBefore = presentSnapshots.length >= 5 ? presentSnapshots.at(-5) : null;

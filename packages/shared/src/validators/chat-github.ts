@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { GITHUB_REVIEW_EVENTS, GITHUB_REVIEW_RELEASE_MODES } from "../types/chat-github.js";
+import { GITHUB_REVIEW_EVENTS } from "../types/chat-github.js";
 
 export const githubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/);
 export const githubCommitSchema = z
@@ -17,23 +17,7 @@ const prompts = z
     comment: z.string().max(12000),
   })
   .strict();
-export const githubReviewReleasePolicySchema = z
-  .object({
-    mode: z.enum(GITHUB_REVIEW_RELEASE_MODES),
-    policyFile: z
-      .string()
-      .min(1)
-      .max(256)
-      .refine((value) => !value.startsWith("/") && !value.includes("\\") && !value.split("/").includes(".."), {
-        message: "The release policy file must be a relative path inside the repository.",
-      }),
-    paths: z
-      .array(z.object({ base: z.string().trim().min(1).max(256), path: z.string().trim().min(1).max(256) }).strict())
-      .max(50),
-    readyMarks: z.boolean().optional(),
-  })
-  .strict();
-export const githubReviewPolicySchema = z
+const githubReviewPolicyObject = z
   .object({
     invocation: z.enum(["mentions_only", "linked_authors", "allowed_authors"]),
     events: z
@@ -41,6 +25,8 @@ export const githubReviewPolicySchema = z
       .max(GITHUB_REVIEW_EVENTS.length),
     issueOpened: z.boolean().optional(),
     issueOpenedInstructions: z.string().max(12000).optional(),
+    // Retired setting. Policies saved before it was removed still carry it, so it is accepted
+    // and then dropped by dropRetiredReviewPolicyKeys: it is never stored or acted on.
     returnFailuresToRegisteredTask: z.boolean().optional(),
     reviewDrafts: z.boolean(),
     reviewBotAuthors: z.boolean(),
@@ -67,9 +53,14 @@ export const githubReviewPolicySchema = z
       z.literal(5),
       z.null(),
     ]),
-    release: githubReviewReleasePolicySchema.optional(),
   })
   .strict();
+function dropRetiredReviewPolicyKeys<T extends { returnFailuresToRegisteredTask?: boolean }>(policy: T) {
+  const { returnFailuresToRegisteredTask: _retired, ...kept } = policy;
+  return kept;
+}
+export const githubReviewPolicySchema = githubReviewPolicyObject.transform(dropRetiredReviewPolicyKeys);
+const githubReviewPolicyOverrideSchema = githubReviewPolicyObject.partial().transform(dropRetiredReviewPolicyKeys);
 const person = {
   githubUserId: githubIdSchema,
   login: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}(?:\[bot\])?$/),
@@ -98,7 +89,7 @@ export const githubChatConfigurationSchema = z
     people: z.array(githubAllowedPersonSchema).max(500),
     defaults: githubReviewPolicySchema,
     repositories: z
-      .record(githubIdSchema, githubReviewPolicySchema.partial())
+      .record(githubIdSchema, githubReviewPolicyOverrideSchema)
       .refine((value) => Object.keys(value).length <= 500),
   })
   .strict()
@@ -112,31 +103,6 @@ export const githubChatConfigurationSchema = z
         path: ["people"],
         message: "Each GitHub account can be allowed only once.",
       });
-    // The release step is opted into per repository; nothing changes elsewhere.
-    if (value.defaults.release && value.defaults.release.mode !== "off")
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["defaults", "release"],
-        message: "The release step is enabled per repository only.",
-      });
-    for (const [repositoryId, override] of Object.entries(value.repositories)) {
-      const release = override.release;
-      if (!release || release.mode === "off") continue;
-      const policy = { ...value.defaults, ...override };
-      const path = ["repositories", repositoryId, "release"];
-      const problem = !policy.reviewDrafts
-        ? "The release step needs draft reviews."
-        : policy.ratingThreshold === null
-          ? "The release step needs a passing score threshold."
-          : policy.invocation === "mentions_only"
-            ? "The release step needs automatic reviews."
-            : policy.events.includes("ready_for_review")
-              ? "The release step marks drafts ready, so ready_for_review must not start a review."
-              : release.mode === "release" && release.paths.length === 0
-                ? "Release mode needs at least one base and path."
-                : null;
-      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: problem });
-    }
   });
 export const updateGitHubChatConfigurationSchema = z
   .object({

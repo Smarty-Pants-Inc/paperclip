@@ -1,8 +1,9 @@
-import { and, eq } from "drizzle-orm";
-import { agents, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { and, eq, ne } from "drizzle-orm";
+import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
+import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
@@ -25,6 +26,9 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
   });
 }
 
+/** True when an active member of the company has this agent as their primary. Used to keep its name fixed. */
+export const isSomeonesPrimaryAgent = agentHasActivePrimaryOwner;
+
 /** Keep initialization sticky when the primary leaves or is terminated. */
 export async function clearPrimaryAgent(db: Db, companyId: string, agentId: string, userId?: string) {
   const rows = await db.update(userCompanyPreferences).set({
@@ -39,6 +43,26 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
   });
 }
 
+/**
+ * Under the agent's row lock, when the agent goes to a new person: retire the binding of every other person (only archived members
+ * are left once the ownership check has passed). A person restored later has no binding, so no second owner appears. One activity
+ * record per retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
+ */
+async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
+  const retired = await tx.update(userCompanyPreferences).set({ primaryAgentId: null, updatedAt: new Date() }).where(and(
+    eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
+    ne(userCompanyPreferences.userId, newUserId))).returning();
+  const publications = [];
+  for (const row of retired) {
+    const { publication } = await persistActivity(tx, {
+      companyId, actorType, actorId, action: "primary_agent.binding_retired",
+      entityType: "user_preference", entityId: row.userId, details: { newUserId },
+    });
+    publications.push(publication);
+  }
+  return publications;
+}
+
 export function primaryAgentService(db: Db) {
   async function get(companyId: string, userId: string): Promise<PrimaryAgentPreference> {
     const row = await db.query.userCompanyPreferences.findFirst({ where: preferenceWhere(companyId, userId) });
@@ -46,7 +70,64 @@ export function primaryAgentService(db: Db) {
   }
   return {
     get,
-    async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"]) {
+    /**
+     * An instance admin sets ANOTHER named person's primary agent. Under the agent's row lock and then the person's
+     * preference row lock (the order `set` takes): the person must be an active member, the agent live and not held
+     * in setup, no other active member may hold it as their primary, and a change made meanwhile is refused
+     * (`whileCurrent`). The activity names the admin and the person and carries no agent.
+     */
+    async setForPerson(companyId: string, userId: string, agentId: string, adminUserId: string, options: { whileCurrent?: string | null } = {}) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        const [agent] = await tx.select().from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
+        if (!agent) throw notFound("Agent not found");
+        if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
+          throw unprocessable("Choose an active, approved agent that is not still being set up.");
+        }
+        // A suspended or pending member is restored with their preference, so they count as an owner too.
+        if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true })) {
+          throw conflict("That agent is already another person's primary agent. One agent belongs to one person.");
+        }
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if (options.whileCurrent !== undefined && (locked?.primaryAgentId ?? null) !== options.whileCurrent) {
+          throw conflict("This person's primary agent changed meanwhile. Reload and choose again.");
+        }
+        // Checked under the locks, so a membership archived while this waited is seen.
+        const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+        if (!member) throw unprocessable("That person is not an active member of this company.");
+        const retirements = await retireOtherBindings(txDb, companyId, agentId, userId, "user", adminUserId);
+        // The person now follows the agent (as when they choose it themselves).
+        await tx.insert(agentMemberships).values({ companyId, agentId, userId, state: "joined", updatedAt: new Date() })
+          .onConflictDoUpdate({
+            target: [agentMemberships.companyId, agentMemberships.userId, agentMemberships.agentId],
+            set: { state: "joined", updatedAt: new Date() },
+          });
+        await tx.insert(userCompanyPreferences).values({
+          companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
+        }).onConflictDoUpdate({
+          target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
+          set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
+        });
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: adminUserId, action: "primary_agent.set_by_admin",
+          entityType: "user_preference", entityId: userId,
+        });
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication, retirements };
+      });
+      publishActivity(result.publication);
+      for (const publication of result.retirements) publishActivity(publication);
+      return result.preference;
+    },
+    /**
+     * `whileCurrent`: set only while the person's primary agent is still this one (the value a caller decided on).
+     * `exclusive`: refuse an agent another person (active or suspended) holds as their primary, checked under the agent's row lock
+     * so a racing assignment cannot leave the agent two owners.
+     */
+    async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"], options: { whileCurrent?: string | null; exclusive?: boolean } = {}) {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
         // Same lock order as leave/termination: agent, then preference. A racing
@@ -54,13 +135,21 @@ export function primaryAgentService(db: Db) {
         const [agent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
         if (!agent) throw notFound("Agent not found");
-        if (agent.status === "terminated" || agent.status === "pending_approval") {
+        if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent as your primary.");
+        }
+        if (options.exclusive && await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true })) {
+          throw forbidden("That is another person's primary agent. Choose an agent of your own as your primary.");
         }
         await resourceMembershipService(txDb).updateAgent({ companyId, userId, agentId, state: "joined", actor });
         // Serialize personal changes even when they target different agents.
         await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
-        await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if (options.whileCurrent !== undefined && (locked?.primaryAgentId ?? null) !== options.whileCurrent) {
+          throw conflict("Your primary agent changed meanwhile. Reload and choose again.");
+        }
+        // Only archived members' bindings are left here (the check above refused the rest): they end with this choice.
+        const retirements = options.exclusive ? await retireOtherBindings(txDb, companyId, agentId, userId, "user", userId) : [];
         await tx.insert(userCompanyPreferences).values({
           companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
         }).onConflictDoUpdate({
@@ -73,9 +162,10 @@ export function primaryAgentService(db: Db) {
           // without disclosing the user's private agent selection.
           entityType: "user_preference", entityId: userId,
         });
-        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication, retirements };
       });
       publishActivity(result.publication);
+      for (const publication of result.retirements) publishActivity(publication);
       return result.preference;
     },
   };

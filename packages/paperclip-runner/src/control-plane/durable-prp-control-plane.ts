@@ -2355,6 +2355,8 @@ class DurableCoreStore {
   #commandsDirty = true;
   #eventsFullRebuild = true;
   #eventDeltas: StoreEventDelta[] = [];
+  #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
+  #committedEventsIndexedRef: readonly DurableRecoveryCommittedEvent[] | null = null;
   revision = 0;
   onChange: (() => void) | null = null;
   #pendingEvent: {
@@ -2398,6 +2400,44 @@ class DurableCoreStore {
 
   get state(): StoredCoreState {
     return this.#state;
+  }
+
+  #invalidateCommittedEventIndex(): void {
+    this.#committedEventsById = null;
+    this.#committedEventsIndexedRef = null;
+  }
+
+  #syncCommittedEventIndex(events: readonly DurableRecoveryCommittedEvent[], delta?: StoreEventDelta): void {
+    if (this.#committedEventsById !== null && delta !== undefined) {
+      if (delta.kind === "append") {
+        if (delta.evicted !== undefined) {
+          this.#committedEventsById.delete(delta.evicted.sourceEventId);
+        }
+        this.#committedEventsById.set(delta.added.sourceEventId, delta.added);
+        this.#committedEventsIndexedRef = events;
+        return;
+      }
+      if (delta.kind === "replay") {
+        this.#committedEventsById.set(delta.updated.sourceEventId, delta.updated);
+        this.#committedEventsIndexedRef = events;
+        return;
+      }
+    }
+    this.#invalidateCommittedEventIndex();
+  }
+
+  findCommittedEvent(sourceEventId: string): DurableRecoveryCommittedEvent | undefined {
+    const events = this.#state.committedEvents;
+    if (this.#committedEventsById === null || this.#committedEventsIndexedRef !== events) {
+      const map = new Map<string, DurableRecoveryCommittedEvent>();
+      for (let i = 0; i < events.length; i += 1) {
+        const entry = events[i]!;
+        map.set(entry.sourceEventId, entry);
+      }
+      this.#committedEventsById = map;
+      this.#committedEventsIndexedRef = events;
+    }
+    return this.#committedEventsById.get(sourceEventId);
   }
 
   #recordEventDelta(delta: StoreEventDelta): void {
@@ -2465,6 +2505,9 @@ class DurableCoreStore {
     this.assertWritable();
     ++this.#writeRevision;
     try {
+      if (!options?.eventsUnchanged) {
+        this.#invalidateCommittedEventIndex();
+      }
       const pending = this.#pendingEvent;
       const withEvent = pending && !pending.committed && pending.isCurrentOwner()
         ? pending.buildCandidate(this.#state) : null;
@@ -2473,6 +2516,7 @@ class DurableCoreStore {
         atomicPrivateWrite(this.path, `${JSON.stringify(candidate)}\n`);
       }
       this.#state = candidate;
+      this.#syncCommittedEventIndex(candidate.committedEvents, withEvent?.delta);
       if (pending && withEvent) pending.committed = true;
       if (!options?.headerUnchanged) this.#headerDirty = true;
       if (!options?.commandsUnchanged) this.#commandsDirty = true;
@@ -2505,6 +2549,7 @@ class DurableCoreStore {
       if (built === null) return false;
       if (this.#externallyPersisted) {
         this.#state = built.state;
+        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
         ++this.#writeRevision;
         this.#recordEventDelta(built.delta);
         if (checkpointRequired) this.revision += 1;
@@ -2517,6 +2562,7 @@ class DurableCoreStore {
         renameSync(temporary, this.path);
         syncParentDirectory(this.path);
         this.#state = built.state;
+        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
         ++this.#writeRevision;
         pending.committed = true;
         this.#recordEventDelta(built.delta);
@@ -2550,6 +2596,7 @@ class DurableCoreStore {
         atomicPrivateWrite(this.path, `${JSON.stringify(candidate)}\n`);
       }
       this.#state = candidate;
+      this.#syncCommittedEventIndex(candidate.committedEvents, eventDelta);
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
       } else {
@@ -5708,9 +5755,7 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
-    const existing = this.#store.state.committedEvents.find(
-      (candidate) => candidate.sourceEventId === sourceEventId,
-    );
+    const existing = this.#store.findCommittedEvent(sourceEventId);
     if (
       existing === undefined
         ? sourceSeq !== this.#store.state.ackedSourceSeq + 1
@@ -5789,11 +5834,14 @@ export class DurablePrpControlPlane {
     }
 
     const buildCandidate = (state: StoredCoreState): { state: StoredCoreState; delta: StoreEventDelta } | null => {
-      const committedEvents = [...state.committedEvents];
-      const replayIndex = committedEvents.findIndex(
-        (candidate) => candidate.sourceEventId === sourceEventId,
-      );
-      if (replayIndex >= 0) {
+      const replayTarget = state === this.#store.state
+        ? this.#store.findCommittedEvent(sourceEventId)
+        : state.committedEvents.find(
+            (candidate) => candidate.sourceEventId === sourceEventId,
+          );
+      if (replayTarget !== undefined) {
+        const replayIndex = state.committedEvents.indexOf(replayTarget);
+        const committedEvents = [...state.committedEvents];
         const replay = committedEvents[replayIndex]!;
         const updated: DurableRecoveryCommittedEvent = {
           ...replay,
@@ -5806,6 +5854,7 @@ export class DurablePrpControlPlane {
         };
       }
       if (sourceSeq !== state.ackedSourceSeq + 1) return null;
+      const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
         const currentEviction = evictionCandidate(state);
@@ -5814,7 +5863,8 @@ export class DurablePrpControlPlane {
       }
       const added: DurableRecoveryCommittedEvent = {
         sourceSeq, sourceEventId, eventType, priority,
-        envelope: structuredClone(envelope), deliveryCount: 1, logicalEffectCount: 1,
+        envelope: structuredClone(envelope),
+        deliveryCount: 1, logicalEffectCount: 1,
       };
       committedEvents.push(added);
       return {

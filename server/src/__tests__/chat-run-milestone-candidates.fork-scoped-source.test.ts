@@ -10,7 +10,7 @@ import {
   toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { chatMilestoneRunColumns, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
+import { chatMilestoneRunColumns, chatRunMilestoneSweepSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
 
@@ -107,9 +107,6 @@ const support = await getEmbeddedPostgresTestSupport();
       contextSource: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'source'`,
       contextInteractionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'interactionId'`,
       contextSourceRunId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'sourceRunId'`,
-      contextWakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
-      contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
-      contextWakeCommentIds: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
     };
     // Oracle: the pre-change candidate set (window and open conversation), the outer
     // query's run-state and endpoint joins, and its scope filters, applied to the table.
@@ -127,8 +124,9 @@ const support = await getEmbeddedPostgresTestSupport();
       scope ? sql`${heartbeatRuns.companyId} = ${scope.companyId}` : undefined,
       scope?.issueId ? sql`${boundRunIssueIdSql()} = ${scope.issueId}` : undefined,
     )).orderBy(asc(heartbeatRuns.id));
-    const source = (scope?: Scope) => db.select({ ...fields, ...chatMilestoneRunColumns })
-      .from(chatRunMilestoneSource(since, scope)).orderBy(asc(heartbeatRuns.id));
+    const { contextCommentIds: _commentIds, ...derived } = chatMilestoneRunColumns;
+    const source = (scope?: Scope) => db.select({ ...fields, ...derived })
+      .from(chatRunMilestoneSweepSource(since, scope)).orderBy(asc(heartbeatRuns.id));
 
     const all = await source();
     expect(all).toEqual(await oracle());
@@ -142,6 +140,43 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     expect(await source({ companyId: a.companyId, issueId })).toHaveLength(8);
     expect(await source({ companyId: b.companyId, issueId })).toEqual([]);
+  });
+
+  it("matches a run's waking comments as uuids exactly as the three text comparisons did", async () => {
+    const company = await chatCompany("Comments");
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: company.companyId, title: "Comments" });
+    await db.insert(chatConversations).values({ companyId: company.companyId, endpointId: company.endpointId, issueId,
+      externalConversationId: "m", externalLabel: "M", state: "active" });
+    const [x, y, z] = [randomUUID(), randomUUID(), randomUUID()];
+    const contexts: unknown[] = [
+      { wakeCommentId: x }, { commentId: x }, { wakeCommentIds: [x, y] }, { wakeCommentIds: { [x]: true, other: 1 } },
+      { wakeCommentIds: x }, { wakeCommentIds: [[x]] }, { wakeCommentIds: [7, x.toUpperCase()] },
+      { wakeCommentId: x.toUpperCase(), commentId: ` ${y}` }, { wakeCommentId: 12, commentId: { id: x } },
+      { wakeCommentId: x, commentId: y, wakeCommentIds: [z] }, { wakeCommentIds: null }, { wakeCommentIds: "not-a-uuid" }, {},
+    ];
+    for (const context of contexts) {
+      await db.insert(heartbeatRuns).values({ companyId: company.companyId, agentId: company.agentId, status: "running",
+        contextSnapshot: { issueId, ...(context as object) } });
+    }
+    // Candidate link comment ids: each run's own, plus one no run names.
+    const candidates = [x, y, z, randomUUID()];
+    const source = db.select({ id: heartbeatRuns.id, ids: chatMilestoneRunColumns.contextCommentIds })
+      .from(chatRunMilestoneSweepSource(new Date(0), { companyId: company.companyId }));
+    const sourceIds = new Map((await source).map(row => [row.id, row.ids]));
+    const direct = await db.$client.unsafe(`select run.id, candidate.id as comment_id,
+        coalesce(candidate.id::text = (run.context_snapshot ->> 'wakeCommentId')
+          or candidate.id::text = (run.context_snapshot ->> 'commentId')
+          or (run.context_snapshot -> 'wakeCommentIds') ? candidate.id::text, false) as matched
+      from heartbeat_runs run cross join unnest($1::uuid[]) as candidate(id)
+      where run.company_id = $2 order by run.id, candidate.id`, [candidates, company.companyId]);
+    expect(sourceIds.size).toBe(contexts.length);
+    expect(direct).toHaveLength(contexts.length * candidates.length);
+    for (const row of direct) {
+      expect({ run: row.id, comment: row.comment_id, matched: (sourceIds.get(row.id) ?? []).includes(row.comment_id) })
+        .toEqual({ run: row.id, comment: row.comment_id, matched: row.matched });
+    }
+    expect(direct.filter(row => row.matched)).toHaveLength(9);
   });
 
   it("decides an unpublished settled run on one result read exactly as the two pre-change conditions did", async () => {

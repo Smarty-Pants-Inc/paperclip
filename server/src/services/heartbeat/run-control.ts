@@ -1,5 +1,6 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
+import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -56,6 +57,7 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  type RecordedStopRequest,
 } from "../acknowledged-native-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -811,6 +813,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
       inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]),
+      notStopHeldAnswer,
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(...wakeDispatchOrder).limit(50);
@@ -942,7 +945,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function resumeSavedComments(companyId: string, queueId: string, interrupted = false, opts?: { retryCleanup?: boolean }) {
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer,
     ));
     if (!wake) return;
     const payload = parseObject(wake.payload);
@@ -1137,6 +1140,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+        notStopHeldAnswer,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         notInArray(issues.status, ["done", "cancelled"])))
@@ -1369,10 +1373,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId });
     const cancellable = (ids: string[]) => and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
       inArray(agentWakeupRequests.id, ids),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       isNull(agentWakeupRequests.runId),
+      notStopHeldAnswer,
       scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+      // A person's message a temporary pause of its agent keeps is the pause's to send once it lifts
+      // (pause-turn-before-cancel.ts), which still refuses it while this budget hold stands.
+      sql`not ${pauseKeepsPersonMessageSql}`,
     );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
     // Lock only the wakes this pause cancels, and write only those: a wake past the cutoff is not waited for.
@@ -1515,6 +1524,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       cancelledByActorType: options.resultJson?.cancelledByActorType,
       cancelledByUserId: options.resultJson?.cancelledByUserId,
     };
+    // Saved whole with the Stop: the executor may end the run before this call does, and then ends it as asked here.
+    // An Interrupt so keeps the queue whose message it sends.
+    const stopRequest: RecordedStopRequest = { reason, errorCode: options.errorCode, resultJson: options.resultJson,
+      suppressImmediateRecovery: options.suppressImmediateRecovery, eventMessage: options.eventMessage, eventPayload: options.eventPayload };
     const handoffIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     // The issue-comment route admits an agent's interrupt only from the run agent's
     // hiring manager: the same deliberate Stop as a person's, so the same checks apply.
@@ -1586,18 +1599,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           if (caseHandoffRetryClaimed) cancellableStatuses.push("failed");
         }
         const requestedAt = new Date().toISOString();
-        const guardedCancellation = options.expectedStatus ? {
+        // A Retry joins a scheduled run unless the promotion fence is on it. Stop's later fence write follows unless the Stop
+        // carries a request id, or a legacy run's runtime is already set; then this first write's fence is the one that holds.
+        // Either way the first write carries the fence too: no click can join between the two.
+        const guardedCancellation = options.expectedStatus || currentRun.status === "scheduled_retry" ? {
           cancellation: (currentRun.resultJson?.startupCancellation ? readRunCancellation(currentRun.resultJson) : null)
             ?? requestedRunCancellation(options.resultJson ?? {}, reason),
           // Promotion must remain fenced after this transaction releases the
           // run lock, before the ordinary Stop path performs its settlement.
+          // The locked run's own fence stays whole (a budget Stop, a claimed request): this adds only what is absent.
           startupCancellation: { requestedAt, beforeNativeSelection: currentRun.runtimeMode === "legacy" && !currentRun.runtimeModeResolvedAt
-            && currentRun.executionStage === "preparing" && parseObject(currentRun.runnerProfileJson?.adapterDispatch).adapterType === "paperclip_runner" },
+            && currentRun.executionStage === "preparing" && parseObject(currentRun.runnerProfileJson?.adapterDispatch).adapterType === "paperclip_runner",
+            ...parseObject(currentRun.resultJson?.startupCancellation) },
         } : {};
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
         const [fenced] = await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-            ...attribution, executionCancellation: { state: "requested", requestedAt }, ...guardedCancellation,
+            ...attribution, executionCancellation: { state: "requested", requestedAt, request: stopRequest }, ...guardedCancellation,
           })}::jsonb`,
         }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run!.companyId),
           inArray(heartbeatRuns.status, cancellableStatuses))).returning();
@@ -2272,6 +2290,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // lift (work-intent outbox), so the pause's own stop keeps it.
           options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
+          // Revoking execution (including termination) does not discard a saved answer.
+          notStopHeldAnswer,
           options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
           options.preservePauseDeferred ? sql`not ${keptWhilePausingSql}` : undefined,
           // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes
@@ -2286,8 +2306,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cancelled = await tx.update(agentWakeupRequests).set({
         status: "cancelled", finishedAt: now, error: reason, updatedAt: now,
       }).where(and(
+        inArray(agentWakeupRequests.companyId, [...new Set(wakeups.map(row => row.companyId))]),
         inArray(agentWakeupRequests.id, wakeups.map(row => row.id)),
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), notStopHeldAnswer,
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
       return cancelled.length;

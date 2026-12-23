@@ -9,6 +9,7 @@ import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readabl
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
+import { SEARCH_TRACES, callSearchTraces, traceSearchDefinition } from "./trace-search-tool.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { createCostEventInTransaction } from "../costs.js";
@@ -218,7 +219,7 @@ const RECOVERABLE_READ_OPERATIONS = new Set([
   ...SKILL_LIBRARY_SCHEMAS.keys(),
   ...Object.keys(TASK_ATTACHMENT_SCHEMAS),
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, LIST_CHAT_ATTACHMENTS_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
-  READ_TOOL_RESULT, "connections_search",
+  READ_TOOL_RESULT, "connections_search", SEARCH_TRACES,
 ]);
 // Writes whose effect and idempotency receipt commit in one transaction, with
 // no outside effect before commit, and whose effect is compare-and-swap on the
@@ -329,6 +330,8 @@ type ToolReceipt = {
   operationId: string;
   input: unknown;
   result: unknown;
+  /** The model's tool call that made this receipt: its item id in the run's events. */
+  callId?: string;
 };
 
 // Coalesce live callers, but never use this process-local lock as crash proof.
@@ -539,6 +542,8 @@ export class PaperclipRunnerToolAuthority {
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
+    const traceSearchTool = traceSearchDefinition(this.binding.companyId);
+    if (traceSearchTool) definitions.push(traceSearchTool);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
     definitions.push(REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION);
@@ -889,6 +894,7 @@ export class PaperclipRunnerToolAuthority {
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
+    if (call.tool === SEARCH_TRACES) return this.#searchTraces(call.arguments);
     if (call.tool === READ_TOOL_RESULT) {
       await this.#boundContext({ tool: call.tool });
       return this.#readToolResult(call.arguments);
@@ -991,7 +997,7 @@ export class PaperclipRunnerToolAuthority {
             message: "This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation.",
           };
         }
-        throw new Error("paperclip_runner_tool_not_advertised");
+        throw new Error("paperclip_runner_current_wake_comments_unavailable: This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation.");
       }
       return readCurrentWakeComments(
         this.db,
@@ -1121,7 +1127,10 @@ export class PaperclipRunnerToolAuthority {
         return callRoutineTool({ name: call.tool, arguments: input, apiUrl, token,
           companyId: this.binding.companyId, companyPrefix: await this.#companyPagePrefix() });
       }
-      case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments), await this.#companyPagePrefix());
+      // The agent's tool gets short hits for a plain search and the full
+      // operation for an exact operationId; other callers of the helper keep
+      // full operations.
+      case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments, { shortHits: true }), await this.#companyPagePrefix());
       case "hire_agent": {
         return hireAgentResult(await this.#callApi(call.callId, hireAgentApiRequest(input, this.binding)), context.actor.adapterConfig?.provider);
       }
@@ -1432,7 +1441,7 @@ export class PaperclipRunnerToolAuthority {
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
       case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null, false, call.callId);
       case "create_task": return this.#createTask(input,
         (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
@@ -1647,6 +1656,16 @@ export class PaperclipRunnerToolAuthority {
       await audit("unconfirmed").catch(() => undefined);
       throw error;
     }
+  }
+
+  /**
+   * The company is the run's own binding, rechecked against the running run; the agent cannot name one.
+   * Hits are kept only from runs this run's actor (its agent and the person it acts for) may read.
+   */
+  async #searchTraces(input: unknown) {
+    const { run } = await this.#boundContext({ tool: SEARCH_TRACES });
+    if (!this.definitions().some(definition => definition.name === SEARCH_TRACES)) throw forbidden("Tool is not available to this run");
+    return callSearchTraces(this.db, this.binding, this.#privacyActor(run), input);
   }
 
   #imageGenerationAdvertised(workMode: string) {
@@ -3781,6 +3800,8 @@ export class PaperclipRunnerToolAuthority {
     ) => Promise<unknown>) | null,
     options: {
       receiptOnly?: boolean;
+      /** The tool call that made this receipt, kept so the run's events can place it. */
+      callId?: string;
       onDefinitePreCommitFailure?: () => Promise<void>;
       beforeReceiptReplay?: (
         tx: Db,
@@ -3873,6 +3894,7 @@ export class PaperclipRunnerToolAuthority {
           operationId,
           input,
           result,
+          ...(options.callId ? { callId: options.callId } : {}),
         } satisfies ToolReceipt;
         await tx
           .update(heartbeatRuns)
@@ -3960,7 +3982,7 @@ export class PaperclipRunnerToolAuthority {
     return context;
   }
 
-  async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
+  async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false, callId?: string): Promise<unknown> {
     const interactionKind = requiredString(input.interactionKind);
     const interactionKinds = {
       confirmation: "request_confirmation",
@@ -4054,7 +4076,10 @@ export class PaperclipRunnerToolAuthority {
             } : {}),
           },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay });
+        { replayAcceptedInteractionIds, requireAcceptedReplay,
+          // A run's questions on a task each stay answerable, as the other question paths keep them; a newer card
+          // never expires an older one. A confirmation still replaces its own earlier draft.
+          ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,
@@ -4079,7 +4104,7 @@ export class PaperclipRunnerToolAuthority {
       };
     const result = await this.#withMutationReceipt(
       "request_human_input", idempotencyKey, input, receiptOnly ? null : apply,
-      { beforeReceiptReplay: async (tx, context) => {
+      { ...(callId ? { callId } : {}), beforeReceiptReplay: async (tx, context) => {
         const receipt = record(record(record(context.run.resultJson).semanticToolReceipts)[idempotencyKey]);
         const interaction = record(record(receipt.result).interaction);
         if (interaction.status === "accepted" && interaction.sourceRunId !== this.binding.runId) {

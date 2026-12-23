@@ -3,7 +3,9 @@ import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
+import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrimaryAgentControl";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
+import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
@@ -12,6 +14,7 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
+import { AgentLook } from "../components/AgentLook";
 import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
@@ -561,6 +564,7 @@ export function AgentDetail() {
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const nameFixed = useAgentNameFixed(agent);
   const headerUpdate = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
       agentsApi.update(target.id, patch, resolvedCompanyId ?? undefined),
@@ -894,15 +898,21 @@ export function AgentDetail() {
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
-            <InlineEditor
-              as="h1"
-              value={agent.name}
-              fitContent
-              placeholder="Agent name"
-              className="min-w-0 truncate text-2xl font-semibold leading-8 text-foreground"
-              onSave={(name) => saveHeaderField({ name })}
-            />
+            {nameFixed ? (
+              <h1 title={AGENT_NAME_FIXED_REASON} aria-label={`${agent.name}. ${AGENT_NAME_FIXED_REASON}`}
+                className="min-w-0 truncate px-1 -mx-1 text-2xl font-semibold leading-8 text-foreground">{agent.name}</h1>
+            ) : (
+              <InlineEditor
+                as="h1"
+                value={agent.name}
+                fitContent
+                placeholder="Agent name"
+                className="min-w-0 truncate text-2xl font-semibold leading-8 text-foreground"
+                onSave={(name) => saveHeaderField({ name })}
+              />
+            )}
             <PrimaryAgentCrownButton agent={agent} />
+            <AssignPrimaryAgentControl agent={agent} />
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
@@ -1113,7 +1123,11 @@ export function AgentDetail() {
       )}
 
       {activeView === "instructions" && (
-        <div><PromptsTab
+        <div><AgentLook agent={agent} onSave={(appearance) => agentsApi.update(agent.id, { appearance }, agent.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
+          queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
+          return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });
+        })} />
+        <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
           showSaveNotice={false}

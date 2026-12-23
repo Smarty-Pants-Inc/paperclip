@@ -1,6 +1,7 @@
 import { and, asc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 /** Run event: the conversation agent read a declined tool action after the person declined it. */
 export const DECLINED_INTERACTION_READ_EVENT = "chat_interaction.declined_read";
@@ -76,6 +77,8 @@ export async function earlierDeclinedOutcomeReply(tx: Connection, input: {
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
       eq(issueComments.authorAgentId, input.agentId), isNull(issueComments.deletedAt), isNotNull(issueComments.createdByRunId),
       gte(issueComments.createdAt, resolvedAt), readDecline,
+      // Prose shown beside a card is display only: it reports no outcome.
+      sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
     )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1);
     if (!earlier) return null;
     reply ??= earlier.id;

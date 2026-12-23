@@ -54,6 +54,18 @@ export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unk
     (Boolean(startup) && typeof startup === "object" && !Array.isArray(startup));
 }
 
+/** What the caller of a Stop asked for, saved on the run by the Stop's first write. */
+export type RecordedStopRequest = {
+  reason: string; errorCode?: string; resultJson?: Record<string, unknown>; suppressImmediateRecovery?: boolean;
+  eventMessage?: string; eventPayload?: Record<string, unknown>;
+};
+
+/** Null for a Stop recorded without its request, as releases before this field did. */
+export function recordedStopRequest(run: { resultJson: Record<string, unknown> | null }): RecordedStopRequest | null {
+  const request = parseObject(parseObject(run.resultJson?.executionCancellation).request);
+  return typeof request.reason === "string" ? request as RecordedStopRequest : null;
+}
+
 export function recordedUserStopRequestSql() {
   const result = heartbeatRuns.resultJson;
   return sql`(coalesce(${result}->>'cancelledByActorType', '') = 'user'
@@ -73,6 +85,15 @@ export function hasAcknowledgedNativeReassignmentStopIntent(run: Parameters<type
 
 export function isAcknowledgedNativeReassignmentStop(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
   return run.status === "cancelled" && hasAcknowledgedNativeReassignmentStopIntent(run);
+}
+
+/** A Stop a person (or an agent acting on the task) asked for: it is never undone by an automatic continuation, and only a
+ * person's next message resumes the task. The same reading as the fresh-continuation fallback's "stopped_on_request". */
+export function isStoppedOnRequest(run: Parameters<typeof hasAcknowledgedNativeStopIntent>[0] & { status: string }): boolean {
+  if (run.status !== "cancelled") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || run.resultJson?.operatorInterrupted === true || hasRecordedUserStopRequest(run) || isAcknowledgedNativeStop(run);
 }
 
 export function isAcknowledgedNativeStop(run: Parameters<typeof hasAcknowledgedNativeStopIntent>[0]): boolean {

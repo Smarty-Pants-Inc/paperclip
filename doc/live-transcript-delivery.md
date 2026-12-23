@@ -21,7 +21,17 @@ setting and the run's registered secret values.
 
 An event never uses a read that began before the event was queued. An event that
 arrives while a read is in flight starts a new set. A set is also replaced after
-250 ms or 100 events, so a large queue or slow per-event work cannot extend it. A failed read is not shared;
+250 ms or 100 events, so a large queue or slow per-event work cannot extend it.
+(Fork: the fork drops the 250 ms age limit and keeps the 100-event limit and the
+rule above. With a slow database the first read of a set took longer than 250 ms,
+so each set expired before a second event could use it: every event read its
+permissions again (about 4 reads per frame), the database slowed further, and open
+pages fell behind until the connection was closed for its backlog. In a measured
+run of 20 signed-in pages and 100 run events a second, with a single database
+connection standing in for a slow database, the 250 ms limit delivered about 5,200
+of 60,000 frames and closed all 20 pages. Without it, all 60,000 frames arrived,
+with a 95th-percentile lag of about 1 s, no page was closed, and the pages made
+about 0.8 reads per frame.) A failed read is not shared;
 the next event reads again. The set is discarded when the queue empties, so
 decrypted secret values are not retained by an idle connection. For signed-in
 session sockets outside privacy shadow mode, each authorization pass uses a fresh
@@ -30,7 +40,8 @@ the company and transcript gates. Task-bound frames use the same single-query
 task check as the live run list. A revocation still applies to the first event
 published after it. Events that were already queued when access was revoked can
 still be delivered until their set is replaced: at most 100 events or 250 ms of
-output produced before the revocation.
+output produced before the revocation. (Fork: at most 100 events queued before the
+revocation, with no time limit.)
 
 The open pages of one signed-in person can also share one event's reads, so an
 isolated event can cost one set of permission reads for all of that person's

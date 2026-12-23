@@ -1908,7 +1908,9 @@ function invalidateActivityQueries(
     void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.chatEndpoints(companyId) });
   }
 
-  if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
+  if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")
+    // The sidebar's list of other people's primary agents covers active members only.
+    || action?.startsWith("company_member")) {
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
 
@@ -2213,6 +2215,10 @@ function invalidateActivityQueries(
       queryClient.invalidateQueries({
         queryKey: queryKeys.agents.detail(entityId),
       });
+      // An open agent page is cached under the name in its address. Only mark it stale: after a rename that name finds no agent, and a read now would lose unsaved text.
+      for (const [queryKey, cached] of queryClient.getQueriesData<Agent>({ queryKey: ["agents", "detail"] })) {
+        if (cached?.id === entityId && queryKey[2] !== entityId) queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+      }
       queryClient.invalidateQueries({
         queryKey: queryKeys.heartbeats(companyId, entityId),
       });

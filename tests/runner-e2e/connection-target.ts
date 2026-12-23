@@ -55,6 +55,16 @@ function retryDelay(response: { headers?: () => Record<string, string> } | undef
   return Number.isFinite(seconds) && seconds >= 0 ? Math.min(maxRetryAfterMs, seconds * 1000) : 250 * attempt;
 }
 
+/** A status failure may carry the response's own error code (the top-level `code` string of its JSON body, shaped like
+ * an identifier and nothing else). It lets a caller tell one refusal from another without any body text leaving. */
+export type ConnectionStatusFailure = ConnectionFailure & { responseCode?: string };
+async function statusFailureCode(response: { json(): Promise<unknown> }): Promise<string | undefined> {
+  try {
+    const code = (await response.json() as { code?: unknown } | null)?.code;
+    return typeof code === "string" && /^[a-z0-9_]{1,80}$/.test(code) ? code : undefined;
+  } catch { return undefined; }
+}
+
 /** No raw response bodies, callback URLs, headers, or Playwright diagnostics escape. */
 export class ConnectionApi {
   constructor(readonly request: APIRequestContext, readonly origin: string) {}
@@ -75,6 +85,8 @@ export class ConnectionApi {
           timeout: attempt === 1 ? timeout : Math.max(1, deadline - Date.now()) });
         if (response.ok()) return response;
         failure = new ConnectionFailure(`api_status_${response.status()}`);
+        const responseCode = await statusFailureCode(response);
+        if (responseCode) (failure as ConnectionStatusFailure).responseCode = responseCode;
       } catch (error) {
         const operation = target.pathname.replace(/(?<=\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\/|$)/gi, ":id");
         failure = new ConnectionFailure("api_request_failed", {

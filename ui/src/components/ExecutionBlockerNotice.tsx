@@ -2,7 +2,7 @@ import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
-import { EXECUTION_BLOCKER_PERSON_RETRY_ACTION, readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { AlertCircle, LoaderCircle, PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
@@ -400,7 +400,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Recovered files do not prove an unanswered person message is saved.
   const savedPersonInput = heldMessageCount === 1 ? " Your message is saved."
     : heldMessageCount > 1 ? ` Your ${heldMessageCount} messages are saved.` : "";
-  const recoveryFailure = blocker?.nextAction?.trim()
+  // In an hourly back-off Paperclip continues the task by itself, so a hold's next action (written for a person)
+  // is not this state's words: the countdown is.
+  const hourlyBackoff = presentation?.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
+  const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
     : recoveryRetryAllowed
       ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
@@ -433,7 +436,6 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const retryRequired = recoveryRetryAllowed && (!recovering || decisive);
     const personActionRequired = !recovering;
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
-    const hourlyBackoff = presentation.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
     const calmText = retryTime
       ? hourlyBackoff ? formatRetryIn(presentation.nextRetryAt) : `Trying again at ${retryTime}`
       : "Preparing your reply…";
@@ -441,10 +443,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const retryEnabled = retryRequired && !(optimistic && !takingLonger) && !observedRunPending && !retryWaiting;
     const failure = typeof recoveryFailure === "string" ? recoveryFailure
       : `This conversation paused after a problem on our side.${savedPersonInput}${newSession ? " Send /new to start a fresh session, then send your message again." : ""}`;
-    const personRetrySuffix = ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
-    const failureText = retryInstructionText(hourlyBackoff && retryTime && !takingLonger
-      && blocker?.nextAction === failure && failure.endsWith(personRetrySuffix)
-      ? failure.slice(0, -personRetrySuffix.length) : failure, retryEnabled);
+    const failureText = retryInstructionText(failure, retryEnabled);
     // A queued message already supplies the input requested by the older workspace receipt.
     const savedWait = recovering && decisive && !stoppedRecovery && !presentation.userAction
       && queuedMessageWait?.reason === "execution_recovery" ? queuedMessageWait.message.trim() : "";

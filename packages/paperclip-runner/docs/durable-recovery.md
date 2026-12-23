@@ -384,8 +384,8 @@ Each provider declares how in `ACPX_RELEASE_ATTESTATIONS`
 | `closure` | Copilot, Pi, Kimi | distribution versions and the complete platform closure pins |
 | `declaration` | Cursor, Antigravity | a checked-in release declaration, as canonical JSON |
 
-Pi profile 37 binds [snapshot `50c8fb1c`](../../../doc/architecture/runner-pi-capabilities.md#current-profile-identity):
-upstream Pi `a7a798eb` (beyond the 1.10.0 tag) plus three changes on our fork.
+Pi profile 37 binds [snapshot `3949068b`](../../../doc/architecture/runner-pi-capabilities.md#current-profile-identity):
+upstream Pi `a7a798eb` (beyond the 1.10.0 tag) plus five changes on our fork.
 
 `generate:acpx-profiles` writes the computed digests and `check:acpx-profiles`
 refuses a stale one. A digest changes only with its provider distribution.

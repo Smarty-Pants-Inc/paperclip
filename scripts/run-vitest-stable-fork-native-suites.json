@@ -1,4 +1,7 @@
 [
+  "server/src/services/native-runtime/github-review-opening-restart.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
-  "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts"
+  "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
+  "server/src/services/native-runtime/native-github-review-opening-turn.fork.integration.test.ts",
+  "server/src/__tests__/review-text-secret-cut-opening.fork.integration.test.ts"
 ]

@@ -185,6 +185,7 @@ import {
   runWorkspaceIsFinalized,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import {
   cancelPendingIssueInteractionChatPublications,
@@ -4898,6 +4899,8 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
+      options: { withholdHeldAnswers?: boolean } = {},
     ) => {
       const [rows, issue] = await Promise.all([
         db
@@ -4919,9 +4922,13 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
+      const withheld = options.withholdHeldAnswers && issue
+        ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map((row) => hydrateInteractionForIssue(row, issue));
+        .map((row) => hydrateInteractionForIssue(row, issue))
+        .map((interaction) => withheld.has(interaction.id) ? { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
+          result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as typeof interaction : interaction);
       return withAcceptanceReadiness(interactions, issue);
     },
 

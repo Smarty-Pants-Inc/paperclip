@@ -41,6 +41,8 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** The run's owner was refused a Runner stop: this controller lost the run. */
   onRunnerStopRefused?: () => void;
+  /** The runner connection's state as the person should learn it: reconnecting, restored, or failed with its code. */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
 }
 
 // A held Runner outlives the run that constructed its driver. Pass the calling
@@ -120,6 +122,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
       runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath }))
     .catch(error => { const failure = readEnvironmentRunnerIngressFailure(error); throw failure ? new NativeRunnerIngressAcquisitionError(failure) : error; });
   let prefetched: { runId: string; transport: Promise<PaperclipRunnerTransport> } | undefined;
+  // The newest control-plane registration of this driver. A warm attach registers the next run while the previous
+  // registration stays open until it is released; that retired connection closing is not this run's outage.
+  let latestRegistration = 0;
   return {
     ...input.process,
     // A held Runner attaching a later run requests its endpoint now; registration awaits it before run.attach.
@@ -146,6 +151,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
         }
       : undefined,
     controlPlaneRegistration: async (authority, attachmentIdentity) => {
+      const registrationGeneration = ++latestRegistration;
       const timing = registrationTiming(input, attachmentIdentity);
       await timing.measure("runner.checkpoint.register", async () => {
         await input.beforeConnect?.(attachmentIdentity, authority);
@@ -313,6 +319,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     () => input.processStarted!,
                   );
                   if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
+                  let registrationAuthenticated = false;
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
@@ -321,6 +328,17 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                         "stderr",
                         `[paperclip-runner] transport mode=provider_ingress state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
+                      // A loss belongs to THIS connection only after it authenticated: a replacement registration's
+                      // startup retries never borrow an earlier connection's state.
+                      if (state === "authenticated") registrationAuthenticated = true;
+                      if (registrationGeneration !== latestRegistration) return; // retired by a newer registration
+                      if (state === "authenticated" || ((state === "reconnecting" || state === "failed") && registrationAuthenticated))
+                        input.onTransportState?.(state, failureCode);
+                    },
+                    // The episode starts at the authenticated loss itself, before any redial.
+                    onConnectionLost: failureCode => {
+                      if (registrationGeneration === latestRegistration && registrationAuthenticated)
+                        input.onTransportState?.("reconnecting", failureCode);
                     },
                   });
                 },

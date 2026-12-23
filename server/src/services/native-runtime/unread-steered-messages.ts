@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { heartbeatRunEvents, issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { unreadSteeredMessageIds } from "../../vendor/paperclip-runner/index.js";
+import { heldAndNotSettled } from "../question-response-delivery.js";
 import { queuedInteractionSteeringBody } from "../queued-interaction-response.js";
 import { filterRunMessageInteractionDelivery } from "../agent-interaction-delivery.js";
 
@@ -59,7 +60,7 @@ export async function readUnreadSteeredMessages(
       .where(and(
         eq(issueThreadInteractions.companyId, input.companyId),
         eq(issueThreadInteractions.issueId, input.issueId),
-        inArray(issueThreadInteractions.id, remaining),
+        inArray(issueThreadInteractions.id, remaining), sql`not ${heldAndNotSettled}`,
       ));
     for (const interaction of interactions) texts.set(interaction.id, queuedInteractionSteeringBody(interaction));
   }

@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 type Theme = "light" | "dark";
 
@@ -16,7 +17,7 @@ interface ThemeContextValue {
   toggleTheme: () => void;
 }
 
-const THEME_STORAGE_KEY = "paperclip.theme";
+const THEME_STORAGE_KEY = DEVICE_STORAGE_KEYS.theme;
 const DARK_THEME_COLOR = "#18181b";
 const LIGHT_THEME_COLOR = "#ffffff";
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
@@ -36,16 +37,23 @@ function hasStoredTheme(): boolean {
   }
 }
 
+export function refreshThemeColor() {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta instanceof HTMLMetaElement) {
+    const themed = getComputedStyle(root).getPropertyValue("--theme-color").trim();
+    themeColorMeta.setAttribute("content", themed || (root.classList.contains("dark") ? DARK_THEME_COLOR : LIGHT_THEME_COLOR));
+  }
+}
+
 function applyTheme(theme: Theme) {
   if (typeof document === "undefined") return;
   const isDark = theme === "dark";
   const root = document.documentElement;
   root.classList.toggle("dark", isDark);
   root.style.colorScheme = isDark ? "dark" : "light";
-  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-  if (themeColorMeta instanceof HTMLMetaElement) {
-    themeColorMeta.setAttribute("content", isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
-  }
+  refreshThemeColor();
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {

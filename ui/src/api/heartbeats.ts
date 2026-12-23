@@ -75,6 +75,8 @@ export interface LiveRunForIssue {
   triggerDetail: string | null;
   contextCommentId?: string | null;
   contextWakeCommentId?: string | null;
+  /** When a person pressed Stop on this live run (server time). */
+  personStopRequestedAt?: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;
@@ -132,6 +134,11 @@ export interface ProviderTraceInspection {
   trace: ProviderTraceMetadata | null;
   entries: Array<Record<string, unknown>>;
 }
+
+// The runs this browser tab asked to stop, from any of its Stop controls. A Stop's returned messages go
+// back into the box of the tab that pressed it (see the chat thread's restore).
+const runsStoppedInThisTab = new Set<string>();
+export const wasRunStoppedInThisTab = (runId: string) => runsStoppedInThisTab.has(runId);
 
 export const heartbeatsApi = {
   executionForIssue: (issueId: string) => api.get<{ runId: string; agentId: string; recoveryAction: IssueRecoveryAction | null; execution: HeartbeatRun["execution"] } | null>(`/issues/${issueId}/execution`),
@@ -234,6 +241,7 @@ export const heartbeatsApi = {
       `/workspace-operations/${operationId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}`,
     ),
   cancel: async (runId: string, options?: { cancellationRequestId: string }) => {
+    runsStoppedInThisTab.add(runId);
     const run = await api.post<HeartbeatRun | null>(`/heartbeat-runs/${runId}/cancel`, options ?? {});
     if (options && run?.status !== "cancelled") {
       const value = run?.resultJson?.nativeCancellation;
