@@ -377,6 +377,7 @@ import {
   and,
   desc,
   eq,
+  exists,
   ne,
   gt,
   inArray,
@@ -2403,16 +2404,33 @@ async function letGoWhenProvenGone(sessionId: string, entry: WarmNativeSession):
   } finally { if (entry.askedCloses) entry.askedCloses.reading = false; }
 }
 
+/** Fork: the runs that hold the conversations of the named runs here, when a close of theirs failed. A waiting run names the
+ * conversation's last run that succeeded; after a turn that failed or was stopped, a later run holds the session. */
+async function failedWarmConversationsAsked(db: Db, named: readonly { companyId: string; runId: string }[]) {
+  const scope = databaseWorkScopeKey(db);
+  const kept = [...warmNativeSessions.values()].filter(entry => (entry.failedCloses ?? 0) > 0 && entry.sandboxLeaseDb
+    && databaseWorkScopeKey(entry.sandboxLeaseDb) === scope && !named.some(owner => owner.companyId === entry.companyId && owner.runId === entry.runId));
+  const asked = named.filter(owner => kept.some(entry => entry.companyId === owner.companyId));
+  if (!asked.length) return [];
+  const runs = await db.select({ companyId: heartbeatRuns.companyId, normalizedSessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+    .where(or(...asked.map(owner => and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.id, owner.runId)))));
+  return kept.filter(entry => runs.some(run => run.companyId === entry.companyId && run.normalizedSessionId === entry.normalizedSessionId))
+    .map(({ companyId, runId }) => ({ companyId, runId }));
+}
+
 /** The owner runs of this process's warm sessions that a waiting run names, read from the wait rows. Used when a
  * notification carried no hint (a reconnect), so a request is not lost with it. */
 async function warmOwnerRunsWaitedOn(db: Db) {
   const scope = databaseWorkScopeKey(db);
   const owners = new Map<string, string[]>();
+  // Fork: the conversations whose close failed: their waiting run may name an earlier run (failedWarmConversationsAsked).
+  const failed: SQL[] = [];
   for (const entry of warmNativeSessions.values()) {
     if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope) continue;
     const runs = owners.get(entry.companyId) ?? [];
     runs.push(entry.runId);
     owners.set(entry.companyId, runs);
+    if (entry.failedCloses) failed.push(and(eq(heartbeatRuns.companyId, entry.companyId), eq(heartbeatRuns.nativeSessionId, entry.normalizedSessionId))!);
   }
   if (!owners.size) return [];
   const runId = sql<string>`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId'`;
@@ -2420,7 +2438,9 @@ async function warmOwnerRunsWaitedOn(db: Db) {
     .from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.phase, "retryable_failure"), eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT),
       sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'controllerBootId' = ${currentControllerBootId()}`,
-      or(...Array.from(owners, ([companyId, runs]) => and(eq(nativeRunFinalizations.companyId, companyId), inArray(runId, runs))))));
+      or(...Array.from(owners, ([companyId, runs]) => and(eq(nativeRunFinalizations.companyId, companyId), inArray(runId, runs))),
+        ...failed.map(conversation => exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(conversation, eq(heartbeatRuns.id, nativeRunFinalizations.runId))))))));
 }
 
 const warmOwnerHandoverScopes = new WeakSet<object>();
@@ -2429,6 +2449,11 @@ const warmOwnerHandoverScopes = new WeakSet<object>();
 function listenForWarmOwnerHandover(db: Db): void {
   const scope = databaseWorkScopeKey(db);
   if (warmOwnerHandoverScopes.has(scope)) return;
+  const handOverFailed = (named: readonly { companyId: string; runId: string }[]) => {
+    void failedWarmConversationsAsked(db, named).then(owners => { if (owners.length) handOverIdleWarmNativeSessions(scope, owners); }).catch(error => {
+      logger.warn(boundedErrorFields(error), "could not read which conversation a run on another server waits for");
+    });
+  };
   try {
     subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
       if (event !== "settled") return;
@@ -2440,11 +2465,15 @@ function listenForWarmOwnerHandover(db: Db): void {
       }
       if (named.length > 0) {
         handOverIdleWarmNativeSessions(scope, named);
+        handOverFailed(named);
         void recordClosedWarmOwnersAsked(db, named).catch(error => {
           logger.warn(boundedErrorFields(error), "could not tell a waiting run that the warm native session closed");
         });
       } else if (hints === undefined) {
-        void warmOwnerRunsWaitedOn(db).then(owners => handOverIdleWarmNativeSessions(scope, owners)).catch(error => {
+        void warmOwnerRunsWaitedOn(db).then(owners => {
+          handOverIdleWarmNativeSessions(scope, owners);
+          handOverFailed(owners);
+        }).catch(error => {
           logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
         });
       }

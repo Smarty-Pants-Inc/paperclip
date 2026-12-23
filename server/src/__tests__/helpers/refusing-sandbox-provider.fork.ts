@@ -129,6 +129,24 @@ createInterface({ input: process.stdin }).on("line", line => {
     endless = existsSync(shared + "/next-turn-endless");
     if (endless) renameSync(shared + "/next-turn-endless", shared + "/turn-endless");
     log({ event: "turn", thread, text, before });
+    if (existsSync(shared + "/refuse-next-turn")) {
+      // The model's provider declines the request: its typed answer ends the turn, at once or after some work.
+      const worked = readFileSync(shared + "/refuse-next-turn", "utf8") === "after work", turn = { id: "refused-" + randomUUID() };
+      renameSync(shared + "/refuse-next-turn", shared + "/turn-refused");
+      const send = frame => process.stdout.write(JSON.stringify(frame) + "\\n"), message = "Provider declined this request.", code = "provider_policy_refusal";
+      send({ id, result: { turn } });
+      send({ method: "turn/started", params: { threadId: thread, turn } });
+      if (worked) {
+        const item = { id: "words-" + turn.id, type: "agentMessage", text: "" };
+        send({ method: "item/started", params: { threadId: thread, turnId: turn.id, item } });
+        send({ method: "item/agentMessage/delta", params: { threadId: thread, turnId: turn.id, itemId: item.id, delta: "I looked at the first page." } });
+        send({ method: "item/completed", params: { threadId: thread, turnId: turn.id, item: { ...item, text: "I looked at the first page." } } });
+      }
+      send({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error: { code, message, providerFailure: {
+        schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", providerCode: code,
+        retryability: "requires_action", message } } } } });
+      return;
+    }
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
@@ -565,6 +583,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Pi stamps each turn as sealed in a history store. */
     stampsHistory: () => writeFile(join(shared, "stamps"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    refuseNextTurn: (when: "at once" | "after work") => writeFile(join(shared, "refuse-next-turn"), when),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
