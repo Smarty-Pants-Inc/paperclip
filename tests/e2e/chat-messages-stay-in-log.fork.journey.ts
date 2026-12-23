@@ -195,6 +195,49 @@ test("answered messages stay in their place when an older look at the queue come
   }
 });
 
+// The page reads the runs in several looks. The look that has the second message's reply can be faster than the one with the first's.
+// What it knows of the queue then is either newer (nobody waits) or as old as from before both replies.
+for (const queue of ["now", "from before the replies"]) test(`answered messages stay in their place when the page learns of the second reply before the first, with the queue as it is ${queue}`, async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "delayed" });
+    await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
+    const texts = ["First, the invoice.", "Second, the total."];
+    const places = await watchPlaces(page, texts);
+    for (const text of texts) await send(page, text);
+    const chat = await json(await request.get(f.chatPath));
+    const first = (await json(await request.get(`/api/issues/${chat.id}/comments`))).find((comment: { body: string }) => comment.body === texts[0])?.id;
+    expect(first).toBeTruthy();
+    let older: { entries?: Array<{ comment: { body: string } }> } = {};
+    await expect.poll(async () => (older = await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries?.map(entry => entry.comment.body), { intervals: [50] }).toEqual(texts);
+    // Every look that has the run of the first message in it lasts until the end. A run names the message it answers.
+    let arrive = () => {}, late = 0;
+    const arrived = new Promise<void>(resolve => { arrive = resolve; });
+    await page.route(/\/api\/issues\/[^/]+\/(runs|live-runs|active-run)(\?|$)/, async route => {
+      const response = await route.fetch(), body = await response.text();
+      if (body.includes(first)) { late++; await arrived; }
+      await route.fulfill({ response, body }).catch(() => undefined);
+    });
+    if (queue !== "now") await page.route(/\/api\/issues\/[^/]+\/queued-comments$/, async route => {
+      const response = await route.fetch();
+      await route.fulfill(late < 0 ? { response } : { json: older }).catch(() => undefined);
+    });
+    await expect(log(page).getByText(/Reply generation \d+: Second, the total\./)).toBeVisible({ timeout: 90_000 });
+    await page.waitForTimeout(3_000);
+    expect(late, "a look with the first reply was under way").toBeGreaterThan(0);
+    expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
+    late = -Infinity;
+    arrive();
+    await page.waitForTimeout(3_000);
+    expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
+    await inOrder(page, texts);
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
 // An answer to a steered message can leave the message that opened the turn without one. It is queued again then, under a new
 // request that no run has taken, while its first run stands there as done.
 test("a message that is queued again after its run can be discarded", async ({ page, request }) => {

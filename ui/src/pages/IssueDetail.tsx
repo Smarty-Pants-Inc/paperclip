@@ -2830,6 +2830,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const queueId = authoritativeQueuedCommentQueue?.queueId;
     const olderLook = conversationMode && !classicTaskInterfaceEnabled && Boolean(queueId) &&
       resolvedLinkedRuns.some(run => run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId!));
+    // The page can still wait to hear of that run. A message that was taken after the start of the run this look waits behind shows the same.
+    const lookedBehind = conversationMode && !classicTaskInterfaceEnabled && queueId
+      ? resolvedLinkedRuns.find(run => run.runId === authoritativeQueuedCommentQueue?.targetRunId) : undefined;
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2887,9 +2890,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
       // Fork: an older look at the queue can still name a message that a run has taken since. It stands in the log, and waits for nothing.
-      const takenBy = olderLook && comment.consumedByRunId
-        ? resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId) : undefined;
-      const taken = Boolean(takenBy && ["queued", "running", "succeeded"].includes(takenBy.status));
+      const takenBy = resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId);
+      const takenAt = new Date(takenBy?.createdAt ?? comment.conversationAnchorAt ?? NaN).getTime();
+      const taken = Boolean(comment.consumedByRunId) && (!takenBy || ["queued", "running", "succeeded"].includes(takenBy.status)) && (olderLook ||
+        Boolean(lookedBehind && comment.consumedByRunId !== lookedBehind.runId && takenAt > new Date(lookedBehind.createdAt).getTime()));
       if (inThread || pendingPlacement || heldForResume || waitsInLog || taken) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
