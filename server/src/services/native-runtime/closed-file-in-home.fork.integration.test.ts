@@ -6,10 +6,11 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
-import { environments, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { environments, heartbeatRunEvents, heartbeatRuns, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { logger } from "../../middleware/logger.js";
 
 describeEmbeddedPostgres("a conversation with a file in its folder that its user can't read", () => {
   const fixture = nativeRestartFixture();
@@ -57,6 +58,7 @@ describeEmbeddedPostgres("a conversation with a file in its folder that its user
   const newBox = () => t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
 
   boxIt("is saved without it, and its agent reads which one", async () => {
+    const logged = [vi.spyOn(logger, "info"), vi.spyOn(logger, "warn"), vi.spyOn(logger, "error")];
     await turn("Check March.");
     const old = [...t.boxes.keys()][0]!, { home } = await runnerFolder();
     await shut(join(home, "work/report/a.json"));
@@ -77,12 +79,20 @@ describeEmbeddedPostgres("a conversation with a file in its folder that its user
     expect(told).toEqual([expect.stringMatching(/One part of its home directory could not be saved and did not come along\. The old sandbox should still be there until/)]);
     for (let pass = 0; pass < 3; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     expect(t.boxes.has(old)).toBe(true);
+    // The log says how many and why. Which ones only the agent reads: its own turn stands in the run's record, nothing else there names them.
+    const records = [...logged.flatMap(log => log.mock.calls), ...await t.db.select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, t.agentId)),
+      ...await t.db.select({ out: heartbeatRuns.stdoutExcerpt, err: heartbeatRuns.stderrExcerpt }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.agentId))]
+      .map(record => JSON.stringify(record)).filter(record => !record.includes("## Your home directory"));
+    for (const log of logged) log.mockRestore();
+    expect(records.join("\n")).toContain("This save leaves out parts of the agent's home: 1 can't be read, 0 too large.");
+    expect(records.filter(record => record.includes("a.json"))).toEqual([]);
   }, 240_000);
 
-  boxIt.each(["the program's own sessions", "the conversation's folder"])("stays unsaved when the file is one of %s", async where => {
+  boxIt.each(["the program's own sessions", "another program's sessions", "the conversation's folder"])("stays unsaved when the file is one of %s", async where => {
     const first = await turn("Check March.");
     const { runner, home } = await runnerFolder(), before = packages.length;
-    await shut(where === "the conversation's folder" ? join(runner, "pi-sessions/model/part.jsonl") : join(home, "agent/sessions/part.jsonl"));
+    await shut(where === "the conversation's folder" ? join(runner, "pi-sessions/model/part.jsonl")
+      : join(home, where === "another program's sessions" ? ".local/state/tool/sessions/part.jsonl" : "agent/sessions/part.jsonl"));
     await answered("Check April too.");
     await expect.poll(() => packages.slice(before).length, { timeout: 30_000 }).toBeGreaterThan(0);
     expect(packages.slice(before).every(code => code !== 0), "each package is refused").toBe(true);

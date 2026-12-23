@@ -12,8 +12,10 @@ import { MAX_NATIVE_HARNESS_BYTES, MAX_NATIVE_HARNESS_ENTRIES } from "./native-h
  * `kept` of it, so that it can grow a little until it is packed. A test can change these. */
 export const nativeHomeLimit = { maxBytes: MAX_NATIVE_HARNESS_BYTES, maxFiles: MAX_NATIVE_HARNESS_ENTRIES - 2, kept: 0.95, listSeconds: 25 };
 
-/** Settings and sessions of the programs in it. They never stay out, nor does a folder around them. */
-const PROTECTED = ["agent", "config", ".config", ".pi", ".paperclip-cache-layout", ".local/state"];
+/** Where the programs in it keep their sessions: Pi first. A save without one of them would lose a conversation. */
+const SESSIONS = ["agent", ".pi", ".local/state"];
+/** With their settings: they never stay out for their size, nor does a folder around them. */
+const PROTECTED = [...SESSIONS, "config", ".config", ".paperclip-cache-layout"];
 /** What a tool usually fetches again. It stays out first. */
 const AGAIN = /(?:^|\/)node_modules$|^\.(?:cache|npm|pnpm-store)(?:\/|$)/u;
 
@@ -27,6 +29,7 @@ export type HomeUnit = Size & { path: string };
 export const isExactExcludeName = (name: string) => name !== "." && name !== ".." && /^[^\u0000-\u001f\u007f/'"\\*?[\]`$!]+$/u.test(name);
 const exact = (path: string) => path.split("/").every(isExactExcludeName);
 const within = (path: string, folder: string) => path === folder || path.startsWith(`${folder}/`);
+const isOneOf = (roots: readonly string[], path: string) => roots.some(own => within(path, own) || within(own, path));
 /** The home below the Runner's own directory, as paperclip-pi-driver lays it out. */
 export const piHomeDirectory = (normalizedSessionId: string) => `pi-sessions/${createHash("sha256").update(normalizedSessionId).digest("hex")}/pi-home`;
 export const homeExcludeEntries = (home: string, leftOut: HomeLeftOut | undefined) => (leftOut ?? []).map(({ path }) => posix.join(home, path));
@@ -34,7 +37,7 @@ export const homeExcludeEntries = (home: string, leftOut: HomeLeftOut | undefine
 /** What has to stay out of a home over the limit. Undefined when no choice of folders makes it fit: then it is packed whole, and the
  * archive refuses it as before. */
 export function homeFoldersLeftOut(total: Size, units: readonly HomeUnit[], limits: Omit<typeof nativeHomeLimit, "listSeconds"> = nativeHomeLimit): HomeLeftOut | undefined {
-  const free = units.filter(({ path }) => exact(path) && !PROTECTED.some(own => within(path, own) || within(own, path)));
+  const free = units.filter(({ path }) => exact(path) && !isOneOf(PROTECTED, path));
   let left: HomeUnit[] = [];
   const over = (size: keyof Size, out: HomeUnit[]) => out.reduce((rest, unit) => rest - unit[size], total[size]) > limits[size === "bytes" ? "maxBytes" : "maxFiles"] * limits.kept;
   const fits = (out: HomeUnit[]) => !over("bytes", out) && !over("files", out);
@@ -80,8 +83,8 @@ export async function measureHome(input: { runner: Pick<CommandManagedRuntimeRun
   const lines = listed.stdout.split("\n"), [total, ...units] = lines.map(line => /^(\d+) (\d+) (.+)$/.exec(line)).filter(line => line !== null)
     .map(([, bytes, files, path]) => ({ bytes: Number(bytes), files: Number(files), path: path! }));
   const large = total && homeFoldersLeftOut(total, units) || [];
-  // Pi's own folder has its sessions. What is in a folder that stays out needs no word of its own.
-  const shut = lines.filter(line => line.startsWith("shut ")).map(line => line.slice(5)).filter(path => exact(path) && !within(path, "agent") && !large.some(folder => within(path, folder.path)));
+  // A session never stays out, nor a folder around one: the save fails then. A closed setting is left out and named like any other file. What is in a folder that stays out needs no word of its own.
+  const shut = lines.filter(line => line.startsWith("shut ")).map(line => line.slice(5)).filter(path => exact(path) && !isOneOf(SESSIONS, path) && !large.some(folder => within(path, folder.path)));
   const all = [...large, ...shut.map(path => ({ path, again: AGAIN.test(path), shut: true as const }))].sort((a, b) => a.path < b.path ? -1 : 1);
   return all.length ? all : undefined;
 }

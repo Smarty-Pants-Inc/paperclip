@@ -27467,7 +27467,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     // Fork: a home that the archive would refuse doesn't take the conversation down with it.
                     homeLeftOut = await measureHome({ runner: activeRemoteRunner, stateDirectory: sourcePath, home: piHome, excludeEntries });
                     if (homeLeftOut) await Promise.resolve(runCtx.onLog?.("stderr",
-                      `[paperclip-runner] This save leaves out parts of the agent's home: ${homeLeftOut.map(({ path, shut }) => `${path} (${shut ? "can't be read" : "too large"})`).join(", ")}\n`)).catch(() => undefined);
+                      `[paperclip-runner] This save leaves out parts of the agent's home: ${homeLeftOut.filter(({ shut }) => shut).length} can't be read, ${homeLeftOut.filter(({ shut }) => !shut).length} too large.\n`)).catch(() => undefined);
                   }
                   await measureNativeCloseWait("warm_close.checkpoint.sync_out", {
                     directory: directory.name, location: directory.location, attempt,

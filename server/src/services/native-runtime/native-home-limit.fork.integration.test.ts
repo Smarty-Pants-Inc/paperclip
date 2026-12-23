@@ -97,6 +97,19 @@ it.skipIf(process.getuid?.() === 0)("leaves out what its user can't read, by its
   } finally { await chmod(at("work/shut"), 0o700); }
 });
 
+it.skipIf(process.getuid?.() === 0).each(["agent/settings.json", ".pi/a", ".local/state/tool/sessions/talk.jsonl", ".local/state", ".local"])(
+  "never leaves out %s, where a program keeps its sessions: that save fails", async path => {
+  const root = await save({ ".pi/a": 3, ".local/state/tool/sessions/talk.jsonl": 3, "work/a": 3 }), at = join(root, "runner", home, path);
+  await chmod(at, 0);
+  try {
+    expect(await measure(root)).toBeUndefined();
+    await expect(run("tar", ["-cf", join(root, "a.tar"), "-C", join(root, "runner"), "."])).rejects.toThrow(/Permission denied/);
+    // Beside another one that may stay out, it is not named and not left out either.
+    await chmod(join(root, "runner", home, "work/a"), 0);
+    expect(await measure(root)).toEqual([{ path: "work/a", again: false, shut: true }]);
+  } finally { await chmod(at, 0o700); }
+});
+
 // Seen on a real conversation of 0.6 MB: two checkouts with their packages, 262,044 files and 11.6 GB.
 it("lists 262,000 files and names the packages of two checkouts, not the checkouts", async () => {
   const root = await save({ "scratch/notes.md": 5, "scratch/pc/.git/HEAD": 1, "scratch/up/src/a.ts": 1 });
