@@ -444,6 +444,26 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
     } finally { await t.close(); }
   }, 240_000);
 
+  boxIt("never takes an earlier save for the last turn, whatever the clocks of the server and the database say", async () => {
+    const { t, box, saves, turn, second } = await twoTurns();
+    try {
+      await idle(t, box);
+      expect(await saves()).toEqual(["turn 1"]);
+      // The database's clock is a minute behind that of the server which made the save.
+      await t.db.update(heartbeatRunEvents).set({ createdAt: sql`${heartbeatRunEvents.createdAt} - interval '1 minute'` }).where(eq(heartbeatRunEvents.runId, second.id));
+      await t.db.update(heartbeatRuns).set({ finishedAt: sql`${heartbeatRuns.finishedAt} - interval '1 minute'` }).where(eq(heartbeatRuns.id, second.id));
+      await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+      await turn("Please go on.");
+      expect([...t.boxes.keys()].filter(id => id !== box), "in another sandbox").toHaveLength(1);
+      for (let pass = 0; pass < 3; pass++) {
+        await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 72 * 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, box));
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      }
+      expect(t.boxes.has(box), "the only copy of the last answer is there").toBe(true);
+      expect(t.running.has(box)).toBe(false);
+    } finally { await t.close(); }
+  }, 240_000);
+
   boxIt("does not wait when the newest answer is saved", async () => {
     const { t, saves, turn, waits, told } = await twoTurns();
     try {

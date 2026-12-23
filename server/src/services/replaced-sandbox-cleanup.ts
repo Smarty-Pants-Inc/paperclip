@@ -1,11 +1,11 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY } from "./remote-workspace-abandoned-files-hold.js";
 import { lockLeaseAllocation } from "./environment-lease-handoff.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
-import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
+import { readNativeHarnessBackupStamp, runOfSaveOnThisServer, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
 import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
@@ -150,6 +150,26 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   return Boolean(later);
 }
 
+/** The time of a turn is the database's, that of a save the clock of the server that made it. */
+const CLOCKS_DIFFER_MS = 5 * 60_000;
+
+/**
+ * Whether a save has this turn. The runs are in their own order, and both their times are the database's: a save of an earlier run
+ * never has it, whatever its own time says. When nobody knows whose save it is, it has to be clearly later than the turn.
+ */
+async function saveHasTurn(db: Db, companyId: string, stamp: NativeHarnessBackupStamp | undefined, turn: { at: number; runId: string; runCreatedAt: Date }): Promise<boolean> {
+  if (!stamp) return false;
+  const later = Date.parse(stamp.completedAt) - turn.at;
+  if (later < 0) return false;
+  const [stored] = await db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
+    eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256))).limit(1);
+  const savedRunId = stored?.runId ?? runOfSaveOnThisServer(stamp);
+  if (savedRunId === turn.runId) return true;
+  const [saved] = savedRunId ? await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, savedRunId))) : [];
+  return saved ? saved.createdAt > turn.runCreatedAt : later >= CLOCKS_DIFFER_MS;
+}
+
 /**
  * What this sandbox has of its conversations, for a start that would otherwise destroy it at once: "none" when no turn was ever sent
  * there, "only here" when the last turn of one of them is in no save out of this sandbox, else the last save of each. Every run that
@@ -161,24 +181,31 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
  */
 export async function turnsInSandbox(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">): Promise<"none" | "only here" | { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]> {
   if (!lease.provider || !lease.providerLeaseId) return "none";
-  const rows = await db.select({ runId: heartbeatRuns.id, mode: heartbeatRuns.runtimeMode, session: heartbeatRuns.nativeSessionId, metadata: environmentLeases.metadata,
+  const rows = await db.select({ runId: heartbeatRuns.id, runCreatedAt: heartbeatRuns.createdAt, mode: heartbeatRuns.runtimeMode, session: heartbeatRuns.nativeSessionId, metadata: environmentLeases.metadata,
     cutTurnAside: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}->>'sandbox', '') = 'restarted'`,
     lastTurn: sql<string | null>`(select date_trunc('milliseconds', max(turn.created_at)) from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId} and turn.run_id = ${heartbeatRuns.id}
       and (turn.event_type like 'turn.%' or turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])))` })
     .from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
-  const turns = new Map<string, number>(), saves = new Map<string, NativeHarnessBackupStamp>();
-  for (const { runId, mode, session, metadata, lastTurn, cutTurnAside } of rows) {
+  const turns = new Map<string, { at: number; runId: string; runCreatedAt: Date }>(), saves = new Map<string, NativeHarnessBackupStamp>();
+  for (const { runId, runCreatedAt, mode, session, metadata, lastTurn, cutTurnAside } of rows) {
     if (cutTurnAside) return "only here";
     if (mode !== "native" && !await nativeRunNeverLaunchedRunner(db, runId, lease.companyId)) return "only here";
-    if (lastTurn) turns.set(session ?? runId, Math.max(new Date(lastTurn).getTime(), turns.get(session ?? runId) ?? 0));
+    const known = turns.get(session ?? runId), at = lastTurn ? new Date(lastTurn).getTime() : 0;
+    // Each run of a conversation has its own turns, and the last of them is that of the last run.
+    if (lastTurn) turns.set(session ?? runId, known && known.runCreatedAt > runCreatedAt ? { ...known, at: Math.max(known.at, at) } : { at: Math.max(known?.at ?? 0, at), runId, runCreatedAt });
     const stamp = readNativeHarnessBackupStamp(metadata?.nativeHarnessBackup, lease.providerLeaseId);
     const before = stamp && saves.get(stamp.normalizedSessionId);
     if (stamp && !(before && Date.parse(before.completedAt) >= Date.parse(stamp.completedAt))) saves.set(stamp.normalizedSessionId, stamp);
   }
   if (!turns.size) return "none";
-  const last = [...turns].map(([session, at]) => ({ stamp: saves.get(session)!, lastTurn: new Date(at) }));
-  return last.every(({ stamp, lastTurn }) => stamp && Date.parse(stamp.completedAt) >= lastTurn.getTime()) ? last : "only here";
+  const last: { stamp: NativeHarnessBackupStamp; lastTurn: Date }[] = [];
+  for (const [session, turn] of turns) {
+    const stamp = saves.get(session);
+    if (!await saveHasTurn(db, lease.companyId, stamp, turn)) return "only here";
+    last.push({ stamp: stamp!, lastTurn: new Date(turn.at) });
+  }
+  return last;
 }
 
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */
