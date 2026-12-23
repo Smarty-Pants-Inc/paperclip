@@ -351,7 +351,7 @@ import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER }
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../services/heartbeat-run-status-payload.js";
-import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { assertPiGatewayServesNewAgentModel, assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -3623,7 +3623,8 @@ export function agentRoutes(
     res.json(detected);
   });
 
-  async function validateManagedAgentBinding(req: Request, companyId: string, agentId: string, adapterType: string, config: Record<string, unknown>, binding: AiRuntimeConnectionBinding, environmentId: string | null | undefined, probe: "none" | "legacy" | "always", newAgent = false, validateModelCatalog = false) {
+  async function validateManagedAgentBinding(req: Request, companyId: string, agentId: string, adapterType: string, config: Record<string, unknown>, binding: AiRuntimeConnectionBinding, environmentId: string | null | undefined, probe: "none" | "legacy" | "always", newAgent = false, validateModelCatalog = false,
+    checkSelection?: (selection: Awaited<ReturnType<ReturnType<typeof aiConnectionService>["select"]>>) => Promise<void>) {
     if (binding.mode === "router") {
       const settings = await import("../services/instance-settings.js");
       if (!(await settings.instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) throw unprocessable("Ask your instance operator to enable AI connection routing.");
@@ -3663,6 +3664,7 @@ export function agentRoutes(
       throw error;
     });
     if (!selection) return undefined;
+    await checkSelection?.(selection);
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
       const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId);
@@ -5183,11 +5185,9 @@ export function agentRoutes(
       if ((normalizedHireInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
         await assertCloudTrialInferenceEligible(db, companyId);
       }
-      const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
-      // A hire meets the same gateway catalog check as a later model edit: a model its connection does not serve is
-      // refused here, not left to verification, which holds the hire's first task silently.
-      await validatePiGatewayModelSelection(db, { id: hiredAgentId, companyId, adapterType: normalizedHireInput.adapterType,
-        adapterConfig: normalizedHireInput.adapterConfig, runtimeConfig: normalizedHireInput.runtimeConfig }, responsibleUserForAiRequest(req));
+      const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true, false,
+        // A model the chosen gateway does not serve is refused now: verification would hold the hire's first task silently.
+        selection => assertPiGatewayServesNewAgentModel(db, normalizedHireInput, selection)) : undefined;
       // Both native caller-runtime and explicit hires converge here, after the
       // untrusted env guards. An agent actor's hire first inherits its privacy
       // settings in the same transaction.
@@ -5510,9 +5510,8 @@ export function agentRoutes(
     configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(db, normalizedAdapterConfig, createInput.defaultEnvironmentId));
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
-    const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
-    if (!setupId) await validatePiGatewayModelSelection(db, { id: agentId, companyId, adapterType: createInput.adapterType,
-      adapterConfig: normalizedAdapterConfig, runtimeConfig: normalizedRuntimeConfig }, responsibleUserForAiRequest(req));
+    const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true, false,
+      selection => assertPiGatewayServesNewAgentModel(db, { adapterType: createInput.adapterType, adapterConfig: normalizedAdapterConfig }, selection)) : undefined;
     // The instructions this agent is written with, composed (and size-checked) before its row exists. A setup-only
     // create writes no instructions.
     const newAgentBundle = setupId ? undefined : await composeNewAgentInstructionsBundle(company, {

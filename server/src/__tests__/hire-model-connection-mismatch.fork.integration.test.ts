@@ -12,8 +12,8 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -41,9 +41,11 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
   const served = new Map<string, string[]>();
   const manager = { isRunning: () => false, call: vi.fn(async () => { throw new Error("no plugins in this fixture"); }) } as unknown as PluginWorkerManager;
 
-  async function gateway(models: string[]) {
+  async function gateway(models: string[], list: "served" | "unavailable" | "silent" = "served") {
     const server = createServer((req, res) => {
       if (req.url?.endsWith("/models")) {
+        if (list === "silent") return; // never answers: the check's time limit ends the request
+        if (list === "unavailable") { res.writeHead(503); res.end(); return; }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ data: models.map(id => ({ id })) }));
         return;
@@ -128,7 +130,20 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     const asBoard = express(); asBoard.use(express.json());
     asBoard.use((req, _res, next) => { req.actor = { type: "board", userId, companyIds: [companyId], source: "session" }; next(); });
     asBoard.use("/api", agentRoutes(db)); asBoard.use(errorHandler);
-    return { companyId, managerId, userId, anthropic, openai, asAgent, asBoard };
+    // A connection of the given models that is installed for nobody but `installedFor`.
+    const connect = async (input: { models: string[]; ownership: "personal" | "shared"; installedFor?: string[] | "all";
+      list?: "served" | "unavailable" | "silent" }) => {
+      const account = await aiConnectionService(db).save(companyId, userId, {
+        provider: "anthropic", method: "api_key", ownership: input.ownership, name: `Gateway ${randomUUID().slice(0, 8)}`,
+        apiKey: "fixture-anthropic", allAgents: input.installedFor === "all",
+        agentIds: Array.isArray(input.installedFor) ? input.installedFor : [],
+        routing: { kind: "gateway", protocol: "messages", auth: "bearer", baseUrl: await gateway(input.models, input.list),
+          models: input.models.map(id => ({ id })) },
+      }, "fixture-anthropic");
+      served.set(account.connectionId, input.models);
+      return { provider: "anthropic", method: "api_key", mode: input.ownership === "shared" ? "shared" : "delegated", ...account } as const;
+    };
+    return { companyId, managerId, userId, anthropic, openai, asAgent, asBoard, connect };
   }
   type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -151,6 +166,90 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     await heartbeat.resumeQueuedRuns(); // one scheduler tick
     return { runId: run!.id, heartbeat };
   }
+
+  const installsOf = async (f: Fixture, connectionId: string) => (await db.select({ targetType: toolConnectionInstalls.targetType,
+    targetId: toolConnectionInstalls.targetId }).from(toolConnectionInstalls).where(and(
+    eq(toolConnectionInstalls.companyId, f.companyId), eq(toolConnectionInstalls.connectionId, connectionId))));
+  const agentIds = async (f: Fixture) => (await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, f.companyId))).map(row => row.id);
+
+  /** Each way a new agent gets its connection, as a fixture: who asks, and the binding it sends (none when inherited). */
+  const KINDS = {
+    "installed for all agents": async (f: Fixture, models: string[], list?: "unavailable" | "silent") =>
+      ({ actor: f.asAgent, binding: await f.connect({ models, ownership: "personal", installedFor: "all", list }) }),
+    "personal, installed by the hire": async (f: Fixture, models: string[], list?: "unavailable" | "silent") =>
+      ({ actor: f.asAgent, binding: await f.connect({ models, ownership: "personal", list }) }),
+    "shared, installed by the hire": async (f: Fixture, models: string[], list?: "unavailable" | "silent") =>
+      ({ actor: f.asBoard, binding: await f.connect({ models, ownership: "shared", list }) }),
+    // A hire inherits its manager's company-shared connection (a personal selection is not inherited).
+    "inherited from the hiring agent": async (f: Fixture, models: string[], list?: "unavailable" | "silent") => {
+      const binding = await f.connect({ models, ownership: "shared", installedFor: "all", list });
+      await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.managerId)));
+      return { actor: f.asAgent, binding, inherited: true };
+    },
+  };
+  const ROUTES = { hire: "agent-hires", create: "agents" };
+  const EACH = Object.keys(KINDS).flatMap(kind => Object.keys(ROUTES).map(route => [kind, route] as [keyof typeof KINDS, keyof typeof ROUTES]));
+
+  const add = (f: Fixture, route: keyof typeof ROUTES, chosen: { actor: express.Express; binding: unknown; inherited?: boolean }, model: string) =>
+    request(chosen.actor).post(`/api/companies/${f.companyId}/${ROUTES[route]}`).send({ name: `New ${randomUUID().slice(0, 8)}`, role: "engineer",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model, piRpcThinkingLevel: "medium" },
+      ...(chosen.inherited ? {} : { runtimeConfig: { aiConnection: chosen.binding } }) });
+
+  it.each(EACH)("refuses a wrong model and saves nothing: connection %s, %s route", async (kind, route) => {
+    const f = await fixture();
+    const chosen = await KINDS[kind](f, ANTHROPIC_MODELS);
+    const before = { agents: await agentIds(f), installs: await installsOf(f, chosen.binding.connectionId) };
+    const response = await add(f, route, chosen, OPENAI_MODEL);
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toContain(`"${OPENAI_MODEL}"`);
+    for (const id of ANTHROPIC_MODELS) expect(response.body.error).toContain(`paperclip/${id}`);
+    expect(await agentIds(f)).toEqual(before.agents);
+    expect(await installsOf(f, chosen.binding.connectionId)).toEqual(before.installs);
+  });
+
+  it.each(EACH)("takes a served model and installs the connection: %s, %s route", async (kind, route) => {
+    const f = await fixture();
+    const chosen = await KINDS[kind](f, ANTHROPIC_MODELS);
+    const response = await add(f, route, chosen, "paperclip/claude-haiku-5-5");
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    const agentId = (response.body.agent?.id ?? response.body.id) as string;
+    expect(await installsOf(f, chosen.binding.connectionId)).toContainEqual(
+      kind === "installed for all agents" || kind === "inherited from the hiring agent"
+        ? { targetType: "company", targetId: f.companyId } : { targetType: "agent", targetId: agentId });
+    const [saved] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.id, agentId)));
+    expect(saved!.runtimeConfig.aiConnection).toMatchObject({ connectionId: chosen.binding.connectionId });
+  });
+
+  it.each(Object.keys(ROUTES) as (keyof typeof ROUTES)[])("names the served model under the prefix a %s request must send, also past the list's limit", async route => {
+    const f = await fixture();
+    const many = Array.from({ length: 24 }, (_, index) => `other-model-${index + 1}`);
+    const chosen = await KINDS["personal, installed by the hire"](f, [...many, "claude-haiku-5-5"]);
+    const response = await add(f, route, chosen, "anthropic/claude-haiku-5-5");
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toContain('"anthropic/claude-haiku-5-5"');
+    expect(response.body.error).toContain("paperclip/claude-haiku-5-5");
+    expect(response.body.error.match(/paperclip\//g)).toHaveLength(20);
+    expect(response.body.error).toContain("and 5 more");
+  });
+
+  it("refuses a hire that would wait for approval before any approval is asked for", async () => {
+    const f = await fixture();
+    await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, f.companyId));
+    const chosen = await KINDS["personal, installed by the hire"](f, ANTHROPIC_MODELS);
+    const response = await add(f, "hire", chosen, OPENAI_MODEL);
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(await agentIds(f)).toEqual([f.managerId]);
+    expect(await db.select({ id: approvals.id }).from(approvals).where(eq(approvals.companyId, f.companyId))).toEqual([]);
+  });
+
+  it.each(["unavailable", "silent"] as const)("lets the model through when the gateway's model list is %s", async list => {
+    const f = await fixture();
+    for (const route of Object.keys(ROUTES) as (keyof typeof ROUTES)[]) {
+      const chosen = await KINDS["personal, installed by the hire"](f, ANTHROPIC_MODELS, list);
+      const response = await add(f, route, chosen, OPENAI_MODEL);
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+    }
+  }, 30_000);
 
   const readRun = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
   const readAgent = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
