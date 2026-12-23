@@ -631,6 +631,26 @@ child.on('exit', code => process.exit(code ?? 0));
     expect([second, third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[], [[total.id, SHORTENED_BEFORE_LATER]], []]);
   }, 300_000);
 
+  // The writer corrects it at once, and the turn after that has no room for it either: it stays owed until one carries it whole.
+  realProcessIt.each(["a person's long message", "a helper's handoff"] as const)("keeps %s owed after a turn shortened it beside its correction, until it has gone out whole", async what => {
+    const t = await task(), by = what === "a helper's handoff" ? t.helper : t.avery;
+    await t.send("Please check April.");
+    const long = await t.say(`START The total is 41. ${"t".repeat(200_000)} END`, by);
+    const second = await t.send(`Correction: the total is 42, not 41. ${"c".repeat(60_000)}`, { by });
+    const third = await t.send(`Table: ${"b".repeat(200_000)}`, { by: t.blake });
+    const fourth = await t.send("And May."), fifth = await t.send("And June.");
+    const shown = [second, third, fourth, fifth].map(({ turn }) => turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ? "shortened" : "whole"]));
+    expect(shown).toEqual([
+      [[long.id, "shortened"], [second.comment.id, "whole"]],
+      [[long.id, "shortened"], [third.comment.id, "whole"]],
+      [[long.id, "whole"], [fourth.comment.id, "whole"]],
+      [[fifth.comment.id, "whole"]],
+    ]);
+    for (const { turn } of [second, third]) expect(turn.text).toContain("1 earlier message is shortened here; it follows whole.");
+    expect(fourth.turn.messages[0]!.body).toBe(long.body);
+    expect(notes(fourth.turn.messages)).toEqual([[long.id, SHORTENED_BEFORE_LATER]]);
+  }, 300_000);
+
   // Alone it fits in a short turn, but only just: not beside its correction.
   realProcessIt("carries a paste whole that fills a short turn, after it was cut beside its correction", async () => {
     const t = await task();
