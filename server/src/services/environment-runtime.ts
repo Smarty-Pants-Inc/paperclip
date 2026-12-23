@@ -1995,19 +1995,36 @@ function createSandboxEnvironmentDriver(
     environment: Environment;
     leases: EnvironmentLease[];
     reusableLeases: EnvironmentLease[];
-  }) {
+    heartbeatRunId: string | null;
+  }): Promise<EnvironmentLease[]> {
+    const holdOnlyCopy: EnvironmentLease[] = [];
     const reusableIds = new Set(input.reusableLeases.map((lease) => lease.id));
     for (const lease of input.leases) {
       if (reusableIds.has(lease.id)) continue;
       if (!reusableLeaseCanBeCleanedUp(lease)) continue;
       // Fork: a warm session is saved from this box first, by whichever server holds it.
-      if (await obsoleteBoxHoldsWarmSession(db, lease)) continue;
+      const held = await obsoleteBoxHoldsWarmSession(db, lease);
+      if (held === "another server") continue;
+      // Fork: this server could not save the session just now, or let it go before without a save. Then this box has the only copy
+      // of its last turn. It is given up like any other such box: the start asks for that save once more, the cleanup stops the box
+      // and never destroys it. Read again: a close just now saved it.
+      const stored = await environmentsSvc.getLeaseById(lease.id);
+      if (input.heartbeatRunId && stored && (stored.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined)?.adapterType === "paperclip_runner"
+          && await replacedSandboxUnsaved(db, { ...stored, metadata: { ...stored.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } })) {
+        if (!await retireReplacedReusableSandboxLease({ db, lease: stored, companyId: stored.companyId, heartbeatRunId: input.heartbeatRunId })) {
+          throw conflict("Reusable sandbox lease ownership changed during replacement.");
+        }
+        holdOnlyCopy.push(stored);
+        continue;
+      }
+      if (held) continue;
       await destroyReusableSandboxLease({
         environment: input.environment,
         lease,
         failureReason: "lease_fingerprint_mismatch",
       });
     }
+    return holdOnlyCopy;
   }
 
   async function callPluginEnvironmentSync(
@@ -2440,11 +2457,13 @@ function createSandboxEnvironmentDriver(
               lease.heartbeatRunId === input.heartbeatRunId,
           }),
         );
+        let leftWithOnlyCopy: EnvironmentLease[] = [];
         if (reusableCandidateLeases.length > reusableExistingLeases.length) {
-          await cleanupObsoleteReusableSandboxLeases({
+          leftWithOnlyCopy = await cleanupObsoleteReusableSandboxLeases({
             environment: input.environment,
             leases: reusableCandidateLeases,
             reusableLeases: reusableExistingLeases,
+            heartbeatRunId: input.heartbeatRunId,
           });
         }
         const reusableProviderLeaseId =
@@ -2484,14 +2503,16 @@ function createSandboxEnvironmentDriver(
           triedLease = await onceMore();
         }
         const reusableLease = ownLease ?? triedLease;
-        const replacedLease = reusableLease ?? awaitingLease;
+        // The new sandbox takes over from one that no longer fits as well: its save, and its name on the old mark.
+        const outgrownLease = reusableLease ?? awaitingLease ? null : leftWithOnlyCopy[0] ?? null;
+        const replacedLease = reusableLease ?? awaitingLease ?? outgrownLease;
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
-        let savedConversationLost = false;
+        let savedConversationLost = outgrownLease !== null && !await anySaveOpens(db, outgrownLease);
         // Fork: no save of the conversation opens, and that sandbox is not proven gone. It is stopped and keeps its disk.
         let mayHoldOnlyCopy = false;
         let replacementReason:
@@ -2987,6 +3008,7 @@ function createSandboxEnvironmentDriver(
           environment: input.environment,
           leases: reusableCandidateLeases,
           reusableLeases: reusableExistingLeases,
+          heartbeatRunId: input.heartbeatRunId,
         });
       }
       const reusableProviderLeaseId =
