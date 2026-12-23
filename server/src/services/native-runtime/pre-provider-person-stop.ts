@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
 import { heartbeatRunEvents, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
 
 /** Ours (fork). Every durable event that can show provider work: the same set
@@ -43,7 +44,7 @@ export function isUnacknowledgedPersonRunOnlyStop(
  * runner-sourced record. Uses the same event set as restart recovery's
  * provider-process and runner evidence reads. */
 export async function hasNativeProviderOrRunnerEvidence(
-  tx: Pick<Db, "select">, run: { companyId: string; id: string },
+  tx: Pick<Db, "select">, run: { companyId: string; id: string; nativeIssueId: string | null },
 ): Promise<boolean> {
   const [providerEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
     .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
@@ -55,5 +56,15 @@ export async function hasNativeProviderOrRunnerEvidence(
       or(isNotNull(heartbeatRunEvents.sourceEventId),
         inArray(heartbeatRunEvents.eventType, ["adapter.invoke", "tool.execution.started"]))))
     .limit(1);
-  return runnerEvent !== undefined;
+  if (runnerEvent || !run.nativeIssueId) return true;
+  // The controller journals commands before dispatch. A claim by itself is
+  // not work, but a compacted or unreadable journal cannot rule work out.
+  try {
+    const journal = await loadNativeRunnerCheckpoint(tx, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
+    if (!journal) return false;
+    const header = JSON.parse(journal.records.get("header")!);
+    return header.state.compactedThroughControllerSeq != null || journal.workCommandIds.length > 0;
+  } catch {
+    return true;
+  }
 }
