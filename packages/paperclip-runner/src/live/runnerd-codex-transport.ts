@@ -6865,10 +6865,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
-    // A release-parked runner that was claimed, authenticated, and completed
-    // adoption (e.g. remoteWarmRecovery with reuseProcess=false) is live and
-    // must suspend cleanly so checkpoint("settled") persists retained-session
-    // proof on the predecessor lease before fallback relaunch.
+    // The caller may have destroyed the wire immediately before close(). Node
+    // delivers socket close callbacks after the check phase. Cross that phase
+    // before trusting the connection count, without a timed grace or retry.
+    if (this.#releaseEpisode?.adopted && this.#releaseEpisode.claimed) {
+      await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+    }
+    // A claimed, still connected Runner must suspend before fallback relaunch.
+    // Prior authentication alone cannot prove that it can answer a drain.
     const claimedAdoptedRelease = Boolean(
       this.#releaseEpisode?.adopted &&
       this.#releaseEpisode.claimed &&
@@ -6876,7 +6880,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#adoptedRunnerAuthenticated &&
       this.#startupComplete &&
       this.#failure === null &&
-      this.#core !== null,
+      this.#core?.activeRunnerConnectionCount() === 1,
     );
     if (this.#releaseEpisode && !claimedAdoptedRelease) {
       this.#quietReleasedRunner();
