@@ -39,12 +39,10 @@ export async function workspaceArchive(input: {
   maxManifestBytes?: number;
   singlePass?: boolean;
   /**
-   * Restore only: give the archive's space back while extracting. Files are
-   * written from the last body to the first and the archive is truncated
-   * behind each round of them, so the archive and the restored tree together
-   * need about one workspace of space plus the largest file, or 8 MiB if that
-   * is more. The archive is unusable afterwards; use this only for a
-   * disposable copy of a durably saved archive.
+   * Restore only: reclaim space from the end of the archive. Release each
+   * buffered round before writing it, but keep a streamed file until it is
+   * written. Only use a disposable copy of a durably saved archive: even a
+   * failed restore can leave it truncated.
    */
   consumeArchive?: boolean;
   /**
@@ -1048,6 +1046,7 @@ export async function workspaceArchive(input: {
             try { await readBody(first, part => output.writeFile(part)); } finally { await output.close(); }
             await fs.chmod(target, first.mode!);
           } else if (bodies.get(first)!.deflated) await readBody(first);
+          if (consume) await archive.truncate(start);
         } else {
           const last = bodies.get(round.at(-1)!)!, stored = last.offset + last.size - start;
           for (let done = 0; done < stored;) {
@@ -1055,6 +1054,8 @@ export async function workspaceArchive(input: {
             if (!bytesRead) fail("truncated");
             done += bytesRead;
           }
+          // The whole tail is in memory. Give its space back before the first write, even for compressed files.
+          if (consume) await archive.truncate(start);
           for (const entry of round) {
             const { offset, size, deflated } = bodies.get(entry)!;
             if (!folder && !deflated) continue;
@@ -1064,7 +1065,6 @@ export async function workspaceArchive(input: {
             try { writeFileSync(output, whole); fchmodSync(output, entry.mode!); } finally { closeSync(output); }
           }
         }
-        if (consume) await archive.truncate(start);
       }
     };
     // On the server every compressed file is checked before anything is written. A consuming restore, in the
