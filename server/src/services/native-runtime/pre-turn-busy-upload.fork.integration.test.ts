@@ -532,6 +532,15 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await t.say(WORDS, { refreshTools: true });
     const refused = (await t.drain())[2]!;
     expect(refused).toMatchObject({ status: "failed", resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    if (failure === "expired") {
+      // The next run waits for the end of the hold, so the release is tried again then, not at its next longer step.
+      const nearlyOver = new Date(Date.now() - WARM_CLOSE_HOLD_MS + 25_000).toISOString();
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(jsonb_set(${environmentLeases.metadata},
+        '{warmCloseOwed,since}', to_jsonb(${nearlyOver}::text)), '{releaseDeferral,retryAt}', to_jsonb(now()::text))` }).where(eq(environmentLeases.heartbeatRunId, refused.id));
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      const [held] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, refused.id));
+      expect(held).toMatchObject({ status: "active", metadata: { releaseDeferral: { retryAt: new Date(Date.parse(nearlyOver) + WARM_CLOSE_HOLD_MS).toISOString() } } });
+    }
     // Even after the bounded warm hold, the stopped disk is the only copy.
     const since = new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString();
     const [marked] = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
