@@ -838,7 +838,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
   if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
-  let givenUp: (typeof freshCandidates)[number]["run"] | null = null, lastSaveIn: string | null = null;
+  let givenUp: (typeof freshCandidates)[number]["run"] | null = null, lastSaveIn: string | null = null, holdsFolder = false;
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
     // contained and the directory is safe to reuse. Otherwise start the fresh
@@ -860,7 +860,9 @@ export async function admitExplicitNativeContinuation(input: {
     // this same step: until then it holds the folder.
     const own = sourceRunIds.size === 1 && freshCandidates.every(candidate => candidate.remote)
       ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run }) : null;
-    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) { givenUp = last.run; lastSaveIn = own.workspaceId; }
+    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) {
+      givenUp = last.run; lastSaveIn = own.workspaceId; holdsFolder = own.writerRunId === last.run.id;
+    }
     else readiness = retained && only ? { mode: "reuse_issue_workspace", retryIntentId: only.intent, sourceRunId: only.run.id,
       workspaceId: retained.id, cwd: retained.cwd }
       : { mode: "fresh_isolated_workspace", retryIntentId: last.intent, sourceRunId: last.run.id,
@@ -898,7 +900,9 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.dryRun) return continuation;
   const unused = givenUp !== null && lastSaveIn !== null && await unusedOpeningReleased(db, { companyId, issueId, agentId, runId: givenUp.id, workspaceId: lastSaveIn,
     person: actorId, successorRunId: input.successorRunId, actionId: actions.find(action => action.evidence.runId === givenUp!.id)?.id ?? "" });
-  if (givenUp && !unused) await (await import("./fresh-continuation-fallback.js")).fenceSourceWorkspace(db, givenUp);
+  // The failed start may have moved its hold on the folder since the look above. Then nothing was given up: nothing is settled, the Retry waits.
+  if (givenUp && !unused && !await (await import("./fresh-continuation-fallback.js")).fenceSourceWorkspace(db, givenUp) && holdsFolder)
+    return blocked("workspace_repair_required", "The previous run's files are still being saved. Your request is saved.");
   for (const stopped of stoppedSessions) {
     if (!stopped.retire()) return blocked("local_cleanup", "The previous provider cleanup changed. Your message is saved.");
     await appendHeartbeatRunEvent(db, {
