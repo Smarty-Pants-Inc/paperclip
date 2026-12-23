@@ -1,6 +1,7 @@
 // test-budget:allow-standalone-db: saves, restores and saved-file reads need the real snapshot ledger and object store.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -480,6 +481,9 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     // Clear the current save's upload deadline before the race. Otherwise the page can
     // include that row too, and revisit it after publication has superseded it.
     await cleanUp();
+    // The earlier refusal must be at least 15 minutes behind the race, not in its future.
+    if (standing === "committed") await db.update(executionWorkspaceSnapshots)
+      .set({ deleteAfter: new Date(Date.now() - 15 * 60_000) }).where(eq(executionWorkspaceSnapshots.id, older.id));
     const due = (await snapshot(older.id)).deleteAfter!;
     // An earlier pass leaves a save that is not due in one of two ways. Without a scratch folder no replacement restores,
     // and the older save returns to committed. If a run still needs the save, the pass notes its deadline and holds it.
@@ -589,17 +593,148 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(replacement).toMatchObject({ status: "committed", format, parentSnapshotId: older.id });
     await expect(restoreRemoteWorkspaceArchive({ archivePath: await load(workspaceId, replacement.id), targetDir: path.join(directory, randomUUID()),
       expectedManifestDigest: replacement.manifestDigest! })).rejects.toThrow(refusal);
-    // Explicit scans, not timed wakes: a refusal is reused until a scan starts at least 15 minutes later.
+    // Explicit scans, not timed wakes. The second refusal holds for an hour, past the local cache.
     let reads = 0, now = (await snapshot(older.id)).deleteAfter!;
     beforeGet = async key => { if (key === replacement.objectKey) reads++; };
     const service = remoteWorkspaceSnapshotRetentionService(db, { mode: "on", storage, excludedCompanyIds, now: () => now });
-    for (const [minutes, expected] of [[0, 1], [14, 1], [1, 2]] as const) {
+    for (const [minutes, expected] of [[0, 1], [14, 1], [1, 2], [15, 2], [44, 2], [1, 3]] as const) {
       now = new Date(now.getTime() + minutes * 60_000);
       await cleanUpInOwnFolder(() => service.tick());
       await expectKept(older.id);
       expect(reads).toBe(expected);
     }
     await expectFirstNote(workspaceId, older.id);
+  }, 120_000);
+
+  // Keep the sandbox: even if a checkpoint is bad, it can still publish a good final save.
+  async function damagedCheckpoint() {
+    const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
+    await cleanUpWhenDue(older.parentSnapshotId!);
+    const { root, save } = await (await nextRun(workspaceId)).prepare();
+    await fs.writeFile(path.join(root, "notes.txt"), "second\n".repeat(2000));
+    compressing = true;
+    damaging = archive => openCompressed(archive).withBody("notes.txt", () => deflateRawSync("broken\n".repeat(2000)));
+    const bad = await save({ boundary: "checkpoint" });
+    damaging = null;
+    await cleanUp();
+    const due = (await snapshot(older.id)).deleteAfter!.getTime();
+    return { workspaceId, older, bad, root, save, due };
+  }
+
+  it("stops after six refused restores across workers, warns once and releases both saves under a good descendant", async () => {
+    const { workspaceId, older, bad, root, save, due } = await damagedCheckpoint();
+    const before = await snapshot(bad.id);
+    const reads: number[] = [], warnings: unknown[] = [];
+    // Observe Pino's serialized lines, without replacing the logger or its destination.
+    const logs = channel("tracing:pino_asJson:end");
+    const collect = (event: unknown) => {
+      const line = JSON.parse((event as { result: string }).result);
+      if (line.snapshotId === bad.id && line.code === "snapshot_restore_exhausted") warnings.push(line);
+    };
+    logs.subscribe(collect);
+    let elapsed = 0;
+    beforeGet = async key => { if (key === bad.objectKey) reads.push(elapsed); };
+    try {
+      const scan = async (minutes: number) => {
+        elapsed = minutes;
+        await cleanUp(new Date(due + minutes * 60_000));
+        await expectKept(older.id);
+      };
+      for (const minute of [0, 15, 75, 315, 1275, 5115]) {
+        if (minute) await scan(minute - 1);
+        await scan(minute);
+      }
+      for (const days of [7, 30, 90, 180]) await scan(days * 1440);
+    } finally {
+      beforeGet = undefined;
+      logs.unsubscribe(collect);
+    }
+    expect(reads).toEqual([0, 15, 75, 315, 1275, 5115]);
+    expect(warnings).toEqual([expect.objectContaining({ level: 40, errorCode: "remote_workspace_archive_file_hash_mismatch" })]);
+    const after = await snapshot(bad.id);
+    expect(after).toEqual({ ...before, metadata: expect.objectContaining(before.metadata!) });
+    await expectFirstNote(workspaceId, older.id);
+
+    await fs.writeFile(path.join(root, "notes.txt"), "third\n".repeat(2000));
+    const latest = await save();
+    expect(latest).toMatchObject({ format: COMPRESSED, parentSnapshotId: bad.id });
+    await cleanUp(new Date(due + 181 * 86400_000));
+    await cleanUpWhenDue(older.id);
+    expect([await state(older), await state(bad), await state(latest)]).toEqual([["deleted", false], ["deleted", false], ["committed", true]]);
+    expect((await download("notes.txt")).toString()).toBe("third\n".repeat(2000));
+  }, 120_000);
+
+  it("uses the recovered scratch folder only when another restore is due and checks the bytes under lock", async () => {
+    const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
+    await cleanUpWhenDue(older.parentSnapshotId!);
+    const { saved: replacement } = await saveNext(workspaceId, "second\n", true);
+    await cleanUp();
+    const before = await snapshot(replacement.id);
+    const due = (await snapshot(older.id)).deleteAfter!.getTime();
+    vi.stubEnv("TMPDIR", path.join(directory, "missing"));
+    try {
+      await cleanUp(new Date(due));
+      await cleanUp(new Date(due + 15 * 60_000));
+    } finally { vi.stubEnv("TMPDIR", undefined); }
+    await expectKept(older.id);
+    const reads: boolean[] = [];
+    beforeGet = async key => { if (key === replacement.objectKey) reads.push(await canReplace(replacement.id)); };
+    await cleanUp(new Date(due + 74 * 60_000));
+    expect(reads).toEqual([]);
+    await expectKept(older.id);
+    await cleanUp(new Date(due + 75 * 60_000));
+    expect(reads).toEqual([true, false]);
+    expect(await snapshot(replacement.id)).toEqual(before);
+    await cleanUpWhenDue(older.id);
+    expect(reads).toEqual([true, false, true, false, false]);
+    expect(await state(older)).toEqual(["deleted", false]);
+  }, 120_000);
+
+  it("does not charge a store outage or a stopped worker against the six refusals", async () => {
+    const { older, bad, due } = await damagedCheckpoint();
+    await cleanUp(new Date(due));
+    const retry = new Date(due + 15 * 60_000);
+    let disconnected = 0;
+    beforeGet = async key => {
+      if (key === bad.objectKey) { disconnected++; s3.server.closeAllConnections(); }
+    };
+    await cleanUp(retry);
+    expect(disconnected).toBeGreaterThan(0);
+    await expectKept(older.id);
+    const stop = new AbortController();
+    beforeGet = async key => { if (key === bad.objectKey) stop.abort(); };
+    const worker = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", excludedCompanyIds, now: () => retry });
+    await expect(worker.tick(stop.signal)).rejects.toMatchObject({ name: "AbortError" });
+
+    // A fresh worker can try immediately. All five retries remain, and no more.
+    const reads: number[] = [];
+    for (const minutes of [15, 75, 315, 1275, 5115, 90 * 1440]) {
+      beforeGet = async key => { if (key === bad.objectKey) reads.push(minutes); };
+      await cleanUp(new Date(due + minutes * 60_000));
+      await expectKept(older.id);
+    }
+    expect(reads).toEqual([15, 75, 315, 1275, 5115]);
+  }, 120_000);
+
+  it("counts both first refusals in flight but does not give two workers the last restore", async () => {
+    const { older, bad, due } = await damagedCheckpoint();
+    const reads: number[] = [];
+    // At the first GET there is no refusal yet. Let another worker finish before its response arrives.
+    // The second refusal means a full hour's wait. Race again at the very last GET.
+    for (const minutes of [0, 15, 60, 300, 1260, 5100, 90 * 1440]) {
+      const at = new Date(due + minutes * 60_000);
+      beforeGet = async key => {
+        if (key !== bad.objectKey) return;
+        reads.push(minutes);
+        if (reads.length === 1 || reads.length === 6) {
+          expect(await canReplace(bad.id)).toBe(true);
+          await cleanUp(at);
+        }
+      };
+      await cleanUp(at);
+    }
+    expect(reads).toEqual([0, 0, 60, 300, 1260, 5100]);
+    await expectKept(older.id);
   }, 120_000);
 
   it("refuses a compressed save that expands past 32 GiB at the upload, stores nothing, and stores one of exactly 32 GiB", async () => {

@@ -539,9 +539,11 @@ Two limits bound what a compressed archive can put on the server's disk:
   before expanding a compressed archive. If the listed file sizes would leave
   less than 5% of the disk's whole size free, or less than 256 MiB if that is
   more, it refuses the restore (`remote_workspace_archive_no_room_to_expand`).
-  So a disk with less than that free restores no compressed save. It does not
-  reserve space: other writers, directories and block rounding can use that
-  margin. A restore in a sandbox does not check.
+  So a disk with less than that free restores no compressed save. This can
+  prevent a changed-file listing in Files, which extracts the archive. An
+  ordinary listing or stat can still read ranges without extracting it.
+  The check does not reserve space: other writers, directories and block
+  rounding can use that margin. A restore in a sandbox does not check.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
@@ -580,10 +582,30 @@ moves on. As after any other cleanup error, the rest depends on the save:
   superseded one keeps its deadline.
 
 If no replacement passes verification, the older save returns to committed
-without a deadline. A worker caches restore results, including refusals, for
-15 minutes from the start of the page and expires them at the start of a later
-page. Expiry does not wake the worker. A later scan can check the save again
-and, if a replacement passes, give the older save a fresh seven-day grace.
+without a deadline. A worker reuses a restore result for 15 minutes from the
+start of the page. It still checks the stored bytes under lock on a success.
+
+**Cleanup stops after six refused restores of the same replacement.** When a
+restore is required, the first refusal makes cleanup wait at least 15 minutes
+before trying again. After the next four refusals it waits at least 1, 4, 16
+and 64 hours respectively. These are the earliest times a later scan may try,
+not scheduled wakes. A stopped worker or a recognized storage outage does not
+spend a try. A full disk and failures of unknown cause do. Freeing space or
+repairing the scratch folder can help before the last try.
+
+The replacement's metadata records the count and the next allowed time for
+its stored digest and manifest digest. Workers share that count across scans
+and restarts. Two first attempts already in progress both count if refused.
+Only one worker reserves a retry. A normal stop gives it back immediately.
+If the worker crashes, the reservation expires after the retry's 24-hour
+limit plus 15 minutes, without spending a try. A successful retry clears the
+count. On the sixth refusal cleanup logs
+`snapshot_restore_exhausted` with the replacement ID and reason and never
+downloads that content for another restore proof. **The older save stays.**
+A newer committed descendant that passes verification can still release the
+older saves, and an owner can still explicitly retire a save. A committed save
+released this way gets a fresh seven-day grace. When both saves are v1 there
+is no restore to count: cleanup still checks the stored object as before.
 
 Unproven legacy cleanup claims return to committed without a deadline.
 Retention uses committed producer notifications and actual deadlines;
