@@ -4492,7 +4492,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Pause an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 202: { description: "The pause is committed and recorded, but at least one run was not confirmed stopped when this answered. stop.state pending means not confirmed stopped, not that a run will be stopped; stop.runs gives each run and its reason." }, 401: r.unauthorized },
+  responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
 registry.registerPath({
@@ -4525,7 +4525,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Terminate an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 202: { description: "A hiring manager's retirement is committed and recorded, but at least one run was not confirmed stopped when this answered. stop.state pending means not confirmed stopped, not that a run will be stopped; stop.runs gives each run and its reason." }, 401: r.unauthorized },
+  responses: { 200: r.ok(), 202: { description: "The retirement (by the Board or a hiring manager) is committed and recorded, and a run's Stop is recorded but its owning controller has not acknowledged it yet; that controller honors it later. stop.state is pending and stop.reason says why." }, 401: r.unauthorized },
 });
 
 registry.registerPath({

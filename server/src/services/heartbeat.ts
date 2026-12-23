@@ -5421,9 +5421,10 @@ export function heartbeatService(
      * Pause-only. Emits errorCode "agent_paused" unconditionally; its sole caller is the
      * agent pause route. For non-pause cancellations use cancelRun, or call the internal
      * cancelActiveForAgentInternal(agentId, reason, errorCode) with an explicit errorCode.
+     * Live Pi turns whose Pause it defers to their accepted result are added to turnDeferred.
      */
-    cancelActiveForAgent: (agentId: string, reason?: string) =>
-      runControl.stopActiveRunsForAgentPause(agentId, reason, "agent_paused"),
+    cancelActiveForAgent: (agentId: string, reason?: string, turnDeferred?: string[]) =>
+      cancelActiveForAgentInternal(agentId, reason, "agent_paused", { nativeAckWaitMs: 0 }, turnDeferred),
 
     cancelInvocationsForAgents: (agentIds: string[], reason: string) =>
       cancelInvocationsForAgentsInternal(agentIds, reason),

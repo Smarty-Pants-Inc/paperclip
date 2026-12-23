@@ -67,13 +67,24 @@ export class SecretSensitiveRequestError extends Error {
       routeFamily: facts.routeFamily,
       method: normalizeMethod(facts.method),
       status: original instanceof HttpError && isServerErrorStatus(original.status) ? original.status : 500,
-      errorKind: errorKindOf(original),
-      errnoCode: findOwnCode(original, (code) => Object.hasOwn(os.constants.errno, code)),
-      databaseErrorCode: findOwnCode(original, (code) => SQLSTATE_PATTERN.test(code)),
+      ...boundedErrorDiagnostics(original),
       routePattern: normalizeRoutePattern(facts.routePath),
-      originFrames: originFramesOf(original),
     });
   }
+}
+
+/**
+ * The bounded facts about any failure: its kind, errno code, SQLSTATE and
+ * origin frames. Nothing is copied from its message, name or other fields.
+ * Also for a failure logged outside any request.
+ */
+export function boundedErrorDiagnostics(error: unknown) {
+  return {
+    errorKind: errorKindOf(error),
+    errnoCode: findOwnCode(error, (code) => Object.hasOwn(os.constants.errno, code)),
+    databaseErrorCode: findOwnCode(error, (code) => SQLSTATE_PATTERN.test(code)),
+    originFrames: originFramesOf(error),
+  };
 }
 
 function normalizeMethod(method: string | undefined): string {

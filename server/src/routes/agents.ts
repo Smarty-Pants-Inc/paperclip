@@ -89,7 +89,6 @@ import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
-import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
 import { sha256Digest } from "../services/feedback-redaction.js";
@@ -568,23 +567,6 @@ async function withHireRunLock<T>(key: string, fn: () => Promise<T>): Promise<T>
 }
 
 const personStopHolds = new Set<string>();
-/** The 202's words for runs not confirmed stopped: no claim that any run ended or will end. */
-const STOP_NOT_CONFIRMED = "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason.";
-
-/** What a failed agent stop records and answers: run ids, typed reasons and
- * stages, never an error's own text (that stays in the server log). */
-function agentStopOutcome(error: unknown) {
-  const code = error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : undefined;
-  const reason = error instanceof HttpError && typeof code === "string" && (error.status < 500 || error instanceof RunsNotStoppedError)
-    ? `${error.status} ${code}` : "500 stop_failed";
-  if (!(error instanceof RunsNotStoppedError)) return { state: "not_completed", runIds: [] as string[], runs: [] as RunsNotStoppedError["runs"], reason };
-  const runsStopped = !error.runs.length && !error.cleanup.some(failure => failure.stage === "select_runs");
-  return {
-    state: error.status === 409 && code === "native_stop_pending" ? "stop_pending" : runsStopped ? "cleanup_failed" : "not_completed",
-    runIds: error.runIds, runs: error.runs, ...(error.cleanup.length ? { cleanup: error.cleanup } : {}), reason,
-  };
-}
-
 export function agentRoutes(
   db: Db,
   options: {
@@ -6496,17 +6478,12 @@ export function agentRoutes(
       return;
     }
 
-    // The pause is committed. A run that cannot take its Stop does not undo it:
-    // the pause is still recorded, naming the runs that did not stop.
+    // The pause is committed. A run that cannot take its Stop does not undo it: the pause is still recorded.
     let stopError: unknown = null;
-    let report: { unsettled?: unknown } | undefined;
-    try { report = await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
-    // Runs not confirmed stopped when this answered (a live turn handed to its
-    // controller, another controller's legacy execution): the pause names them.
-    const unsettled = Array.isArray(report?.unsettled) ? report.unsettled as RunsNotStoppedError["runs"] : [];
-    const stop = stopError ? agentStopOutcome(stopError)
-      : unsettled.length ? { state: "stop_pending", runIds: unsettled.map(run => run.runId), runs: unsettled } : null;
-    const stopPending = stop?.state === "stop_pending";
+    const turnDeferred: string[] = [];
+    try { await heartbeat.cancelActiveForAgent(id, undefined, turnDeferred); } catch (error) { stopError = error; }
+    // A live Pi turn whose Pause was deferred to its accepted result is still running: the pause names it.
+    const runs = turnDeferred.map(runId => ({ runId, reason: "turn_deferred" as const }));
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -6516,19 +6493,15 @@ export function agentRoutes(
       action: "agent.paused",
       entityType: "agent",
       entityId: agent.id,
-      ...(stop ? { details: { stop } } : {}),
+      ...(runs.length ? { details: { stop: { state: "stop_pending", runIds: turnDeferred, runs } } } : {}),
     });
 
-    // The pause is committed; the runs it names were not confirmed stopped. The Pause request succeeded.
-    if (stopPending) {
-      res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", runIds: stop!.runIds, runs: stop!.runs,
-        reason: STOP_NOT_CONFIRMED } });
-      return;
-    }
-    // Its message names only run ids and reasons; an unexpected error answers the fixed 500.
-    if (stopError) throw stopError;
+    // A Stop recorded for an owner that has not acknowledged it yet (409 native_stop_pending)
+    // is honored by that owner later: the Pause succeeded.
+    if (stopError && !(stopError instanceof HttpError && stopError.status === 409
+      && (stopError.details as { code?: unknown } | undefined)?.code === "native_stop_pending")) throw stopError;
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json({ ...redactAgentRowForResponse(agent), ...(runs.length ? { stop: { state: "pending", runIds: turnDeferred, runs } } : {}) });
   });
 
   router.post("/agents/:id/resume", async (req, res) => {
@@ -6710,18 +6683,32 @@ export function agentRoutes(
       );
     } catch (error) {
       // The retirement stands; the manager's record says why the stop did not complete.
-      const outcome = agentStopOutcome(error);
-      const stopPending = outcome.state === "stop_pending";
+      const stopPending = error instanceof HttpError && error.status === 409
+        && (error.details as { code?: unknown } | undefined)?.code === "native_stop_pending";
       if (managerRecordId) {
-        await db.update(activityLog).set({ details: { invalidOrgChain, cancellation: outcome } })
+        const reason = error instanceof HttpError
+          ? `${error.status} ${String((error.details as { code?: unknown } | undefined)?.code ?? error.message)}` : "stop failed";
+        await db.update(activityLog).set({ details: { invalidOrgChain,
+          cancellation: { state: stopPending ? "stop_pending" : "not_completed", reason } } })
           .where(eq(activityLog.id, managerRecordId));
         // The retirement committed and the Stop is recorded to happen: the manager's request succeeded.
         if (stopPending) {
-          res.status(202).json({ ...redactAgentRowForResponse(agent),
-            stop: { state: "pending", runIds: outcome.runIds, runs: outcome.runs,
-              reason: "The retirement is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason." } });
+          res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", reason: (error as HttpError).message } });
           return;
         }
+      } else if (stopPending) {
+        // The Board's retirement committed too, and its Stops are recorded for their owners: record it once, naming them.
+        const pending = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          inArray(heartbeatRuns.agentId, [id, ...invalidOrgChainDescendantIds]), inArray(heartbeatRuns.status, ["queued", "running"]),
+          sql`${heartbeatRuns.resultJson}->'nativeCancellation'->>'dispatchState' = 'pending'`));
+        await logActivity(db, {
+          companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
+          action: "agent.terminated", entityType: "agent", entityId: agent.id,
+          details: { invalidOrgChain, cancellation: { state: "stop_pending", runIds: pending.map(run => run.id),
+            reason: "409 native_stop_pending" } },
+        });
+        res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", reason: (error as HttpError).message } });
+        return;
       }
       throw error;
     }
@@ -6732,9 +6719,6 @@ export function agentRoutes(
         agentIds: cancellation.agentIds,
         runsCancelled: cancellation.runsCancelled,
         wakeupsCancelled: cancellation.wakeupsCancelled,
-        // Runs not confirmed stopped when this answered.
-        ...(cancellation.unsettled?.length ? { state: "stop_pending",
-          runIds: cancellation.unsettled.map(run => run.runId), runs: cancellation.unsettled } : {}),
       },
     };
     // A manager's record committed with the retirement; it now gets the stop's

@@ -19,7 +19,6 @@ import {
   redactSensitive,
   stripSecretBearingUrlParts,
 } from "./redact-sensitive.js";
-import { boundedErrorSerializer } from "../lib/bounded-log.js";
 
 const sharedOpts = {
   translateTime: "SYS:HH:MM:ss",
@@ -71,24 +70,15 @@ function prettyTransport() {
   return cache[PRETTY_TRANSPORT_KEY];
 }
 
-// An error that defines bounded log fields is logged by them alone, never by its
-// message, fields or cause. Any other error gets pino's standard error serializer
-// unchanged: its message, stack, causes and every own enumerable field. That
-// serializer is not bounded.
-// Read pino's serializer when an error is logged, not when this module loads.
-const errorSerializer = boundedErrorSerializer((error: unknown) => pino.stdSerializers.err(error as Error));
-
 export const logger = isProduction
   ? pino({
       level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "info",
       redact: [...HTTP_LOG_REDACT_PATHS],
-      serializers: { err: errorSerializer },
     })
   : pino(
       {
         level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "debug",
         redact: [...HTTP_LOG_REDACT_PATHS],
-        serializers: { err: errorSerializer },
       },
       prettyTransport(),
     );
@@ -170,7 +160,6 @@ export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
     serializers: {
-      err: errorSerializer,
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentObservabilityHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: "/api/companies/:companyId/observability" };
