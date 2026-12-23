@@ -326,7 +326,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
