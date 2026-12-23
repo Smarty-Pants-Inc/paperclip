@@ -48,6 +48,10 @@ export const companies = pgTable(
     feedbackDataSharingConsentByUserId: text("feedback_data_sharing_consent_by_user_id"),
     feedbackDataSharingTermsVersion: text("feedback_data_sharing_terms_version"),
     agentIdentityPolicy: text("agent_identity_policy").$type<AgentIdentityPolicy>(),
+    // Whether each person's primary agent here may message that person's primary agents in their other
+    // companies. On by default, for every company. Only a signed-in owner or instance admin changes it,
+    // through its own route; the general settings update never does.
+    primaryAgentsCrossCompanyEnabled: boolean("primary_agents_cross_company_enabled").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

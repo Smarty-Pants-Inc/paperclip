@@ -14,6 +14,11 @@ export const createCompanyInviteSchema = z.object({
   humanRole: z.enum(HUMAN_COMPANY_MEMBERSHIP_ROLES).optional().nullable(),
   defaultsPayload: z.record(z.string(), z.unknown()).optional().nullable(),
   agentMessage: z.string().max(4000).optional().nullable(),
+  /**
+   * A human invite only, made by an instance admin: the agent (of this company, hired by an instance admin) that
+   * becomes the invited person's primary agent when they accept, unless they already have one.
+   */
+  primaryAgentId: z.string().uuid().optional().nullable(),
 });
 
 export type CreateCompanyInvite = z.infer<typeof createCompanyInviteSchema>;
@@ -28,6 +33,8 @@ export type CreateOpenClawInvitePrompt = z.infer<
 
 export const acceptInviteSchema = z.object({
   requestType: z.enum(JOIN_REQUEST_TYPES),
+  /** A human invite that names the person's primary agent is accepted only with this set to that agent's id. */
+  confirmPrimaryAgentId: z.string().uuid().optional().nullable(),
   agentName: z.string().min(1).max(120).optional(),
   adapterType: optionalAgentAdapterTypeSchema,
   capabilities: z.string().max(4000).optional().nullable(),
