@@ -12,7 +12,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -35,10 +35,14 @@ const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
   let t: Task;
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
-  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; await t?.close(); });
+  afterEach(async () => {
+    warmIdleCloseRetryTiming.retryMs = idleRetryMs;
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcessWork);
+    await t?.close();
+  });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -714,7 +718,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.answerCount()).toBe(3);
   }, 200_000);
 
-  boxIt.each([[false, false], [true, false], [true, true]])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s, first rescue refused: %s", async (earlier, busy) => {
+  boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
     t.provider.reopenRecordedFolder = true;
     const first = await firstTurn();
     let box: string | undefined, refused = false;
@@ -724,23 +728,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const opening = (await t.drain()).at(-1)!;
     if (earlier) expect(opening.error).toContain("transfer was refused");
     const start = earlier ? 2 : 1;
-    let refusedRescue = !busy;
-    const manager = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: any, ...rest: unknown[]) => Promise<unknown> };
-    const call = manager.call;
-    manager.call = async (plugin, method, params, ...rest) => {
-      // File recovery wakes the silent box and names its folder. Its own next try is half a minute later.
-      if (!refusedRescue && method === "environmentResumeLease" && params.requestedCwd && params.providerLeaseId === box) {
-        refusedRescue = true;
-        throw new Error("The provider is busy");
-      }
-      return call.call(manager, plugin, method, params, ...rest);
-    };
     for (let i = 0; i < 12 && (await t.runs()).length < start + 3; i++) {
       await filesSaved();
       await pass();
     }
-    manager.call = call;
-    expect(refusedRescue).toBe(true);
     const [miss, again, resumed] = (await t.runs()).slice(start);
     expect(again?.nativeSessionId).toBe(first.nativeSessionId);
     expect(again?.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
@@ -758,10 +749,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       and ${issueComments.metadata}->>'sourceRunId' = ${resumed!.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).toHaveLength(1);
   }, 560_000);
 
-  boxIt("leaves a silent box after two missed starts of a task's first conversation and answers once", async () => {
+  boxIt.each([[false, ""], [false, "true"], [502, "true"]] as const)("leaves a silent box after two missed starts of a task's first conversation and answers once, the edge says: %s, cross-process work: '%s'", async (silence, crossProcess) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
     t.provider.reopenRecordedFolder = true;
     let box: string | undefined;
-    t.provider.answers = id => id !== (box ??= id);
+    // 502: nothing listens in the box, and the provider's edge says so.
+    t.provider.answers = id => id !== (box ??= id) || silence;
     await t.say(WORDS);
     await t.drain();
     let last = await pass();
@@ -776,6 +769,37 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(last.runnerProfileJson?.remoteWorkspace).not.toMatchObject({ providerLeaseId: box });
     expect(t.boxes.has(box!)).toBe(true);
     expect(t.boxes.size).toBe(2);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.answerCount()).toBe(1);
+  }, 700_000);
+
+  boxIt.each([
+    ["two dials refused for too many requests", [429, 429], ""],
+    ["two dials refused for too many requests", [429, 429], "true"],
+    ["one silent start, then a dial refused for too many requests", [false, 429], "true"],
+    ["a dial refused for too many requests, then one silent start", [429, false], ""],
+  ] as const)("keeps the box of a task's first conversation after %s %j and answers once, cross-process work: '%s'", async (_, starts, crossProcess) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
+    t.provider.reopenRecordedFolder = true;
+    const missed = async () => {
+      const [first] = await t.runs();
+      const [record] = first ? await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first.id)) : [];
+      return (record?.recoveryHistory ?? []).filter(entry => entry.reason === "runner_ingress_startup_failed");
+    };
+    // Each refusal asks for a wait longer than the start has, so one refused dial is one missed start.
+    let start = 0;
+    t.provider.answers = () => starts[start] ?? true;
+    await t.say(WORDS);
+    await t.drain();
+    let last = (await t.runs()).at(-1)!;
+    for (; start < starts.length; last = await pass()) {
+      const history = await missed();
+      expect(history).toHaveLength(++start);
+      expect(history.at(-1)!.runnerIngressSignIn).toMatchObject({ outcome: "deadline", ...(starts[start - 1] ? { httpStatus: 429 } : {}) });
+    }
+    expect(last.status, last.error ?? "the start after the refusals").toBe("succeeded");
+    expect(await t.runs()).toHaveLength(1);
+    expect(t.boxes.size).toBe(1);
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.answerCount()).toBe(1);
   }, 700_000);

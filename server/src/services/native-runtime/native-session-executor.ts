@@ -128,7 +128,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
-import { assertPreTurnRetrySession, missedRunnerSignIns } from "./pre-turn-session.js";
+import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -19512,8 +19512,10 @@ async function executePaperclipNativeSessionAttempt(
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
       // Fork: a new conversation has nothing to resume, so its missed sign-in would be started again in the same silent
       // box and never charged. A second miss ends the run; its box is not returned, and the next run gets another one.
+      // A dial that the provider's edge refused, such as with 429, is no miss of the box and is tried again as before.
       const silentBox = recoveryEvidence.recoveryMode === "bootstrap_retry" && input.execution.provider.kind === "pi_rpc"
         && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!failedRunnerSignIn(error)
+        && silentRunnerSignIn(readRunnerIngressSignInProgress(error))
         && missedRunnerSignIns((await input.db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
             eq(nativeRunFinalizations.runId, input.execution.binding.runId))).catch(() => []))[0]?.history) > 0;
