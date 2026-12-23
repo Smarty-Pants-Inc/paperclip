@@ -159,7 +159,7 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     expect(await heard("Please go on.")).toContain("- `~/reports/Jane Doe.pdf` (only copy)");
     await turn("And one more.");
     expect(await heard("And one more.")).not.toContain(HOME);
-    expect(await told(), "one line, without a name").toEqual([expect.stringMatching(/so one part of it did not come along. The old sandbox is kept until \w+ \d+\. Ask the agent/)]);
+    expect(await told(), "one line, without a name").toEqual([expect.stringMatching(/One part of its home directory could not be saved and did not come along. The old sandbox is kept until \w+ \d+\. Ask the agent/)]);
 
     await settleOrphans();
     expect([existsSync(join(home, "reports/Jane Doe.pdf")), existsSync(join(home, "web/node_modules/one/index.js"))]).toEqual([true, true]);
