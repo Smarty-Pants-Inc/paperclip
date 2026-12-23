@@ -41,6 +41,46 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
+const SAME_AS_CONTENT = "[same text as content]";
+const SAME_AS_VALUE = "[same text as data]";
+
+// The result is a string in the user message, which is itself a string in the
+// provider request. The rest of the request is identical for both versions.
+function promptCheckBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(text)), "utf8");
+}
+
+/** Shorten exact copies only in the model's view of the redacted result. */
+function promptCheckText(value: unknown, full: string): string {
+  if (!isPlainObject(value) || typeof value.content !== "string") return full;
+  const { content, data } = value;
+  // Parsing the text would conflate distinct numbers, escapes and repeated keys.
+  // Indented text is not compared: a small value that is deep and wide can become hundreds of MB of spaces.
+  const isJsonOf = (copy: unknown) => JSON.stringify(copy) === content;
+  const wrapsText = (copy: unknown) => isPlainObject(copy) && Object.keys(copy).length === 1 && copy.result === content;
+  // Notes can cost more than the copies they replace, especially for many short blocks.
+  const smaller = (candidate: string) => promptCheckBytes(candidate) < promptCheckBytes(full) ? candidate : full;
+
+  // Keep the JSON value: quotes and line breaks would be escaped again inside the text.
+  if (isJsonOf(data)) return smaller(JSON.stringify({ ...value, content: SAME_AS_VALUE }));
+  if (!isPlainObject(data)) return full;
+
+  const { content: blocks, structuredContent } = data;
+  const keepValue = isJsonOf(structuredContent);
+  const wrapped = wrapsText(structuredContent);
+  const blocksRepeat = Array.isArray(blocks) && blocks.length > 0
+    && blocks.every(block => isPlainObject(block) && block.type === "text" && typeof block.text === "string")
+    && blocks.map(block => block.text).join("\n") === content;
+  if (!keepValue && !wrapped && !blocksRepeat) return full;
+
+  const shown = { ...data };
+  if (blocksRepeat) shown.content = blocks.map(block => ({ ...block, text: keepValue ? SAME_AS_VALUE : SAME_AS_CONTENT }));
+  if (wrapped) shown.structuredContent = SAME_AS_CONTENT;
+  return smaller(keepValue
+    ? JSON.stringify({ ...value, content: SAME_AS_VALUE, data: shown })
+    : stableSerialize({ ...value, data: shown }));
+}
+
 function normalizePreservedSpanForPromptScan(span: string): [string, string] {
   const separatorNormalized = span
     .replace(/%20|%09|%0[ad]/gi, " ")
@@ -609,7 +649,7 @@ export async function validateToolContent(input: {
     const outcome: PromptInjectionModelOutcome | undefined = input.classifier
       ? outbound !== stableSerialize(auditValue)
         ? { status: "unavailable", reason: "input_redaction_mismatch" }
-        : await input.classifier(outbound)
+        : await input.classifier(promptCheckText(auditValue, outbound))
       : undefined;
     const liveSerialized = stableSerialize(liveValue);
     const preservedSpans =
