@@ -5961,23 +5961,21 @@ export function heartbeatService(
       registerObsoletePolicyReviewWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
     registerCancelledWorkspacePreservationWork: (
       coordinator: Parameters<typeof registerCancelledWorkspacePreservationWork>[1], canRun: () => boolean,
-    ) => registerCancelledWorkspacePreservationWork(db, coordinator,
-      () => canRun() && readTaskDrain(new Date()) === null,
-      async () => {
+    ) => {
+      const may = () => canRun() && readTaskDrain(new Date()) === null, canRecover = async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
-      }),
+      };
+      const files = registerCancelledWorkspacePreservationWork(db, coordinator, may, canRecover);
+      // Fork: and the conversation of a turn that broke off, out of its stopped sandbox.
+      const turns = registerBrokenOffTurnWork(db, coordinator, environmentRuntime, may, canRecover);
+      return { ...files, ready: Promise.all([files.ready, turns.ready]).then(() => undefined) };
+    },
     registerStoppedInstructionCollectionWork: (
       coordinator: Parameters<typeof instructionCopies.registerStoppedCollectionWork>[0], canRun: () => boolean,
     ) => instructionCopies.registerStoppedCollectionWork(coordinator,
       () => canRun() && readTaskDrain(new Date()) === null,
       async () => {
-        const state = await getSchedulingSuppression(true);
-        return !state.suppressed || state.reason === "task_drain";
-      }),
-    /** Fork: records the conversation of a turn that broke off, out of its stopped sandbox. */
-    registerBrokenOffTurnWork: (coordinator: Parameters<typeof registerBrokenOffTurnWork>[1], canRun: () => boolean) =>
-      registerBrokenOffTurnWork(db, coordinator, environmentRuntime, () => canRun() && readTaskDrain(new Date()) === null, async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
       }),

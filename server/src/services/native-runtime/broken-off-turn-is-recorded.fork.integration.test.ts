@@ -83,7 +83,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   /** The server's background work, with the pass that index.ts registers for stopped runs besides. */
   async function serverWorks(done: () => Promise<boolean>, ms: number) {
     const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
-    await Promise.all([t.heartbeat.registerCancelledWorkspacePreservationWork(work, () => true).ready, t.heartbeat.registerBrokenOffTurnWork(work, () => true).ready]);
+    await t.heartbeat.registerCancelledWorkspacePreservationWork(work, () => true).ready;
     let late!: ReturnType<typeof setTimeout>;
     // A turn that nobody ended can hold the clean-up of the work itself. The test then says what it saw, not only that time was up.
     const over = new Promise<"late">(resolve => { late = setTimeout(() => resolve("late"), ms + 20_000); });
@@ -228,7 +228,6 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       await end("a person stops it", cut.id, box);
       await expect.poll(async () => (await ofRun(cut.id)).map(row => row.status), { timeout: 30_000 }).toEqual(["current"]);
       await serverWorks(async () => false, 10_000);
-      console.log(`STEP after a person's Stop:\n${await seen()}`);
       expect((await saves()).filter(row => row.status === RECORD), await seen()).toEqual([]);
       expect(await mark(cut.id)).toBeUndefined();
     });
