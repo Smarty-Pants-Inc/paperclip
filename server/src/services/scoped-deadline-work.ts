@@ -342,14 +342,17 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   function next() {
     if (!canRun()) return dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
     let nextAt: number | null = null;
-    const take = (at: number) => { nextAt = nextAt === null ? at : Math.min(nextAt, at); };
-    for (const hint of dirty) take(Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0));
+    for (const hint of dirty) {
+      const at = Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0);
+      if (nextAt === null || at < nextAt) nextAt = at;
+    }
     const unavailable = matcher(dirtyScopes());
     for (const entry of entries.values()) {
+      // An entry never runs before its due time, so most need no lookup. Only one
+      // that would bring the deadline forward needs the scope test.
+      if (nextAt !== null && entry.dueAt >= nextAt) continue;
       const at = Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0);
-      // Only an entry that would bring the deadline forward needs the scope test.
-      if (nextAt !== null && at >= nextAt) continue;
-      if (!unavailable(entry)) take(at);
+      if ((nextAt === null || at < nextAt) && !unavailable(entry)) nextAt = at;
     }
     return nextAt;
   }
@@ -440,8 +443,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         forgetDecoded();
         const unavailable = matcher(dirtyScopes());
         const dueNow = Date.now();
-        const due = [...entries.values()].filter(entry =>
-          Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= dueNow && !unavailable(entry))
+        const due = [...entries.values()].filter(entry => entry.dueAt <= dueNow
+          && (failures.get(entry.id)?.retryAt ?? 0) <= dueNow && !unavailable(entry))
           .sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
             || a.dueAt - b.dueAt || a.id.localeCompare(b.id));
         const batch = takeCompanyWorkBatch(due, options.batchSize ?? 25, lastCompany); lastCompany = batch.lastCompany;
