@@ -6,7 +6,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForC
 import { boxSupported, objectStorage, sandboxConversation } from "./helpers/sandbox-conversation.fork.js";
 
 /** Plays a person's Stop over the board's own route, then the next message, and writes down each minute what stands. */
-describeEmbeddedPostgres("PROBE3 a person's Stop, then the next message", () => {
+describeEmbeddedPostgres("PROBE5 a person's Stop, then the next message", () => {
   let t: Awaited<ReturnType<typeof sandboxConversation>> | undefined, frozen: number[] = [];
   afterEach(async () => {
     vi.unstubAllEnvs();
@@ -26,28 +26,30 @@ describeEmbeddedPostgres("PROBE3 a person's Stop, then the next message", () => 
     frozen.push(...found);
     return found.length;
   };
-  boxIt.each(["the box answers", "the box hangs"])("PROBE3 %s", async how => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
+  boxIt.each(["a quick save", "a save of 20 seconds", "a box that hangs"])("PROBE5 %s", async how => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     t = await sandboxConversation(fixture, { modelArgs: ["--hold-first-durable-turn", "--held-output", "--held-output-count", "20"] });
     const { db, companyId, issueId } = t;
     const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(asc(heartbeatRuns.createdAt));
-    const controller = await t.startController(), server = await controller.serve();
-    console.log("PROBE3 passes", (await controller.work()).length);
+    const controller = await t.startController();
+    console.log("PROBE5 passes", (await controller.work()).length);
+    const server = await controller.serve();
     const post = async (path: string, body: unknown) => {
       const response = await fetch(`${server}/api${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       return { status: response.status, body: await response.json() as Record<string, unknown> };
     };
-    void controller.wake().catch(error => console.log("PROBE3 first turn:", String(error).slice(0, 200)));
+    void controller.wake().catch(error => console.log("PROBE5 first turn:", String(error).slice(0, 200)));
     await waitForCondition("the reply to stream", async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "item.delta")))).length === 20, 180_000);
+    if (how === "a save of 20 seconds") t.slowSaves(20_000);
     const [{ id: runId }] = await runs() as [typeof heartbeatRuns.$inferSelect];
-    const froze = how === "the box hangs" ? freeze(/paperclip-runnerd|pi-app-server-proxy|codex-app-server|app-server/) : 0;
-    if (how === "the box hangs") {
-      console.log("PROBE3 processes", readdirSync("/proc").filter(id => /^\d+$/.test(id)).flatMap(id => { try { return readlinkSync(`/proc/${id}/ns/net`) === readlinkSync("/proc/self/ns/net") ? [] : [readFileSync(`/proc/${id}/cmdline`, "utf8").replaceAll("\0", " ").slice(0, 90)]; } catch { return []; } }).join(" | "));
+    const froze = how === "a box that hangs" ? freeze(/paperclip-runnerd|pi-app-server-proxy|codex-app-server|app-server/) : 0;
+    if (how === "a box that hangs") {
+      console.log("PROBE5 processes", readdirSync("/proc").filter(id => /^\d+$/.test(id)).flatMap(id => { try { return readlinkSync(`/proc/${id}/ns/net`) === readlinkSync("/proc/self/ns/net") ? [] : [readFileSync(`/proc/${id}/cmdline`, "utf8").replaceAll("\0", " ").slice(0, 90)]; } catch { return []; } }).join(" | "));
       expect(froze).toBeGreaterThan(0);
     }
     const pressed = Date.now(), stop = await post(`/heartbeat-runs/${runId}/cancel`, {});
-    console.log("PROBE3 stop", JSON.stringify({ how, froze, status: stop.status, run: stop.body?.status, seconds: Math.round((Date.now() - pressed) / 1000) }));
+    console.log("PROBE5 stop", JSON.stringify({ how, froze, status: stop.status, run: stop.body?.status, seconds: Math.round((Date.now() - pressed) / 1000) }));
     const said = Date.now(), next = await post(`/issues/${issueId}/comments`, { body: "Check April too." });
     expect(next.status).toBe(201);
     const state = async () => {
@@ -62,15 +64,16 @@ describeEmbeddedPostgres("PROBE3 a person's Stop, then the next message", () => 
     };
     let minute = 0;
     for (;;) {
-      const failed = await controller.pass().catch(error => [String(error).slice(0, 160)]);
+      const failed: string[] = [];
+      if ((Date.now() - said) % 60_000 < 5_000) await controller.sweep().catch(error => failed.push(String(error).slice(0, 160)));
       const list = await runs(), ended = list.at(-1)!;
       const answered = list.length > 1 && ended.id !== runId && ended.status === "succeeded";
       const now = Math.floor((Date.now() - said) / 60_000);
-      if (answered || now > minute) { minute = now; console.log(`PROBE3 ${answered ? "ANSWERED" : "waiting"}`, JSON.stringify({ ...await state(), failed })); }
+      if (answered || now > minute) { minute = now; console.log(`PROBE5 ${answered ? "ANSWERED" : "waiting"}`, JSON.stringify({ ...await state(), failed })); }
       if (answered) return;
       if (Date.now() - said > 20 * 60_000) break;
-      await new Promise(done => setTimeout(done, 15_000));
+      await new Promise(done => setTimeout(done, 2_000));
     }
-    throw new Error(`PROBE3 not answered in twenty minutes: ${how}`);
+    throw new Error(`PROBE5 not answered in twenty minutes: ${how}`);
   }, 1_800_000);
 });
