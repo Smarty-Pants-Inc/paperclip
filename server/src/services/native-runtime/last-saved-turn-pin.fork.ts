@@ -5,7 +5,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" };
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" };
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })

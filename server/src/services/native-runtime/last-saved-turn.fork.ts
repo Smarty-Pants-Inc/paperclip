@@ -129,20 +129,24 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox: left.length ? "unreachable" : "destroyed" }, from);
 }
 
-/** Writes the decision into the run that goes on, and says it to the person. */
+/** Writes the decision into the run that goes on. It is said once the conversation has opened (missing-turns-handoff.fork.ts). */
 async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; /** The newest turn that is lost. */ lostRunId: string },
-  turns: Omit<LastSavedTurnPin, "schema">, from: "store" | "server"): Promise<boolean> {
-  const { companyId, agentId, runId } = input, pin: LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1", ...turns };
+  turns: Omit<LastSavedTurnPin, "schema" | "lostRunId">, from: "store" | "server"): Promise<boolean> {
+  const { companyId, agentId, runId } = input, pin: LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1", lostRunId: input.lostRunId, ...turns };
   const [bound] = await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ [LAST_SAVED_TURN_KEY]: pin })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
     message: "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });
-  await tellPerson(db, input, pin).catch(error => {
-    logger.warn({ ...boundedErrorFields(error), runId }, "could not say in the task that its conversation goes on from an earlier turn");
-  });
   return true;
+}
+
+/** Once for each turn that is given up, however often the next one is tried. */
+export async function tellPersonOfMissingTurns(db: Db, input: { companyId: string; issueId: string; runId: string }, pin: LastSavedTurnPin): Promise<void> {
+  await tellPerson(db, { ...input, lostRunId: pin.lostRunId }, pin).catch(error => {
+    logger.warn({ ...boundedErrorFields(error), runId: input.runId }, "could not say in the task that its conversation goes on from an earlier turn");
+  });
 }
 
 /** Once for each turn that is given up, however often the next one is tried. A deleted notice stays deleted. */

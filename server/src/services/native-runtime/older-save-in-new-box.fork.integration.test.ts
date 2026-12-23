@@ -4,7 +4,7 @@
 // stand-ins.
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, expect } from "vitest";
-import { environments, heartbeatRunEvents, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { agents, environments, heartbeatRunEvents, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { warmRetirementSaveWait } from "./native-session-executor.js";
@@ -100,6 +100,46 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       // Only once: the next turn has it in the conversation.
       await turn("And May?");
       expect.soft((await t.model()).at(-1)!.text).not.toContain("April is 4,711 euros.");
+    } finally { await t.close(); }
+  }, 240_000);
+
+  // A message that was written after the one that is answered now has a turn of its own coming.
+  boxIt.each(["task", "chat"])("doesn't take a message that still waits for history in a %s, and still has an answer that came later than the message", async where => {
+    const { t, second, loseBox } = await twoTurns({}, { chat: where === "chat" });
+    try {
+      await loseBox();
+      t.provider.refuse = () => false;
+      await t.say("Please go on.", {}, async (...wake) => {
+        await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "This one waits." });
+        await t.db.update(issueComments).set({ body: "April is 4,711 euros.", createdAt: new Date() }).where(eq(issueComments.createdByRunId, second.id));
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return t.heartbeat.wakeup(...wake);
+      });
+      expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+      const said = (await t.model()).at(-1)!, text = said.text!;
+      // Only the hand-over itself: in a task the waiting message comes with this very turn, as one of its requirements.
+      const history = text.slice(text.indexOf("## The turns that you don't remember")).split(/(?:\\+n){2}|\]\}\\*",/)[0]!;
+      expect(said).toMatchObject({ event: "turn", before: 1 });
+      expect(history).toContain("Check April too.");
+      expect(history).toContain("April is 4,711 euros.");
+      expect(history).not.toContain("This one waits.");
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("says nothing of a turn it doesn't remember when another conversation was opened after all", async () => {
+    const { t, turn, told, loseBox } = await twoTurns();
+    try {
+      await loseBox();
+      t.provider.refuse = () => false;
+      const [agent] = await t.db.select({ config: agents.adapterConfig }).from(agents).where(eq(agents.id, t.agentId));
+      await t.db.update(agents).set({ adapterConfig: { ...agent!.config, model: "example/other" } }).where(eq(agents.id, t.agentId));
+      await turn("Please go on.");
+      const model = await t.model(), said = model.at(-1)!;
+      expect(model.filter(event => event.event === "start"), "a new conversation").toHaveLength(2);
+      expect(said).toMatchObject({ event: "turn", before: 0 });
+      expect(said.text).not.toContain("don't remember");
+      expect(said.text, "it has all of the history").toContain("Check April too.");
+      expect(await told()).toEqual([]);
     } finally { await t.close(); }
   }, 240_000);
 
