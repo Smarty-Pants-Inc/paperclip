@@ -74,6 +74,7 @@ interface WriterState {
   background?: RunLogBeginInput["background"];
   stopWatching?: () => void;
   flushing?: Promise<void>;
+  lastAdmitted?: Promise<number>;
   closed: boolean;
   admitting: Set<Promise<unknown>>;
   failure?: unknown;
@@ -374,6 +375,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           reject,
         }),
       ).finally(finishIdle);
+      state.lastAdmitted = committed;
       // Before a short tick is skipped, use exactly the same cuts as the regular writer, uploads included.
       if (!state.coalescing && state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
       else schedule(state);
@@ -439,8 +441,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         // Somebody starts to watch, or the run is stopped: what is waiting goes out now.
         const writeNow = () => { void flush(state).catch(() => undefined); };
         const unsubscribe = input.background.onWatched(reason => {
-          const written = flush(state);
+          // A watch covers the prefix admitted so far, including an active upload.
+          // Waiting for flush itself can hold the marker behind an endless stream.
+          const written = Promise.resolve(state.lastAdmitted).then(() => undefined);
           void written.catch(() => undefined);
+          writeNow();
           if (reason === "watch") input.onWatchFlush?.(written);
         });
         input.signal?.addEventListener("abort", writeNow, { once: true });
