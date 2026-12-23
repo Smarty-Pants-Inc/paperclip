@@ -273,18 +273,20 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
 }
 
 /** A person's Stop on a run that is over already is meant for its continuation. It is written on the continuation, which its start asks
- * (capStart) under the same locks, the task's first; the caller withdraws one that still waits. False when there is none, or its turn is reserved. */
-export async function stopContinuationOf(db: Db, stopped: Pick<Run, "id" | "companyId" | "nativeIssueId">, press: { pressedAt: string; userId: string | null }) {
+ * (capStart) under the same locks, the task's first; the caller withdraws one that still waits. Null when there is none, or its turn is reserved.
+ * The first Stop stands: pressed again, it writes nothing ("standing"). */
+export async function stopContinuationOf(db: Db, stopped: Pick<Run, "id" | "companyId" | "nativeIssueId">, press: { pressedAt: string; userId: string | null }): Promise<"written" | "standing" | null> {
   const issueId = stopped.nativeIssueId;
-  if (!issueId) return false;
+  if (!issueId) return null;
   return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, stopped.companyId))).for("update");
     const [next] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.retryOfRunId, stopped.id),
       inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))).limit(1).for("update");
-    if (!next || !beforeCapTurn(next)) return false;
+    if (!next || !beforeCapTurn(next)) return null;
+    if (next.resultJson?.[STOPPED_BEFORE_START_KEY]) return "standing";
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${JSON.stringify({ [STOPPED_BEFORE_START_KEY]: { requestedAt: press.pressedAt, userId: press.userId } })}::jsonb` }).where(eq(heartbeatRuns.id, next.id));
-    return true;
+    return "written";
   });
 }
 

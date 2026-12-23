@@ -4,8 +4,8 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { expect, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
-import { activityLog, agentTaskSessions, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -102,6 +102,30 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     await due(t);
     expect(await turns(t)).toBe(before);
     expect((await t.runs()).find(run => run.id === next.id)?.resultJson).toMatchObject({ cancelledByActorType: "user" });
+  }, 90_000);
+
+  realProcessIt.each(LIMITS)("a Stop pressed again while the continuation waits in line changes nothing: %s", async mode => {
+    const t = await open(undefined, true);
+    const next = await endsAtLimit(t, mode), before = await turns(t);
+    // The agent works on one thing at a time and is busy elsewhere, so the continuation that is due stays in line.
+    await t.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
+    const [busy] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, status: "running", startedAt: new Date(),
+      invocationSource: "on_demand", runtimeMode: "legacy", contextSnapshot: {} }).returning();
+    await due(t);
+    const continuation = async () => (await t.runs()).find(run => run.id === next.id)!;
+    const presses = () => t.db.select().from(activityLog).where(and(inArray(activityLog.entityId, [next.retryOfRunId!, next.id]), eq(activityLog.action, "heartbeat.cancelled")));
+    expect((await continuation()).status).toBe("queued");
+    await stop(t, next.retryOfRunId!);
+    const first = (await continuation()).resultJson;
+    expect(first).toMatchObject({ sourceRunStop: { userId: t.owner } });
+    expect(await presses()).toHaveLength(1);
+    await Promise.all([stop(t, next.retryOfRunId!), stop(t, next.retryOfRunId!)]);
+    expect.soft((await continuation()).resultJson, "the first Stop stands").toEqual(first);
+    expect.soft(await presses(), "one withdrawal is told once").toHaveLength(1);
+    await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await due(t); await due(t);
+    expect(await turns(t)).toBe(before);
+    expect(await continuation()).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
   }, 90_000);
 
   realProcessIt.each(LIMITS)("a comment on the task's page starts one turn, which hears where the last one stood: %s", async mode => {
