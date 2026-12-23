@@ -1078,9 +1078,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   it("A21: in a fresh run SP answers P's cards on cap + 1 distinct tasks, the cap read from the instance; the answer past it is refused 429", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
+    // Every card is from before P's message, however long the many answers take.
+    const made = new Date(Date.now() - 60_000);
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     // The first answer on another task: the instance records each cross-task answer of the run with its effective cap.
-    const first = await acceptCard(sp.http, await card(w));
+    const first = await acceptCard(sp.http, await card(w, { createdAt: made, updatedAt: made }));
     expect(first.status, first.text).toBe(200);
     const observed = (await activityFor(w, "issue.cross_issue_influence_observed")).filter(row => row.runId === sp.runId);
     expect(observed).toHaveLength(1);
@@ -1090,7 +1092,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const statuses: number[] = [first.status];
     let past: request.Response | null = null;
     for (let i = 1; i <= (cap as number); i += 1) {
-      const res = await acceptCard(sp.http, await card(w));
+      const res = await acceptCard(sp.http, await card(w, { createdAt: made, updatedAt: made }));
       if (i === cap) past = res;
       else statuses.push(res.status);
     }
