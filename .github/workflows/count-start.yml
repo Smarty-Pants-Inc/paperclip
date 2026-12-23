@@ -27,10 +27,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # A pull request that changes a workflow, the count script or its list is counted by hand, and count-sign.yml says so in
-  # the status: such a change could make its own run look better than it is. This job checks out nothing.
+  # Every pull request is counted, also one that changes this suite, the count script or its list: count-sign.yml takes the
+  # script and the list as they stand on fix-line, and looks harder at a change to the suite. This job checks out nothing.
   check:
-    name: May the rule count it
+    name: Is a run due
     # The same condition as in run-name.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -56,8 +56,6 @@ jobs:
         env:
           ACTION: ${{ github.event.action }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)' > files
-          if grep -m1 -E '^(\.github/workflows/|scripts/ci/(ci-count\.mjs|known-reds\.json)$)' files; then echo 'It is counted by hand.'; exit 0; fi
           if [[ "$ACTION" != labeled ]]; then
             ended="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 \
               --jq '[.workflow_runs[] | select(.display_title == "Count #" + env.NUMBER and .status == "completed" and .conclusion != "cancelled")] | length')"

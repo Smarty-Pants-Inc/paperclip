@@ -140,5 +140,80 @@
    "since": "2026-12-23",
    "why": "#3861: a new value of the provider's access key no longer costs the task its sandbox; upstream's test expects a new one."
   }
+ ],
+ "read": [],
+ "elsewhere": [
+  {
+   "path": "tests/storybook-visual/",
+   "where": ".github/workflows/storybook-visual.yml"
+  },
+  {
+   "path": "tests/runner-e2e/",
+   "where": ".github/workflows/runner-full-stack-e2e.yml, every night"
+  },
+  {
+   "path": "tests/restart-chaos/",
+   "where": ".github/workflows/crash-points.yml, by hand"
+  },
+  {
+   "path": "tests/perf/",
+   "where": "by hand, as each folder's README says"
+  },
+  {
+   "path": "tests/e2e/agent-chat-runner-reply-permalink.fork.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/chat-messages-in-a-row.fork.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/chat-new-session-reason.fork.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/fold-under-reader.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/invite-binds-primary.fork.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/multi-user-authenticated.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/multi-user.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/pinned-navigation.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/primary-agent-listing.fork.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/reasoning-display.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/sidebar-chat-filter.fork.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/sidebar-follows-mark.fork.spec.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/steer-placement.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  },
+  {
+   "path": "tests/e2e/transcript-delivery.journey.ts",
+   "where": ".github/workflows/e2e-native.yml, after each landing"
+  }
  ]
 }
