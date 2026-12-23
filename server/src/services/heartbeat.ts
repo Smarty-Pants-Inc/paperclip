@@ -9,7 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
+import { freshAfterUnfinishedRun, freshAskedFor } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -3854,6 +3854,13 @@ export function heartbeatService(
           if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
           preparedSession = await prepareSession();
         }
+      }
+      // Fork: the sandbox is destroyed and no save of its conversation opens (environment-runtime.ts). The task says so.
+      if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && !context.requireSameSession) {
+        delete context.preTurnRetrySession;
+        freshAskedFor(context);
+        context.savedConversationLostRunId = run.id;
+        preparedSession = await prepareSession();
       }
       // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
       // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
