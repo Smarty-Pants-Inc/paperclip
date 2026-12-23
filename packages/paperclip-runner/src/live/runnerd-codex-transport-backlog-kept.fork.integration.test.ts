@@ -646,6 +646,36 @@ describe("a second controller is lost during the replay", () => {
   }, 60_000);
 });
 
+describe("a controller is lost while it goes on to the next run", () => {
+  // It has then taken all of the old run's output in, for the Runner goes on only when that is acknowledged, and the journal holds 4,096 of it.
+  it.each([{ count: 6_300, before: "the transcript reached the 500th" }, { count: 2_500, before: "the transcript reached the 500th" }, { count: 6_300, before: "the transcript had any" }])(
+    "and the next one names what neither the transcript nor the journal has, when $before of $count events", async ({ count, before }) => {
+    const { runner, second, acked, last, notifications, nextRun: registration, attach, applied, restore, core } = await absence(items(count), true);
+    await second.transport.request("thread/read", {});
+    const reached = acked + 500;
+    await readThrough(notifications, reached);
+    registration.registered = new Promise(() => undefined);
+    void second.transport.attachRun!(nextRun).catch(() => undefined);
+    await vi.waitFor(() => expect(core().store.state.ackedSourceSeq).toBe(last), { timeout: 20_000 });
+    await second.detachControllerForRestart();
+    await restore();
+    registration.registered = null;
+    const named: Array<{ from: number; through: number }> = [], none = before.endsWith("any");
+    const third = attach({ ...(none ? { applicationFrontier: async () => ({ sourceEventId: "", sourceSeq: 0, committed: [] }) } : applied(reached)),
+      onJournalGap: gap => { named.push(gap); } });
+    await third.transport.request("thread/read", {});
+    // The journal keeps the newest, and of what came before only a few that tell how the session stands.
+    const held = new Set(core().store.state.committedEvents.map(event => event.sourceSeq));
+    const lost = range(none ? 1 : reached + 1, last).filter(sourceSeq => !held.has(sourceSeq));
+    expect(lost.length > 1_000).toBe(count === 6_300);
+    expect(named).toEqual(lost.length === 0 ? [] : [{ from: lost[0], through: lost.at(-1) }]);
+    if (none) return;
+    // What it names is what is missing, and no more.
+    const after = await readThrough(third.transport.notifications()[Symbol.asyncIterator](), last);
+    expect(range(reached + 1, last).filter(sourceSeq => !after.includes(sourceSeq))).toEqual(lost);
+  }, 60_000);
+});
+
 // A conversation that goes on in a new run: that run's journal begins with a run.attach.
 describe("a run that began with a run.attach is taken over", () => {
   const attachedRun = async (count: number, streamed = 0, after = 0) => {

@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { codexSemanticToolSpecs } from "@paperclipai/paperclip-runner";
 import { completionContracts, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -16,7 +16,7 @@ import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from ".
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-import { appliedRunnerEventIds, recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
+import { appliedRunnerEventIds, recordedRunnerTurnItemIds, recordRunnerJournalGap, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 
 const provider = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/test/fixtures/fake-streaming-codex-app-server.mjs");
 const numbers = (text: unknown) => (String(text).match(/<\d+>/g) ?? []).map(number => Number(number.slice(1, -1)));
@@ -103,6 +103,7 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
             applicationFrontier: () => runnerApplicationFrontier(db, binding, runnerInstanceId),
             appliedRunnerEvents: (after: number) => appliedRunnerEventIds(db, binding, runnerInstanceId, after),
             recordedTurnItemIds: (turnId: string, itemIds: readonly string[]) => recordedRunnerTurnItemIds(db, binding, turnId, itemIds),
+            onJournalGap: (gap: { from: number; through: number }) => void recordRunnerJournalGap(db, { ...binding, agentId }, runnerInstanceId, gap),
             runnerProcessLauncher: () => { throw new Error("duplicate runner spawn attempted"); },
             adoptExistingRunner: { ...adopt, signal: () => true, isAlive: () => processAlive(adopt.pid) },
           } : {}),
@@ -160,6 +161,13 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
       expect(streamed).toEqual([...there].sort((a, b) => a - b));
       const missing = upTo(count).filter(piece => !there.has(piece));
       expect(missing.filter(piece => !acknowledged.includes(piece))).toEqual([]);
+      // The journal held everything here. Where it doesn't, the run's own record says so.
+      const gapRows = () => db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "native.journal_gap")));
+      expect(await gapRows()).toEqual([]);
+      await recordRunnerJournalGap(db, { ...binding, agentId }, runnerInstanceId, { from: 502, through: 2_209 });
+      expect(await gapRows()).toMatchObject([{ companyId, agentId, level: "warn", message: expect.stringContaining("502 to 2209"),
+        payload: { runnerInstanceId, fromSourceSeq: 502, throughSourceSeq: 2_209 } }]);
+      expect(await runnerApplicationFrontier(db, binding, runnerInstanceId), "it is no event of the Runner's").toMatchObject({ sourceSeq: expect.any(Number) });
     } finally {
       abandoned.abort(new Error("the first server is gone"));
       await stopOwnedProcessGroup(pid, stateDirectory).catch(() => undefined);

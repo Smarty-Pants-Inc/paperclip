@@ -2290,6 +2290,11 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    */
   appliedRunnerEvents?: (afterSourceSeq: number) => Promise<readonly string[]>;
   /**
+   * Fork, exact reattach only: the Runner's events of this run that its transcript lacks and that this journal has let go of, by their
+   * first and last number. Nobody can deliver them any more, so the run's own record has to say so.
+   */
+  onJournalGap?: (gap: { from: number; through: number }) => void;
+  /**
    * Exact reattach only: which of the given agent message item ids of one
    * provider turn the run's own transcript already holds any completion record
    * for. Asked only when delivery resumes after the Runner's ACK, which can be
@@ -9915,12 +9920,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The transcript applied no Runner event yet: deliver every one again
       // when the journal still holds them from the first.
       if (committedEvents[0]?.sourceSeq !== 1) return;
+      this.#reportJournalGap(committedEvents, 0);
       this.#diagnostic(`delivering again from Runner event 1: the run transcript applied none; the Runner acknowledged ${this.#eventSourceSeq}`);
       this.#redeliverFrom(1);
       return;
     }
     const applied = committedEvents.find(event => event.sourceSeq === frontier.sourceSeq);
     if (applied !== undefined && applied.sourceEventId !== frontier.sourceEventId) return;
+    this.#reportJournalGap(committedEvents, frontier.sourceSeq);
     // The events delivered again belong to the provider turn the Runner last
     // started before them, which the transcript already holds. A checkpoint
     // saved before that start does not name it; bind it as its start did.
@@ -9935,13 +9942,35 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#deliveredProviderTurnStarts.add(turnId);
       }
     }
-    this.#diagnostic(`delivering again from Runner event ${frontier.sourceSeq}, the last the run transcript applied; the Runner acknowledged ${this.#eventSourceSeq}`);
+    // Fork: the first that the journal still holds, which is a later one when the transcript's last has left it.
+    const from = applied?.sourceSeq ?? committedEvents.find(event => event.sourceSeq > frontier.sourceSeq)?.sourceSeq;
+    this.#diagnostic(from === undefined ? `nothing to deliver again after Runner event ${frontier.sourceSeq}, the last the run transcript applied`
+      : `delivering again from Runner event ${from}; the last the run transcript applied is ${frontier.sourceSeq}; the Runner acknowledged ${this.#eventSourceSeq}`);
     this.#redeliverFrom(frontier.sourceSeq);
     this.#appliedFrontierDelivery = {
       sourceEventId: frontier.sourceEventId,
       sourceSeq: frontier.sourceSeq,
       committed: frontier.committed.map(output => ({ ...output })),
     };
+  }
+
+  /**
+   * Fork: a server that took more in than the journal holds, for a run it was about to leave, was lost before it was written down. An
+   * event can only have left the journal when as many as it holds came after it: a later one that is missing here is a streamed one,
+   * which no checkpoint keeps and whose text comes again with the end of its message.
+   */
+  #reportJournalGap(committedEvents: readonly DurableRecoveryCommittedEvent[], appliedSourceSeq: number): void {
+    const leftThrough = this.#eventSourceSeq - JOURNAL_EVENTS;
+    let from = 0, through = 0, next = appliedSourceSeq + 1;
+    for (const { sourceSeq } of committedEvents) {
+      if (sourceSeq < next) continue;
+      if (next > leftThrough) break;
+      if (sourceSeq > next) { from ||= next; through = sourceSeq - 1; }
+      next = sourceSeq + 1;
+    }
+    if (from === 0) return;
+    this.#diagnostic(`Runner events ${from} to ${through} are in neither the run transcript nor the journal`);
+    try { this.options.onJournalGap?.({ from, through }); } catch { /* The record of a gap never stops a reattach. */ }
   }
 
   /** The delivery of the Runner event that carried a semantic call, when the journal still holds it. */

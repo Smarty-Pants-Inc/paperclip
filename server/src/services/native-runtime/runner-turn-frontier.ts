@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents } from "@paperclipai/db";
 import { and, desc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import type { RunnerApplicationFrontier } from "../../vendor/paperclip-runner/index.js";
 
 /**
@@ -107,4 +108,16 @@ export async function appliedRunnerEventIds(db: Db, binding: { companyId: string
     before = rows.at(-1)!.sourceSeq!;
   }
   return [...ids];
+}
+
+/**
+ * Fork: a run's record says itself which of its Runner's events are missing from it. A server that is lost while it goes on to the next
+ * run can have taken in more of the old run than its journal holds, and the Runner keeps nothing that was acknowledged.
+ */
+export async function recordRunnerJournalGap(db: Db, binding: { companyId: string; runId: string; agentId: string }, sourceInstanceId: string,
+  gap: { from: number; through: number }): Promise<void> {
+  await appendHeartbeatRunEvent(db, { companyId: binding.companyId, runId: binding.runId, agentId: binding.agentId,
+    eventType: "native.journal_gap", stream: "system", level: "warn",
+    message: `This record holds nothing of what the Runner reported from ${gap.from} to ${gap.through}. A server was lost before it was written down.`,
+    payload: { runnerInstanceId: sourceInstanceId, fromSourceSeq: gap.from, throughSourceSeq: gap.through } });
 }
