@@ -8,7 +8,7 @@ export type ManagedSandboxCacheReclaimResult = {
   removedPaths: string[];
 };
 
-export const HOME_CACHE_RELATIVE_PATHS = [
+const HOME_CACHE_RELATIVE_PATHS = [
   ".pnpm-store",
   ".npm/_cacache",
   ".cache/pnpm",

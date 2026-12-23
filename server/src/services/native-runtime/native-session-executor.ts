@@ -512,8 +512,8 @@ import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
-import { homeEntriesNotSaved, homePackageBrokeOff, homePackageRefused, homesBrokeOff, homeSavedWhole, isExactExcludeName, measureHome, piHomeDirectory, type HomeNotSaved } from "./native-home-limit.fork.js";
-import { clearEarlierHomeLeftOut, HOME_LEFT_OUT_KEY, homeBrokeOffIn, homeLeftOutStamp } from "../home-left-out.fork.js";
+import { homeExcludeEntries, isExactExcludeName, measureHome, piHomeDirectory, type HomeLeftOut } from "./native-home-limit.fork.js";
+import { homeLeftOutMark, homeSavedWhole } from "../home-left-out.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -913,7 +913,6 @@ const ACPX_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
 // (<runner>/pi-sessions/<sha256(session)>/pi-home; paperclip-pi-driver sets HOME and XDG_DATA_HOME there). A carried
 // session's pnpm store alone made an 11-27 save copy 3.9 GB / 98k files to keep a 1.3 MB conversation. Exact names
 // only: the conversation (pi-home/agent/..., but for models.json below) and every other pi-home entry stay in the save.
-// Fork: NEW NAMES COME AT THE END ONLY. A receipt written under an earlier list is checked against that shorter one (validWebBinding).
 const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "data/pnpm",
   ".rustup",
@@ -938,13 +937,6 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   ".cache/node-gyp",
   ".cache/pnpm",
   ".bun/install/cache",
-  // Fork: the other caches that the product already clears when a sandbox's disk is full (sandbox-cache-reclaim.ts).
-  ".cache/ms-playwright",
-  ".pnpm-store",
-  ".cache/npm",
-  ".cache/yarn",
-  ".cache/pip",
-  ".cache/uv",
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";
@@ -1443,7 +1435,7 @@ type WarmNativeSession = {
   checkpointInFlight?: Promise<void>;
   preparationClose?: WarmPreparationClose;
   /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
-  handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number; homeNotSaved?: HomeNotSaved } };
+  handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number; homeLeftOut?: HomeLeftOut } };
   warmAttachState?: WarmAttachReusableState;
   pluginTaskId?: string;
   /** The sandbox that holds this owner's Runner, when it runs in one. */
@@ -8550,7 +8542,7 @@ async function promoteWarmNativeCheckpoint(input: {
     await cp(backup.root, pendingRoot, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
     const manifestInput = { backupRoot: pendingRoot, execution: input.execution, runnerInstanceId: identity.runnerInstanceId,
       providerSessionIdentity: backup.manifest.providerSessionIdentity, sourceProviderLeaseId: backup.manifest.sourceProviderLeaseId,
-      completedAt: backup.manifest.completedAt, homeNotSaved: backup.manifest.homeNotSaved };
+      completedAt: backup.manifest.completedAt, homeLeftOut: backup.manifest.homeLeftOut };
     const { providerArtifacts, ...capturedManifest } = backup.manifest;
     if (canonicalJson(await buildNativeHarnessBackupManifestStreamed(manifestInput)) !== canonicalJson(capturedManifest)) return;
     writeFileSync(resolve(pendingRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
@@ -8565,16 +8557,16 @@ async function promoteWarmNativeCheckpoint(input: {
           sessionScopeId: nativeSessionScopeKey(input.execution), authorizedProviderLeaseId: manifest.sourceProviderLeaseId,
           normalizedSessionId: manifest.normalizedSessionId, runnerInstanceId: manifest.runnerInstanceId, completedAt: manifest.completedAt });
         const box = { companyId: input.execution.binding.companyId, providerLeaseId: manifest.sourceProviderLeaseId };
-        const homeLeftOut = await homeLeftOutStamp(input.db, { ...box, agentId: input.execution.binding.agentId }, manifest);
+        const homeMark = await homeLeftOutMark(input.db, box, manifest);
         const stamped = await writeEnvironmentCleanup(input.db, tx => tx.update(environmentLeases).set({
-          metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - ${HOME_LEFT_OUT_KEY}::text) || ${JSON.stringify({ nativeHarnessBackup: stamp, ...homeLeftOut })}::jsonb`,
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp, ...homeMark })}::jsonb`,
           updatedAt: new Date(),
         }).where(and(eq(environmentLeases.companyId, input.execution.binding.companyId), eq(environmentLeases.heartbeatRunId, identity.runId),
           eq(environmentLeases.providerLeaseId, manifest.sourceProviderLeaseId), inArray(environmentLeases.status, ["released", "expired"]),
           isNotNull(environmentLeases.releasedAt))).returning({ id: environmentLeases.id }),
         { companyId: input.execution.binding.companyId, runId: identity.runId });
         if (!stamped.length) throw new Error("runner_warm_checkpoint_source_changed");
-        await clearEarlierHomeLeftOut(input.db, box, manifest, stamped.map(row => row.id));
+        await homeSavedWhole(input.db, box, manifest);
       } });
     await removeNativeHarnessBackup(privateRoot);
     await input.onLog?.("stdout", "[paperclip-runner] promoted the saved warm turn after its sandbox leases ended\n");
@@ -11405,8 +11397,8 @@ export interface NativeHarnessBackupManifest {
   }>;
   completedAt: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
-  /** Fork: what of the agent's home this save doesn't hold. Only the sandbox it was made from has it. */
-  homeNotSaved?: HomeNotSaved;
+  /** Fork: what of the agent's home this save doesn't hold, because it was too large. */
+  homeLeftOut?: HomeLeftOut;
 }
 
 export function resolveNativeHarnessPersistenceProfile(
@@ -12129,7 +12121,7 @@ type NativeHarnessBackupManifestInput = {
   providerSessionIdentity: unknown;
   sourceProviderLeaseId: string;
   completedAt?: string;
-  homeNotSaved?: HomeNotSaved;
+  homeLeftOut?: HomeLeftOut;
 };
 
 export function buildNativeHarnessBackupManifest(input: NativeHarnessBackupManifestInput): NativeHarnessBackupManifest {
@@ -12181,7 +12173,7 @@ function nativeHarnessBackupManifest(
     runnerContractVersion: RUNNERD_BINARY_CONTRACT_VERSION,
     directories,
     completedAt: input.completedAt ?? new Date().toISOString(),
-    ...(input.homeNotSaved ? { homeNotSaved: input.homeNotSaved } : {}),
+    ...(input.homeLeftOut ? { homeLeftOut: input.homeLeftOut } : {}),
   };
 }
 
@@ -22050,14 +22042,12 @@ export async function retryTransientRemoteCheckpointRead<T>(
   onRetry: (attempt: number, attempts: number) => Promise<void> | void,
   retryDelayMs = REMOTE_CHECKPOINT_CAPTURE_RETRY_MS,
   allowRetry?: (error: unknown) => boolean,
-  // Fork: a read that is done differently the next time, whatever the connection.
-  another?: (error: unknown) => boolean,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await read(attempt);
     } catch (error) {
-      if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !(isTransientRemoteCheckpointReadFailure(error) || another?.(error)) || allowRetry?.(error) === false) throw error;
+      if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !isTransientRemoteCheckpointReadFailure(error) || allowRetry?.(error) === false) throw error;
       await onRetry(attempt, REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS);
       await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, retryDelayMs * attempt));
     }
@@ -26424,8 +26414,6 @@ async function createRunnerdBackendWithinSessionClaim(
     const backup = await loadInterruptedStartBackup();
     if (!backup && hasRunnerState) throw new Error("runner_harness_state_mismatch: resumed_unavailable");
     if (!backup || absent) return backup;
-    // Fork: the save was made from this very sandbox, so what lies here is the session itself. It can hold more than the save does.
-    const ownSession = backup.manifest.sourceProviderLeaseId === sandboxLeaseAcquisition?.providerLeaseId;
     for (const line of lines) {
       const [size, digest, path] = /^(\d+) ([0-9a-f]{64}) (.+)$/.exec(line)?.slice(1) ?? [];
       const name = path && posix.dirname(path) === remoteStateDirectory ? posix.basename(path) : null;
@@ -26436,10 +26424,8 @@ async function createRunnerdBackendWithinSessionClaim(
         return null;
       }
     }
-    if (ownSession) {
-      await input.onLog?.("stdout", "[paperclip-runner] The sandbox still holds the session its save was made from; keeping it.\n");
-      return null;
-    }
+    // Fork: this save was made here and doesn't hold all of the home. The sandbox does, so its session stays where it is.
+    if (backup.manifest.homeLeftOut && backup.manifest.sourceProviderLeaseId === sandboxLeaseAcquisition?.providerLeaseId) return null;
     return await moveInterruptedBootstrapSessionAside() ? backup : null;
   };
 
@@ -26547,16 +26533,14 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: backup.manifest.runnerInstanceId,
       completedAt: backup.manifest.completedAt,
     });
-    const box = { companyId: leaseRow.companyId, providerLeaseId: leaseRow.providerLeaseId };
-    const homeLeftOut = await homeLeftOutStamp(input.db, { ...box, agentId: input.execution.binding.agentId }, backup.manifest);
-    // A save brought from another sandbox says nothing about what is only in this one.
-    const ownSave = backup.manifest.sourceProviderLeaseId === leaseRow.providerLeaseId;
-    const stampedMetadata = sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - ${ownSave ? HOME_LEFT_OUT_KEY : ""}::text)
-      || ${JSON.stringify({ nativeHarnessBackup: stamp, ...homeLeftOut })}::jsonb`;
+    const stamps = { nativeHarnessBackup: stamp, ...await homeLeftOutMark(input.db, leaseRow, backup.manifest) };
     const updated = await writeEnvironmentCleanup(input.db, tx => tx
       .update(environmentLeases)
       // Smarty seam: merge the stamp into the CURRENT metadata; a whole-object write could erase a concurrent handoff.
-      .set({ metadata: stampedMetadata, updatedAt: new Date() })
+      .set({
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(stamps)}::jsonb`,
+        updatedAt: new Date(),
+      })
       .where(predecessor
         ? and(eq(environmentLeases.id, stampedLeaseId), eq(environmentLeases.heartbeatRunId, predecessor.runId),
           inArray(environmentLeases.status, ["released", "expired"]))
@@ -26564,7 +26548,7 @@ async function createRunnerdBackendWithinSessionClaim(
       .returning({ id: environmentLeases.id })
       .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId: stampedLeaseId });
     if (!updated) throw new Error(predecessor ? "runner_harness_backup_predecessor_lease_mismatch" : "runner_harness_backup_lease_missing");
-    if (ownSave) await clearEarlierHomeLeftOut(input.db, box, backup.manifest, [stampedLeaseId]);
+    await homeSavedWhole(input.db, leaseRow, backup.manifest);
     if (predecessor) return;
     // Smarty seam: a later run that reused this runner owns the sandbox's tip row, which the restore roads read.
     // The launch row's stamp above is the save; a failed tip write leaves today's state and is logged, not thrown.
@@ -26577,7 +26561,8 @@ async function createRunnerdBackendWithinSessionClaim(
       if (!tip) return;
       // Only while it is still the tip (no successor written since it was read); the stamp merges into its current metadata.
       const stamped = await writeEnvironmentCleanup(input.db, tx => tx.update(environmentLeases)
-        .set({ metadata: stampedMetadata, updatedAt: new Date() })
+        .set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(stamps)}::jsonb`,
+          updatedAt: new Date() })
         .where(and(eq(environmentLeases.id, tip.id), sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'reusableLeaseSuccessor')`))
         .returning({ id: environmentLeases.id }).then(rows => rows[0] ?? null),
       { companyId: leaseRow.companyId, runId: tip.heartbeatRunId ?? undefined, leaseId: tip.id });
@@ -26740,8 +26725,8 @@ async function createRunnerdBackendWithinSessionClaim(
       for (const directory of persistenceProfile.directories) {
         const remoteDirectory = remotePersistencePath(directory);
         // Fork: what the save left out of the home is still in the box, and is no difference.
-        const leftOut = directory.location === "runner" ? homeEntriesNotSaved(piHomeDirectory(receipt.identity.normalizedSessionId),
-          (JSON.parse(readFileSync(resolve(receipt.backupRoot, "manifest.json"), "utf8")) as NativeHarnessBackupManifest).homeNotSaved) : [];
+        const leftOut = directory.location === "runner" ? homeExcludeEntries(piHomeDirectory(receipt.identity.normalizedSessionId),
+          (JSON.parse(readFileSync(resolve(receipt.backupRoot, "manifest.json"), "utf8")) as NativeHarnessBackupManifest).homeLeftOut) : [];
         if (!remoteDirectory || !await retiredAttachDirectoryMatches({ directory: { ...directory, excludeEntries: [...directory.excludeEntries, ...leftOut] }, backupRoot: receipt.backupRoot,
           remoteDirectory, runner: remoteCommandRunner, cut })) return null;
       }
@@ -27354,17 +27339,13 @@ async function createRunnerdBackendWithinSessionClaim(
               let handedOver = false;
               let lostDownload: Error | undefined;
               let livePrefix: SavedPiTurn["prefix"] | undefined;
-              let homeNotSaved: HomeNotSaved | undefined, smallerNext: unknown;
-              const homeSandbox = runCtx.remoteProviderLeaseId ?? sandboxLeaseAcquisition?.providerLeaseId;
-              let homePackage: { step: 0 | 1 | 2; size?: { bytes: number; files: number } } | undefined;
-              const refusedPackage = (error: unknown) => { if (homePackage && homeSandbox) homePackageRefused(homeSandbox, homePackage.step, homePackage.size, error); throw error; };
-              const piHome = input.execution.provider.kind === "pi_rpc" ? piHomeDirectory(nativeSessionKey(input.execution)) : null;
+              let homeLeftOut: HomeLeftOut | undefined;
+              const piHome = input.execution.provider.kind === "pi_rpc" ? piHomeDirectory(nativeSessionKey(input.execution)) : "";
               const captureSettledState = async (attempt = 1) => {
+                homeLeftOut = undefined;
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
-                homeNotSaved = undefined;
-                homePackage = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
                 const verified = await measureNativeRunnerSpan(runCtx.trace, "harness_state.inspect", () => inspectAgainst(checkpointable));
@@ -27397,12 +27378,12 @@ async function createRunnerdBackendWithinSessionClaim(
                     if (settlement === "settled" && currentHandoverCapture(sessionScopeId) === handover
                       && verified.runnerState.runId === handover.runId && verified.runnerBytes && await tryWarmHandoverCapture({
                         runner: activeRemoteRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs([...directory.excludeEntries,
-                          ...piHome ? homeEntriesNotSaved(piHome, handover.staging.homeNotSaved) : []]),
+                          ...homeExcludeEntries(piHome, handover.staging.homeLeftOut)]),
                         staging: handover.staging.root, publishMode: handover.staging.publishMode,
                         target: targetPath, suspendedJournal: verified.runnerBytes,
                         current: () => currentHandoverCapture(sessionScopeId) === handover,
                       })) {
-                      homeNotSaved = handover.staging.homeNotSaved;
+                      homeLeftOut = handover.staging.homeLeftOut;
                       continue;
                     }
                     // A rejected private copy must not compete with the replacement for disk space.
@@ -27414,21 +27395,13 @@ async function createRunnerdBackendWithinSessionClaim(
                     await Promise.resolve(runCtx.onLog?.("stdout",
                       `[paperclip-runner] Exited idle Runner save: ${suspendedIdle ? "provider archive" : "tar"}.\n`)).catch(() => undefined);
                   }
-                  // Fork: measured before anything is packed or fetched. A home that is too large for one save, or that can't be
-                  // listed in time, never takes the conversation down with it.
+                  const excludeEntries = remoteHarnessBackupExcludeEntries(directory);
                   if (piHome && directory.location === "runner") {
-                    const brokeOff = homeSandbox ? homesBrokeOff.get(homeSandbox)
-                      ?? await homeBrokeOffIn(input.db, { companyId: input.execution.binding.companyId, providerLeaseId: homeSandbox }) : null;
-                    const measured = await measureHome({ runner: activeRemoteRunner, stateDirectory: sourcePath, home: piHome,
-                      excludeEntries: remoteHarnessBackupExcludeEntries(directory), brokeOff });
-                    homePackage = measured;
-                    homeNotSaved = measured.notSaved;
-                    const homeLeftOut = homeNotSaved?.leftOut;
-                    if (homeLeftOut) await Promise.resolve(runCtx.onLog?.("stderr", `[paperclip-runner] The agent's home ${{ too_large: "is too large for one save",
-                      too_slow: "took too long to save", refused: "holds something that can't be saved" }[homeLeftOut.reason]}; this save leaves out ${homeLeftOut.paths.includes(".") ? "all of it" : `${homeLeftOut.paths.length} of its folders`}.\n`)).catch(() => undefined);
+                    // Fork: a home that the archive would refuse doesn't take the conversation down with it.
+                    homeLeftOut = await measureHome({ runner: activeRemoteRunner, stateDirectory: sourcePath, home: piHome, excludeEntries });
+                    if (homeLeftOut) await Promise.resolve(runCtx.onLog?.("stderr",
+                      `[paperclip-runner] The agent's home is too large for one save; this save leaves out ${homeLeftOut.length} of its folders.\n`)).catch(() => undefined);
                   }
-                  const leftOut = piHome && directory.location === "runner" ? homeEntriesNotSaved(piHome, homeNotSaved) : [];
-                  const packedAt = Date.now();
                   await measureNativeCloseWait("warm_close.checkpoint.sync_out", {
                     directory: directory.name, location: directory.location, attempt,
                   }, () => syncRemoteRunnerDirectoryOut({
@@ -27450,15 +27423,12 @@ async function createRunnerdBackendWithinSessionClaim(
                     sourcePath,
                     targetPath,
                     mode: 0o700,
-                    excludeEntries: [...remoteHarnessBackupExcludeEntries(directory), ...leftOut],
+                    excludeEntries: directory.location === "runner" ? [...excludeEntries, ...homeExcludeEntries(piHome, homeLeftOut)] : excludeEntries,
                     // After the idle writer has exited, let Boat archive the runner tree once.
                     // A preliminary tar can fail as restored files hydrate on first read.
                     // The live and copied journal comparisons below still fence the save.
                     providerSnapshot: boatPi && (warm?.custody === false || suspendedIdle !== null),
-                  })).catch((error: unknown) => {
-                    if (piHome && homeSandbox && directory.location === "runner" && homePackage && homePackageBrokeOff(homeSandbox, homePackage.step, homePackage.size, packedAt, error)) smallerNext = error;
-                    throw error;
-                  });
+                  }));
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
@@ -27516,7 +27486,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     if (!history) await runCtx.onLog?.("stdout", "[paperclip-runner] No stock Pi transcript in either save; keeping the provider archive without a prefix check.\n");
                   }
                   if (handover) {
-                    handover.staging = { root: pendingRoot, publishMode, homeNotSaved };
+                    handover.staging = { root: pendingRoot, publishMode, homeLeftOut };
                     handedOver = true;
                   } else if (publishMode !== undefined) {
                     await applyWarmSnapshotMode(resolve(pendingRoot, "runner"), publishMode);
@@ -27530,7 +27500,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   (attempt, attempts) => runCtx.onLog?.(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
-                  ), REMOTE_CHECKPOINT_CAPTURE_RETRY_MS, allowTransportRetry, error => error === smallerNext,
+                  ), REMOTE_CHECKPOINT_CAPTURE_RETRY_MS, allowTransportRetry,
                 ).catch(async error => {
                   // A torn view of the right thread can take the lost GET's
                   // one recapture only if the box still has every saved byte.
@@ -27567,7 +27537,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   runnerInstanceId: runCtx.runnerInstanceId,
                   providerSessionIdentity,
                   completedAt,
-                  homeNotSaved,
+                  homeLeftOut,
                   sourceProviderLeaseId:
                     runCtx.remoteProviderLeaseId ??
                     sandboxLeaseAcquisition?.providerLeaseId ??
@@ -27598,7 +27568,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   custodyRoot = resolve(harnessBackupRoot(root), `.pending-custody-${randomUUID()}`);
                   custodyManifest = await stageWarmCustodyBackup({ captureRoot: pendingRoot, backupRoot: custodyRoot,
                     execution: input.execution, runnerInstanceId: input.runnerInstanceId, providerSessionIdentity,
-                    sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, homeNotSaved, providerArtifacts });
+                    sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, homeLeftOut, providerArtifacts });
                 }
                 // A failed recopy never licenses retiring the last complete conversation. Check the
                 // follow-up's history before either durable or local publication can rotate the save.
@@ -27613,7 +27583,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
-                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS }).catch(refusedPackage);
+                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
                 }
                 // Without durable storage the local publication below is the
                 // save; its result is uncertain once it starts, so keep the
@@ -27629,8 +27599,6 @@ async function createRunnerdBackendWithinSessionClaim(
                   } : undefined,
                 });
                 if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
-                const homeSaved = () => { if (homePackage?.step === 0 && homeSandbox) homeSavedWhole(homeSandbox); };
-                if (!custodyRoot) homeSaved();
                 if (warm && custodyRoot && custodyManifest) {
                   const savedRoot = custodyRoot, saved = custodyManifest;
                   const custodyStorage = durableNativeHarnessStorage();
@@ -27642,7 +27610,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (custodyStorage && custodyOwner) {
                     await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
                       scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
-                      transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS }).catch(refusedPackage);
+                      transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
                   }
                   await publishNativeHarnessBackup({
                     db: input.db, companyId: input.execution.binding.companyId,
@@ -27654,7 +27622,6 @@ async function createRunnerdBackendWithinSessionClaim(
                         bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
                     } : undefined,
                   });
-                  homeSaved();
                 }
               } finally {
                 if (!handedOver) await removeNativeHarnessBackup(pendingRoot);

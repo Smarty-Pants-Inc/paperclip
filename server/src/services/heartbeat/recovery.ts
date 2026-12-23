@@ -1,5 +1,4 @@
 import { replacedBoxAwaitsSave } from "../native-runtime/obsolete-box-owner.fork.js";
-import { expireHomeLeftOutHolds } from "../home-left-out.fork.js";
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
@@ -2035,10 +2034,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
     if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
       logger.warn({ errorKind: "abandoned_workspace_files_expiry_failed" }, "abandoned workspace file expiry failed; a later sweep retries");
-    });
-    // Fork: a sandbox kept for folders of its agent's home is destroyed after all when their time is over.
-    if (!manualRetry) await expireHomeLeftOutHolds(db).catch(() => {
-      logger.warn({ errorKind: "home_left_out_expiry_failed" }, "expiry of a sandbox kept for its agent's home failed; a later sweep retries");
     });
     // A warm sandbox whose warm window ended is handed to the stop-only cleanup
     // here, so the rows read below already include its first stop.

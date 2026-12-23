@@ -92,6 +92,8 @@ export function abandonedWarmSandboxCondition() {
     or(
       sql`${environmentLeases.status} = 'failed'`,
       and(sql`${environmentLeases.status} = 'released'`, taskMovedToAnotherWorkspace()),
+      // Fork: a cleanup wanted to destroy it and stopped it for its agent's home instead. Held until that time is over.
+      sql`${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'`,
     ),
     newestRowForSandbox(),
   );

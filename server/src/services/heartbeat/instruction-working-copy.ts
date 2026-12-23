@@ -12,6 +12,7 @@ import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
 import { captureRunAttemptScope } from "../run-attempt-owner.js";
 import { homeLeftOutTurnNotice } from "../home-left-out.fork.js";
+import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import type { HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
@@ -66,7 +67,7 @@ interface InstructionWorkingCopyInput {
   context: Selection["task"]["context"];
   session: {
     taskSession: { lastRunId: string | null } | null;
-    taskSessionForRun: { lastRunId: string | null } | null;
+    taskSessionForRun: { lastRunId: string | null; sessionParamsJson?: Record<string, unknown> | null } | null;
     sessionConfigMetadata: EffectiveRunSessionConfigMetadata;
   };
   workspace: Pick<Selection["workspace"], "executionTarget" | "executionWorkspace" | "persistedExecutionWorkspace">;
@@ -274,16 +275,14 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         }
       }
     }
-    const issueId = readNonEmptyString(context.issueId), providerLeaseId = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
-      ? executionTarget.sandboxLeaseAcquisition?.providerLeaseId : undefined;
-    if (issueId && providerLeaseId) {
-      // Fork: folders of its home that the last save doesn't hold, told once for each change of the list. It never stops a turn.
-      const notice = await homeLeftOutTurnNotice(db, { companyId: agent.companyId, agentId: agent.id, runId: readRun().id, issueId, providerLeaseId,
-        goesOn: taskSessionForRun !== null }).catch(err => { logger.warn({ err, runId: readRun().id }, "could not tell an agent what its saved home doesn't hold"); return null; });
-      if (notice) {
-        const wake = parseObject(context.paperclipWake);
-        context.paperclipWake = { ...wake, agentFilesNotice: [readNonEmptyString(wake.agentFilesNotice), notice].filter(Boolean).join("\n\n") };
-      }
+    // Fork: what of this session's home its save doesn't hold. It never stops a turn.
+    const issueId = readNonEmptyString(context.issueId), session = readRun().nativeSessionId ?? taskSessionForRun?.sessionParamsJson?.sessionId;
+    const providerLeaseId = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? executionTarget.sandboxLeaseAcquisition?.providerLeaseId : null;
+    if (issueId && providerLeaseId && isNativeSessionId(session)) {
+      const notice = await homeLeftOutTurnNotice(db, { companyId: agent.companyId, issueId, session, providerLeaseId })
+        .catch(err => { logger.warn({ err, runId: readRun().id }, "could not tell an agent what its saved home doesn't hold"); return null; });
+      const wake = parseObject(context.paperclipWake);
+      if (notice) context.paperclipWake = { ...wake, agentFilesNotice: [readNonEmptyString(wake.agentFilesNotice), notice].filter(Boolean).join("\n\n") };
     }
     return runtimeConfig;
   }
