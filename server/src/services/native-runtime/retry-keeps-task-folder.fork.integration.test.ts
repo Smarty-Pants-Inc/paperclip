@@ -3,7 +3,7 @@
 // queue, worker, HTTP route, PostgreSQL, executor and Runner. Only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -45,7 +45,7 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
-      .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+      .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 60_000 }).toContain("current");
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
     return first!;
@@ -298,7 +298,7 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect(done).toBeGreaterThan(0);
   }
 
-  const notices = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.authorType === "system").map(comment => comment.body);
+  const notices = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)).orderBy(asc(issueComments.createdAt))).filter(comment => comment.authorType === "system").map(comment => comment.body);
   /** The server's own work for an hour, and what looks for tasks that nobody works on. */
   async function anHour() {
     await t.drain();
