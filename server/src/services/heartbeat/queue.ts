@@ -28,7 +28,7 @@ import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBa
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
-import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
+import { continueAfterFinishedDependencies, continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -6286,6 +6286,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {
               await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+            }
+            // Fork: this wake is not kept. The held run's own continuation takes its place.
+            if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) {
+              await continueAfterFinishedDependencies(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
             }
             return deferred;
           };
