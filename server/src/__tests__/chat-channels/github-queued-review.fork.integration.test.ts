@@ -19,7 +19,8 @@ describeEmbeddedPostgres("queued automatic review", () => {
   const github = createGitHubHarness(h);
   const reviews = createGitHubReviewHarness(h, github);
 
-  it.each(["overtaken", "personal", "same head", "withdrawn", "no matching head", "several pushes", "out of order", "two servers"])(
+  it.each(["overtaken", "personal", "same head", "withdrawn", "no matching head", "several pushes", "out of order", "two servers",
+    "A to B to A", "A to A to B with A live", "A to B to B"])(
     "starts one review after waiting for capacity: %s", async scenario => {
     const db = h.db;
     // Reuse the GitHub fixture's open pull and finish its earlier manual turn.
@@ -49,7 +50,8 @@ describeEmbeddedPostgres("queued automatic review", () => {
       const cards = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, companyId));
       cardsAtStart.push(...cards.map(card => card.cause));
       try {
-        if (run.wakeupRequestId === next.id) {
+        if (run.wakeupRequestId === next.id || (keepOriginal && run.wakeupRequestId === first.id) ||
+            (repeatMiddle && run.wakeupRequestId === middle?.id)) {
           reviewed.push(await f.service.execute({ companyId, agentId, issueId: f.conversation.issueId!, runId: id },
             "begin_review", { reviewedCommit: f.head }));
         }
@@ -82,10 +84,12 @@ describeEmbeddedPostgres("queued automatic review", () => {
       await expect.poll(async () => (await h.readChatActionsById(wake.id))[0]?.status, { timeout: 10_000 }).toBe("processed");
       return wake;
     };
-    const first = await push(scenario === "same head" ? f.head : "e".repeat(40), 1);
-    const several = scenario === "several pushes";
-    if (several) await push("d".repeat(40), 2);
-    const next = await push(scenario === "no matching head" ? "c".repeat(40) : f.head, several ? 3 : 2);
+    const keepOriginal = scenario === "A to B to A" || scenario === "A to A to B with A live";
+    const repeatMiddle = scenario === "A to A to B with A live" || scenario === "A to B to B";
+    const first = await push(scenario === "same head" || keepOriginal ? f.head : "e".repeat(40), 1);
+    const several = scenario === "several pushes" || keepOriginal || repeatMiddle;
+    const middle = several ? await push(repeatMiddle ? f.head : "d".repeat(40), 2) : null;
+    const next = await push(scenario === "no matching head" || scenario === "A to A to B with A live" ? "c".repeat(40) : f.head, several ? 3 : 2);
     if (scenario === "out of order") await push("c".repeat(40), 3);
     if (scenario === "withdrawn") await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
       .where(eq(agentWakeupRequests.id, next.id));
@@ -113,6 +117,20 @@ describeEmbeddedPostgres("queued automatic review", () => {
     }
     await Promise.all(servers.map(server => server.resumeQueuedRunsForAgent(companyId, agentId)));
     await Promise.all(servers.map(server => server.drainActiveRunExecutions()));
+    if (keepOriginal || repeatMiddle) {
+      // Deferred receipts can be picked up after the first review ends.
+      for (const requestId of [first.id, middle!.id, next.id]) {
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId });
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+      }
+      if (keepOriginal) {
+        expect.soft(starts).toEqual([first.id]);
+        expect.soft(reviewed).toMatchObject([{ reviewedCommit: f.head, state: "running" }]);
+        expect((await wakes()).slice(1)).toMatchObject([middle!, next].map(({ id }) => ({ id, status: "skipped", runId: null })));
+        return;
+      }
+    }
     const claimed = starts.map(id => id === first.id ? "first" : id === next.id ? "next" : "other");
     if (["withdrawn", "personal", "same head", "no matching head"].includes(scenario)) {
       expect(claimed[0]).toBe("first");
