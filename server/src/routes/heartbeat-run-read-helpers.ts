@@ -1,3 +1,4 @@
+import { setImmediate as letOthersWork } from "node:timers/promises";
 import type { Db } from "@paperclipai/db";
 import type { Request } from "express";
 import { redactCurrentUserValue } from "../log-redaction.js";
@@ -92,6 +93,36 @@ export async function hydrateAndRedactHeartbeatRun<
   );
 }
 
+const ROWS_PER_PART = 25;
+const MASK_WITHOUT_PAUSE_MS = 10;
+let maskingBefore: Promise<void> = Promise.resolve();
+
+/**
+ * Fork. Masks the stored rows of one answer in parts. In the pauses the server works for others, and it learns there that
+ * the reader has left. Answers take turns in the order they came: side by side, many large ones would all be ready late.
+ */
+async function maskInTurn<T, R>(rows: readonly T[], signal: AbortSignal | undefined, mask: (part: T[]) => R[]): Promise<R[]> {
+  const before = maskingBefore;
+  let done!: () => void;
+  maskingBefore = new Promise((resolve) => { done = resolve; });
+  await before;
+  try {
+    const masked: R[] = [];
+    let workingSince = -Infinity;
+    for (let start = 0; start < rows.length; start += ROWS_PER_PART) {
+      if (performance.now() - workingSince > MASK_WITHOUT_PAUSE_MS) {
+        await letOthersWork();
+        signal?.throwIfAborted();
+        workingSince = performance.now();
+      }
+      masked.push(...mask(rows.slice(start, start + ROWS_PER_PART)));
+    }
+    return masked;
+  } finally {
+    done();
+  }
+}
+
 export async function readAndRedactHeartbeatRunEvents(input: {
   db: Db;
   heartbeat: ReturnType<typeof heartbeatService>;
@@ -102,6 +133,8 @@ export async function readAndRedactHeartbeatRunEvents(input: {
   view: unknown;
   afterSeq: unknown;
   limit: unknown;
+  /** Fork: aborted when the reader has left. The read then stops with the signal's reason. */
+  signal?: AbortSignal;
 }) {
   const canOverlapRedactor = isHeartbeatRunTerminalStatus(input.run.status);
   if (input.view === "plugin-panels") {
@@ -130,6 +163,7 @@ export async function readAndRedactHeartbeatRunEvents(input: {
   const limit = Number(input.limit ?? 200);
   const cursor = Number.isFinite(afterSeq) ? afterSeq : 0;
   const pageLimit = Number.isFinite(limit) ? limit : 200;
+  input.signal?.throwIfAborted();
   const listEventsPromise = input.heartbeat.listEvents(input.runId, cursor, pageLimit,
     input.view === "conversation" || input.view === "reasoning" ? input.view : undefined);
 
@@ -139,7 +173,8 @@ export async function readAndRedactHeartbeatRunEvents(input: {
       input.getCurrentUserRedactionOptions(),
       input.runRedactions.redactorForRun(input.run.companyId, input.run.id),
     ]);
-    const redactedEvents = events.map((event) =>
+    input.signal?.throwIfAborted();
+    return maskInTurn(events, input.signal, (part) => applyRunRedaction(part.map((event) =>
       redactCurrentUserValue(
         {
           ...event,
@@ -147,15 +182,15 @@ export async function readAndRedactHeartbeatRunEvents(input: {
         },
         currentUserRedactionOptions,
       ),
-    );
-    return applyRunRedaction(redactedEvents);
+    )));
   }
 
   const [events, currentUserRedactionOptions] = await Promise.all([
     listEventsPromise,
     input.getCurrentUserRedactionOptions(),
   ]);
-  const redactedEvents = events.map((event) =>
+  input.signal?.throwIfAborted();
+  const redactedEvents = await maskInTurn(events, input.signal, (part) => part.map((event) =>
     redactCurrentUserValue(
       {
         ...event,
@@ -163,7 +198,7 @@ export async function readAndRedactHeartbeatRunEvents(input: {
       },
       currentUserRedactionOptions,
     ),
-  );
+  ));
   return input.runRedactions.redactForRun(input.run.companyId, input.run.id, redactedEvents);
 }
 
