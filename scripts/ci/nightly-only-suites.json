@@ -272,6 +272,11 @@
       "measuredMs": 80000
     },
     {
+      "path": "server/src/__tests__/interrupted-session-save.fork.integration.test.ts",
+      "category": "restart-lease-soak",
+      "reason": "Real server SIGKILL, lease expiry and native Runner restart against a surviving database and object store"
+    },
+    {
       "path": "server/src/__tests__/issue-monitor-scheduler.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Real-clock recovery, census, idle-quietness, retention, deadline, or background-work soak (34.3s in run 45238253588)",

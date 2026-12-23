@@ -48,6 +48,7 @@ import {
 } from "@paperclipai/db";
 import type { StorageService } from "../../storage/types.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import type { InterruptedSaveReader } from "./native-harness-backup-interrupted.fork.js";
 import {
   captureNativeHarnessArchive,
   restoreNativeHarnessArchive,
@@ -591,6 +592,8 @@ export async function restoreNativeProviderArtifacts(input: {
   receipt: NativeProviderArtifactReceipt;
   targetRoot: string;
   signal?: AbortSignal;
+  /** The interrupted backup's already-loaded key and per-object retry policy. */
+  interrupted?: InterruptedSaveReader;
 }) {
   const receipt = input.receipt;
   if (receipt?.schema !== schema || !validDigest(receipt.closureDigest))
@@ -629,7 +632,7 @@ export async function restoreNativeProviderArtifacts(input: {
   )
     return;
   const wrapped = JSON.parse(
-    createLocalEncryptedCipher("read").decrypt(reference.material),
+    (input.interrupted?.cipher ?? createLocalEncryptedCipher("read")).decrypt(reference.material),
   );
   if (
     wrapped.schema !== schema ||
@@ -647,8 +650,10 @@ export async function restoreNativeProviderArtifacts(input: {
     const encrypted = join(scratch, "encrypted"),
       archive = join(scratch, "archive"),
       restored = join(scratch, "restored");
-    await boundedTransfer("download", reference.byteSize, input.signal, signal =>
-      receive(input.storage, reference, encrypted, signal));
+    await boundedTransfer("download", reference.byteSize, input.signal, signal => {
+      const read = () => receive(input.storage, reference, encrypted, signal);
+      return input.interrupted ? input.interrupted.download(encrypted, signal, read) : read();
+    });
     const decipher = createDecipheriv(
       "aes-256-gcm",
       key,

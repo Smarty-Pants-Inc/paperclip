@@ -1,4 +1,6 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { restoreInterruptedSave, type InterruptedSaveReader } from "./native-harness-backup-interrupted.fork.js";
+import { logger } from "../../middleware/logger.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -215,6 +217,11 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-upload-"));
   const key = randomBytes(32);
   const publications: ActivityPublication[] = [];
+  let claimWritten = false;
+  const { owner } = input;
+  // Pre-copies, offline saves, archives and a successor's copy of an older run are never its last turn.
+  const runtimeOwner = !inactiveSource && !("kind" in owner) && owner.runId === owner.authorityRunId
+    ? { bootId: owner.bootId, generation: owner.generation } : undefined;
   try {
     const archive = join(scratch, "archive"), encrypted = join(scratch, "encrypted");
     await captureNativeHarnessArchive(input.root, archive, input.signal, input.maxArchiveBytes, providerArtifacts ? ["provider-artifacts"] : []);
@@ -234,10 +241,11 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await tx.insert(nativeHarnessBackups).values({ ...binding, issueId: input.owner.issueId, runId: input.owner.runId,
-        manifestSha256, reference: ref });
+        manifestSha256, reference: runtimeOwner ? { ...ref, runtimeOwner } : ref });
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
+    claimWritten = Boolean(runtimeOwner);
     await input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
       originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted),
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
@@ -288,6 +296,17 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }
     });
     for (const publication of publications) publishActivity(publication);
+  } catch (error) {
+    // A live writer that saw a refusal is not an interrupted writer. Withdraw only its own pending
+    // claim, never a committed save. The run-level unsaved marker and owner fences still apply.
+    if (claimWritten) {
+      await input.db.update(nativeHarnessBackups)
+        .set({ reference: sql`${nativeHarnessBackups.reference} - 'runtimeOwner'` })
+        .where(and(eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.id, binding.id),
+          eq(nativeHarnessBackups.status, "pending")))
+        .catch(() => logger.warn({ backupId: binding.id }, "Could not withdraw an interrupted-save claim"));
+    }
+    throw error;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }
 
@@ -405,6 +424,8 @@ export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  /** Fork: the run that restores, when it starts in a sandbox of its own. It gets a save that a server stop left unconfirmed. */
+  currentRunId?: string;
 }): Promise<boolean> {
   const progress: NativeHarnessRestoreProgress = { phase: "lookup", receivedBytes: 0, byteSize: null };
   // A step that ignores the abort can finish and let the restore move on before
@@ -426,13 +447,27 @@ async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
+  currentRunId?: string;
 }): Promise<boolean> {
-  const { progress } = input;
+  const { currentRunId, progress } = input;
+  if (currentRunId) {
+    if (await restoreInterruptedSave({ ...input, currentRunId },
+      (save, reader) => restoreNativeHarnessBackupRow({ ...input, replaceLocal: true }, save, reader))) return true;
+    // The abort listener observes this same object, including during the fallback query.
+    progress.phase = "lookup";
+    progress.receivedBytes = 0;
+    progress.byteSize = null;
+  }
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  if (!row) return false;
+  return row ? restoreNativeHarnessBackupRow(input, row) : false;
+}
+
+async function restoreNativeHarnessBackupRow(input: Parameters<typeof restoreCurrentNativeHarnessBackup>[0], row: Row,
+  interrupted?: InterruptedSaveReader): Promise<boolean> {
   const ref = reference(row);
+  const { progress } = input;
   progress.byteSize = ref.byteSize;
-  const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
+  const wrapped = unwrapNativeHarnessObjectKey(ref, interrupted?.cipher ?? createLocalEncryptedCipher("read"));
   const current = join(input.backupRoot, "current");
   const localManifest = await readFile(join(current, "manifest.json")).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null; throw error;
@@ -456,8 +491,13 @@ async function restoreCurrentNativeHarnessBackup(input: {
   try {
     if (key.length !== 32) fail("key_invalid");
     const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
-    progress.phase = "download";
-    await receive(input.storage, ref, encrypted, input.signal, bytes => { progress.receivedBytes = bytes; });
+    const read = () => {
+      progress.phase = "download";
+      progress.receivedBytes = 0;
+      return receive(input.storage, ref, encrypted, input.signal, bytes => { progress.receivedBytes = bytes; });
+    };
+    if (interrupted) await interrupted.download(encrypted, input.signal, read);
+    else await read();
     const downloadMs = lap();
     progress.phase = "decrypt";
     const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
@@ -474,7 +514,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
     if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
     const unpackMs = lap();
     progress.phase = "provider_artifacts";
-    if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
+    if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts, interrupted,
       targetRoot: join(restored, "provider-artifacts") });
     const providerArtifactsMs = lap();
     const { mkdir, cp } = await import("node:fs/promises");

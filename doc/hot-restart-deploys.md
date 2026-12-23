@@ -170,6 +170,35 @@ starts a fresh session with the full task context, because the original session 
 not know that work. The skipped state moves to `continuity-breaks/`. The session backup stays in
 its place, so a server stop during the move loses nothing.
 
+### A server stop while a finished turn's session is saved
+
+A session save is stored in three steps: a `pending` row, the upload, and a check that
+makes the save `current`. If the server stops between the upload and the check, the
+session's next run in a new sandbox restores that save instead of the one before it, so
+the conversation continues with that turn. The reader changes no row: the save stays `pending`, and
+the next run's own save becomes `current` as usual.
+
+- This applies when every run gets a sandbox of its own (`reuseLease` is off). A run that
+  returns to its reused sandbox finds the session there. A new sandbox in place of a reused
+  one takes a save only with a stamp that a cut save does not have, so it starts a new
+  conversation, as before.
+- Only a run's own save qualifies. Its row names the server and the generation that made it,
+  and both must still be the last owner of that run. A pre-copy, an offline migration or a
+  save of an older release does not qualify. A live writer withdraws its claim if publication fails;
+  the reader also rejects a run marked as having given up its provider state.
+- The save must be the last state of the session: its run has a committed result, no server
+  holds that run, the `current` save is from an earlier run, and no other run of the session
+  did provider work after it. The usual checks of a restored session follow.
+- A missing object, invalid saved data or unreadable per-object envelope falls back to
+  `current`, or to no backup if there is none. A wrong size or hash during download, or a
+  403 other than a credential rejection, gets one more read of that object first. This applies
+  to the session and its launch files separately. S3 without ListBucket can return 403 for
+  a missing object. Falling back after repeated denials can also hide an intact save.
+- Read the master key separately, retrying a failed read once. A persistent master-key fault,
+  a storage outage that outlasts the normal retries, a transfer timeout, cancellation and other
+  infrastructure errors stop the restore rather than selecting an older conversation.
+  The run then fails, and a later run may still start a new conversation.
+
 ### Recovering a deploy blocked by missing process metadata
 
 If the currently installed version already has a running local-agent heartbeat

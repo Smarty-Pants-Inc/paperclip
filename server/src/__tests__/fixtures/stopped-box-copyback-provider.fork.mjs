@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { cp, mkdir } from "node:fs/promises";
+import { cp, mkdir, rename } from "node:fs/promises";
 import path from "node:path";
 import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 
@@ -9,7 +9,9 @@ import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 // integration test. It runs as a real plugin worker child process through the
 // real PluginWorkerManager, and records its box state and call counts in the
 // test's private state directory.
-const stateDir = process.env.STOPPED_BOX_PROVIDER_STATE_DIR;
+// The standalone server loads a private copy of this worker alongside its loopback certificate.
+const stateDir = process.env.STOPPED_BOX_PROVIDER_STATE_DIR
+  ?? (existsSync(path.join(import.meta.dirname, "runner.crt")) ? import.meta.dirname : null);
 if (!stateDir) throw new Error("STOPPED_BOX_PROVIDER_STATE_DIR is required");
 const statePath = path.join(stateDir, "state.json");
 const controlPath = path.join(stateDir, "control.json");
@@ -143,12 +145,24 @@ runWorker(definePlugin({
     updateState(state => { state.acquireCalls += 1; state.state = "active"; });
     const providerLeaseId = randomUUID();
     updateBox(providerLeaseId, "active");
-    return { providerLeaseId, metadata: { ...params.config, remoteCwd: "/workspace" } };
+    const remoteCwd = params.config.privateWorkspace ? path.join(stateDir, "workspace") : "/workspace";
+    // One serial tenant per worker: a new machine gets an empty disk at the same absolute path.
+    // A resumed machine keeps the previous directory instead.
+    if (params.config.privateWorkspace) {
+      if (existsSync(remoteCwd)) await rename(remoteCwd, path.join(stateDir, randomUUID()));
+      await mkdir(remoteCwd);
+    }
+    return { providerLeaseId, metadata: { ...params.config, remoteCwd } };
+  },
+  async onEnvironmentRealizeWorkspace() {
+    const cwd = path.join(stateDir, "workspace");
+    await mkdir(cwd, { recursive: true });
+    return { cwd, metadata: { remoteCwd: cwd } };
   },
   async onEnvironmentExecute(params) {
     return await runProviderCommand(params.command, params.args ?? [], {
       cwd: params.cwd ?? "/",
-      env: params.env ?? {},
+      env: params.config.privateWorkspace ? { SSL_CERT_FILE: path.join(stateDir, "runner.crt"), ...params.env } : params.env ?? {},
       timeoutMs: params.timeoutMs,
       stdin: params.stdin,
     });

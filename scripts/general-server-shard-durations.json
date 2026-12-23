@@ -726,6 +726,7 @@
     "server/src/__tests__/interaction-resolution-cross-issue-cap-postgres.test.ts": 16028,
     "server/src/__tests__/interrupted-preparation-hold-settle.test.ts": 19322,
     "server/src/__tests__/interrupted-preparation-restore-retry.test.ts": 12538,
+    "server/src/__tests__/interrupted-session-save.fork.integration.test.ts": 646530,
     "server/src/__tests__/invitation-token-redaction.test.ts": 905,
     "server/src/__tests__/invite-join-grants.test.ts": 8964,
     "server/src/__tests__/invite-rate-limit.test.ts": 930,
