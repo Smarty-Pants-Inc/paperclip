@@ -5145,7 +5145,9 @@ export function recoveryService(
             .catch((err) => logger.warn({ err, runId: lastRun.id }, "Pi selection notice repair deferred"));
         }
         if (lastRun?.status === "succeeded" || lastRun?.errorCode === "pi_model_provider_required") {
-          if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id, { cardWaitNotice: true })) {
+          // No card-wait line here: this sweep can settle a succeeded run before its final prose is presented
+          // (run-completion.ts). Only the run-end callers, after the reply is settled, ask for it.
+          if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
             const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
             if (current) Object.assign(issue, current);
           }
