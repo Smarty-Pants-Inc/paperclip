@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
-import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
@@ -43,6 +43,27 @@ export async function readAgentDirection(db: Db, input: { companyId: string; iss
       sql`${issueComments.id}::text = ${input.commentId}`, sql`${issueComments.authorAgentId}::text = ${input.actorId}`, agentDirectionSql(input))).limit(1);
   if (!found?.comment.body.trim()) return null;
   return { comment: found.comment, runId: found.run.id, stoppedAt: new Date(String(parseObject(found.run.resultJson?.cancellation).recordedAt)) };
+}
+
+/** A person has stopped a run of this task since the direction was written: that is the newer word, and the direction starts nothing by itself. */
+export async function personStoppedAfterDirection(db: Db, input: { companyId: string; issueId: string; agentId: string; comment: Pick<typeof issueComments.$inferSelect, "id"> }) {
+  const result = heartbeatRuns.resultJson;
+  const [stopped] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`,
+    sql`coalesce(${result}#>>'{personStop,requestedAt}', ${result}#>>'{personStopHeld,pressedAt}',
+      case when ${result}->>'cancelledByActorType' = 'user' then ${result}#>>'{cancellation,recordedAt}' end)::timestamptz
+      > (select written.created_at from issue_comments written where written.id = ${input.comment.id})`)).limit(1);
+  return Boolean(stopped);
+}
+
+/** A saved wake that carries nothing newer than such an overruled direction: it stays saved, and goes along with what a person writes next. */
+export async function overruledAgentDirectionWake(db: Db, input: { companyId: string; issueId: string; agentId: string; payload: unknown }) {
+  const payload = parseObject(input.payload);
+  if (typeof payload.interruptedRunId !== "string" || typeof payload.commentId !== "string") return false;
+  const ids = [...new Set([payload.commentId, ...queuedCommentIdsFromWakePayload(payload)])];
+  const [fromPerson] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+    eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids), eq(issueComments.authorType, "user"))).limit(1);
+  return !fromPerson && personStoppedAfterDirection(db, { ...input, comment: { id: payload.commentId } });
 }
 
 /** The gate took back the run of such a comment, because the broken-off turn has to settle first. As a person's message it waits for that, and is

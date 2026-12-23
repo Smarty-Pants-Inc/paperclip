@@ -70,6 +70,7 @@ import {
   isUserCommentContinuationReason,
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+import { personStoppedAfterDirection, readAgentDirection } from "../agent-direction.fork.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1293,9 +1294,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const pending = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      // Fork: and of an agent only the comment that broke a run off. Another one waiting must not count as this run's follow-up.
+      // Fork: and of an agent only the comment that broke this very run off. Another one waiting must not count as this run's follow-up.
       or(inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]), run.runtimeMode === "native"
-        ? and(eq(agentWakeupRequests.requestedByActorType, "agent"), sql`${agentWakeupRequests.payload} ? 'interruptedRunId'`) : undefined),
+        ? and(eq(agentWakeupRequests.requestedByActorType, "agent"), sql`${agentWakeupRequests.payload}->>'interruptedRunId' = ${run.id}`) : undefined),
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(...wakeDispatchOrder).limit(50);
@@ -1339,7 +1340,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         continue;
       }
       // Fork: an agent's own comment too, if it broke this run off.
-      const fromAgent = wake.requestedByActorType === "agent";
+      let fromAgent = wake.requestedByActorType === "agent";
       if (wake.requestedByActorType !== "user" && !fromAgent) continue;
       if (readTaskRetryIntent(wake.payload)) { await resumeTaskRetry(wake.companyId, wake.id); continue; }
       let payload = parseObject(wake.payload);
@@ -1360,13 +1361,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         commentId = ids.at(-1)!;
         // A coalesced queue can contain several authors. Its saved comments,
         // not the outer wake's first author, authorize the remaining input.
-        const [author] = await db.select({ id: issueComments.authorUserId }).from(issueComments).where(and(
+        const [author] = await db.select({ id: issueComments.authorUserId, agentId: issueComments.authorAgentId }).from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId),
         ));
-        if (!fromAgent) requestedByActorId = author?.id ?? null;
+        // Fork: the same for a queue that a direction leads or joins: of an agent only a proven direction is still owed here.
+        fromAgent = !author?.id && Boolean(author?.agentId);
+        requestedByActorId = author?.id ?? author?.agentId ?? null;
       }
       if (fromAgent && stoppedNativeContinuation) {
-        if (!commentId || !requestedByActorId) continue;
+        // Fork: nothing else holds the task, so this run's end alone lets the comment go on. It must be the end that the comment made, and no
+        // person may have stopped the task since: their Stop is the newer word.
+        const direction = commentId && requestedByActorId
+          ? await readAgentDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, actorId: requestedByActorId, commentId }) : null;
+        if (direction?.runId !== run.id || await personStoppedAfterDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, comment: direction.comment })) continue;
       } else if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
@@ -1383,7 +1390,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
-          agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
+          agentId: run.agentId, actorType: fromAgent ? "agent" : "user", actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
           queuedCommentRequestId: wake.id,
           onBlocked: (reason, message) => { wait = { reason, message }; },
