@@ -555,8 +555,9 @@ export function isRemoteRecoveryAttachmentRefusal(error: unknown): error is Remo
 // fetch missing blobs, so the staged checkout steps use the clone's credentials.
 // A server without filter support ignores the filter and sends a full clone.
 // A clone that a configured ref or an existing branch replaces at once skips its own
-// checkout, so files that only the default branch has are never fetched. Without
-// either, the clone's own checkout is the only one and stays.
+// checkout. With a server that filters, files that only the default branch has are
+// then not fetched; a server without filter support still sends them. Without a ref
+// or an existing branch, the clone's own checkout is the only one and stays.
 // A local path or file:// origin is cloned in full: a saved workspace keeps
 // only a promisor remote whose URL works on another machine.
 function bloblessCloneSource(repoUrl: string): boolean {
