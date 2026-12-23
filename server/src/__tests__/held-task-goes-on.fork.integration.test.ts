@@ -227,7 +227,8 @@ describe("a task on hold after a failed setup", () => {
         eq(issueRecoveryActions.status, "active")));
       const feed = await attentionService(db).list(companyId, { userId, view: "all" });
       return { state: card?.state, canRetry: card?.canRetry, setupWait: card?.setupWait, holdText: hold?.nextAction,
-        asks: feed.items.filter(item => item.sourceKind === "recovery_action").length };
+        asks: feed.items.filter(item => item.sourceKind === "recovery_action").length,
+        agentErrors: feed.items.filter(item => item.sourceKind === "agent_error_alert").length };
     };
     /** A person presses the card's button, and the run starts on the server that knows the machines. */
     const retry = async () => {
@@ -359,7 +360,7 @@ describe("a task on hold after a failed setup", () => {
     const f = await fixture();
     await f.failSetup("Please add the April prices.");
     const message = "This run couldn’t get a computer yet. Your message is saved, and the agent starts automatically as soon as there is one.";
-    const waiting = { state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting for a computer", message }, holdText: message, asks: 0 };
+    const waiting = { state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting for a computer", message }, holdText: message, asks: 0, agentErrors: 0 };
     expect.soft(await f.shown()).toEqual(waiting);
     await f.retry();
     expect((await f.runs()).map(run => run.errorCode)).toEqual(["setup_failed", "setup_failed"]);
@@ -375,7 +376,10 @@ describe("a task on hold after a failed setup", () => {
     await f.failSetup("Please add the April prices.");
     const message = "This task’s workspace couldn’t be set up yet, so no work has started. Your message is saved, and Paperclip tries again automatically.";
     expect.soft(await f.shown()).toEqual({ state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting to start", message },
-      holdText: message, asks: 0 });
+      holdText: message, asks: 0, agentErrors: 0 });
+    // Another failure of the same agent still asks for a person.
+    await db.update(agents).set({ status: "error", errorReason: "The agent's own command was not found" }).where(eq(agents.id, f.agentId));
+    expect.soft((await f.shown()).agentErrors).toBe(1);
     f.machines.workspace = true;
     expect.soft(await f.sweep()).toMatchObject({ outcome: "repaired" });
     expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
@@ -445,6 +449,7 @@ describe("a task on hold after a failed setup", () => {
       finishedAt: new Date(), contextSnapshot: { issueId: f.issueId } }).returning();
     await createRunOutputSecretStore(db).registerAll(f.companyId, earlier!.id, [f.issueId]);
     expect((await f.failSetup()).error).toBe(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    expect.soft(await f.shown()).toMatchObject({ state: "failed", canRetry: true, setupWait: undefined, asks: 1 });
     const limit = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
       eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, "fresh_continuation_limit_reached")))).length;
     let tries = 0;
