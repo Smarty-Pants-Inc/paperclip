@@ -175,7 +175,6 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
-import { PROCESS_PROFILE_DIR_ENV, startProcessProfileTrigger } from "./process-profile-trigger.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -1288,11 +1287,6 @@ async function startServerWithDatabaseTeardown(
   });
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", () => eventLoopStallMonitor.stop());
-  // Where the processor time and heap go, on the operator's request: off unless
-  // the operator names a directory; no signal and no port (process-profile-trigger.ts).
-  const processProfileTrigger = startProcessProfileTrigger({ dir: process.env[PROCESS_PROFILE_DIR_ENV],
-    log: (message, fields) => logger.info({ processProfile: fields }, message) });
-  server.once("close", () => processProfileTrigger.stop());
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
