@@ -320,8 +320,9 @@ describeEmbeddedPostgres("a conversation whose agent's home is too large for a s
     expect(existsSync(join(home, "reports/may.pdf")), "the only copy, in its place").toBe(true);
   }, 280_000);
 
-  boxIt("keeps the only copy of its folders when a wake says expired and the sandbox is there", async () => {
+  boxIt.each([["stops it", false], ["has no stop", true]] as const)("keeps the only copy of its folders when a wake says expired and the sandbox is there, and its provider %s", async (_how, cannotStop) => {
     Object.assign(nativeHomeLimit, { maxBytes: 5_000_000 });
+    t.provider.cannotStop = cannotStop;
     await turn("Check March.");
     const old = newest(), home = await put({ "reports/may.pdf": 6_000_000 });
     await turn("Check April too.");
@@ -334,5 +335,6 @@ describeEmbeddedPostgres("a conversation whose agent's home is too large for a s
     expect(newest()).not.toBe(old);
     await cleanUp();
     expect(t.boxes.has(old) && existsSync(join(home, "reports/may.pdf"))).toBe(true);
+    expect([...t.running], "only the new one costs money").toEqual([newest()]);
   }, 280_000);
 });

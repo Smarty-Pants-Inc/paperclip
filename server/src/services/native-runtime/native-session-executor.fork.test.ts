@@ -81,7 +81,8 @@ describe("native harness persistence profiles", () => {
     const home = `pi-sessions/${createHash("sha256").update("session").digest("hex")}/pi-home`;
     expect(runner).toEqual({ name: "runner", location: "runner", excludeEntries: [
       `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`, `${home}/hindsight-pages`, `${home}/agent/models.json`,
-      `${home}/.local/share/pnpm/store`, `${home}/go/pkg`, `${home}/.cache/node-gyp`, `${home}/.cache/pnpm`, `${home}/.bun/install/cache`] });
+      `${home}/.local/share/pnpm/store`, `${home}/go/pkg`, `${home}/.cache/node-gyp`, `${home}/.cache/pnpm`, `${home}/.bun/install/cache`,
+      `${home}/.cache/ms-playwright`, `${home}/.pnpm-store`, `${home}/.cache/npm`, `${home}/.cache/yarn`, `${home}/.cache/pip`, `${home}/.cache/uv`] });
     for (const kept of [`${home}/agent/sessions/2026-11-27.jsonl`, `${home}/agent/settings.json`, "pi-sessions/x/session.jsonl", `${home}/data/pi`, `${home}/.npm/_logs/2026-11-27-debug-0.log`,
       `${home}/scratch/go/pkg/notes.md`, `${home}/go/src/main.go`, `${home}/.local/share/notes`, `${home}/.config/tool.json`, `${home}/.bun/bin/tool`])
       expect(runner!.excludeEntries.some(excluded => kept === excluded || kept.startsWith(`${excluded}/`))).toBe(false);

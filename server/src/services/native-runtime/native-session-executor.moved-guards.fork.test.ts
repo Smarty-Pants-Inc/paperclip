@@ -3121,6 +3121,70 @@ describe("runnerd provider runtime wiring", () => {
     await rm(isolatedStateDirectory, { recursive: true, force: true });
   });
 
+  // Fork: a start that was cut off before its Runner ran is begun again. The save was made in this very sandbox and doesn't hold all
+  // of the session: what lies here stays where it is. A save from another sandbox still takes the place of what is here.
+  it.each([["this", "sandbox-own", true], ["another", "sandbox-previous", false]] as const)(
+    "keeps the session in its sandbox when a cut-off start is begun again and the save was made in %s one", async (_which, sourceProviderLeaseId, stays) => {
+    const remoteCwd = join(isolatedStateDirectory, "remote"), runnerInstanceId = "per-turn-runner";
+    const current: NativeExecutionInputV1 = { ...execution,
+      binding: { ...execution.binding, companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: randomUUID(), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } };
+    const sessions = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions");
+    const session = join(sessions, createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
+    const execute = vi.fn(async (command: { command: string; args?: string[] }) => {
+      if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd", packageName: "@paperclipai/paperclip-runner",
+        binaryContractVersion: 2, durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"] }) };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
+      if (command.command !== "sh") return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8", stdio: "pipe" }), stderr: "" }; }
+      catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
+    });
+    const copy = async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+      for (const file of operations.flatMap(operation => operation.files)) {
+        await mkdir(dirname(file.targetPath), { recursive: true });
+        await cp(file.sourcePath, file.targetPath, { recursive: true });
+      }
+    };
+    const syncIn = vi.fn(copy), db = leaseDb(current, {}, {}, []), ordinarySelect = db.select.bind(db);
+    db.select = ((fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+      if (table !== environmentLeases) return ordinarySelect(fields as never).from(table as never);
+      const rows = [{ metadata: {}, providerLeaseId: "sandbox-own", companyId: current.binding.companyId, heartbeatRunId: current.binding.runId }];
+      const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), leftJoin: () => query, where: () => query, orderBy: () => query, limit: () => query };
+      return query;
+    } })) as unknown as Db["select"];
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    await createRunnerdBackend({ db, execution: current, runnerInstanceId, runnerIngressAuthorized: true, onLog: async () => undefined,
+      restartRecovery: { kind: "bootstrap_incomplete", runId: current.binding.runId, leaseOwner: "controller", controllerGeneration: 3,
+        providerAttempt: 1, restartKind: "hard", recoveryRequestId: null },
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment", leaseId: "lease-own", providerKey: "daytona",
+        reusableLeaseConfigured: false, effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" }, runner: { execute, syncIn, syncOut: vi.fn(copy) } } as never });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as { stateDirectory: string; prepareExternalRunnerState: () => Promise<void> };
+    const backup = join(options.stateDirectory, "failover-backups/current");
+    await mkdir(join(backup, "runner"), { recursive: true });
+    await mkdir(join(backup, "codex-home"));
+    await writeFile(join(backup, "runner/runner-state.json"), JSON.stringify(durableRunnerState({ runId: "previous-turn-run",
+      normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId, environmentLeaseId: "lease-previous" }, "suspended")));
+    await writeFile(join(backup, "runner/codex-provider-state.json"), JSON.stringify({ schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared",
+      threadId: "retained-provider-thread", providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" } }));
+    await writeFile(join(backup, "manifest.json"), JSON.stringify(buildNativeHarnessBackupManifest({ backupRoot: backup, execution: current, runnerInstanceId, sourceProviderLeaseId,
+      providerSessionIdentity: { providerSessionId: "retained-provider-thread", providerBackendSessionId: null, providerSessionIdentity: null } })));
+    // The sandbox as the last run left it, with a folder that the save doesn't hold.
+    await cp(join(backup, "runner"), join(session, "runner"), { recursive: true });
+    await cp(join(backup, "codex-home"), join(session, "filesystem/codex-home"), { recursive: true });
+    const onlyHere = join(session, "runner/pi-sessions/one/pi-home/scratch/pc/a");
+    await mkdir(dirname(onlyHere), { recursive: true });
+    await writeFile(onlyHere, "nowhere else");
+
+    await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+    expect(existsSync(onlyHere)).toBe(stays);
+    expect(syncIn.mock.calls.length > 0).toBe(!stays);
+    expect(await readdir(sessions)).toHaveLength(stays ? 1 : 2);
+  });
+
   // A released warm Runner is relaunched for the next turn: that run claims the cached owner and retires its
   // controller. If the relaunch is then refused just before the new Runner spawns (a configuration change since
   // the gate), the refused run must relinquish that exact owner, keeping its settled checkpoint: the next message

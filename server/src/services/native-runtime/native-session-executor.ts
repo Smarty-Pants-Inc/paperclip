@@ -913,6 +913,7 @@ const ACPX_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
 // (<runner>/pi-sessions/<sha256(session)>/pi-home; paperclip-pi-driver sets HOME and XDG_DATA_HOME there). A carried
 // session's pnpm store alone made an 11-27 save copy 3.9 GB / 98k files to keep a 1.3 MB conversation. Exact names
 // only: the conversation (pi-home/agent/..., but for models.json below) and every other pi-home entry stay in the save.
+// Fork: NEW NAMES COME AT THE END ONLY. A receipt written under an earlier list is checked against that shorter one (validWebBinding).
 const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "data/pnpm",
   ".rustup",
