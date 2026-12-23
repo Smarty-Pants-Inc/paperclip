@@ -8,7 +8,8 @@
 //
 // On the base, report the launch count and leak checks before asserting the missing record.
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtempDisposable, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -30,8 +31,12 @@ function launchRecords(events: StoredRunEvent[]): Array<{ code: string; message:
 }
 
 /** Every start the stand-in logged (one line each: `--version`, `login --status` and ACP), none if it never ran. */
-async function standInStarts(run: AgyOperatorRun) {
-  const text = await readFile(join(run.home, ".gemini", "launches"), "utf8").catch(() => "");
+async function standInStarts(run: Pick<AgyOperatorRun, "home">) {
+  const text = await readFile(join(run.home, ".gemini", "launches"), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    // The original error includes the account home.
+    throw new Error(`Cannot read the agy launch list: ${error.code}`);
+  });
   return text.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Array<string | null>);
 }
 
@@ -67,13 +72,52 @@ async function runState(run: AgyOperatorRun, stored: StoredRunEvent[]) {
  * temporary directory, which a hosted machine keeps inside the home), the name of the account's credential file and
  * the secret planted in it.
  */
-function accountSecretsIn(run: AgyOperatorRun, texts: Record<string, string>) {
+function accountSecretsIn(
+  run: Pick<AgyOperatorRun, "home" | "root" | "credentialFile" | "credentialMarker">,
+  texts: Record<string, string>,
+) {
   return Object.entries(texts).flatMap(([where, text]) => [
     text.split(run.root).join("").includes(run.home) ? `${where}: account home` : null,
     text.includes(run.credentialFile) ? `${where}: credential file name` : null,
     text.includes(run.credentialMarker) ? `${where}: credential secret` : null,
   ].filter((found): found is string => found !== null));
 }
+
+/** Join content before scanning: page boundaries can split a secret or the allowed root. Scan every other field separately. */
+function logTexts(pages: { content: string }[]) {
+  return {
+    log: pages.map(page => page.content).join(""),
+    logMetadata: pages.map(({ content, ...metadata }) => JSON.stringify(metadata)).join("\n"),
+  };
+}
+
+it("allows only the harness root across log pages and still detects account data", () => {
+  const run = { home: "/home/runner", root: "/home/runner/work/_temp/agy-operator-run-example",
+    credentialFile: "antigravity-oauth-token", credentialMarker: "PCSECRETtest" };
+  for (const [value, expected] of [
+    [run.root, []],
+    [`${run.home}/.gemini`, ["log: account home"]],
+    [run.credentialFile, ["log: credential file name"]],
+    [run.credentialMarker, ["log: credential secret"]],
+  ] as const) {
+    for (let cut = 0; cut <= value.length; cut++) {
+      const pages = [{ content: value.slice(0, cut) }, { content: value.slice(cut) }];
+      expect(accountSecretsIn(run, logTexts(pages))).toEqual(expected);
+    }
+  }
+  const pages = [{ content: run.root, extra: `${run.home} ${run.credentialFile} ${run.credentialMarker}` }];
+  expect(accountSecretsIn(run, logTexts(pages))).toEqual([
+    "logMetadata: account home", "logMetadata: credential file name", "logMetadata: credential secret",
+  ]);
+});
+
+it("counts a missing launch list as no starts but fails on an unreadable one", async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), "agy-starts-"));
+  const run = { home: dir.path };
+  await expect(standInStarts(run)).resolves.toEqual([]);
+  await mkdir(join(run.home, ".gemini", "launches"), { recursive: true });
+  await expect(standInStarts(run)).rejects.toThrow("EISDIR");
+});
 
 /** Small pages exercise the cursors even on a short wake. Reject a stuck cursor instead of reading forever. */
 async function readBack(run: AgyOperatorRun, scenario: "ordinary" | "sensitive-name") {
@@ -93,32 +137,28 @@ async function readBack(run: AgyOperatorRun, scenario: "ordinary" | "sensitive-n
   }
   expect(events.length).toBeGreaterThan(0);
 
-  const chunks: string[] = [];
-  const responses: string[] = [];
+  const pages: { content: string }[] = [];
   let offset = 0;
   for (;;) {
     const page = await run.get(`${base}/log?offset=${offset}&limitBytes=16384`);
     expect(page.status).toBe(200);
-    const log = page.body as { content?: string; nextOffset?: number } | null;
+    const log = page.body as { content: string; nextOffset?: number } | null;
     if (typeof log?.content !== "string") throw new Error("Missing run log");
-    chunks.push(log.content);
-    responses.push(page.text);
+    pages.push(log);
     if (log.nextOffset == null) break;
     expect(Number.isSafeInteger(log.nextOffset) && log.nextOffset > offset).toBe(true);
     offset = log.nextOffset;
   }
-  // Also scan the joined content: a marker can straddle two HTTP responses.
-  const content = chunks.join("");
-  expect(content.length).toBeGreaterThan(0);
   const records = launchRecords(events);
-  const texts = { events: JSON.stringify(events), log: content, logResponses: responses.join("\n"),
+  const texts = { events: JSON.stringify(events), ...logTexts(pages),
     record: records.map(record => record.message).join("\n"), stderr: run.stderr(), stdout: run.stdout() };
+  expect(texts.log.length).toBeGreaterThan(0);
   const leaks = accountSecretsIn(run, texts);
   const launches = await acpLaunches(run);
   // Emit counts only, including on the base where the record assertion below fails. The direct sidecar test
   // checks its own stderr; these streams are the server worker's, not the sidecar's private pipe to runnerd.
   console.log(`AGY_HTTP ${scenario} acp=${launches.length} stored_acpx_agy_launch=${records.length} ` +
-    `events=${events.length} log_pages=${chunks.length} scanned=record,events,log,worker_stdout,worker_stderr ` +
+    `events=${events.length} log_pages=${pages.length} scanned=record,events,log,worker_stdout,worker_stderr ` +
     `account_home=${leaks.filter(hit => hit.endsWith(": account home")).length} ` +
     `token_filename=${leaks.filter(hit => hit.endsWith(": credential file name")).length} ` +
     `planted_secret=${leaks.filter(hit => hit.endsWith(": credential secret")).length}`);

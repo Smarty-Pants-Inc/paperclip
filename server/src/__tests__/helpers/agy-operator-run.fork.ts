@@ -95,7 +95,7 @@ export interface AgyOperatorRun {
   /** Everything the server stack wrote to stdout (its logs). */
   stdout(): string;
   /** Reads a board route over HTTP with the local operator's credential. */
-  get(path: string): Promise<{ status: number; body: unknown; text: string }>;
+  get(path: string): Promise<{ status: number; body: unknown }>;
   close(): Promise<void>;
 }
 
@@ -224,7 +224,7 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
         const text = await response.text();
         let body: unknown = null;
         try { body = JSON.parse(text); } catch { body = null; }
-        return { status: response.status, body, text };
+        return { status: response.status, body };
       },
       close,
     };
