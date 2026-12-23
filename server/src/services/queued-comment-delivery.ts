@@ -77,6 +77,8 @@ async function undeliveredCommentIds(
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
       and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+      -- Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
+      and not coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)
       -- A run a manual Pause stopped before provider work sent no prompt: its input waits on the
       -- Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
       -- receipt by its identity, not its wait reason: a later admission may rewrite the reason.
@@ -135,7 +137,9 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and delivered_run.started_at >= ${issueComments.updatedAt}
         and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
-          or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
+          /* Fork: the server's own start after a crash leaves what waits to its author's own turn, though it stands in its history. */
+          or (delivered_run.retry_of_run_id is not null and delivered_run.context_snapshot->'leavesWaitingMessages' is distinct from 'true'::jsonb
+            and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
             /* A native turn bounds its history and keeps the complete envelope
                on the run. Only a message its sent prompt delivered whole counts. */

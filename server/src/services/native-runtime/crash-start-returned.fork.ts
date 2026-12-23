@@ -1,0 +1,84 @@
+// Fork: the server went on in a saved conversation after a crash, and that start fell too, before its turn began.
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
+  withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
+
+const RETURNED_TEXT = "The saved conversation could not be opened again. Your message is saved, and it is answered in a new conversation.";
+
+/**
+ * Messages that waited for that start are still saved. What it carried itself is not: the message of the run that crashed first, and a
+ * Retry it was to answer. The model never read them, and the task stands at the board. They come back to the queue, once, and are answered
+ * in a new conversation, so nobody has to write or press again. Called when the task is released, before anything new is let in.
+ */
+export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string; companyId: string }): Promise<void> {
+  const { companyId } = scope;
+  const [start] = await db.select({ status: heartbeatRuns.status, sourceId: heartbeatRuns.retryOfRunId,
+    issueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`, actionId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'recoveryActionId'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
+  if (!start?.sourceId || !start.issueId || !start.actionId || !["failed", "timed_out", "interrupted"].includes(start.status)) return;
+  const { sourceId, issueId, actionId } = { ...start, sourceId: start.sourceId, issueId: start.issueId, actionId: start.actionId };
+  await db.transaction(async tx => {
+    // The task before its runs, as everywhere.
+    const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    const [run] = await tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot,
+      returned: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
+    if (!issue || !run || run.returned || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)) return;
+    const [own] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId), sql`${issueRecoveryActions.id}::text = ${actionId}`,
+      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${scope.id}`,
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)).limit(1);
+    // A turn that began has the messages; what it did with them is the task's to say.
+    const [began] = own ? await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
+      eq(heartbeatRunEvents.runId, scope.id), sql`(${heartbeatRunEvents.eventType} like 'turn.%' or ${heartbeatRunEvents.eventType} like 'tool.%')`)).limit(1) : [];
+    if (!own || began) return;
+
+    const waiting = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+    const saved = new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+    const named = [...new Set([...queuedCommentIdsFromRunContext(run.context), run.context?.wakeCommentId])]
+      .filter((id): id is string => typeof id === "string" && isUuidLike(id) && !saved.has(id));
+    const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId: run.agentId, commentIds: named });
+    const comments = named.length ? await tx.select({ id: issueComments.id, author: issueComments.authorUserId, createdAt: issueComments.createdAt })
+      .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, named),
+        eq(issueComments.authorType, "user"), sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
+        isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)))
+      .orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
+    const owed = comments.filter(comment => !delivered.has(comment.id));
+    // Neither run gave these messages to the model, so naming them proves no delivery (queued-comment-delivery.ts).
+    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"crashInputReturned":true}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [scope.id, sourceId])));
+    const now = new Date();
+    const executionWait = { reason: CRASH_START_WAIT, message: RETURNED_TEXT, expediteAt: now.getTime() };
+    const authors = [...new Set(owed.map(comment => comment.author!))];
+    for (const author of authors) {
+      const own = owed.filter(comment => comment.author === author), ids = own.map(comment => comment.id);
+      const context = withQueuedCommentIdsInRunContext({ issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+        forceFreshSession: true }, ids);
+      await tx.insert(agentWakeupRequests).values({ companyId, agentId: run.agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: author,
+        requestedAt: own[0]!.createdAt, updatedAt: now, idempotencyKey: `crash-start-returned:${scope.id}:${ids[0]}`,
+        payload: withQueuedCommentIdsInWakePayload({ issueId, commentId: ids.at(-1), mutation: "comment", _paperclipWakeContext: context, executionWait }, ids) });
+    }
+    const retries = await tx.select({ id: agentWakeupRequests.id, person: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "coalesced"),
+      eq(agentWakeupRequests.runId, scope.id), eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`${agentWakeupRequests.payload}->>'coalescedIntoFreshContinuationRun' = ${scope.id}`)).orderBy(asc(agentWakeupRequests.requestedAt)).limit(1);
+    // One Retry is enough, and none is needed beside a message.
+    const [retry] = authors.length ? [] : retries;
+    if (retry) await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, updatedAt: now,
+      // It asks for what comes after this fall, as a new press would.
+      requestedAt: now,
+      payload: sql`jsonb_set(${agentWakeupRequests.payload} - 'coalescedIntoFreshContinuationRun', '{taskRetry,sourceRunId}', to_jsonb(${scope.id}::text))
+        || ${JSON.stringify({ executionWait })}::jsonb` }).where(eq(agentWakeupRequests.id, retry.id));
+    if (authors.length || retry) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
+  });
+}

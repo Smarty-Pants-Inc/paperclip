@@ -88,6 +88,9 @@ type FreshIssueRunInput = {
    * adopts only saved comments by its own person: the held-input author, else the requesting person, else the author of
    * the first saved comment. Another person's saved comment stays saved for its own turn. */
   oneAuthorInput?: boolean;
+  /** Fork: the server's own start after a crash. It leaves the messages that wait where they are: they are saved until a turn
+   * takes them, so none is lost when this start falls too. */
+  leavesWaitingMessages?: boolean;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -189,7 +192,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       : null);
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !input.leavesWaitingMessages && isOrdinaryBoardComment(wake) &&
         (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
