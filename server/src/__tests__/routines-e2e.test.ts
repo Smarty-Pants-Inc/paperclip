@@ -1261,6 +1261,10 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         valueSha256: "abc123",
         fingerprintSha256: "abc123",
       });
+      // Fork: an agent can add only a secret it already holds to a routine.
+      await db.insert(companySecretBindings).values({
+        companyId, secretId: secret!.id, targetType: "agent", targetId: agentId, configPath: "env.GH_TOKEN",
+      });
 
       const agentApp = await createApp({
         type: "agent",
