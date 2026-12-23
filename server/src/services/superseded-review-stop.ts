@@ -100,6 +100,10 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
 }
 
 /** A run that a hold refused before it started is no newer work: its request waits again (run-dispatch adapter). */
+export function isRefusedBeforeItStarted(run: Pick<Run, "status" | "errorCode" | "startedAt">) {
+  return run.status === "cancelled" && !run.startedAt && run.errorCode === "execution_reconciliation_required";
+}
+
 async function latestRunIsSupersededReview(db: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
   const [latest] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), or(eq(heartbeatRuns.nativeIssueId, scope.issueId),
