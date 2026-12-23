@@ -25,7 +25,7 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from "../services/tool-content-guards.js";
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
-import { listStalledDependencies, wakeWaitersOfCancelledBlockers, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
+import { listStalledDependencies, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -17264,26 +17264,12 @@ export function issueRoutes(
       const updateReferenceSummaryBefore = titleOrDescriptionChanged
         ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
         : null;
-      const nextBlockedByIssueIdsForReadiness = Array.isArray(req.body.blockedByIssueIds)
-        ? [...new Set(req.body.blockedByIssueIds as string[])]
-        : null;
+      // Fork: a call that also sends a new blocker list is judged by that list, not by the one it replaces.
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
-          ? nextBlockedByIssueIdsForReadiness !== null
-            ? (nextBlockedByIssueIdsForReadiness.length > 0 &&
-              (await db
-                .select({ id: issueRows.id })
-                .from(issueRows)
-                .where(and(
-                  eq(issueRows.companyId, existing.companyId),
-                  inArray(issueRows.id, nextBlockedByIssueIdsForReadiness),
-                  // Fork: cancelled blockers stay unresolved, same as admission.
-                  notInArray(issueRows.status, ["done"]),
-                ))
-                .limit(1)
-                .then((rows) => rows.length > 0)))
-            : (await svc.getDependencyReadiness(existing.id))
-                .unresolvedBlockerCount > 0
+          ? (await svc.getDependencyReadiness(existing.id, db, Array.isArray(req.body.blockedByIssueIds)
+              ? { proposedBlockerIssueIds: req.body.blockedByIssueIds as string[] } : {}))
+              .unresolvedBlockerCount > 0
           : false;
       if (
         resumeRequested === true &&
@@ -19220,10 +19206,10 @@ export function issueRoutes(
       const becameCancelled =
         existing.status !== "cancelled" && issue.status === "cancelled";
       if (becameCancelled) {
-        await wakeWaitersOfCancelledBlockers(
+        await wakeWaitersOfStalledIssues(
           db,
           ((agentId, opts) => heartbeat.wakeup(agentId, opts)) as BlockerStallWakeup,
-          { companyId: issue.companyId, blockerIssueId: issue.id },
+          { companyId: issue.companyId, cancelledBlockerId: issue.id },
         ).catch((err) => {
           logger.warn({ err, issueId: issue.id }, "failed to wake waiters of cancelled blocker");
         });

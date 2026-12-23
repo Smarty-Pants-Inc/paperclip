@@ -3077,6 +3077,8 @@ export async function listIssueDependencyReadinessMap(
   companyId: string,
   issueIds: string[],
   lockSources = false,
+  /** Fork: judge these blockers instead of the stored ones (one issue only). What the task waits for besides stays counted. */
+  proposedBlockerIssueIds?: string[],
 ) {
   const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
   const readinessMap = new Map<string, IssueDependencyReadiness>();
@@ -3222,6 +3224,14 @@ export async function listIssueDependencyReadinessMap(
           blockerExecutionWorkspaceId: null,
         })),
     ];
+  }
+
+  if (proposedBlockerIssueIds) {
+    const proposed = proposedBlockerIssueIds.length ? await dbOrTx
+      .select({ blockerIssueId: issues.id, blockerStatus: issues.status, blockerExecutionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, [...new Set(proposedBlockerIssueIds)]))) : [];
+    combinedRows = [...combinedRows.filter((r) => r.kind !== "issue"),
+      ...proposed.map((r) => ({ kind: "issue", issueId: uniqueIssueIds[0]!, ...r }))];
   }
 
   const blockerRows = combinedRows.filter(
@@ -11603,7 +11613,7 @@ export function issueService(db: Db) {
     getDependencyReadiness: async (
       issueId: string,
       dbOrTx: any = db,
-      options: { lockSources?: boolean } = {},
+      options: { lockSources?: boolean; proposedBlockerIssueIds?: string[] } = {},
     ) => {
       const issue = await dbOrTx
         .select({ id: issues.id, companyId: issues.companyId })
@@ -11618,6 +11628,7 @@ export function issueService(db: Db) {
         issue.companyId,
         [issueId],
         options.lockSources,
+        options.proposedBlockerIssueIds,
       );
       return readiness.get(issueId) ?? createIssueDependencyReadiness(issueId);
     },

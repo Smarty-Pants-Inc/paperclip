@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import express from "express";
 import request from "supertest";
 import { expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, heartbeatRuns,
-  issueApprovals, issueRelations, issueThreadInteractions, issueTreeHolds, issues,
+  activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, documents, executionWorkspaces, heartbeatRuns,
+  issueApprovals, issueRelations, issueRequirementLinks, issueThreadInteractions, issueTreeHolds, issues, projects, recordDatabases,
+  recordRequirements, records, requirements, workspaceOperations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -15,6 +17,7 @@ import { attentionService } from "../services/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -245,5 +248,131 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     expect((await f.blockedAttention(unassignedId))?.blockedInboxAttention).toMatchObject({
       state: "needs_attention", reason: "blocked_by_cancelled_issue",
     });
+  });
+
+  /** The waiter's turns that were told about a cancelled blocker. */
+  const told = (runs: (typeof heartbeatRuns.$inferSelect)[]) => runs.filter((run) =>
+    (run.contextSnapshot as Record<string, any>)?.blockerStall?.cancelledBlocker);
+  /** Everything the server repeats by itself, for the waiting task and for the company. */
+  async function sweep(f: Awaited<ReturnType<typeof seed>>) {
+    await f.heartbeat.reconcileResolvedDependencyWakes({ companyId: f.companyId });
+    await f.heartbeat.reconcileResolvedDependencyWakes({ companyId: f.companyId, issueId: f.issueA });
+    await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.workerId);
+    await f.heartbeat.drainActiveRunExecutions();
+  }
+  async function later(f: Awaited<ReturnType<typeof seed>>, minutes: number) {
+    const back = (column: AnyPgColumn) => sql`${column} - ${sql.raw(`interval '${minutes} minutes'`)}`;
+    await h.db.update(agentWakeupRequests).set({ requestedAt: back(agentWakeupRequests.requestedAt) })
+      .where(eq(agentWakeupRequests.companyId, f.companyId));
+    await h.db.update(heartbeatRuns).set({ createdAt: back(heartbeatRuns.createdAt), finishedAt: back(heartbeatRuns.finishedAt) })
+      .where(eq(heartbeatRuns.companyId, f.companyId));
+  }
+
+  it("tells one cancellation once, also when its first request gave way to another run, and a second cancellation again", async () => {
+    const f = await seed();
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    await f.patch(f.issueB, { status: "cancelled" });
+    await sweep(f);
+    expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded"]);
+    await sweep(f);
+    // As after a wait for a busy workspace: the request is cancelled, and a run without its key did the work.
+    await h.db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, (await f.stalledWakes())[0]!.id));
+    await sweep(f);
+    await later(f, 30);
+    await sweep(f);
+    expect(told(await f.runs())).toHaveLength(1);
+
+    await f.patch(f.issueB, { status: "todo" });
+    await f.patch(f.issueB, { status: "cancelled" });
+    await sweep(f);
+    await sweep(f);
+    expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
+  }, 60_000);
+
+  it("spaces failed turns out and stops after three", async () => {
+    const f = await seed();
+    await h.db.update(agents).set({ adapterConfig: { ...processAgent.adapterConfig, args: ["-e", "process.exit(1)"] } })
+      .where(eq(agents.id, f.workerId));
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    await f.patch(f.issueB, { status: "cancelled" });
+    const failed = async () => { await sweep(f); await sweep(f); return told(await f.runs()).length; };
+    expect(await failed()).toBe(1);
+    await later(f, 11);
+    expect(await failed(), "ten minutes after the first").toBe(2);
+    await later(f, 11);
+    expect(await failed(), "ten minutes after the second").toBe(2);
+    await later(f, 11);
+    expect(await failed(), "twenty minutes after the second").toBe(3);
+    await later(f, 6 * 60);
+    expect(await failed(), "hours later").toBe(3);
+    expect((await f.blockedAttention(f.issueA))?.blockedInboxAttention).toMatchObject({ reason: "blocked_by_cancelled_issue" });
+  }, 60_000);
+
+  it("does not name a private blocker to an agent that may not read it", async () => {
+    const f = await seed();
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    await h.db.update(issues).set({ visibility: "private", responsibleUserId: userId, createdByUserId: userId }).where(eq(issues.id, f.issueB));
+    await f.patch(f.issueB, { status: "cancelled" });
+    const [wake] = await f.stalledWakes();
+    const prompt = renderPaperclipWakePrompt({ reason: wakeReason, issue: { id: f.issueA, title: "Waiting task" },
+      blockerStall: (wake!.payload as Record<string, unknown>) });
+    expect(prompt).toContain("## Cancelled blocker");
+    for (const secret of ["Prerequisite", `C${seedCount}-2`]) {
+      expect(JSON.stringify(wake!.payload)).not.toContain(secret);
+      expect(prompt).not.toContain(secret);
+    }
+    const activity = await h.db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueA), eq(activityLog.action, "issue.blocker_cancelled_wake")));
+    expect(activity).toHaveLength(1);
+    expect(JSON.stringify(activity[0]!.details)).not.toContain(`C${seedCount}-2`);
+    await f.heartbeat.drainActiveRunExecutions();
+  });
+
+  it("reaches the waiters of every cancelled blocker, a few at a time, and leaves cancellations of days ago alone", async () => {
+    const f = await seed();
+    const waiters: string[] = [];
+    let old = "";
+    for (let n = 0; n < 4; n += 1) {
+      const blocker = await h.insertIssue({ companyId: f.companyId, identifier: `P${seedCount}-${n}`, title: "Page", status: "todo" });
+      const waiter = await h.insertIssue({ companyId: f.companyId, identifier: `W${seedCount}-${n}`, title: "Waiter", status: "blocked", assigneeAgentId: f.workerId });
+      await h.db.insert(issueRelations).values({ companyId: f.companyId, issueId: blocker, relatedIssueId: waiter, type: "blocks" });
+      await h.db.update(issues).set({ status: "cancelled", cancelledAt: new Date(Date.now() - (n === 3 ? 3 * 24 * 60 * 60_000 : 60_000)) }).where(eq(issues.id, blocker));
+      if (n === 3) old = waiter; else waiters.push(waiter);
+    }
+    const asked: string[] = [];
+    // Nobody takes a wake, so none of them leaves the list.
+    for (let pass = 0; pass < 6; pass += 1) await wakeWaitersOfStalledIssues(h.db, async (_agent, wake) => { asked.push(String(wake.payload.issueId)); return null; },
+      { companyId: f.companyId, maxStalls: 1 });
+    expect(new Set(asked)).toEqual(new Set(waiters));
+    expect(asked).not.toContain(old);
+  });
+
+  it("judges a new blocker list like the stored one: a blocker still saving its workspace and an unmet requirement count", async () => {
+    const f = await seed();
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    const [project] = await h.db.insert(projects).values({ companyId: f.companyId, name: "Shared work" }).returning();
+    const [workspace] = await h.db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project!.id, name: "Prerequisite",
+      mode: "isolated_workspace", strategyType: "git_worktree", status: "active" }).returning();
+    const saving = await h.insertIssue({ companyId: f.companyId, identifier: `S${seedCount}`, title: "Done, not saved yet", status: "todo" });
+    await h.db.update(issues).set({ status: "done", completedAt: new Date(), executionWorkspaceId: workspace!.id }).where(eq(issues.id, saving));
+    await h.db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: workspace!.id, issueId: saving,
+      phase: "worktree_prepare", status: "succeeded", startedAt: new Date(Date.now() - 60_000) });
+    const readiness = (proposed: string[]) => issueService(h.db).getDependencyReadiness(f.issueA, undefined, { proposedBlockerIssueIds: proposed });
+    expect(await readiness([saving])).toMatchObject({ isDependencyReady: false, pendingFinalizeBlockerIssueIds: [saving] });
+    const resume = (blockedByIssueIds: string[]) => f.patch(f.issueA, { resume: true, comment: "Go on.", blockedByIssueIds }, 409);
+    expect((await resume([saving])).error).toBe("Issue follow-up blocked by unresolved blockers");
+    expect(await readiness([])).toMatchObject({ isDependencyReady: true });
+
+    const [database] = await h.db.insert(recordDatabases).values({ companyId: f.companyId, path: "releases", name: "Releases",
+      singularName: "Release", accessMode: "company_open", createdByUserId: userId }).returning();
+    const [doc] = await h.db.insert(documents).values({ companyId: f.companyId, title: "Delivery", format: "markdown", latestBody: "" }).returning();
+    const [record] = await h.db.insert(records).values({ companyId: f.companyId, databaseId: database!.id, documentId: doc!.id,
+      title: "Delivery", position: 0, values: {} }).returning();
+    const [requirement] = await h.db.insert(requirements).values({ companyId: f.companyId, key: "approved", title: "Approved",
+      kind: "state", ownerDatabaseId: database!.id, predicate: { kind: "record", recordId: "self", cel: 'title == "Approved"' } }).returning();
+    const [binding] = await h.db.insert(recordRequirements).values({ companyId: f.companyId, recordId: record!.id,
+      requirementId: requirement!.id, cachedOutcome: "unmet" }).returning();
+    await h.db.insert(issueRequirementLinks).values({ companyId: f.companyId, issueId: f.issueA, recordRequirementId: binding!.id, role: "blocked_by" });
+    expect(await readiness([])).toMatchObject({ isDependencyReady: false, unresolvedBlockerCount: 1 });
+    expect((await resume([])).error).toBe("Issue follow-up blocked by unresolved blockers");
   });
 });
