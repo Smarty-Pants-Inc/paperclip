@@ -22,7 +22,7 @@ type Answer = number | "ok" | "silence" | "rpc_error" | "scope";
 /** A real MCP server on loopback that keeps its sessions in memory, as a restarted one loses them. `sessions: false` gives none out. */
 async function mcpServer(keepsSessions = true) {
   let sessions = new Set<string>();
-  let answer: Answer = "ok", handshake = true;
+  let answer: Answer = "ok", handshake = true, ping: number | null = null;
   const calls: Array<{ name: string; arguments: unknown }> = [];
   const server = createServer(async (req, res) => {
     let raw = "";
@@ -40,8 +40,9 @@ async function mcpServer(keepsSessions = true) {
       return json(200, { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} },
         serverInfo: { name: "fixture", version: "1" } } }, keepsSessions ? { "mcp-session-id": id } : {});
     }
-    if (rpc.method !== "tools/call") { res.writeHead(202).end(); return; }
+    if (rpc.method !== "tools/call" && rpc.method !== "ping") { res.writeHead(202).end(); return; }
     if (keepsSessions && !sessions.has(String(req.headers["mcp-session-id"]))) return json(404, { error: "Session not found" });
+    if (rpc.method === "ping") return ping ? json(ping, { error: "refused" }) : json(200, { jsonrpc: "2.0", id: rpc.id, result: {} });
     calls.push(rpc.params!);
     if (typeof answer === "number") return json(answer, { error: "refused" });
     if (answer === "scope") return json(403, { error: "refused" }, { "www-authenticate": 'Bearer error="insufficient_scope"' });
@@ -55,6 +56,8 @@ async function mcpServer(keepsSessions = true) {
     url: `http://127.0.0.1:${port}/mcp`, calls,
     answers: (next: Answer) => { answer = next; },
     handshakes: (next: boolean) => { handshake = next; },
+    /** What it answers to a ping in a session that it knows. */
+    pings: (next: number) => { ping = next; },
     restart: () => { sessions = new Set(); },
     /** Nothing listens any more: a connection is refused. */
     down: () => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }),
@@ -158,7 +161,7 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
     expect(notes()).toEqual(["before the restart", "another", "lost"]);
   });
 
-  it("judges a save of a run from before this rule by its log line: session gone (404), no handshake, no connection, or nothing that proves it", async () => {
+  it("judges a save of a run from before this rule by its log line: no handshake, no connection, or nothing that proves it", async () => {
     const { companyId, agentId, issueId, connection, run } = await task({ toolName: "retain" });
     /** The row and the log line as the server before this change wrote them. */
     const earlierSave = async (...attempts: Array<{ response?: Record<string, unknown>; error: Record<string, unknown> }>) => {
@@ -178,27 +181,28 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       await earlier.fail();
       return earlier;
     };
-    const answered = (httpStatus: number, message: string) => ({ response: { httpStatus, contentType: "application/json", bodySizeBytes: 31, upstreamRequestId: null }, error: { message } });
-    const sessionGone = answered(404, "Remote MCP session expired. Retry the action explicitly to start a new session.");
+    const answered = (httpStatus: number, message = "Remote MCP server returned an HTTP error", more = {}) =>
+      ({ response: { httpStatus, contentType: "application/json", bodySizeBytes: 31, upstreamRequestId: null, ...more }, error: { message } });
     const noHandshake = { error: { name: "McpHttpInitializationError", message: "Remote MCP server rejected initialization with HTTP 503" } };
     const noConnection = { error: { name: "TypeError", message: "fetch failed", cause: { name: "Error", message: "connect ECONNREFUSED", code: "ECONNREFUSED", stack: null, cause: null } } };
-    for (const attempt of [sessionGone, noHandshake, noConnection]) {
+    for (const attempt of [noHandshake, noConnection]) {
       const earlier = await earlierSave(attempt), next = await run(earlier.id);
       await expect(next.call("a note")).resolves.toMatchObject({ status: "completed" });
       await next.fail();
     }
-    // Tried twice under one row: only the second try met no session. And any other 4xx says nothing about what was done before it.
-    const cut = { error: { message: "read ECONNRESET", code: "ECONNRESET" } }, refused = "Remote MCP server returned an HTTP error";
-    for (const attempts of [[cut, sessionGone], [answered(404, refused)], [answered(400, refused)]]) {
+    // Tried twice under one row: only the second try is proven. And an answer alone proves nothing, a lost session included: nobody asked twice.
+    const cut = { error: { message: "read ECONNRESET", code: "ECONNRESET" } };
+    const expired = "Remote MCP session expired. Retry the action explicitly to start a new session.";
+    for (const attempts of [[cut, answered(404, expired, { sessionGone: true })], [answered(404, expired)], [answered(404)], [answered(400)]]) {
       const earlier = await earlierSave(...attempts), next = await run(earlier.id);
       await expect(next.call("another note")).rejects.toMatchObject(fenced);
       await db.delete(toolInvocations).where(eq(toolInvocations.runId, earlier.id));
       await next.fail();
     }
-    expect(notes()).toEqual(["a note", "a note", "a note"]);
+    expect(notes()).toEqual(["a note", "a note"]);
   });
 
-  it.each([400, 401, 403, "scope", 408, 409, 410, 413, 422, 429, 500, 502, 503, "rpc_error"] as const)(
+  it.each([400, 401, 403, "scope", 404, 408, 409, 410, 413, 422, 429, 500, 502, 503, "rpc_error"] as const)(
     "holds back a call after a server that had saved the note and then answered %s: the note is there once", async answer => {
       const { continued } = await task();
       const { next } = await continued(answer);
@@ -206,6 +210,14 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       await expect(next.call("other words")).rejects.toMatchObject(fenced);
       expect(notes()).toEqual(["earlier"]);
     });
+
+  it("holds back a call after a 404 when the question about the session gets another error", async () => {
+    const { continued } = await task();
+    remote.pings(503);
+    const { next } = await continued(404);
+    await expect(next.call("earlier")).rejects.toMatchObject(fenced);
+    expect(notes()).toEqual(["earlier"]);
+  });
 
   it("holds back a call after a 404 of a server that keeps no sessions: it names no lost session", async () => {
     const { continued } = await task({ sessions: false });

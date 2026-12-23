@@ -63,22 +63,19 @@ const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review"
 // Failures of a socket that was never ready to carry a request. A reset or a timed-out read is none of them.
 const NEVER_CONNECTED = ["connection_refused", "dns_failure", "tls_failure"];
 
-/** What the gateway writes into its log when the server answers 404 to a call that carried a session id. */
-export const MCP_SESSION_EXPIRED_MESSAGE = "Remote MCP session expired. Retry the action explicitly to start a new session.";
-
 /**
  * Whether the log line of a failed tool call (`call_failed`) proves that nothing was carried out: the gateway stopped
- * before it sent the call, no connection was opened, or the server no longer knew the session. A server can carry a call out
- * and then answer with any other status, a 4xx included.
+ * before it sent the call, no connection was opened, or the server did not know the session. A server can carry a call out
+ * and then answer with any status, so the status alone proves nothing.
  */
 function certainlyNotDone(sent: unknown, value: unknown): boolean {
   if (sent === false) return true;
   const execution = record(value);
   if (record(execution.request).dispatched === false) return true;
   // The answer to the call itself. Once there is one, a later error (a reply to the server's question) proves nothing.
-  // MCP gives one answer a meaning: 404 to a request with a session id says that the session has ended, so there was nothing to call.
-  const status = record(execution.response).httpStatus;
-  if (typeof status === "number") return status === 404 && record(execution.error).message === MCP_SESSION_EXPIRED_MESSAGE;
+  // The gateway asked again with the same session, and got a second 404 (`sessionGone`): MCP keeps that answer for a session that has ended.
+  const { httpStatus, sessionGone } = record(execution.response);
+  if (typeof httpStatus === "number") return httpStatus === 404 && sessionGone === true;
   for (let error = record(execution.error), depth = 0; Object.keys(error).length && depth < 8; error = record(error.cause), depth += 1) {
     // The MCP handshake comes before the call.
     if (error.name === "McpHttpInitializationError" || error.code === CONNECT_TIMEOUT_CODE
