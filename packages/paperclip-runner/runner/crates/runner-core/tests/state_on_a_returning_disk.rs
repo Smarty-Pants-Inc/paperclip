@@ -356,6 +356,61 @@ fn a_disk_that_comes_back_with_an_older_save_of_this_runner_gets_the_new_one() {
     runner.shutdown().unwrap();
 }
 
+/// The path shows the disk below for longer than the wait for a steady one, and this Runner, alone, goes on saving there. Its home
+/// then comes back with what it had saved on it before.
+#[test]
+fn a_home_that_comes_back_after_many_saves_on_the_disk_below_is_still_its_own() {
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    let mut save = |count: u64| {
+        state.reconnect_count = count;
+        store.save(&state)
+    };
+    save(1).unwrap();
+    for time in 1..3 {
+        machine.show(&machine.disks[1]);
+        for count in 0..100 {
+            save(time * 1_000 + count).unwrap();
+        }
+        machine.show(&machine.disks[0]);
+        save(time * 1_000 + 500).unwrap();
+        assert_eq!(
+            machine.at_home("runner-state.json")["reconnectCount"],
+            time * 1_000 + 500
+        );
+    }
+
+    // The conversation.
+    let machine = Machine::new();
+    let mut runner = machine.opened();
+    machine.show(&machine.disks[1]);
+    // Every message is a turn, and every turn several saves.
+    let mut turns = 0;
+    let mut turn = |runner: &mut NativeProviderCommandExecutor| {
+        turns += 1;
+        send(runner, 2 + turns, "turn.start", json!({"text": "Go on."})).unwrap();
+        let mut ended = false;
+        while !ended {
+            let events = runner.poll_events().unwrap();
+            runner.acknowledge_events(events.len()).unwrap();
+            ended = events
+                .iter()
+                .any(|event| event.event_type == "turn.completed");
+        }
+    };
+    for _ in 0..40 {
+        turn(&mut runner);
+    }
+    machine.show(&machine.disks[0]);
+    turn(&mut runner);
+    assert_eq!(
+        machine.at_home("codex-provider-state.json")["completedProviderTurnId"],
+        "provider-turn-41"
+    );
+    runner.shutdown().unwrap();
+}
+
 /// Does `act` while the disk is away for a good second.
 fn while_away<T>(machine: &Machine, act: impl FnOnce() -> T) -> T {
     machine.show(&machine.root.join("nothing"));
