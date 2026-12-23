@@ -235,6 +235,31 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
 
+  // The card asks what Retry asks. The server's own next try after that Retry can end for another reason: here nobody had a sandbox.
+  boxIt("says that the next Retry goes on without the save, also when the last start did not get as far as the save", async () => {
+    const first = await firstTurn();
+    releaseStopsBox();
+    t.provider.resume = () => "expired";
+    let working = refuse((method, params) => method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws"));
+    await t.say(WORDS);
+    await anHour();
+    await press();
+    await t.drain();
+    working();
+    working = refuse(method => method === "environmentAcquireLease" || method === "environmentResumeLease");
+    await anHour();
+    const last = (await t.runs()).at(-1)!, runs = await seen();
+    expect(last, runs).toMatchObject({ status: "failed" });
+    expect(last.errorCode, runs).not.toBe("remote_workspace_restore_failed");
+    const says = "Press Retry to continue without them, in a new conversation, or send a message to try them again. That save is kept.";
+    expect.soft((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction), runs).toEqual([expect.stringContaining(says)]);
+    expect.soft((await notices()).at(-1)).toContain(says);
+    working();
+    await press();
+    const answer = await answered(WORDS);
+    expect(answer.nativeSessionId).not.toBe(first.nativeSessionId);
+  }, 300_000);
+
   // The task can have two saves. A start that could not open the older one says nothing about the newer.
   boxIt("goes on from the save at Retry when the starts before could not open another one", async () => {
     const { first, working } = await retryFailedToo();
