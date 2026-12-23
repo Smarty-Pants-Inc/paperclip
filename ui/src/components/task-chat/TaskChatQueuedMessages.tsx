@@ -42,6 +42,7 @@ import {
 } from "@/components/CommentStructuredMeta";
 import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { PlainMessageBody } from "@/components/PlainMessageBody";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Tooltip,
@@ -231,6 +232,19 @@ export interface TaskChatQueuedMessagesProps {
   autoSteerCommentIds?: ReadonlySet<string>;
 }
 
+function queuedThumbnails(images: { url: string; name: string }[]) {
+  if (!images.length) return null;
+  return (
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
+      {images.slice(0, 3).map(image => <img
+        key={image.url} src={image.url} alt={image.name} loading="lazy"
+        className="size-8 shrink-0 rounded-md border border-border object-cover"
+      />)}
+      {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
+    </div>
+  );
+}
+
 function SortableQueuedMessage({
   agentStarting, stopPending, waitingForRun, joinsLiveReply,
   conversationMode,
@@ -273,15 +287,20 @@ function SortableQueuedMessage({
     ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
     : null;
   const body = queuedMessageLabel(entry);
-  const images = extractImageRefs(body).filter(image =>
+  // A plain message is previewed from its stored text untouched (clamped, not rewritten).
+  const plain = entry.comment.metadata?.bodyFormat === "plain" && entry.source?.kind !== "interaction";
+  const images = plain ? [] : extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
   // A standalone image line leaves the text only when a thumbnail below shows
   // it; any other image keeps its source text, so the preview is never blank.
   const thumbnails = new Set(images.map(image => image.url));
-  const preview = body.split("\n")
+  const preview = plain ? body : body.split("\n")
     .filter((line) => { const refs = extractImageRefs(line); return refs.length === 0 || !refs.every(ref => thumbnails.has(ref.url)); })
     .join("\n").replace(/\s+/g, " ").trim();
-  const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
+  const label = plain ? preview : preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
+  // Control names and the tooltip stay one short line.
+  const oneLine = plain ? preview.replace(/\s+/g, " ").trim() : label;
+  const name = oneLine.length > 100 ? `${oneLine.slice(0, 100)}…` : oneLine;
   const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
   const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
@@ -352,7 +371,7 @@ function SortableQueuedMessage({
         {...sortable.attributes}
         {...sortable.listeners}
         disabled={reorderDisabled}
-        aria-label={`Reorder queued message: ${label || "Images"}`}
+        aria-label={`Reorder queued message: ${name || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
@@ -362,21 +381,19 @@ function SortableQueuedMessage({
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
       />
-      <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
-        {label ? <MarkdownBody
+      <div className={cn("flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1",
+        !plain && "sm:flex-row sm:items-center sm:gap-2")} title={name || undefined}>
+        {label && plain ? <PlainMessageBody
+          className="w-full min-w-0 line-clamp-2 sm:line-clamp-1"
+          renderThumbnails={queuedThumbnails}
+        >{label}</PlainMessageBody> : label ? <MarkdownBody
           replayContent="work"
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
           invisibleConstructs={false}
           mediaMode="omit"
         >{label}</MarkdownBody> : null}
-        {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
-          {images.slice(0, 3).map(image => <img
-            key={image.url} src={image.url} alt={image.name} loading="lazy"
-            className="size-8 shrink-0 rounded-md border border-border object-cover"
-          />)}
-          {images.length > 3 ? <span className="text-xs text-muted-foreground">+{images.length - 3}</span> : null}
-        </div> : null}
+        {!plain && queuedThumbnails(images)}
       </div>
 
       {sender ? (
@@ -449,7 +466,7 @@ function SortableQueuedMessage({
         onClick={onDiscard}
         disabled={busy || !entry.canDiscard}
         title="Discard queued message"
-        aria-label={`Discard queued message: ${label}`}
+        aria-label={`Discard queued message: ${name}`}
         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
         data-testid={`task-chat-queued-discard-${entry.comment.id}`}
       >
@@ -466,7 +483,7 @@ function SortableQueuedMessage({
             type="button"
             disabled={queueMutationDisabled || immutableResponse}
             title="Queued message actions"
-            aria-label={`Queued message actions: ${label}`}
+            aria-label={`Queued message actions: ${name}`}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
           >
             <MoreHorizontal className="h-4 w-4" aria-hidden />

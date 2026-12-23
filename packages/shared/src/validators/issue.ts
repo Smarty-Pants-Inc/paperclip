@@ -1307,6 +1307,11 @@ export const issueCommentMetadataSchema = z
     }).strict().optional(),
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
     onboardingWelcomeAgentId: z.uuid().optional(),
+    /**
+     * "plain": the body is a person's literal text from the plain chat composer,
+     * shown exactly as typed. Absent: Markdown. Agent comments never carry it.
+     */
+    bodyFormat: z.literal("plain").optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),
@@ -1336,7 +1341,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1381,6 +1386,12 @@ export const addIssueCommentSchema = z.object({
    * `\n` in a single-line body into a line break (`printf '%s\n' x`, `C:\new`).
    */
   literalBody: z.literal(true).optional(),
+  /**
+   * "plain": the body is a person's text from the plain chat composer, shown
+   * exactly as typed. The server stores it as `metadata.bodyFormat`. Absent:
+   * Markdown. Agent comments are always Markdown.
+   */
+  bodyFormat: z.literal("plain").optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;

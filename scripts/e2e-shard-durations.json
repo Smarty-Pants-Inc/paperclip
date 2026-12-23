@@ -26,6 +26,7 @@
     "tests/e2e/acp-stop-continuation.spec.ts": 94900,
     "tests/e2e/action-test-agent-picker.spec.ts": 10100,
     "tests/e2e/agent-chat-messages.spec.ts": 65450,
+    "tests/e2e/agent-chat-plain-composer.fork.spec.ts": 10600,
     "tests/e2e/agent-chat-projects-handoff.spec.ts": 59700,
     "tests/e2e/agent-chat-projects.spec.ts": 61808,
     "tests/e2e/agent-chat-sessions-navigation.spec.ts": 41400,
