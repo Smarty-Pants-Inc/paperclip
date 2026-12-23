@@ -353,6 +353,12 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   return { first: attempts[end - 1]!.id, earlierSignInMiss };
 }
 
+/** Fork: how often this run's own Runner was started in its box and never signed in. */
+export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | null | undefined): number {
+  return (recoveryHistory ?? []).filter(entry => record(entry).reason === "runner_ingress_startup_failed" &&
+    record(record(entry).runnerIngressSignIn).outcome === "deadline").length;
+}
+
 // Fork: one stopped opening can be a brief outage. A second run that
 // could not connect to this very conversation must not return that box
 // to service. A person's message is not progress; a new writer is.
