@@ -3690,6 +3690,22 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         blockingReasons.push(remoteWorkspace ? gitWarnings[0] ?? "The remote workspace save is incomplete."
           : "Paperclip could not verify the workspace git status. Retry before destructive cleanup.");
       }
+      // Fork: a close destroys the sandbox, and destroyClaimedSandboxLease refuses that while the run of the lease is live or another
+      // cleanup of it is in flight (after each turn, the server's own stop). Say so before anything is closed: a refusal after the
+      // archive leaves cleanup_failed. An expired claim is nobody's, so it does not hold the workspace open.
+      const location = remoteWorkspace?.location;
+      if (location) {
+        const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
+          .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+            eq(heartbeatRuns.companyId, workspace.companyId)))
+          .where(and(eq(environmentLeases.companyId, workspace.companyId), eq(environmentLeases.id, location.leaseId),
+            sql`${environmentLeases.metadata}->'remoteExecutionTermination'->>'state' is distinct from 'destroyed'`,
+            or(inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
+              sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'
+                and case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+                  then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > ${now().getTime()} else false end`)));
+        if (held) blockingReasons.push("The sandbox is still stopping. Try again shortly.");
+      }
       const isSharedWorkspace = executionWorkspace.mode === "shared_workspace";
       const workspacePath = readNullableString(executionWorkspace.providerRef) ?? readNullableString(executionWorkspace.cwd);
       const resolvedWorkspacePath = workspacePath ? path.resolve(workspacePath) : null;
