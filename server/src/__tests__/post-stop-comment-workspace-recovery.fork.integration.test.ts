@@ -196,7 +196,7 @@ describe("a person's message after a startup Stop starts a run once the task's r
    * records, the finalize operation and the complete state, written through the same state functions; then
    * its completion callback. The physical sandbox copy itself is not run here.
    */
-  async function completeSave(f: Stopped) {
+  async function completeSave(f: Stopped, beforeCallback?: () => Promise<unknown>) {
     let state = readSystemRecovery((await holdOf(f)).evidence)!;
     const reserved = reserveSystemRecoveryAttempt(state)!;
     expect(await updateSystemRecovery(db, f.source, state, reserved)).toBe(true);
@@ -218,6 +218,7 @@ describe("a person's message after a startup Stop starts a run once the task's r
       action: "issue.workspace_recovered", entityType: "issue", entityId: f.issueId, runId: f.runId,
       details: { recoveryActionId: f.holdId, summary: "Saved work recovered." } });
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    await beforeCallback?.();
     await callback(f);
   }
 
@@ -812,12 +813,13 @@ describe("a person's message after a startup Stop starts a run once the task's r
       db.update(agents).set({ runtimeConfig: { heartbeat: { ...heartbeat, ...change } } }).where(eq(agents.id, f.agentId));
     const spend = (f: Stopped) => db.insert(costEvents).values({ companyId: f.companyId, agentId: f.agentId, provider: "test", model: "test",
       biller: "test", billingType: "metered_api", costCents: 50, occurredAt: new Date() });
-    type Gate = { chat?: boolean; says?: string; shut: (f: Stopped) => Promise<unknown>; open: (f: Stopped) => Promise<unknown> };
+    // `row`: this gate writes a request row of its own for a refusal.
+    type Gate = { chat?: boolean; says?: string; row?: true; shut: (f: Stopped) => Promise<unknown>; open: (f: Stopped) => Promise<unknown> };
     const gates: Record<string, Gate> = {
-      "the daily run limit": { shut: f => setHeartbeat(f, { maxDailyRuns: 1 }), open: f => setHeartbeat(f, {}) },
-      "the daily run limit, in a chat": { chat: true, says: "Agent reached its daily limit",
+      "the daily run limit": { row: true, shut: f => setHeartbeat(f, { maxDailyRuns: 1 }), open: f => setHeartbeat(f, {}) },
+      "the daily run limit, in a chat": { chat: true, row: true, says: "Agent reached its daily limit",
         shut: f => setHeartbeat(f, { maxDailyRuns: 1 }), open: f => setHeartbeat(f, {}) },
-      "the daily cost limit": { shut: async f => { await spend(f); await setHeartbeat(f, { maxDailyCostCents: 10 }); }, open: f => setHeartbeat(f, {}) },
+      "the daily cost limit": { row: true, shut: async f => { await spend(f); await setHeartbeat(f, { maxDailyCostCents: 10 }); }, open: f => setHeartbeat(f, {}) },
       "wakes on demand turned off": { shut: f => setHeartbeat(f, { wakeOnDemand: false }), open: f => setHeartbeat(f, {}) },
       "a used-up budget": { says: "Agent is paused because its budget hard-stop was reached.",
         shut: async f => { await spend(f); await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "agent", scopeId: f.agentId,
@@ -839,8 +841,16 @@ describe("a person's message after a startup Stop starts a run once the task's r
           await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
         } },
     };
-    for (const [name, gate] of Object.entries(gates)) for (const open of [false, true]) {
-      it(`${name}, on ${open ? "an open" : "the blocked"} task: the refusal is recorded once, trying again adds nothing, and one run starts once it is gone`, async () => {
+    /** The recovery callback's own last call, from a pass that called it while the save still ran: the save is verified by now, and
+     * the callback for the verified save has not yet written what the message waits on. */
+    const earlyTry = async (f: Stopped, wakeId: string) => {
+      const wake = (await wakeOf(f, wakeId))!;
+      await heartbeatService(db).wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", payload: wake.payload!,
+        contextSnapshot: wake.payload!._paperclipWakeContext as Record<string, unknown>, requestedByActorType: "user", requestedByActorId: PERSON,
+        queuedCommentRequestId: wakeId, executionWaitRequestId: wakeId, idempotencyKey: `remote-stop-comment:${f.runId}:${wakeId}` });
+    };
+    for (const [name, gate] of Object.entries(gates)) for (const open of [false, true]) for (const early of gate.row ? [false, true] : [false]) {
+      it(`${name}, on ${open ? "an open" : "the blocked"} task${early ? ", with a try before the callback" : ""}: the refusal is recorded once, trying again adds nothing, and one run starts once it is gone`, async () => {
         const f = await stoppedPiStartup({ chat: gate.chat });
         const { commentId, wakeId } = await savedWhileRepairing(f);
         if (open) await decide(f, { status: "in_progress" });
@@ -856,9 +866,17 @@ describe("a person's message after a startup Stop starts a run once the task's r
         const rows = async () => ({ requests: (await wakesOf(f)).length, version: (await taskOf(f)).statusVersion,
           activity: (await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId))).length,
           comments: (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).length });
-        await attempt(() => completeSave(f));
+        const refusals = async () => (await wakesOf(f)).filter(row => row.status === "skipped").length;
+        await attempt(() => completeSave(f, early ? async () => {
+          await attempt(() => earlyTry(f, wakeId));
+          expect(await refusals()).toBe(1);
+          const wait = (await wakeOf(f, wakeId))!.payload!.executionWait;
+          expect(wait).toMatchObject({ refusalKept: true });
+          expect(wait).not.toHaveProperty("awaitsStart");
+        } : undefined));
         await pass();
         const first = await rows();
+        expect(await refusals()).toBe(gate.row ? 1 : 0);
         await pass();
         await pass();
         expect(await rows()).toEqual(first);

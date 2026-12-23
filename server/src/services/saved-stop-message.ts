@@ -80,8 +80,8 @@ export async function savedStopMessageMayStart(tx: Db, input: { companyId: strin
   if (!lifts && !reopens && !OPEN_STATUSES.has(task.status)) return refuse(blocked ? "newer_block" : "task_closed");
   if (await changedSinceHandBack(tx, task, wake.agentId, message.id)) return refuse("changed_since_hand_back");
   const decision: SavedDecision = { wakeId: wake.id, sourceRunId: stopped.id, kind: "comment", originalReason: wake.reason,
-    // What the request waits on if dispatch hands it back. A lifted Pause's own wait is over.
-    wait: { ...(wait.trigger === "pause_lifted" ? heldWait : wait), ...waitForStart(hold.id) },
+    // What the request waits on if dispatch hands it back. A lifted Pause's own wait is over, and the next refusal is a first one.
+    wait: { ...(wait.trigger === "pause_lifted" ? heldWait : wait), ...waitForStart(hold.id), refusalKept: false },
     ...await returnedPersonRetry(tx, issueId, wake),
     status: lifts || reopens ? "todo" : task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
   if (input.releasedBy) await applyReleasingRetry(tx, decision, input.releasedBy, issueId, wake.agentId);
@@ -119,9 +119,10 @@ async function reopenChat(tx: Db, task: Task, requestId: string): Promise<{ stat
 }
 
 /** What such a message waits on once its save is verified: a start. A gate that refuses it may write its own reason over
- * this one; `awaitsStart` stays, and the periodic pass over resolved holds sends the message again by it. */
+ * this one; `awaitsStart` stays, and the periodic pass over resolved holds sends the message again by it. It does not
+ * name `refusalKept`: a try beside the recovery callback can be refused before the callback writes this. */
 export const waitForStart = (holdId: string) => ({ reason: "execution_recovery",
-  message: "Waiting for execution recovery. Your message is saved.", recoveryActionId: holdId, awaitsStart: true, refusalKept: false });
+  message: "Waiting for execution recovery. Your message is saved.", recoveryActionId: holdId, awaitsStart: true });
 
 /**
  * Whether what admission wrote while it refused this message stays. The passes send the message until it starts, so the
