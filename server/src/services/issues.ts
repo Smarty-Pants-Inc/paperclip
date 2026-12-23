@@ -4493,6 +4493,8 @@ export type IssueBlockerAttentionRoot = Pick<IssueRow, keyof typeof blockerAtten
 type IssueBlockerAttentionEdge = {
   issueId: string;
   blockerIssueId: string;
+  /** Fork: an open child that has no `blocks` relation to this task. */
+  childOnly?: boolean;
 };
 type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
   executionWorkspaceId?: string | null;
@@ -5096,6 +5098,8 @@ async function listIssueBlockerAttentionMap(
 
 type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
   pendingFinalize: boolean;
+  /** Fork: 0 for a `blocks` relation, also when that blocker is a child. 1 for a child only. */
+  edgeKind: number;
   capped: boolean;
 };
 
@@ -5320,6 +5324,7 @@ async function readBlockerGraphSingleQuery(
         e."executionPolicy",
         e."executionState",
         e."pendingFinalize",
+        e."edgeKind",
         false as "capped"
       from deduped_edges e
       order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
@@ -5343,6 +5348,7 @@ async function readBlockerGraphSingleQuery(
         null::jsonb as "executionPolicy",
         null::jsonb as "executionState",
         false as "pendingFinalize",
+        0 as "edgeKind",
         true as "capped"
       where (select capped from edge_status)
     )
@@ -5489,7 +5495,7 @@ async function readIssueBlockerAttentionBatch(
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
       if (edges.some((edge) => edge.blockerIssueId === row.blockerIssueId)) continue;
-      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, childOnly: row.edgeKind === 1 });
       edgesByIssueId.set(row.issueId, edges);
       edgeCount += 1;
     }
@@ -5683,7 +5689,7 @@ async function readIssueBlockerAttentionBatch(
       const unresolvedExplicitBlockerRows = allUnresolvedExplicitRows.slice(0, rowLimit);
       fetchedRows += unresolvedExplicitBlockerRows.length + childRows.length;
       let complete = explicitComplete && childRows.length < rowLimit;
-      for (const row of [...unresolvedExplicitBlockerRows, ...childRows]) {
+      for (const [index, row] of [...unresolvedExplicitBlockerRows, ...childRows].entries()) {
         if (!row.issueId) continue;
         observedNodes.set(row.blockerIssueId, row);
         const observed = observedChildrenByParent.get(row.issueId) ?? new Set<string>();
@@ -5703,7 +5709,9 @@ async function readIssueBlockerAttentionBatch(
         const edges = edgesByIssueId.get(row.issueId) ?? [];
         if (edges.some(edge => edge.blockerIssueId === row.blockerIssueId)) continue;
         if (edgeCount >= BLOCKER_ATTENTION_MAX_NODES * 2) { complete = false; continue; }
-        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId });
+        // Relations come first, so a child that is also a blocker keeps its relation.
+        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId,
+          childOnly: index >= unresolvedExplicitBlockerRows.length });
         edgesByIssueId.set(row.issueId, edges);
         edgeCount++;
       }
@@ -6191,6 +6199,12 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
+  // Fork: recovery blocked the task itself, not its children. While its own save or continuation check
+  // is pending, open children alone need no person. A `blocks` relation still counts, also to a child.
+  const saveCoversChildren = (issueId: string, edges: IssueBlockerAttentionEdge[]) =>
+    edges.length > 0 && savingFilesIssueIds.has(issueId) && expanded.has(issueId) &&
+    edges.every((edge) => edge.childOnly);
+
   type PathClassification = {
     covered: boolean;
     stalled: boolean;
@@ -6302,6 +6316,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    if (node.status === "blocked" && saveCoversChildren(node.id, downstream)) {
+      return { covered: true, stalled: false, sampleBlockerIdentifier: nodeSample, sampleStalledBlockerIdentifier: null };
+    }
     if (downstream.length > 0) {
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
@@ -6422,7 +6439,8 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
-    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id) ||
+      saveCoversChildren(root.id, topLevelEdges);
     if (topLevelEdges.length === 0) {
       // An empty edge list can also mean the graph ran out of budget. Only the
       // direct probe or a complete expansion proves the save is the only wait.
