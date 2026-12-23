@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
@@ -56,6 +56,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   manifestSha256: string;
   /** The allocation the backup restores into. Its own missing state never proves a retired source. */
   targetProviderLeaseId?: string | null;
+  /** Fork: only answer whether a restore would be allowed now, before any run exists for it. Claims nothing. */
+  readOnly?: boolean;
 }): Promise<boolean> {
   if (!input.manifest.sourceProviderLeaseId || input.manifest.normalizedSessionId !== input.normalizedSessionId
     || input.manifest.sourceProviderLeaseId === input.targetProviderLeaseId) return false;
@@ -126,7 +128,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
     if (later.length) return false;
-    if (!idleSource) return true;
+    if (!idleSource || input.readOnly) return true;
     if (await supersedeIdleWarmSource(db, lease, input)) return true;
     // Retry once only if a background stop-only settlement (pending_cleanup ->
     // released) raced the CAS on the first read.
@@ -193,6 +195,25 @@ async function priorRestoreClaimStillHolds(
 }
 
 /**
+ * Fork: whether the conversation as this run saved it can be opened in another sandbox, as the records stand now: it is still
+ * the session's current save, and the sandbox it was made in allows the restore. Changes nothing. False when in doubt.
+ */
+export async function savedConversationOpensElsewhere(db: Db, input: { companyId: string; issueId: string; writerRunId: string; sessionId: string }): Promise<boolean> {
+  const saves = await db.select({ scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(
+    eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, input.issueId),
+    eq(nativeHarnessBackups.runId, input.writerRunId), eq(nativeHarnessBackups.status, "current")));
+  if (saves.length !== 1) return false;
+  const leases = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
+      sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${saves[0]!.manifest}`));
+  const stamp = leases.map(lease => lease.providerLeaseId ? readNativeHarnessBackupStamp(lease.stamp, lease.providerLeaseId) : null)
+    .find(value => value !== null && value.sessionScopeSha256 === saves[0]!.scope && value.normalizedSessionId === input.sessionId);
+  if (!stamp) return false;
+  return retiredSourceAuthorizesNativeBackupRestore(db, { companyId: input.companyId, currentRunId: randomUUID(), normalizedSessionId: input.sessionId,
+    manifest: stamp, manifestSha256: stamp.manifestSha256, readOnly: true });
+}
+
+/**
  * A warm reusable lease whose run has ended and that no run holds. Its sandbox
  * may still be running, but only a run does provider work there, and the
  * caller's later-work check proves none did after the backup. A pending
@@ -240,5 +261,7 @@ async function settledRestoreHoldRetiresSource(db: Db, lease: typeof environment
   // more final. Every other stop-and-retain receipt check stays strict.
   if (!hasConfirmedSandboxStopAndRetain({ ...lease, expiresAt: null })) return false;
   // Includes the dirty remote writer source (`preparedRemoteWorkspaceSource`).
-  return !await nativeWorkspaceExportPendingForLease(db, lease);
+  // Fork: files that were given up and are held there for a person do not bind the conversation. Restoring its saved state
+  // into another sandbox changes nothing in this one, which stays stopped with those files.
+  return !await nativeWorkspaceExportPendingForLease(db, lease, { destructive: false });
 }

@@ -1,3 +1,4 @@
+import { lookAtOwnSave } from "../fresh-workspace-continuation.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -5584,6 +5585,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const reportDeferred = opts.onDeferredIssueWake;
       const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
 
+      // Fork: a Retry, or a message that waited, may go on from the task's last save. The store is asked now, not while the task is locked.
+      const savedFolder = opts.taskRetryRequestId || opts.queuedCommentRequestId
+        ? await lookAtOwnSave(db, { companyId: agent.companyId, issueId, retry: Boolean(opts.taskRetryRequestId) }) : undefined;
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
           companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
@@ -6298,7 +6302,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
             queuedCommentRequestId: savedResultAnswerId ? undefined : opts.queuedCommentRequestId,
             resumingSavedResultAnswer: Boolean(savedResultAnswerId),
-            taskRetryRequestId: opts.taskRetryRequestId,
+            taskRetryRequestId: opts.taskRetryRequestId, savedFolder,
             ...(durableRequest?.resumeDeferred && !failedChatRetry ? { durableChatRequest: durableRequest } : {}),
             interactionPayload: payload,
             reconciliation: reconciledSourceRunId && reconciledRecoveryActionId ? {
