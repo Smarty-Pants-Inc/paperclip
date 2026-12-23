@@ -112,4 +112,25 @@ const support = await getEmbeddedPostgresTestSupport();
     await vi.waitFor(() => expect(page.received.some(event => event.payload.round === 11)).toBe(true), { timeout: 5_000 });
     expect(page.calls).toEqual(Array(PAGES).fill(1));
   }, 60_000);
+
+  it("tells the pages of a lost comment while another company's output keeps filling every batch", async () => {
+    const page = await server(), other = randomUUID();
+    await page.arrives();
+    const before = [...page.calls];
+    const log = (chunk: string) => publishLiveEvent({ companyId: other, type: "heartbeat.run.log", payload: { chunk } });
+    const chunk = "x".repeat(6_400), large = "y".repeat(6_730);
+    // The queue overflows with the comment in it. After that, each second, more output than the queue holds, and at the tick
+    // exactly as much as one batch takes.
+    publishLiveEvent({ companyId: page.companyId, type: "activity.logged", payload: { action: "issue.comment_added" } });
+    for (let second = 0; second < 5; second += 1) {
+      const started = performance.now();
+      for (let index = 0; index < 165; index += 1) log(chunk);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, started + 935 - performance.now())));
+      for (let index = 0; index < 32; index += 1) log(large);
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    const during = page.calls.map((calls, index) => calls - before[index]!);
+    console.log("lost comment", JSON.stringify({ during }));
+    expect(during, "calls while the output goes on").toEqual(Array(PAGES).fill(1));
+  }, 30_000);
 });

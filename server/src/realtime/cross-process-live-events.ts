@@ -228,8 +228,9 @@ export function registerCrossProcessLiveEvents(db: Db) {
     if (!overdue && (now < lost.quietAt || packLiveEventBatch(publisher, sequence + 1, queue).length < queue.length)) return;
     const marker = gap(lost.unknown ? undefined : [...lost.companies]);
     lost = undefined;
-    if (overdue) queue.unshift(marker);
-    else queue.push(marker);
+    // First, so that it goes out with this very batch. Behind a queue that fills one batch it would wait, and be carried on
+    // by every further overflow.
+    queue.unshift(marker);
     queuedBytes += marker.bytes;
   }
 
