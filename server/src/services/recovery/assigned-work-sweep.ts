@@ -1106,7 +1106,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         if (!existingLimitHold) {
           // Fork: a wait for a computer ends here, and its card says so.
           const waited = claimed.resolvedHold ? await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
-            .where(eq(issueRecoveryActions.id, claimed.resolvedHold.id)).then(rows => readSetupWait(rows[0]?.evidence)) : null;
+            .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, claimed.resolvedHold.id))).then(rows => readSetupWait(rows[0]?.evidence)) : null;
           const stopped = waited ? { ...waited, stoppedAt: at.toISOString() } : null;
           await tx.insert(issueRecoveryActions).values({
             companyId: issue.companyId,
