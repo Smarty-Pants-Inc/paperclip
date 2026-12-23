@@ -332,7 +332,7 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
@@ -2470,11 +2470,17 @@ function createSandboxEnvironmentDriver(
         const onlyCopy = awaitingLease && input.adapterType === "paperclip_runner"
           && await replacedSandboxUnsaved(db, awaitingLease) && (await filterUnprotectedReusableCandidates([awaitingLease])).length
           ? awaitingLease : null;
-        const reusableLease = ownLease ?? (onlyCopy && await tryRetiredSandboxOnceMore(db, onlyCopy, input.heartbeatRunId!));
-        // A cleanup works on it, longer than the wait above. It is kept, so this start is tried again rather than going on without it.
-        if (onlyCopy && !reusableLease && isPendingCleanupInFlight((await environmentsSvc.getLeaseById(onlyCopy.id))?.metadata)) {
-          throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: onlyCopy.providerLeaseId! });
+        const onceMore = async () => onlyCopy && await tryRetiredSandboxOnceMore(db, onlyCopy, input.heartbeatRunId!);
+        let triedLease = await onceMore();
+        if (onlyCopy && !triedLease) {
+          // A cleanup works on it, longer than the wait above. It is kept, so this start is tried again rather than going on without it.
+          if (isPendingCleanupInFlight((await environmentsSvc.getLeaseById(onlyCopy.id))?.metadata)) {
+            throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: onlyCopy.providerLeaseId! });
+          }
+          // Or that cleanup has ended just now.
+          triedLease = await onceMore();
         }
+        const reusableLease = ownLease ?? triedLease;
         const replacedLease = reusableLease ?? awaitingLease;
 
         let providerLease: PluginEnvironmentLease | null = null;
@@ -2559,7 +2565,8 @@ function createSandboxEnvironmentDriver(
                       runId: input.heartbeatRunId ?? undefined,
                       config: workerConfig,
                       providerLeaseId: reusableLeaseProviderId,
-                      leaseMetadata: reusableLease.metadata ?? undefined,
+                      // Fork: what the server owes this sandbox is no part of it. A provider can hand back all it gets.
+                      leaseMetadata: withoutReplacementMarker(reusableLease.metadata) ?? undefined,
                       leaseStatus: reusableLease.status,
                       lastRun,
                     },
@@ -2788,7 +2795,7 @@ function createSandboxEnvironmentDriver(
           pluginKey: pluginProvider.resolved.plugin.pluginKey,
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
-          ...sanitizedProviderMetadata,
+          ...withoutReplacementMarker(sanitizedProviderMetadata),
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
