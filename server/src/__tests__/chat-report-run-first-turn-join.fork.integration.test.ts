@@ -237,6 +237,37 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect(report).toMatchObject({ status: "superseded", responseCommentId: posted.id });
   }, 120_000);
 
+  // A deleted task takes its report along, and only a report's receipt says that the turn's reply also answered the message.
+  it.each(["the only", "one of two"] as const)("a joined message is answered once when %s reported task is deleted meanwhile", async which => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport(), reports = [f.deliveryId];
+    if (which === "one of two") {
+      const taskId = randomUUID(), id = randomUUID();
+      await db.insert(issues).values({ id: taskId, companyId: f.companyId, identifier: `CH${f.companyId.slice(0, 6).toUpperCase()}-3`, title: "Other task",
+        status: "done", priority: "medium", assigneeAgentId: f.agentId });
+      await db.insert(chatTaskHandoffs).values({ taskId, companyId: f.companyId, conversationId: f.issueId, agentId: f.agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id, companyId: f.companyId, taskId, statusVersion: 1, status: "queued", targetRunId: f.reportRunId });
+      reports.push(id);
+    }
+    const message = await send(f, "Did the export include March?");
+    await seal(f);
+    expect(await sealed(f)).toEqual([message]);
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ chatCompletionDeliveryIds: reports,
+      chatCompletionUpdates: reports.map(id => ({ id })) })}::jsonb` }).where(reportScope(f));
+    await accept(f);
+    await issueService(db).remove(f.taskId);
+    const body = "The task is done, and about your question: yes.";
+    await assistantMessage(f, body);
+    const answers = await issueService(db).addComment(f.issueId, body, { agentId: f.agentId, runId: f.reportRunId },
+      { authorizationReason: "paperclip_runner_protocol", completionReply: true }).then(() => 1, () => 0);
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(answers + (await runsTaking(f, message)).length, "one answer").toBe(1);
+    expect(answers, "the turn's own answer stands while a report is left").toBe(which === "the only" ? 0 : 1);
+    expect(await delivered(f, [message])).toEqual(which === "the only" ? [] : [message]);
+    expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).has(f.issueId)).toBe(which === "the only");
+  }, 120_000);
+
   it.each([["ON", "true"], ["OFF", "false"]] as const)("a joined message gets its own run when the report run posts a progress note and its final reply is refused (cross-process work %s)", async (_arm, crossProcess) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
     const f = await chatWithQueuedReport();

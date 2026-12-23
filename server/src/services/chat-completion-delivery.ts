@@ -12,6 +12,7 @@ import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
+import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
@@ -404,6 +405,7 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
   if (!run || ids(run).length === 0) return null;
   const rows = await tx.select().from(deliveries).where(and(eq(deliveries.companyId, run.companyId), inArray(deliveries.id, ids(run))));
   const admitted = Array.isArray(run.contextSnapshot?.chatCompletionUpdates) && run.contextSnapshot.chatCompletionUpdates.length > 0;
+  let left = 0;
   for (const delivery of rows) {
     // Match the status writer's task-first lock order, then reload the outbox
     // row so a concurrent reopen cannot leave us with its pre-commit snapshot.
@@ -411,6 +413,7 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
     const row = await loadAudience(tx, delivery.id);
     // A task that was deleted meanwhile took its report with it. The answer about the others stays.
     if (!row && admitted) continue;
+    left += 1;
     if (!row || row.source?.id !== issueId || row.handoff.agentId !== run.agentId || !sameConversation(row) ||
       !admitted && !current(row)) throw new ChatCompletionSupersededError();
     if (row.delivery.responseCommentId) {
@@ -420,6 +423,10 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
     if (!["queued", "superseded"].includes(row.delivery.status) || row.delivery.targetRunId !== runId) throw new ChatCompletionSupersededError();
   }
   if (!admitted && rows.length !== ids(run).length) throw new ChatCompletionSupersededError();
+  // Only a report's receipt says that this reply also answered the person's message that joined the turn. With no report left the
+  // message would be answered a second time, so this reply is refused and the message gets the one answer of its own.
+  const joined = run.contextSnapshot?.[FIRST_TURN_QUEUED_INPUT_KEY] as { runId?: unknown; commentIds?: unknown } | undefined;
+  if (!left && joined?.runId === run.id && Array.isArray(joined.commentIds) && joined.commentIds.length) throw new ChatCompletionSupersededError();
   return null;
 }
 /** The opening reply owns only the frozen input; later steering requires explicit attribution.
@@ -458,9 +465,10 @@ export async function leavesOldReopenedAnswer(tx: Connection, run: Pick<Run, "id
   if (!reported.length || !run.finishedAt || run.finishedAt.getTime() > Date.now() - REOPENED_ANSWER_WINDOW_MS) return false;
   const mine = reportsOfRun(run, reported);
   await setReopenedReportsAside(tx, mine);
-  const [lost] = await tx.select({ id: deliveries.id }).from(deliveries).where(and(mine, eq(deliveries.status, "superseded"),
-    isNull(deliveries.responseCommentId))).limit(1);
-  if (!lost) return false;
+  const found = await tx.select({ status: deliveries.status, responseCommentId: deliveries.responseCommentId }).from(deliveries)
+    .where(and(eq(deliveries.companyId, run.companyId), inArray(sql<string>`${deliveries.id}::text`, reported)));
+  // A report whose task was deleted is gone, and as outdated as one that was set aside.
+  if (found.length === reported.length && !found.some(report => report.status === "superseded" && !report.responseCommentId)) return false;
   if ((run.resultJson?.responsePublication as { state?: unknown } | undefined)?.state === "failed") return true;
   const now = new Date().toISOString();
   await tx.update(heartbeatRuns).set({ updatedAt: new Date(), resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({

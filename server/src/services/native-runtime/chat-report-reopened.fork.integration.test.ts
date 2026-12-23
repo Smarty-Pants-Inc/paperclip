@@ -229,7 +229,7 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     expect(await deliveries(taskId!)).toMatchObject([{ id: report.id, status: "superseded", responseCommentId: lines[0]!.id }]);
   }, 240_000);
 
-  boxIt.each(["a moment", "23 hours", "25 hours"] as const)("the server's repair pass finds an answer that the end of the run couldn't post, %s later", async later => {
+  boxIt.each(["a moment", "23 hours", "25 hours", "25 hours and the task's deletion"] as const)("the server's repair pass finds an answer that the end of the run couldn't post, %s later", async later => {
     const [taskId] = await reported();
     await t.db.execute(sql.raw(`create or replace function no_reply() returns trigger language plpgsql as $$ begin
       raise exception 'the comment was not saved'; end $$;
@@ -240,11 +240,12 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     await t.db.execute(sql.raw("drop trigger no_reply on issue_comments"));
     await lastWords(run, "The ledgers are counted: 12.");
     if (later !== "a moment") await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - parseInt(later) * 3_600_000) }).where(eq(heartbeatRuns.id, run.id));
+    if (later.endsWith("deletion")) await issueService(t.db).remove(taskId!);
     const work = nativeResponsePresentationWork(t.db), scope = { companyId: t.companyId, issueId: t.issueId, runId: run.id };
     const found = await work.load(scope);
     expect(found).toHaveLength(1);
     await Promise.all([work.check(found[0]!), work.check(found[0]!).catch(() => undefined)]);
-    const old = later === "25 hours";
+    const old = later.startsWith("25 hours");
     expect(await written(run)).toMatchObject(old ? [] : [{ body: "The ledgers are counted: 12.", createdByRunId: run.id }, line(`${await name(taskId!)} has`)]);
     expect(await work.load(scope)).toEqual([]);
     const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id)).orderBy(asc(heartbeatRunEvents.seq));
@@ -254,7 +255,7 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     expect(more).toEqual([]);
     const [after] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     if (old) expect(after!.resultJson?.presentationDecision).toBeUndefined();
-    expect((await deliveries(taskId!))[0]!.responseCommentId === null).toBe(old);
+    expect(((await deliveries(taskId!))[0]?.responseCommentId ?? null) === null).toBe(old);
     expect(kept, "the run keeps that its answer was not posted").toBeDefined();
     expect(JSON.stringify(kept!.payload), "and no text of it").not.toContain("Checked.");
   }, 240_000);
