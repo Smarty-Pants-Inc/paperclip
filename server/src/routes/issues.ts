@@ -24146,7 +24146,8 @@ export function issueRoutes(
               entityType: "instance_settings",
               entityId: settings.id,
               details: {
-                general: settings.general,
+                // Fork: only what this vote changed. The settings name other companies' models and connections too.
+                general: { feedbackDataSharingPreference: settings.general.feedbackDataSharingPreference },
                 changedKeys: ["feedbackDataSharingPreference"],
                 source: "issue_feedback_vote",
               },

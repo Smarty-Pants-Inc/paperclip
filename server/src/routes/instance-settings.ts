@@ -168,7 +168,7 @@ export function instanceSettingsRoutes(
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
     const settings = await svc.get({ withLinkSwitches: true });
-    res.json({ ...settings, experimental: visibleExperimental(settings.experimental, req) });
+    res.json({ ...settings, general: visibleGeneral(settings.general, req), experimental: visibleExperimental(settings.experimental, req) });
   });
 
   router.patch(
