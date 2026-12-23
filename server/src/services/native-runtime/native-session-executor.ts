@@ -79,7 +79,7 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
-import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
+import { piModelRefusalOwners, writerBeforeFallenStart } from "./pi-model-refusal.fork.js";
 // Fork (pi_rpc): a declared successor pack, and the driver it runs.
 import { piPackDriver, readColdPiLaunch, readPiDriverCommandCapability } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
@@ -4757,7 +4757,8 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   allowVerifiedBackup: boolean;
 }): Promise<"suspended" | "not_suspended" | "indeterminate"> {
   const direct = runnerdAuthorityLifecycle(input.root, input.identity);
-  if (direct !== "absent") return direct;
+  // Fork: a receipt that an older run left here says nothing about this one, whose own Runner state is in the save.
+  if (direct !== "absent" && !(direct === "indeterminate" && await pluginRunnerReceiptNamesOlderRun(input, input.root, input.identity))) return direct;
   if (!input.allowVerifiedBackup) return "indeterminate";
   const backup = await verifyNativeHarnessBackupStreamed({
     db: input.db,
@@ -25461,7 +25462,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // receipt. Keep all binding and declared-successor checks on the actual writer.
   const piPackPredecessor = physicalPiPredecessor && remoteTarget && !reattachProviderPack && !input.retainedWarmAttachment
     ? (await piModelRefusalOwners(input.db, input.execution.binding, physicalPiPredecessor.runId, physicalPiPredecessor))?.writer
-      ?? physicalPiPredecessor
+      ?? await writerBeforeFallenStart(input.db, input.execution.binding, physicalPiPredecessor) ?? physicalPiPredecessor
     : physicalPiPredecessor;
   const predecessorProviderDigest = piPackPredecessor
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,

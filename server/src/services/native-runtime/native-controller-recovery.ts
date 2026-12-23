@@ -25,6 +25,7 @@ import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
+import { savedFallenStart } from "./fallen-start.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
@@ -620,6 +621,8 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     || metadata.checkpoint.runnerInstanceId !== source.runnerInstanceId) {
     return { kind: "missing_evidence", reason: "snapshot_digest_or_checkpoint_binding" };
   }
+  const fallen = await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
+  if (fallen) return { kind: "suspended_model_follower", checkpoint: fallen, snapshot: snapshot as unknown as PersistedNativeSession, metadata };
   let checkpoint: DurablePrpCheckpoint | null;
   try {
     checkpoint = await loadNativeRunnerCheckpoint(db, { companyId: input.companyId, issueId: input.issueId, runId: source.id });

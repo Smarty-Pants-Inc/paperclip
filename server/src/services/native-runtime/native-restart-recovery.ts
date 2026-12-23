@@ -249,7 +249,9 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
- * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
+ * the run has ended, only an event its Runner sent proves one. A run that fell while Pi opened the conversation has such events
+ * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
+ * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
  * that held the closed session is looked at again as well, once it was claimed anew after that close.
  */
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
@@ -258,9 +260,9 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
-  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  const { runFellOpeningConversation } = await import("./fallen-start.fork.js");
+  if (!warmSessionOwnerClosed(owner) && !await runFellOpeningConversation(db, owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
@@ -285,7 +287,7 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
     const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
-    if (at) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+    if (at && !await runFellOpeningConversation(db, run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
   }
   return null;
 }
