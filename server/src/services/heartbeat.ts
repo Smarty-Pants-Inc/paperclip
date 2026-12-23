@@ -4573,6 +4573,7 @@ export function heartbeatService(
             activeEnvironmentLease,
             isDotRun,
             projectRepositoryPaths,
+            inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime),
             onCheckpoint: async (metrics) => {
               await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                 message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });
