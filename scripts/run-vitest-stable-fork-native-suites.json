@@ -54,6 +54,8 @@
   "server/src/services/heartbeat/restart-recovery-kept-conversation.fork.integration.test.ts",
   "server/src/services/heartbeat/recovery-checkpoint-writer.fork.integration.test.ts",
   "server/src/services/heartbeat/retry-after-prelaunch.fork.integration.test.ts",
+  "server/src/services/native-runtime/waiting-try-folder.fork.integration.test.ts",
+  "server/src/services/native-runtime/waiting-try-person.fork.integration.test.ts",
   "server/src/services/native-runtime/native-retired-runner-reattach.integration.test.ts",
   "server/src/services/native-runtime/saved-context-one-copy.fork.integration.test.ts",
   "server/src/services/native-runtime/masked-texts-of-one-start.fork.integration.test.ts",

@@ -620,7 +620,7 @@ export async function deliverReconciledExecutions(
         // recorded already continues the task, so it is never a second run.
         // A run stood down before any work (a dispatch refusal or a
         // pre-dispatch resource wait) never continued it.
-        const fresh = action.evidence.freshContinuation as { recordedAt?: unknown } | undefined;
+        const fresh = action.evidence.freshContinuation as { recordedAt?: unknown; refusedBackup?: boolean } | undefined;
         if (fresh && typeof fresh.recordedAt === "string") {
           const [newer] = await db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text <> ${decision.runId}`,
@@ -845,6 +845,7 @@ export async function deliverReconciledExecutions(
             retryOfRunId: decision.runId,
             // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
             ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(fresh?.refusedBackup ? { refusedBackupSourceRunId: decision.runId } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

@@ -107,6 +107,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    if (existsSync(shared + "/write-month")) {
+      renameSync(shared + "/write-month", shared + "/month-written");
+      if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
+      appendFileSync("month.txt", "March");
+    }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
       return;
@@ -262,6 +267,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
+    reopenRecordedFolder?: boolean;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -352,7 +358,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
-      return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
+      // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
+      const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
+      return { providerLeaseId: id, metadata: { remoteCwd } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
@@ -472,6 +480,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
+    writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,

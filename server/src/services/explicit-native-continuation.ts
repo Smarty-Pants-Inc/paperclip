@@ -68,7 +68,8 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "issueId" | "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "runtimeMode" |
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "contextSnapshot" |
   "runnerProfileJson" | "processPid" | "processGroupId" | "processStartedAt" |
-  "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage">;
+  "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage" |
+  "responsibleUserId">; // Fork: whose run it was
 // `nativeQuestionCancellation` is read only as a requested stop's mark (hasRequestedStopMark).
 const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", CHAT_CONVERSATION_ID_KEY,
   "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId",
@@ -100,6 +101,7 @@ const continuationRunFields = {
   processStartedAt: heartbeatRuns.processStartedAt, sessionIdAfter: heartbeatRuns.sessionIdAfter,
   controllerBootId: heartbeatRuns.controllerBootId, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
   executionStage: heartbeatRuns.executionStage,
+  responsibleUserId: heartbeatRuns.responsibleUserId, // Fork
 };
 const terminal = ["failed", "interrupted", "timed_out", "cancelled"];
 const PREVIOUS_EXECUTION_UNVERIFIED = "Paperclip can't confirm that the previous attempt stopped before it started work, so Retry can't continue from it. Your message is saved.";
@@ -949,7 +951,10 @@ export async function admitExplicitNativeContinuation(input: {
       },
     }).where(eq(issueRecoveryActions.id, action.id));
   }
-  if (unrecoverable) {
+  // Fork: another person's start can still prove the task's folder and keep it. It says at its start what it had to leave.
+  const saidAtTheStart = !input.taskRetryRequestId && !retry && readiness?.mode === "fresh_isolated_workspace"
+    && sources.some(run => run.id === readiness.sourceRunId && run.responsibleUserId !== actorId);
+  if (unrecoverable && !saidAtTheStart) {
     const { issueService } = await import("./issues.js");
     await issueService(db).addComment(issueId, unrecoverableSavedFilesNotice(unrecoverable), {}, {
       authorType: "system",
