@@ -3645,7 +3645,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (resolvedPersonQueues.has(key)) continue;
       // Fork: a message that was written after a Stop and refused once waits in silence while the stopped run is ending. When nothing
       // of that goes on any more, it is tried once again here, and its person is told. Any other message with such a wait is left alone.
-      const waitReason = String(parseObject(hinted.payload?.executionWait).reason);
+      const waitReason = readNonEmptyString(parseObject(hinted.payload?.executionWait).reason) ?? "execution_recovery";
       const inSilence = waitReason !== "execution_recovery" && !(action.outcome === "false_positive"
         && ["previous_execution_unverified", "execution_settling", "remote_cleanup"].includes(waitReason));
       if (inSilence && (stoppedRunStillEnds(action) || Date.now() < hinted.requestedAt.getTime() + PUT_AWAY_MS)) continue;
