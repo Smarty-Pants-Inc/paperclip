@@ -230,6 +230,7 @@ describe("a task on hold after a failed setup", () => {
       await f.patch({ status: "blocked", unblockDescriptor: { owner: { userId }, action: "Choose the price list." } });
     } },
     { who: "the agent blocks it with a comment", act: (f: Held) => f.patchAsAgent({ status: "blocked", comment: "Waiting for the new price list." }) },
+    { who: "the agent blocks it with a comment minutes later", minutes: 5, act: (f: Held) => f.patchAsAgent({ status: "blocked", comment: "Waiting for the new price list." }) },
     { who: "another run of the agent reports a reason", act: (f: Held) => f.finishedRun("blocked") },
     { who: "a person parks it", act: (f: Held) => f.patch({ status: "backlog" }) },
     { who: "a person closes it", act: (f: Held) => f.patch({ status: "cancelled" }) },
