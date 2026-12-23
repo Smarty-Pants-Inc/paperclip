@@ -1,8 +1,9 @@
 import { and, eq, inArray, isNotNull, not, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { executionBlockerPredicate } from "../execution-blocker.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 
@@ -14,6 +15,9 @@ export async function settleAnsweredFailureNotice(db: Db, scope: { companyId: st
   const answered = await db.select({ id: issueRecoveryActions.id }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.issueId, scope.issueId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed"), isNotNull(nativeRunFinalizations.resultId)))
+    // A result can also say that the turn failed: then nobody has answered.
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.companyId, scope.companyId), eq(nativeRunResults.runId, heartbeatRuns.id),
+      eq(nativeRunResults.id, nativeRunFinalizations.resultId), nativeSuccessfulTerminalCondition(nativeRunResults.resultJson)))
     .innerJoin(failed, and(eq(failed.companyId, scope.companyId), eq(failed.nativeIssueId, scope.issueId), eq(failed.status, "failed"),
       eq(failed.agentId, heartbeatRuns.agentId), eq(failed.responsibleUserId, heartbeatRuns.responsibleUserId),
       sql`${failed.id}::text = ${heartbeatRuns.contextSnapshot}->>'previousRunId'`))

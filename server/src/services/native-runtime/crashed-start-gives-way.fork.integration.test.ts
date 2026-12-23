@@ -9,7 +9,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -138,21 +138,23 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const failed = (await t.runs()).at(-2)!, scope = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
     const [card] = await t.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId),
       eq(issueRecoveryActions.cause, "native_provider_process_crashed"), sql`${issueRecoveryActions.evidence}->>'runId' = ${failed.id}`));
-    const after = async (evidence: Record<string, unknown>, person: string = t.owner) => {
+    const after = async (evidence: Record<string, unknown>, person: string = t.owner, turn = "completed") => {
       let status: string | undefined;
       const undo = new Error("undo");
       await expect(t.db.transaction(async tx => {
         const db = tx as unknown as typeof t.db;
         await tx.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, evidence: { ...card!.evidence, ...evidence } }).where(eq(issueRecoveryActions.id, card!.id));
         if (person !== t.owner) await tx.update(heartbeatRuns).set({ responsibleUserId: person }).where(eq(heartbeatRuns.id, last.id));
+        if (turn !== "completed") await tx.update(nativeRunResults).set({ resultJson: sql`jsonb_set(${nativeRunResults.resultJson} - 'acceptedOutcome', '{terminal}',
+          ${nativeRunResults.resultJson}->'terminal' || '{"runTerminalState":"failed","turnTerminalState":"failed"}'::jsonb)` }).where(eq(nativeRunResults.runId, last.id));
         await settleAnsweredFailureNotice(db, scope);
         [{ status }] = await tx.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions).where(eq(issueRecoveryActions.id, card!.id)) as [{ status: string }];
         throw undo;
       })).rejects.toBe(undo);
       return status;
     };
-    expect([await after({}), await after({ runId: firstId }), await after({ systemRecovery: { ...card!.evidence.systemRecovery as object, state: "running" } }), await after({}, "somebody else")])
-      .toEqual(["resolved", "active", "active", "active"]);
+    expect([await after({}), await after({ runId: firstId }), await after({ systemRecovery: { ...card!.evidence.systemRecovery as object, state: "running" } }), await after({}, "somebody else"),
+      await after({}, t.owner, "failed")]).toEqual(["resolved", "active", "active", "active", "active"]);
   }
 
   boxIt.each([["Retry", false], ["Retry", true], ["the server's own repeat", true]] as const)(
