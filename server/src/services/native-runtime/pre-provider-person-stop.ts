@@ -1,5 +1,6 @@
-import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { heartbeatRunEvents, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
 
@@ -40,9 +41,8 @@ export function isUnacknowledgedPersonRunOnlyStop(
     (cancellation.acknowledgementAuditId === undefined || cancellation.acknowledgementAuditId === null);
 }
 
-/** Ours (fork). Whether the run's own events show provider work or a
- * runner-sourced record. Uses the same event set as restart recovery's
- * provider-process and runner evidence reads. */
+/** Ours (fork). Keep the hold if the server requested a process, even
+ * before sign-in. A local Runner can have work in its own journal then. */
 export async function hasNativeProviderOrRunnerEvidence(
   tx: Pick<Db, "select">, run: { companyId: string; id: string; nativeIssueId: string | null },
 ): Promise<boolean> {
@@ -50,13 +50,7 @@ export async function hasNativeProviderOrRunnerEvidence(
     .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
       inArray(heartbeatRunEvents.eventType, [...PROVIDER_WORK_EVIDENCE_EVENT_TYPES])))
     .limit(1);
-  if (providerEvent) return true;
-  const [runnerEvent] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
-    .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-      or(isNotNull(heartbeatRunEvents.sourceEventId),
-        inArray(heartbeatRunEvents.eventType, ["adapter.invoke", "tool.execution.started"]))))
-    .limit(1);
-  if (runnerEvent || !run.nativeIssueId) return true;
+  if (providerEvent || !run.nativeIssueId || await hasNativeExecutionStartEvidence(tx, run)) return true;
   // The controller journals commands before dispatch. A claim by itself is
   // not work, but a compacted or unreadable journal cannot rule work out.
   try {
