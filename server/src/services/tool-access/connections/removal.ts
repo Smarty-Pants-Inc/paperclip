@@ -25,12 +25,12 @@ import { emitChatChannelDisconnectedAfterCommit } from "../../chat-channels/tele
 import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolInvocations, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
-import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary } from "@paperclipai/shared";
+import { connectionCredentialConfigPath, type ToolConnectionRemovalResult, type ToolConnectionRemovalSummary, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
 import { forgetMcpHttpSessions } from "../../mcp-http.js";
-import { secretService } from "../../secrets.js";
+import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
 import { createToolRuntimeSupervisor } from "../../tool-runtime-supervisor.js";
 import { vercelConnectIntegrationStatus, vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
@@ -51,6 +51,75 @@ function asRecord(value: unknown): Record<string, unknown> {
  * removal that is retried after a provider failure must still recognise it.
  */
 const CONNECTION_OWNED_SECRET_KEY_PREFIX = "tool_app.";
+
+/**
+ * Whether a company secret is one this connection does not own outright, by
+ * the two tests `classifyConnectionSecrets` applies before a removal destroys
+ * one: its key is outside the namespace only connection setup mints (an
+ * operator made it by hand), or something outside this connection names it.
+ * Writing such a secret changes what its other holders read. A secret that is
+ * not a company secret, or is missing, answers false.
+ *
+ * A key in that namespace does not prove the connection made the secret: an
+ * operator can choose such a key. A reconnect also requires its ref's
+ * `madeByConnection` mark before it rotates a secret in place, and asks
+ * `companySecretHeldBeyondPath`, which also counts this connection's own
+ * other paths and grants.
+ */
+export async function companySecretHeldBeyondConnection(
+  db: Parameters<typeof findSecretConsumers>[0],
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
+  secretId: string,
+): Promise<boolean> {
+  const [secret] = await db.select({ key: companySecrets.key, scope: companySecrets.scope })
+    .from(companySecrets)
+    .where(and(eq(companySecrets.companyId, connection.companyId), eq(companySecrets.id, secretId)))
+    .limit(1);
+  if (secret?.scope !== "company") return false;
+  if (!secret.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)) return true;
+  return (await findSecretConsumers(db, {
+    companyId: connection.companyId, connectionId: connection.id, secretIds: [secretId],
+    removingConnection: true, liveOnly: false,
+  })).has(secretId);
+}
+
+/**
+ * Whether anything but the one ref a reconnect replaces names a company
+ * secret: a ref of this connection at another config path, a grant of this
+ * connection other than the one the reconnect rewrites at that path, or any
+ * holder outside this connection (`companySecretHeldBeyondConnection`).
+ * Rotating such a secret in place would change what that other holder sends.
+ * `rewrittenGrantId` names the grant whose ref at `configPath` the reconnect
+ * replaces; with none, it is the active default organization grant, which a
+ * connection-level reconnect brings into line at that path.
+ */
+export async function companySecretHeldBeyondPath(
+  db: Parameters<typeof findSecretConsumers>[0],
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "credentialRefs" | "credentialSecretRefs">,
+  input: { secretId: string; configPath: string; rewrittenGrantId: string | null },
+): Promise<boolean> {
+  const path = connectionCredentialConfigPath({ name: input.configPath });
+  const atOtherPath = (ref: { secretId: string }, refPath: string) =>
+    ref.secretId === input.secretId && refPath !== path;
+  if (connection.credentialRefs.some((ref) => atOtherPath(ref, connectionCredentialConfigPath(ref)))
+    || connection.credentialSecretRefs.some((ref) => atOtherPath(ref, connectionCredentialConfigPath({ name: ref.configPath }))))
+    return true;
+  const grants = await db.select({
+    id: connectionGrants.id, kind: connectionGrants.kind, isDefault: connectionGrants.isDefault,
+    status: connectionGrants.status, credentialSecretRefs: connectionGrants.credentialSecretRefs,
+  }).from(connectionGrants).where(and(
+    eq(connectionGrants.companyId, connection.companyId),
+    eq(connectionGrants.connectionId, connection.id),
+  ));
+  const rewritten = (grant: (typeof grants)[number]) => input.rewrittenGrantId
+    ? grant.id === input.rewrittenGrantId
+    : grant.kind === "organization" && grant.isDefault && grant.status === "active";
+  if (grants.some((grant) => (grant.credentialSecretRefs ?? []).some((ref) =>
+    ref.secretId === input.secretId
+      && (!rewritten(grant) || connectionCredentialConfigPath({ name: ref.configPath }) !== path))))
+    return true;
+  return companySecretHeldBeyondConnection(db, connection, input.secretId);
+}
 
 /** Token fields a legacy row may have inlined into `config.oauth`. */
 export const INLINE_OAUTH_TOKEN_FIELDS = [
@@ -118,17 +187,26 @@ export function createConnectionRemoval(db: Db, { options, secrets, runtimeSuper
    * either way. Retaining a secret nobody can reach is a leak of an unused row;
    * deleting one another target still resolves is an outage, so the ambiguous
    * case fails towards retention.
+   *
+   * A `tool_app.` key alone does not prove the connection made a company
+   * secret: an operator can choose such a key and name the secret in an edit,
+   * at any config path, `oauth.` and `railway.` ones included. A company
+   * secret is owned only when a ref of this connection or its grants that
+   * names it carries the `madeByConnection` mark, which only the connection's
+   * own setup, reconnect and sign-in flows write when they create the secret;
+   * no request can set it. A secret without it is retained.
    */
 async function classifyConnectionSecrets(
     connection: typeof toolConnections.$inferSelect,
     secretIds: string[],
-  ): Promise<{ owned: string[]; retained: string[] }> {
+    grants: Array<{ credentialSecretRefs: ToolCredentialSecretRef[] | null }>,
+  ): Promise<{ owned: string[]; retained: string[]; heldElsewhere: Set<string> }> {
     const unique = [
       ...new Set(
         secretIds.filter((id) => typeof id === "string" && id.length > 0),
       ),
     ];
-    if (unique.length === 0) return { owned: [], retained: [] };
+    if (unique.length === 0) return { owned: [], retained: [], heldElsewhere: new Set() };
 
     const secretRows = await db
       .select({
@@ -151,6 +229,9 @@ async function classifyConnectionSecrets(
       removingConnection: true, liveOnly: false,
     });
 
+    const secretRefs = [...connection.credentialSecretRefs, ...grants.flatMap((grant) => grant.credentialSecretRefs ?? [])];
+    const markedByConnection = new Set(secretRefs.filter((ref) => ref.madeByConnection === true).map((ref) => ref.secretId));
+
     const definitionIds = secretRows.flatMap((row) => row.userSecretDefinitionId ? [row.userSecretDefinitionId] : []);
     const definitions = definitionIds.length ? await db.select().from(userSecretDefinitions)
       .where(and(eq(userSecretDefinitions.companyId, connection.companyId), inArray(userSecretDefinitions.id, definitionIds))) : [];
@@ -169,11 +250,45 @@ async function classifyConnectionSecrets(
       const dedicated = row.scope === "user" && row.userSecretDefinitionId
         ? dedicatedDefinitions.has(row.userSecretDefinitionId)
         : row.scope === "company" && row.userSecretDefinitionId === null
-          && row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX);
+          && row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)
+          && markedByConnection.has(secretId);
       if (dedicated && !referencedElsewhere.has(secretId)) owned.push(secretId);
       else retained.push(secretId);
     }
-    return { owned, retained };
+    return { owned, retained, heldElsewhere: referencedElsewhere };
+  }
+
+  /**
+   * A company secret this connection or its grants hold at a sign-in token
+   * path can be neither bound nor read without a binding, but only while that
+   * ref exists: the checks look for it (`findConnectionOAuthTokenSecretIds` in
+   * secrets.ts). Removal keeps a token it cannot prove it made, such as one an
+   * older sign-in stored without the mark, and then clears the refs. So, before
+   * they go, give each such kept token the `connection_oauth` system purpose,
+   * which the bind and read checks refuse on its own. A secret something
+   * outside this connection holds is left as it is, so its holder can still
+   * read it. This limits use only: whether removal may delete a secret is still
+   * decided by `classifyConnectionSecrets` alone.
+   */
+  async function keepRetainedSignInTokensRestricted(
+    connection: typeof toolConnections.$inferSelect,
+    grants: Array<{ credentialSecretRefs: ToolCredentialSecretRef[] | null }>,
+    retained: string[],
+    heldElsewhere: Set<string>,
+  ) {
+    const tokenPaths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
+    const atTokenPath = new Set([...connection.credentialSecretRefs, ...grants.flatMap((grant) => grant.credentialSecretRefs ?? [])]
+      .filter((ref) => tokenPaths.includes(ref.configPath)).map((ref) => ref.secretId));
+    const secretIds = retained.filter((secretId) => atTokenPath.has(secretId) && !heldElsewhere.has(secretId));
+    if (secretIds.length === 0) return;
+    await db.update(companySecrets)
+      .set({ systemPurpose: "connection_oauth", updatedAt: new Date() })
+      .where(and(
+        eq(companySecrets.companyId, connection.companyId),
+        eq(companySecrets.scope, "company"),
+        isNull(companySecrets.systemPurpose),
+        inArray(companySecrets.id, secretIds),
+      ));
   }
 
   /**
@@ -261,7 +376,7 @@ async function removeConnection(
     let secretsRevoked = 0;
     const providerAccessRemoval = await managedGoogleAccess.prepare(connection, grantRows, actor, {
       removingConnection: true,
-      canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId])).owned.includes(secretId),
+      canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId], grantRows)).owned.includes(secretId),
       removeSecret: async (secretId, expectedVersion) => {
         if (await secrets.remove(secretId, { expectedVersion })) secretsRevoked += 1;
       },
@@ -677,14 +792,16 @@ async function removeConnection(
         (grant.credentialSecretRefs ?? []).map((ref) => ref.secretId),
       ),
     ];
-    const { owned, retained } = await classifyConnectionSecrets(
+    const { owned, retained, heldElsewhere } = await classifyConnectionSecrets(
       connection,
       candidateSecretIds,
+      grantRows,
     );
     for (const secretId of owned) {
       const removed = await secrets.remove(secretId);
       if (removed) secretsRevoked += 1;
     }
+    await keepRetainedSignInTokensRestricted(connection, grantRows, retained, heldElsewhere);
 
     const credentialRefsCleared =
       connection.credentialRefs.length + connection.credentialSecretRefs.length;

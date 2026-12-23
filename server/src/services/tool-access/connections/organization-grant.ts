@@ -1,9 +1,346 @@
 import type { ToolAccessMutationDb } from "../types.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionGrants, toolConnections } from "@paperclipai/db";
+import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
+import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
+import { unprocessable } from "../../../errors.js";
+import { isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
+
+async function companyScopedSecretIds(dbClient: Pick<Db, "select">, companyId: string, secretIds: string[]) {
+  const ids = [...new Set(secretIds)];
+  if (ids.length === 0) return new Set<string>();
+  return new Set((await dbClient
+    .select({ id: companySecrets.id })
+    .from(companySecrets)
+    .where(and(
+      eq(companySecrets.companyId, companyId),
+      eq(companySecrets.scope, "company"),
+      inArray(companySecrets.id, ids),
+    ))).map((row) => row.id));
+}
+
+/**
+ * Refuses, before anything is written, any secret ref that is not a company
+ * secret of this company. A shared or per_user_with_fallback connection's
+ * default organization grant takes the connection's refs, and an organization
+ * grant resolves only company secrets: a personal secret there would replace
+ * a working company credential with one no agent call can use. The refusal
+ * names the list and the entry's index, never a path the request sent.
+ */
+export async function assertCompanyScopedSecretRefs(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  refs: Array<{ secretId: string; placement?: string }>,
+  field: "credentialRefs" | "credentialSecretRefs",
+) {
+  // Of credentialRefs, the header and URL credentials are the ones the grant
+  // must hold a secret ref for.
+  const checked = refs.map((ref, index) => ({ ref, index }))
+    .filter(({ ref }) => field === "credentialSecretRefs" || ref.placement === "header" || ref.placement === "url");
+  const companyScoped = await companyScopedSecretIds(dbClient, companyId, checked.map(({ ref }) => ref.secretId));
+  const other = checked.find(({ ref }) => !companyScoped.has(ref.secretId));
+  if (other) {
+    throw unprocessable("This connection's organization credentials can only use company secrets. Choose a company secret for this credential.", {
+      code: "shared_connection_secret_not_company", field, index: other.index,
+    });
+  }
+}
+
+/** The readers' rule: a ref at `authorization` and one at `credentials.authorization` are at one path. */
+function samePath(configPath: string) {
+  return connectionCredentialConfigPath({ name: configPath });
+}
+
+/**
+ * The config paths at which `next` names another secret or version than
+ * `previous`, stores its ref under another spelling of the path, or names
+ * none: each mapped to the ref `next` holds there, or to null where `next`
+ * holds none. A grant ref left at a bare name no reader matches against a
+ * header named by its full path, so a change of spelling is a change too.
+ */
+export function changedCredentialPaths(
+  previous: ToolCredentialSecretRef[],
+  next: ToolCredentialSecretRef[],
+): Map<string, ToolCredentialSecretRef | null> {
+  const before = new Map(previous.map((ref) => [samePath(ref.configPath), ref]));
+  const after = new Map(next.map((ref) => [samePath(ref.configPath), ref]));
+  const changes = new Map<string, ToolCredentialSecretRef | null>();
+  for (const path of new Set([...before.keys(), ...after.keys()])) {
+    const left = before.get(path);
+    const right = after.get(path);
+    if (left && right && left.configPath === right.configPath && left.secretId === right.secretId
+      && (left.versionSelector ?? "latest") === (right.versionSelector ?? "latest")) continue;
+    changes.set(path, right ?? null);
+  }
+  return changes;
+}
+
+function activeDefaultOrganizationGrantWhere(connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) {
+  return and(
+    eq(connectionGrants.companyId, connection.companyId),
+    eq(connectionGrants.connectionId, connection.id),
+    eq(connectionGrants.kind, "organization"),
+    eq(connectionGrants.isDefault, true),
+    eq(connectionGrants.status, "active"),
+  );
+}
+
+function grantFollowsConnection(connection: Pick<typeof toolConnections.$inferSelect, "credentialPolicy">) {
+  // A per_user_with_fallback connection's agent calls without a personal
+  // grant read the same default organization grant as a shared one's.
+  return connection.credentialPolicy === "shared" || connection.credentialPolicy === "per_user_with_fallback";
+}
+
+/** `refs` with the ref at each changed path replaced, added or dropped; every other ref stays. */
+function mergeGrantPaths(refs: ToolCredentialSecretRef[], changes: ReadonlyMap<string, ToolCredentialSecretRef | null>) {
+  const placed = new Set<string>();
+  const next: ToolCredentialSecretRef[] = [];
+  for (const ref of refs) {
+    const path = samePath(ref.configPath);
+    if (!changes.has(path)) {
+      next.push(ref);
+      continue;
+    }
+    const replacement = changes.get(path);
+    if (replacement && !placed.has(path)) next.push(replacement);
+    placed.add(path);
+  }
+  for (const [path, replacement] of changes) if (replacement && !placed.has(path)) next.push(replacement);
+  return next;
+}
+
+async function assertOrganizationGrantRefs(dbClient: Pick<Db, "select">, companyId: string, refs: ToolCredentialSecretRef[]) {
+  const companyScoped = await companyScopedSecretIds(dbClient, companyId, refs.map((ref) => ref.secretId));
+  if (refs.some((ref) => !companyScoped.has(ref.secretId))) {
+    throw unprocessable("This connection's organization grant can only use company secrets. Reconnect or edit the credential that names another secret.", {
+      code: "organization_grant_secret_not_company",
+    });
+  }
+}
+
+/**
+ * Checks, before a write that changes the refs at `paths`, that the refs the
+ * active default organization grant keeps at every other path are company
+ * secrets of the connection's company, so that the write can be refused before
+ * it changes anything.
+ */
+export async function assertDefaultOrganizationGrantKeeps(
+  dbClient: ToolAccessMutationDb,
+  connection: typeof toolConnections.$inferSelect,
+  paths: string[],
+) {
+  if (!grantFollowsConnection(connection)) return;
+  const [existing] = await dbClient.select().from(connectionGrants).where(activeDefaultOrganizationGrantWhere(connection)).limit(1);
+  if (!existing) return;
+  await assertOrganizationGrantRefs(dbClient, connection.companyId,
+    mergeGrantPaths(existing.credentialSecretRefs, new Map(paths.map((path) => [samePath(path), null]))));
+}
+
+/**
+ * Brings the active default organization grant of a shared or
+ * per_user_with_fallback connection into line at the config paths one
+ * reconnect or edit changed, and only there: `changes` maps each such path to
+ * the connection's new ref at it, or to null where the write removed it. The
+ * grant's refs at every other path stay as they were read under the caller's
+ * lock. The whole resulting list must name company secrets of the
+ * connection's company only, since an organization grant resolves nothing
+ * else; otherwise this refuses before it writes the grant, and the caller's
+ * transaction rolls back. It never creates a grant and never reactivates a
+ * revoked one.
+ */
+export async function reconcileDefaultOrganizationGrant(
+  dbClient: ToolAccessMutationDb,
+  connection: typeof toolConnections.$inferSelect,
+  changes: ReadonlyMap<string, ToolCredentialSecretRef | null>,
+) {
+  if (!grantFollowsConnection(connection) || changes.size === 0) return null;
+  const active = activeDefaultOrganizationGrantWhere(connection);
+  const [existing] = await dbClient.select().from(connectionGrants).where(active).limit(1);
+  if (!existing) return null;
+  const keyed = new Map([...changes].map(([path, ref]) => [samePath(path), ref]));
+  const credentialSecretRefs = mergeGrantPaths(existing.credentialSecretRefs, keyed);
+  await assertOrganizationGrantRefs(dbClient, connection.companyId, credentialSecretRefs);
+  const [updated] = await dbClient
+    .update(connectionGrants)
+    .set({ credentialSecretRefs, updatedAt: new Date() })
+    .where(and(eq(connectionGrants.id, existing.id), active))
+    .returning();
+  return updated ?? null;
+}
+
+/**
+ * A request never carries `madeByConnection`: the ref schema drops it. Keep the
+ * mark on a ref that names the same secret at the same path as a marked ref the
+ * connection already holds, so sending a connection's refs back unchanged does
+ * not lose it.
+ */
+export function keepConnectionMadeMarks(
+  requested: ToolCredentialSecretRef[],
+  current: ToolCredentialSecretRef[],
+): ToolCredentialSecretRef[] {
+  return requested.map((ref) => {
+    const { madeByConnection: _ignored, ...rest } = ref;
+    const marked = current.some((candidate) => candidate.madeByConnection === true
+      && candidate.secretId === ref.secretId && candidate.configPath === ref.configPath);
+    return marked ? { ...rest, madeByConnection: true as const } : rest;
+  });
+}
+
+/**
+ * An edit of `credentialSecretRefs` replaces the whole list. A ref the
+ * connection holds at a sign-in token path, marked as naming a token its own
+ * sign-in made, stays when the edit names no secret at that path, as it does
+ * through an edit of the headers (`dropRemovedCredentialSecretRefs`). The
+ * token stays the connection's, and the organization grant that follows the
+ * connection keeps its ref, so Remove finds it by its mark and deletes it. An
+ * unmarked ref the edit leaves out goes, as before.
+ */
+export function keepOmittedSignInTokenRefs(
+  requested: ToolCredentialSecretRef[],
+  current: ToolCredentialSecretRef[],
+): ToolCredentialSecretRef[] {
+  const named = new Set(requested.map((ref) => samePath(ref.configPath)));
+  return [...requested, ...current.filter((ref) => ref.madeByConnection === true
+    && isConnectionOAuthTokenPath(ref.configPath) && !named.has(samePath(ref.configPath)))];
+}
+
+/**
+ * Refuses an edit that would name another secret at a sign-in token path where
+ * the connection holds a ref marked as naming a token its own sign-in made.
+ * Its refs are the only way Remove finds such a token, and the edit would take
+ * them away while the token stays. `next` is the connection's secret refs as
+ * the edit would write them, after either credential list was applied. A
+ * reconnect or a new sign-in changes such a token in place. An older
+ * sign-in's unmarked token can still be replaced; it is then restricted
+ * (`restrictConnectionTokensLeftWithoutRef`).
+ */
+export function assertSignInTokenRefsKept(current: ToolCredentialSecretRef[], next: ToolCredentialSecretRef[]) {
+  for (const ref of current) {
+    if (ref.madeByConnection !== true || !isConnectionOAuthTokenPath(ref.configPath)) continue;
+    const replacement = next.find((candidate) => samePath(candidate.configPath) === samePath(ref.configPath));
+    if (replacement && replacement.secretId !== ref.secretId) {
+      throw unprocessable("This connection's sign-in made this credential. Reconnect the app to change it.", {
+        code: "sign_in_token_replaced",
+      });
+    }
+  }
+}
+
+/**
+ * A shared connection's header or URL credential has a secret ref at its config
+ * path naming the same secret. When an edit of `credentialRefs` removes that
+ * credential or moves it to another path, the ref at the old path goes with
+ * it. A ref at a path no removed credential used, or naming another secret, is
+ * one the operator added and stays. So does a sign-in token's ref: a sign-in
+ * writes its access token both as a header at `oauth.access_token` and as the
+ * secret ref there, and an edit of the headers alone leaves the connection's
+ * sign-in as it was, as an edit that does not name `credentialSecretRefs`
+ * always did. Its refs keep the token the connection's, for removal to find.
+ */
+export function dropRemovedCredentialSecretRefs(
+  current: Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">,
+  nextCredentialRefs: McpConnectionCredentialRef[],
+): ToolCredentialSecretRef[] {
+  const kept = new Set(nextCredentialRefs.map((ref) => connectionCredentialConfigPath(ref)));
+  const removed = current.credentialRefs
+    .filter((ref) => (ref.placement === "header" || ref.placement === "url") && !kept.has(connectionCredentialConfigPath(ref)))
+    .map((ref) => ({ configPath: connectionCredentialConfigPath(ref), secretId: ref.secretId }));
+  return current.credentialSecretRefs.filter((ref) => isConnectionOAuthTokenPath(ref.configPath) || !removed.some((gone) =>
+    gone.configPath === samePath(ref.configPath) && gone.secretId === ref.secretId));
+}
+
+function defaultGrantSecretRefs(
+  connection: typeof toolConnections.$inferSelect,
+  grantRefs: ToolCredentialSecretRef[],
+) {
+  return isRailwayConnection(connection)
+    ? [...connection.credentialSecretRefs, ...grantRefs.filter((ref) => ref.configPath === RAILWAY_SSH_SECRET_PATH && !connection.credentialSecretRefs.some((candidate) => candidate.configPath === ref.configPath))]
+    : connection.credentialSecretRefs;
+}
+
+type SharedCredentialRefs = {
+  credentialRefs: McpConnectionCredentialRef[];
+  credentialSecretRefs: ToolCredentialSecretRef[];
+};
+
+/**
+ * Decides, once, which secret and which version of it are current at each
+ * header or URL credential of a shared connection. Every reader must take that
+ * one version: an agent's call takes it from the default organization grant,
+ * which copies the connection's `credentialSecretRefs`; the catalog refresh and
+ * health check take it from `credentialRefs`; and a company binding holds one
+ * secret per config path. So both lists must name the same secret and version
+ * at that path.
+ *
+ * `chosen` is the list this write names. Where the two lists name different
+ * secrets, or different versions of one secret, at one path, the chosen list's
+ * secret and version are current and the other list follows them. A secret
+ * ref at one path with a header or URL credential, by its bare name or its
+ * qualified path, is stored at the credential's path, the one every reader
+ * matches. A header or URL credential whose path has no secret ref gets one:
+ * the ref `locked` (the connection's secret refs as the write read them) holds
+ * at that path for the same secret, so a pinned version an edit left out
+ * stays pinned, or else one at the credential's own version. Only a company
+ * secret is made current here: an organization grant never carries a personal
+ * one.
+ */
+export async function alignSharedCredentialRefs(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  refs: SharedCredentialRefs,
+  chosen: keyof SharedCredentialRefs,
+  locked: ToolCredentialSecretRef[] = [],
+): Promise<SharedCredentialRefs> {
+  const placed = refs.credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url");
+  if (placed.length === 0) return refs;
+  const companyScoped = new Set((await dbClient
+    .select({ id: companySecrets.id })
+    .from(companySecrets)
+    .where(and(
+      eq(companySecrets.companyId, companyId),
+      eq(companySecrets.scope, "company"),
+      inArray(companySecrets.id, [...new Set([...placed, ...refs.credentialSecretRefs].map((ref) => ref.secretId))]),
+    ))).map((row) => row.id));
+  const credentialSecretRefs = [...refs.credentialSecretRefs];
+  const credentialRefs = refs.credentialRefs.map((ref) => {
+    if (ref.placement !== "header" && ref.placement !== "url") return ref;
+    const configPath = connectionCredentialConfigPath(ref);
+    // A secret ref names this credential at its config path or at a bare
+    // form of it; it is stored at the config path, which the readers match.
+    const index = credentialSecretRefs.findIndex((candidate) => samePath(candidate.configPath) === configPath);
+    const found = credentialSecretRefs[index];
+    if (found && found.configPath !== configPath) credentialSecretRefs[index] = { ...found, configPath };
+    const secretRef = credentialSecretRefs[index];
+    if (!secretRef) {
+      if (!companyScoped.has(ref.secretId)) return ref;
+      const kept = locked.find((candidate) => samePath(candidate.configPath) === configPath && candidate.secretId === ref.secretId);
+      if (kept) {
+        credentialSecretRefs.push({ ...kept, configPath });
+        return { ...ref, version: kept.versionSelector ?? "latest" };
+      }
+      credentialSecretRefs.push({ secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath, required: true });
+      return ref;
+    }
+    if (secretRef.secretId === ref.secretId
+      && (secretRef.versionSelector ?? "latest") === (ref.version ?? "latest")) return ref;
+    if (chosen === "credentialSecretRefs")
+      return companyScoped.has(secretRef.secretId)
+        ? { ...ref, secretId: secretRef.secretId, version: secretRef.versionSelector ?? "latest" }
+        : ref;
+    if (companyScoped.has(ref.secretId)) {
+      // The connection did not make a secret named by this edit, so a ref that
+      // now names another secret loses the mark.
+      const { madeByConnection: _ignored, ...rest } = secretRef;
+      credentialSecretRefs[index] = secretRef.secretId === ref.secretId
+        ? { ...secretRef, versionSelector: ref.version ?? "latest" }
+        : { ...rest, secretId: ref.secretId, versionSelector: ref.version ?? "latest" };
+    }
+    return ref;
+  });
+  return { credentialRefs, credentialSecretRefs };
+}
 
 export function createOrganizationGrantStore(db: Db) {
   async function ensureDefaultOrganizationGrant(
@@ -69,9 +406,7 @@ export function createOrganizationGrantStore(db: Db) {
       const [updated] = await dbClient
         .update(connectionGrants)
         .set({
-          credentialSecretRefs: isRailwayConnection(connection)
-            ? [...connection.credentialSecretRefs, ...existing.credentialSecretRefs.filter((ref) => ref.configPath === RAILWAY_SSH_SECRET_PATH && !connection.credentialSecretRefs.some((candidate) => candidate.configPath === ref.configPath))]
-            : connection.credentialSecretRefs,
+          credentialSecretRefs: defaultGrantSecretRefs(connection, existing.credentialSecretRefs),
           ...(oauthProvenance
             ? { providerTenant: providerTenantWithOauth(existing.providerTenant) }
             : {}),

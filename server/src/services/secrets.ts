@@ -131,6 +131,35 @@ function connectionCredentialRefsMatch(
   return sql`exists (select 1 from jsonb_array_elements(${refs}) as ref where ref->>'secretId' in (${ids})${pathFilter})`;
 }
 
+/**
+ * The secrets among `secretIds` that a connection or a connection grant of the
+ * company, in any status, names at a sign-in token path.
+ */
+export async function findConnectionOAuthTokenSecretIdsIn(
+  source: Pick<Db | DbTransaction, "select">,
+  companyId: string,
+  secretIds: string[],
+): Promise<Set<string>> {
+  const ids = [...new Set(secretIds)];
+  const found = new Set<string>();
+  if (ids.length === 0) return found;
+  const paths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
+  const collect = (rows: Array<{ refs: ToolCredentialSecretRef[] }>) => {
+    for (const row of rows) {
+      for (const ref of row.refs) {
+        if (ids.includes(ref.secretId) && paths.includes(ref.configPath)) found.add(ref.secretId);
+      }
+    }
+  };
+  collect(await source.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+    .where(and(eq(toolConnections.companyId, companyId),
+      connectionCredentialRefsMatch(toolConnections.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+  collect(await source.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+    .where(and(eq(connectionGrants.companyId, companyId),
+      connectionCredentialRefsMatch(connectionGrants.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+  return found;
+}
+
 type ResolutionConsumer = { consumerType: string; consumerId: string } | undefined;
 
 function isConnectionConsumer(consumer: { consumerType: string; consumerId: string }): boolean {
@@ -1399,24 +1428,7 @@ export function secretService(db: Db | DbTransaction) {
     secretIds: string[],
     source: Pick<Db | DbTransaction, "select"> = db,
   ): Promise<Set<string>> {
-    const ids = [...new Set(secretIds)];
-    const found = new Set<string>();
-    if (ids.length === 0) return found;
-    const paths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
-    const collect = (rows: Array<{ refs: ToolCredentialSecretRef[] }>) => {
-      for (const row of rows) {
-        for (const ref of row.refs) {
-          if (ids.includes(ref.secretId) && paths.includes(ref.configPath)) found.add(ref.secretId);
-        }
-      }
-    };
-    collect(await source.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId),
-        connectionCredentialRefsMatch(toolConnections.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
-    collect(await source.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
-      .where(and(eq(connectionGrants.companyId, companyId),
-        connectionCredentialRefsMatch(connectionGrants.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
-    return found;
+    return findConnectionOAuthTokenSecretIdsIn(source, companyId, secretIds);
   }
 
   async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {

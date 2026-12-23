@@ -10,6 +10,7 @@ import {
 import type { McpConnectionCredentialRef, SecretProvider, ToolCredentialSecretRef } from "@paperclipai/shared";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { SecretProviderVaultRuntimeConfig } from "../secrets/types.js";
+import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -205,6 +206,7 @@ async function upsertTokenSecret(
       managedMode: "paperclip_managed",
       externalRef: null,
       providerMetadata: { source: "tool_oauth_legacy_backfill", namespace: secretNamespace(connection.id) },
+      systemPurpose: "connection_oauth",
       latestVersion: 1,
       description: `Migrated ${secretLabel(token.kind).toLowerCase()} for tool connection ${connection.id}.`,
       createdByUserId: "migration",
@@ -354,6 +356,14 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
           updatedAt: new Date(),
         })
         .where(eq(toolConnections.id, connection.id));
+      // A token secret another ref named at a path the backfill replaced keeps
+      // its restriction.
+      await restrictConnectionTokensLeftWithoutRef(tx, {
+        companyId: connection.companyId, connectionId: connection.id,
+        secretIds: connection.credentialSecretRefs
+          .filter((ref) => refs.some((next) => next.configPath === ref.configPath && next.secretId !== ref.secretId))
+          .map((ref) => ref.secretId),
+      });
     });
     result.sanitizedConnections += 1;
     if (tokens.length > 0) result.migratedConnections += 1;

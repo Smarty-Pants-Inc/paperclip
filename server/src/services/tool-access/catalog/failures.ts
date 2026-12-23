@@ -97,6 +97,9 @@ export function sanitizeHttpFailure(error: unknown): {
     if (code === "cognee_access_unverified" || code === "memory_api_key_rejected") {
       return { status: "error", message: error.message, code };
     }
+    if (code === "mcp_remote_missing_secret") {
+      return { status: "missing_secret", message: error.message, code };
+    }
     if (code === "grant_credential_invalid" || code === "oauth_insufficient_scope") {
       return { status: code === "grant_credential_invalid" ? "missing_secret" : "degraded", message: error.message, code };
     }

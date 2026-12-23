@@ -2,7 +2,8 @@ import { and, eq, inArray } from "drizzle-orm";
 import { type Db, toolConnections, companySecretBindings, connectionGrants, companySecrets, userSecretDefinitions } from "@paperclipai/db";
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { secretService } from "./secrets.js";
-import { connectionCredentialConfigPath as credentialRefConfigPath } from "./connection-credentials.js";
+import { connectionCredentialConfigPath as credentialRefConfigPath, isConnectionOAuthTokenPath } from "./connection-credentials.js";
+import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
 export async function syncConnectionCredentialBindings(
     db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
     connection: typeof toolConnections.$inferSelect,
@@ -10,7 +11,7 @@ export async function syncConnectionCredentialBindings(
     dbClient: Pick<Db, "select" | "insert" | "update" | "delete"> = db,
   ) {
     const secrets = secretService(db);
-    await dbClient
+    const previousBindings = await dbClient
       .delete(companySecretBindings)
       .where(
         and(
@@ -18,7 +19,8 @@ export async function syncConnectionCredentialBindings(
           eq(companySecretBindings.targetType, "tool_connection"),
           eq(companySecretBindings.targetId, connection.id),
         ),
-      );
+      )
+      .returning({ secretId: companySecretBindings.secretId, configPath: companySecretBindings.configPath });
     // A metadata edit or pause/resume must retain declarations for every
     // active personal/dedicated grant, not just connection-owned credentials.
     const activeGrants = await dbClient.select({ refs: connectionGrants.credentialSecretRefs })
@@ -31,6 +33,7 @@ export async function syncConnectionCredentialBindings(
       ...connection.credentialRefs.map((ref) => ({
         secretId: ref.secretId,
         configPath: credentialRefConfigPath(ref),
+        versionSelector: String(ref.version ?? "latest"),
         projectionClass: "unclassified",
         projectionAllowlistKey: null,
         required: true,
@@ -39,6 +42,7 @@ export async function syncConnectionCredentialBindings(
       ...[...connection.credentialSecretRefs, ...grantSecretRefs, ...activeGrants.flatMap((grant) => grant.refs)].map((ref) => ({
         secretId: ref.secretId,
         configPath: ref.configPath,
+        versionSelector: String(ref.versionSelector ?? "latest"),
         projectionClass: ref.projectionClass ?? "unclassified",
         projectionAllowlistKey: ref.projectionAllowlistKey ?? null,
         required: ref.required ?? true,
@@ -96,18 +100,36 @@ export async function syncConnectionCredentialBindings(
       userDeclarations,
       { replaceAll: true, db: dbClient },
     );
-    const companyBindings = bindings.filter((ref) => secretById.get(ref.secretId)?.scope !== "user");
-    if (companyBindings.length === 0) return;
-    await dbClient.insert(companySecretBindings).values(companyBindings.map((ref) => ({
+    // The unique index holds one company binding per config path, so two
+    // company secrets at one path (a header credentialRef and a different
+    // credentialSecretRef) failed the insert below. The last entry at a path
+    // wins, so a grant's ref is kept over the connection's credentialSecretRefs,
+    // and both over its credentialRefs. The gateway resolves a credential from
+    // the grant's secret ref at that path, so that is the secret to bind, at
+    // the version that ref selects.
+    const companyBindings = [...new Map(rawBindings
+      .filter((ref) => secretById.get(ref.secretId)?.scope !== "user")
+      .map((ref) => [ref.configPath, ref])).values()];
+    if (companyBindings.length > 0) await dbClient.insert(companySecretBindings).values(companyBindings.map((ref) => ({
       companyId: connection.companyId,
       secretId: ref.secretId,
       targetType: "tool_connection" as const,
       targetId: connection.id,
       configPath: ref.configPath,
+      versionSelector: ref.versionSelector,
       required: ref.required,
       label: ref.label,
       projectionClass: ref.projectionClass,
       projectionAllowlistKey: ref.projectionAllowlistKey,
     })));
+    // The writes of this connection's or its grants' refs rebuild these
+    // bindings after them. A company secret bound here at a sign-in token path
+    // that the write left named at no token path is a token the write took
+    // away: keep it restricted (`restrictConnectionTokensLeftWithoutRef`).
+    await restrictConnectionTokensLeftWithoutRef(dbClient, {
+      companyId: connection.companyId,
+      connectionId: connection.id,
+      secretIds: previousBindings.filter((binding) => isConnectionOAuthTokenPath(binding.configPath)).map((binding) => binding.secretId),
+    });
   }
 
