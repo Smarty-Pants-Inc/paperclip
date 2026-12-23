@@ -238,6 +238,9 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
       (call as (...args: unknown[]) => Promise<unknown>)(plugin, method === "environmentReleaseLease" ? "environmentStopLease" : method, ...rest)) as never;
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    // Its conversation is saved a moment later. A busy machine needs longer, and then there would be none to lose.
+    await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 60_000 }).toContain("current");
     const working = refuse(transfers, undefined, everyBox);
     await t.say("The second turn, never saved.");
     await t.drain();
@@ -245,6 +248,10 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await t.drain();
     return { first, working };
   }
+
+  /** Other boxes take files again. The one with the unsaved turn does not: once it did, its idle Runner saved that turn's conversation
+   * within seconds, and the task rightly went on in it. */
+  function othersWork(working: () => void) { working(); refuse(transfers); }
 
   // Such a box is left once its files are given up. Before, the next start began anew in a new folder of the same box, and failed there again.
   boxIt("answers by itself in another box when the one with the unsaved folder gives and takes no files any more", async () => {
@@ -266,7 +273,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const failed = await failedStart();
     expect(failed?.errorCode).toBe("remote_workspace_restore_failed");
     expect(await t.heard(WORDS)).toBe(0);
-    working();
+    othersWork(working);
     for (let n = 0; n < 5 && await waiting(); n++) await fiveMinutesLater();
     const next = (await t.runs()).find(run => run.retryOfRunId === failed!.id);
     // Its previousRunId names an older run than the start it follows.
@@ -285,7 +292,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(last).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed", runtimeMode: "legacy" });
     expect(await t.heard(WORDS)).toBe(0);
     if (who === "the person") await onlyAnotherFolderLetsGo(first!, last);
-    working();
+    othersWork(working);
 
     let presser = t.owner;
     if (who === "another person") {
