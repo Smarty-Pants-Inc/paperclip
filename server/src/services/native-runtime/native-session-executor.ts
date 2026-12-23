@@ -14863,7 +14863,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     bootstrapDiscoveryAbort: new AbortController(),
     startStop: input.execution.provider.kind === "pi_rpc" ? new AbortController() : undefined,
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
-    providerWorkMayPrecede: Boolean(input.restartRecovery),
+    // Fork: 'bootstrap_incomplete' is the restart that proved that no provider worked in this run yet; Pi's start then hears a Stop.
+    providerWorkMayPrecede: Boolean(input.restartRecovery)
+      && !(input.execution.provider.kind === "pi_rpc" && input.restartRecovery?.kind === "bootstrap_incomplete"),
     settled: new Promise<void>(resolve => { settle = resolve; }),
     settle: () => settle(),
     promise: new Promise<ActiveNativeSession | null>(resolve => { resolveStartup = resolve; }),

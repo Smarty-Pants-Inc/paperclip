@@ -3120,7 +3120,7 @@ export async function executeNativeSession(
         timeoutMs: recoveryTimeoutMs,
         timeoutMessage: `native session replacement bootstrap timed out after ${recoveryTimeoutMs}ms`,
         operation: (signal) => {
-          const abortableReplacementInput = { ...replacementInput, signal };
+          const abortableReplacementInput = { ...replacementInput, signal: withStopStart(signal, options.stopStart) };
           return options.backend.openReplacementSession
             ? options.backend.openReplacementSession(
                 abortableReplacementInput,
