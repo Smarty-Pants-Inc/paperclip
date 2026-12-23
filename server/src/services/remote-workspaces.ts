@@ -838,8 +838,9 @@ export async function prepareRemoteWorkspace(input: {
           restoreBranch: pin?.branch, pushedBranch: again?.branches[repository.relativePath],
           savedArchive: !again && isSavedWorkspaceRepository(input.workspace, initial, repository),
           resolveGitAuth });
-        await prepare(missing).catch(error => {
-          // Fork: it was added after the older save that this folder came from.
+        // Fork: it was added after the older save that this folder came from.
+        const fetchedAgain = missingSave?.older?.snapshotId === initial.snapshotId && !isSavedWorkspaceRepository(input.workspace, initial, repository) ? missingSave : null;
+        await prepare(missing ?? fetchedAgain).catch(error => {
           if (missingSave?.older?.snapshotId !== initial.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
           return prepare(missingSave);
         }).catch(error => {

@@ -17,6 +17,7 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
+import { readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 
@@ -62,6 +63,8 @@ const canBeTaken = and(inArray(executionWorkspaceSnapshots.status, ["committed",
 /** A store can be behind for a moment after a write, so it is asked again a little later before anything is given up. */
 const SECOND_QUESTION_MS = 3_000;
 type Lease = Pick<EnvironmentLease, "id" | "environmentId" | "providerLeaseId">;
+/** An older save that is whole, and the folders it holds. */
+export type OlderSave = { id: string; savedAt: Date; directories: ReadonlySet<string> };
 type SavedFolder = { companyId: string; workspaceId: string; id: string; generation: number; objectKey: string };
 
 /** Asks a second time for an object the store answered "not there" for. A store that doesn't answer throws, as every read of it does. */
@@ -77,7 +80,7 @@ const NOT_WHOLE = /^remote_workspace_snapshot_(?!download_stalled)[a-z_]+$/u;
  * anything is given up for it: a copy in the server's cache can be whole when the store's is damaged, and a later start would find
  * only that one. A save that is to be deleted, or that its owner gave up, isn't taken.
  */
-export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<{ id: string; savedAt: Date } | null> {
+export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<OlderSave | null> {
   const older = await db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots)
     .where(and(eq(executionWorkspaceSnapshots.companyId, missing.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, missing.workspaceId),
       lt(executionWorkspaceSnapshots.generation, missing.generation), canBeTaken))
@@ -87,8 +90,9 @@ export async function findOlderSave(db: Db, storage: StorageService, missing: Sa
     try {
       const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
       if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) continue;
-      await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: path.join(scratch, "workspace.pcws"), temporaryParent: scratch, bypassCache: true });
-      return save;
+      const archivePath = path.join(scratch, "workspace.pcws");
+      await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: archivePath, temporaryParent: scratch, bypassCache: true });
+      return { ...save, directories: await readRemoteWorkspaceArchiveDirectories(archivePath, reference.manifestDigest) };
     } catch (error) {
       if (!(error instanceof HttpError && error.status === 404) && !(error instanceof Error && NOT_WHOLE.test(error.message))) throw error;
       logger.warn({ err: error, companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id }, "An older saved workspace can't be opened whole either");
@@ -168,7 +172,7 @@ export async function recordMissingSave(db: Db, input: { companyId: string; work
  * The caller holds the task and the run. Null: the run or its sandbox isn't this server's any more, or the run is being stopped.
  */
 export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string;
-  older: { id: string; savedAt: Date } | null; lease: Lease }) {
+  older: OlderSave | null; lease: Lease }) {
   const scope = and(eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id));
   const [workspace] = await tx.select().from(executionWorkspaces).where(scope).for("update");
   const current = readRemoteWorkspaceAuthority(workspace?.metadata), { snapshotId, epoch } = input.authority;
@@ -186,14 +190,16 @@ export async function setMissingSaveAside(tx: Transaction, input: { workspace: W
     await tx.update(executionWorkspaceSnapshots).set({ status: "committed", deleteAfter: null, lastError: null, metadata: kept }).where(own);
   }
   const { [INITIAL_RECIPE]: recipe, remoteWorkspaceSnapshotRepositories: receipt, ...metadata } = workspace.metadata!;
+  const listed = receipt as { snapshotId?: unknown; repositories?: unknown } | undefined, inSource = current.source.repositories ?? [];
+  const ofMissing = listed?.snapshotId === snapshotId && Array.isArray(listed.repositories) ? { ...listed, repositories: listed.repositories as typeof inSource } : { repositories: inSource };
   const branches = Object.fromEntries((initialRecipe(workspace)?.repositories ?? []).flatMap(({ path, branch }) => branch ? [[path, branch]] : []));
   const missing: MissingSave = { schema: SCHEMA, snapshotId, epoch, runId: input.runId, foundAt: new Date().toISOString(), objectKey: input.objectKey,
     ...(older ? { older: { snapshotId: older.id, savedAt: older.savedAt.toISOString() } } : {}), directory: input.directory, branches, refused: [], told: {} };
   const next: RemoteWorkspaceAuthority = older ? { ...current, snapshotId: older.id } : { ...current, snapshotId: null, location: null };
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...metadata, remoteWorkspace: next,
-    // Which repositories the older save holds isn't recorded. The start fetches one that it doesn't find there.
+    // Of the missing save's repositories only those that the older one holds. The start fetches the others, and saves the folder with them.
     ...(older ? { ...(recipe === undefined ? {} : { [INITIAL_RECIPE]: recipe }), remoteWorkspaceSnapshotRepositories: {
-      ...((receipt as { snapshotId?: unknown } | undefined)?.snapshotId === snapshotId ? receipt as object : { repositories: current.source.repositories ?? [] }), snapshotId: older.id } } : {}),
+      ...ofMissing, snapshotId: older.id, repositories: ofMissing.repositories.filter(repository => older.directories.has(repository.relativePath)) } } : {}),
     [MISSING_SAVES]: [...readMissingSaves(workspace.metadata), missing] }, updatedAt: new Date() }).where(scope).returning();
   await recordMissingSave(tx as unknown as Db, { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch,
     objectKey: input.objectKey, setAside: true, ...(older ? { olderSnapshotId: older.id } : {}) });

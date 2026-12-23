@@ -23,6 +23,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { getStorageService } from "../../storage/index.js";
 import { remoteWorkspaceSnapshotRetentionService } from "../remote-workspace-snapshot-retention.js";
 import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "../remote-workspace-snapshot-storage.js";
+import { readRemoteWorkspaceArchiveDirectories } from "../remote-workspace-snapshot-archive.js";
 import { taskRepositoryRelativePath } from "../execution-workspace-repositories.js";
 import { projectRepositoryIdentity } from "../managed-project-checkout-name.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -495,6 +496,54 @@ exec $own "$@"
       now: () => new Date(Date.now() + years * 365 * 24 * 60 * 60_000) }).tick();
     expect(await current()).toMatchObject({ status: "committed", deleteAfter: null });
     expect(await inStore(older[0]!)).toBe(true);
+  }, 280_000);
+
+  /** The repositories that count as saved with the folder's current save, and those that this save really holds. */
+  async function savedRepositories() {
+    const { id, metadata } = await workspace(), { snapshotId } = await authority();
+    const listed = metadata!.remoteWorkspaceSnapshotRepositories as { snapshotId: string; repositories: { relativePath: string }[] };
+    expect(listed.snapshotId).toBe(snapshotId);
+    const reference = (await getWorkspaceSnapshot(t.db, { companyId: t.companyId, workspaceId: id, snapshotId: snapshotId! }))!, targetPath = join(directory, randomUUID());
+    // Past the server's cache: a save that it holds would be opened from there, also when the store has lost it.
+    await loadWorkspaceSnapshotArchive({ storage: getStorageService(), targetPath, reference, bypassCache: true });
+    const held = await readRemoteWorkspaceArchiveDirectories(targetPath, reference.manifestDigest);
+    return { snapshotId, listed: listed.repositories.map(repository => repository.relativePath), held: (path: string) => held.has(path) };
+  }
+
+  boxIt("doesn't count a repository as saved that the older save doesn't hold", async () => {
+    await withRepositories("main.git", "second.git");
+    await t.say("Start."); await t.drain();
+    const third = await remote("third.git"), repoUrl = `${GITHUB}third.git`, repositoryIdentity = projectRepositoryIdentity(repoUrl), relativePath = taskRepositoryRelativePath(repositoryIdentity);
+    await t.heartbeat.drainActiveRunExecutions();
+    const { snapshotId: without, listed: [second] } = await savedRepositories();
+    await t.db.insert(executionWorkspaceRepositories).values({ companyId: t.companyId, executionWorkspaceId: (await workspace()).id,
+      requestedByIssueId: t.issueId, repositoryIdentity, repoUrl, relativePath, requestKey: randomUUID() });
+    await t.say("Check May."); await t.drain();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect((await savedRepositories()).listed.sort()).toEqual([second, relativePath].sort());
+    await removeBox();
+    // Every save after the first turn is gone, also one that was made when the sandbox was closed.
+    const kept = (await snapshots()).find(row => row.id === without)!;
+    for (const row of await snapshots()) if (row.executionWorkspaceId === kept.executionWorkspaceId && row.generation > kept.generation && row.objectKey && await inStore(row)) await takeAway(row.objectKey);
+    // The start took the older save, and can't save anything itself.
+    store.answer = (req, res) => {
+      if (req.method !== "PUT" || !req.url!.includes("/workspace-snapshots/")) return false;
+      req.resume(); res.writeHead(403, { "content-type": "application/xml" }).end("<Error><Code>AccessDenied</Code></Error>");
+      return true;
+    };
+    await t.say("Check June."); await t.drain();
+    const taken = await savedRepositories();
+    expect(taken).toMatchObject({ snapshotId: without, listed: [second] });
+    expect([taken.held(second!), taken.held(relativePath)]).toEqual([true, false]);
+    // The store takes saves again: the repository comes back, and is saved with the folder.
+    store.answer = null;
+    await t.say(WORDS); await t.drain(); await serverWorks(12, async () => await t.heard(WORDS) > 0 && (await t.runs()).at(-1)!.status === "succeeded");
+    await t.heartbeat.drainActiveRunExecutions();
+    expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+    expect(await git(join(await folder(), relativePath), "rev-parse", "HEAD")).toBe(await git(third, "rev-parse", "HEAD"));
+    const after = await savedRepositories();
+    expect(after.listed.sort()).toEqual([second, relativePath].sort());
+    expect([after.held(second!), after.held(relativePath)]).toEqual([true, true]);
   }, 280_000);
 
   boxIt("fetches a repository that was added to the task after the older save", async () => {
