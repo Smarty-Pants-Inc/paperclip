@@ -26,7 +26,7 @@ import {
 } from "./remote-workspace-transport.js";
 import { classifyNativeWorkspaceFailure } from "./native-runtime/native-workspace-failure.js";
 import { createRunPreparationTiming, drainRunPreparationPhases, measureRunPhase } from "./execution-preparation-timing.js";
-import { remoteWorkspaceArchiveScript, restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { remoteWorkspaceArchiveScript, restoreRemoteWorkspaceArchive, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 
 const archiveReads = vi.hoisted(() => ({ paths: [] as string[] }));
@@ -769,13 +769,13 @@ const disk=${JSON.stringify(disk)},capacity=${capacity},killAfter=${kill?.afterW
 const used=()=>{let total=0;const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);
  if(e.isDirectory())walk(p);else if(e.isFile())total+=fs.lstatSync(p).size;}};walk(disk);return total;};
 let writes=0;const helper=process.argv.includes('restore');const open=fs.promises.open;
+const afterWrite=()=>{if(helper&&killAfter&&++writes>=killAfter){process.kill(process.ppid,'SIGKILL');process.kill(process.pid,'SIGKILL');}};
 fs.promises.open=async(...args)=>{const handle=await open.apply(fs.promises,args);
  if(!String(args[0]).startsWith(disk+path.sep))return handle;const writeFile=handle.writeFile.bind(handle);
  handle.writeFile=async(data,...rest)=>{
   if(used()+Buffer.byteLength(data)>capacity)throw Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC',errno:-28,syscall:'write'});
   const result=await writeFile(data,...rest);
-  if(helper&&killAfter&&++writes>=killAfter){process.kill(process.ppid,'SIGKILL');process.kill(process.pid,'SIGKILL');}
-  return result;};
+  afterWrite();return result;};
  return handle;};
 const writeFile=fs.promises.writeFile;
 fs.promises.writeFile=async(file,data,...rest)=>{
@@ -786,7 +786,9 @@ const writeFileSync=fs.writeFileSync;
 fs.writeFileSync=(file,data,...rest)=>{
  if(helper&&typeof file==='number'&&used()+Buffer.byteLength(data)>capacity)
   throw Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC',errno:-28,syscall:'write'});
- return writeFileSync(file,data,...rest);};
+ const result=writeFileSync(file,data,...rest);
+ if(typeof file==='number')afterWrite();
+ return result;};
 require('node:module').syncBuiltinESMExports();`);
       const { remote, execute } = target();
       const actual = execute.getMockImplementation()!;
@@ -827,11 +829,17 @@ require('node:module').syncBuiltinESMExports();`);
       };
       return { disk, remote, execute, used, root: path.join(disk, "workspace-root") };
     }
-    async function savedWorkspace() {
-      // Files above 1 MiB are restored one by one. Smaller ones share rounds, which need up to 8 MiB beside the archive.
-      const files = Array.from({ length: 4 }, (_, index) => ({ name: `part-${index}.bin`, bytes: randomBytes(MiB + 1) }));
+    async function savedWorkspace(compressFiles = false) {
+      // Exactly 1 MiB still shares a round. Its stored bytes must be released before the round is written.
+      const files = Array.from({ length: 4 }, (_, index) => ({ name: `part-${index}.bin`, bytes: randomBytes(MiB) }));
+      if (compressFiles) files[0]!.bytes.fill(0);
       await fs.mkdir(path.join(workspace, "nested"));
       for (const file of files) await fs.writeFile(path.join(workspace, "nested", file.name), file.bytes);
+      if (compressFiles) {
+        const archivePath = path.join(scratch, "compressed.pcws");
+        const saved = await workspaceArchive({ kind: "capture", cwd: workspace, archivePath, compressFiles });
+        return { files, captured: { ...saved, archivePath, cleanup: () => fs.rm(archivePath) }, archiveSize: saved.byteSize };
+      }
       const { remote } = target();
       const captured = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() });
       return { files, captured, archiveSize: (await fs.stat(captured.archivePath)).size };
@@ -878,7 +886,8 @@ require('node:module').syncBuiltinESMExports();`);
     });
 
     it("names a disk too small for one workspace copy so it is not retried automatically, and restores once space exists", async () => {
-      const { files, captured, archiveSize } = await savedWorkspace();
+      // One file compresses to almost nothing: the upload fits, but the expanded tree needs about 1 MiB more.
+      const { files, captured, archiveSize } = await savedWorkspace(true);
       try {
         const small = await boundedDisk(archiveSize + MiB / 2);
         const input = { target: small.remote, remoteCwd: small.root, archivePath: captured.archivePath,
@@ -888,6 +897,8 @@ require('node:module').syncBuiltinESMExports();`);
         expect(await fs.lstat(small.root).catch(() => null)).toBeNull();
         // The failed attempt leaves no partial tree or consumed archive behind.
         expect(await small.used()).toBeLessThan(256 * 1024);
+        const leftovers = await fs.readdir(small.disk, { recursive: true });
+        expect(leftovers.filter(name => name.includes(".restoring-") || name.includes(".workspace-restore-") || name.endsWith(".consuming"))).toEqual([]);
         const larger = await boundedDisk(archiveSize + 1.5 * MiB);
         await restoreRemoteWorkspaceDirectory({ ...input, target: larger.remote });
         await expectRestored(small.root, files);
@@ -901,7 +912,7 @@ require('node:module').syncBuiltinESMExports();`);
         const input = { target: dying.remote, remoteCwd: dying.root, archivePath: captured.archivePath,
           manifestDigest: captured.manifestDigest, restorationIdentity: "3".repeat(64), restorationEpoch: 1 };
         await expect(restoreRemoteWorkspaceDirectory(input)).rejects.toThrow(/^remote_workspace_operation_failed: operation=restore/);
-        // Both processes died: a partial tree and the unconsumed archive remain.
+        // Both processes died: a partial tree and the truncated archive remain.
         expect((await fs.readdir(dying.disk)).some(name => name.startsWith("workspace-root.restoring-"))).toBe(true);
         expect(await fs.lstat(dying.root).catch(() => null)).toBeNull();
         const retry = await boundedDisk(archiveSize + 1.5 * MiB);
