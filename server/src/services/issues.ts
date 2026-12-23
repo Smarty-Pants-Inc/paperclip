@@ -4562,7 +4562,7 @@ export type PreloadedBlockerAttentionFacts = {
 };
 
 export type PreloadedBlockerAttentionGraph =
-  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
+  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean; edgeKind: number }> }
   | { status: "capped" };
 
 export type ListBlockerAttentionOptions = {
@@ -5121,7 +5121,7 @@ async function readBlockerGraphSingleQuery(
   companyId: string,
   rootIds: string[],
   existingNodeIds?: ReadonlySet<string>,
-): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
+): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean; edgeKind: number }> | null> {
   const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
   if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
   const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
