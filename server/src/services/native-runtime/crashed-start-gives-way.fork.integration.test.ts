@@ -284,6 +284,19 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "succeeded", "succeeded"]);
   }, 400_000);
 
+  boxIt.each(["its sandbox is gone", "the agent's model was changed"])("a start that waited while a run made later worked, and then fell, still gives way: %s", async then => {
+    const first = await savedAfterAFall(), [, fallen] = await t.runs(), [old] = t.boxes.keys();
+    // No route makes a later-made run go first on demand, so the fallen start's first times are written by hand: made before the
+    // good turn, begun once and put back into the queue. When it was claimed is as it was.
+    const early = new Date(first.createdAt.getTime() - 3_000);
+    await t.db.update(heartbeatRuns).set({ createdAt: early, startedAt: early }).where(eq(heartbeatRuns.id, fallen!.id));
+    if (then.includes("sandbox")) t.provider.resume = box => box === old ? "expired" : undefined;
+    else await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"model":"example/second"}'::jsonb` }).where(eq(agents.id, t.agentId));
+    await expect.poll(async () => (await pass()).at(-1)!, { timeout: 90_000 }).not.toMatchObject({ id: first.id });
+    await expect.poll(async () => (await pass()).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
+    await expectSameConversation(first, 2);
+  }, 400_000);
+
   boxIt("the conversation goes on when the agent's model was changed after the start fell", async () => {
     const first = await savedAfterAFall();
     await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"model":"example/second"}'::jsonb` }).where(eq(agents.id, t.agentId));

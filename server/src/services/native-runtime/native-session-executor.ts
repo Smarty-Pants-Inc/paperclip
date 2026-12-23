@@ -50,6 +50,7 @@ import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.j
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { runFellOpeningConversation } from "./fallen-start.fork.js";
+import { startedAfter } from "./native-run-order.fork.js";
 import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -10994,7 +10995,9 @@ async function refreshFinishedPerTurnRunnerdProjection(
       if (!oldProof.finished) return refuse(oldProof.refused);
       const sourceProof = await inspectFinishedPerTurnRunnerdOwner({ ...input, db: tx as unknown as Db, root: sourceRoot, identity: sourceIdentity });
       if (!sourceProof.finished) return refuse(`source_${sourceProof.refused}`);
-      if (reference.runId !== sourceRunId && oldProof.run.createdAt >= sourceProof.run.createdAt) return refuse("source_not_newer");
+      // Fork: a run made earlier can have been claimed later, after it waited.
+      if (reference.runId !== sourceRunId && !await startedAfter(tx as unknown as Db, { companyId: input.execution.binding.companyId,
+        runId: reference.runId, otherRunId: sourceRunId })) return refuse("source_not_newer");
       for (const run of [oldProof.run, sourceProof.run]) {
         let previous: NativeExecutionInput;
         try { previous = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput); }
@@ -11029,7 +11032,7 @@ async function refreshFinishedPerTurnRunnerdProjection(
  * (gate75 runs 18d4c01e and f3fd2615, 12-05: the sandbox said `suspended` for
  * the failed run and was never asked). True only when the receipt is the one
  * authority read here (no local Runner files), is a whole suspension receipt
- * of this session, and names a run the database shows was created before the
+ * of this session, and names a run the database shows was claimed before the
  * folder's run. A receipt of the current run (its own failed attachment) or of
  * a run not shown older stays in force. */
 async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: NativeExecutionInput }, root: string,
@@ -11043,13 +11046,11 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
     if (receipt.schema !== RUNNERD_STATE_SCHEMA || receipt.lifecycle !== "suspended"
       || receipt.normalizedSessionId !== prior.normalizedSessionId || typeof receiptRunId !== "string"
       || receiptRunId === prior.runId || receiptRunId === input.execution.binding.runId) return false;
-    const runs = await input.db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-      .where(and(inArray(heartbeatRuns.id, [receiptRunId, prior.runId]),
-        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-        eq(heartbeatRuns.agentId, input.execution.binding.agentId)));
-    const createdAt = (runId: string) => runs.find(run => run.id === runId)?.createdAt.getTime();
-    const receiptCreatedAt = createdAt(receiptRunId), priorCreatedAt = createdAt(prior.runId);
-    return receiptCreatedAt !== undefined && priorCreatedAt !== undefined && receiptCreatedAt < priorCreatedAt;
+    const { companyId, agentId } = input.execution.binding;
+    const runs = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      inArray(heartbeatRuns.id, [receiptRunId, prior.runId]), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+    // Fork: by claim, not by creation.
+    return runs.length === 2 && await startedAfter(input.db, { companyId, runId: receiptRunId, otherRunId: prior.runId });
   } catch { return false; }
 }
 

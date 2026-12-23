@@ -1,6 +1,7 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -52,10 +53,10 @@ export async function savedFallenStart(db: Pick<Db, "select">, input: {
   const { companyId, issueId } = input;
   const [saved] = await db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId),
-      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-      sql`${heartbeatRuns.startedAt} > (select good.finished_at from heartbeat_runs good where good.company_id = ${companyId} and good.id = ${input.goodRunId})`))
+      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)))
     .where(and(eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.status, "current")));
   if (!saved || saved.runId === input.goodRunId || !input.runnerInstanceId
+    || !await startedAfter(db, { companyId, runId: input.goodRunId, otherRunId: saved.runId })
     || !await fellOpeningConversation(db, { ...input, runId: saved.runId, runnerInstanceId: input.runnerInstanceId })) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: saved.runId });
   if (!journal || journal.predecessor) return null;
