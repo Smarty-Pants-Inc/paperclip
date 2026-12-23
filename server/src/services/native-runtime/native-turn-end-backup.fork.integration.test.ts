@@ -149,15 +149,24 @@ describeEmbeddedPostgres("one session backup a run", () => {
   }
   /** Whether a second server, a process of its own, would start this session's next run now or wait for this server to let it go. */
   async function onAnotherServer(box: Box) {
-    const { stdout } = await promisify(execFile)(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"), "--input-type=module", "--eval", `
+    // The database's address can hold a password. A failed command's error repeats its arguments and its output, so the
+    // address goes in on stdin, and the error that leaves here is one of our own.
+    const question = JSON.stringify({ url: environment.current.temporary.connectionString, execution: box.execution,
+      runId: box.runId, savedAt: ((await box.leaseStamp()) as { completedAt: string }).completedAt });
+    const asked = promisify(execFile)(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"), "--input-type=module", "--eval", `
       import { createDb } from "@paperclipai/db";
       import { waitForLiveWarmSessionOwner } from "./src/services/native-runtime/remote-warm-session-recovery.ts";
-      const { url, execution, runId, savedAt } = JSON.parse(process.argv[1]);
+      let input = "";
+      for await (const chunk of process.stdin) input += chunk;
+      const { url, execution, runId, savedAt } = JSON.parse(input);
       const answer = await waitForLiveWarmSessionOwner({ db: createDb(url), execution, priorRunId: runId, checkpointedAt: async () => new Date(savedAt) })
         .then(() => "starts", error => error.name);
-      process.stdout.write("answer=" + answer, () => process.exit(0));`,
-    JSON.stringify({ url: environment.current.temporary.connectionString, execution: box.execution, runId: box.runId, savedAt: ((await box.leaseStamp()) as { completedAt: string }).completedAt })],
+      process.stdout.write("answer=" + answer, () => process.exit(0));`],
     { cwd: createRequire(import.meta.url).resolve("../../../package.json").replace(/\/package\.json$/u, ""), timeout: 120_000 });
+    asked.child.stdin!.on("error", () => undefined).end(question);
+    const { stdout } = await asked.catch((error: { code?: unknown; signal?: unknown }) => {
+      throw new Error(`The second server ended early: code ${Number(error.code)}, signal ${/^SIG[A-Z]+$/u.exec(String(error.signal))?.[0] ?? "none"}`);
+    });
     return /answer=(\w+)/u.exec(stdout)?.[1];
   }
   type Session = Awaited<ReturnType<typeof warmSession>>;
