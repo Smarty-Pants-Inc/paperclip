@@ -151,6 +151,19 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       .where(eq(nativeHarnessBackups.runId, first.id))).toContainEqual({ status: "current" });
   }, 180_000);
 
+  /** A pass gives the server a later clock. The file worker keeps the real one, so wait for its save and for its own next
+   * try. Otherwise all the passes of a case can be used up while one save still runs. */
+  async function filesSaved() {
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    await expect.poll(async () => {
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      return (await t.holds()).map(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state)
+        .filter(state => state === "scheduled" || state === "running" || state === "awaiting_evidence");
+    }, { timeout: 90_000, interval: 500 }).toEqual([]);
+  }
+
   boxIt("keeps the conversation when the download that puts the warm session away is refused, and its next try hangs", async () => {
     const first = await firstTurn();
     let answer!: () => void, hanging = false, savesAfterFailure = 0;
@@ -701,7 +714,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.answerCount()).toBe(3);
   }, 200_000);
 
-  boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
+  boxIt.each([[false, false], [true, false], [true, true]])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s, first rescue refused: %s", async (earlier, busy) => {
     t.provider.reopenRecordedFolder = true;
     const first = await firstTurn();
     let box: string | undefined, refused = false;
@@ -711,9 +724,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const opening = (await t.drain()).at(-1)!;
     if (earlier) expect(opening.error).toContain("transfer was refused");
     const start = earlier ? 2 : 1;
+    let refusedRescue = !busy;
+    const manager = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: any, ...rest: unknown[]) => Promise<unknown> };
+    const call = manager.call;
+    manager.call = async (plugin, method, params, ...rest) => {
+      // File recovery wakes the silent box and names its folder. Its own next try is half a minute later.
+      if (!refusedRescue && method === "environmentResumeLease" && params.requestedCwd && params.providerLeaseId === box) {
+        refusedRescue = true;
+        throw new Error("The provider is busy");
+      }
+      return call.call(manager, plugin, method, params, ...rest);
+    };
     for (let i = 0; i < 12 && (await t.runs()).length < start + 3; i++) {
+      await filesSaved();
       await pass();
     }
+    manager.call = call;
+    expect(refusedRescue).toBe(true);
     const [miss, again, resumed] = (await t.runs()).slice(start);
     expect(again?.nativeSessionId).toBe(first.nativeSessionId);
     expect(again?.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
