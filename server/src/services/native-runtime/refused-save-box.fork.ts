@@ -1,7 +1,7 @@
 // Fork: a stopped sandbox lets its warm owner go. When the files of that owner's finished turn could never be saved, the
 // sandbox holds their only copy and has just refused to give it out: the next turn there would be lost the same way, and
 // its message put to the model again elsewhere.
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { runPreparationSignal } from "../adapter-execution-control.js";
 import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA, type ReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
@@ -15,14 +15,14 @@ type Owner = { companyId: string; issueId: string; runId: string; providerLeaseI
  */
 export async function keepOwnerOfRefusedSave(db: Db, owner: Owner): Promise<boolean> {
   if (!owner.providerLeaseId) return false;
-  const [spent] = await db.select({ holder: issues.executionRunId }).from(nativeRunFinalizations)
-    .innerJoin(issues, and(eq(issues.companyId, nativeRunFinalizations.companyId), eq(issues.id, nativeRunFinalizations.issueId)))
-    .where(and(eq(nativeRunFinalizations.companyId, owner.companyId), eq(nativeRunFinalizations.issueId, owner.issueId),
-      eq(nativeRunFinalizations.runId, owner.runId), eq(nativeRunFinalizations.phase, "terminal_failure"),
-      eq(nativeRunFinalizations.failureCode, "native_workspace_sync_out_retry_exhausted"),
-      isNotNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner)));
-  if (!spent) return false;
-  if (spent.holder && spent.holder !== owner.runId && runPreparationSignal(spent.holder)) return true;
+  // Read the holder and the proof of exhaustion in one snapshot. An ordinary stop needs no marker.
+  const [task] = await db.select({ holder: issues.executionRunId, exhausted: sql<boolean>`exists (
+    select 1 from ${nativeRunFinalizations} f where f.company_id = ${owner.companyId} and f.issue_id = ${owner.issueId}
+      and f.run_id = ${owner.runId} and f.phase = 'terminal_failure' and f.failure_code = 'native_workspace_sync_out_retry_exhausted'
+      and f.result_id is not null and f.lease_owner is null)` }).from(issues)
+    .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId)));
+  if (!task?.exhausted) return false;
+  if (task.holder && task.holder !== owner.runId && runPreparationSignal(task.holder)) return true;
   const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: owner.runId,
     predecessorRunId: owner.runId, recordedAt: new Date().toISOString() };
   // An earlier mark stays: its time is the one that counts.
