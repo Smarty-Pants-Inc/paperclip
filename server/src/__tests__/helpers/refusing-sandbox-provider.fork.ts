@@ -270,6 +270,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** Uploads replace the folder, as the add-on's do: what was in the target is gone. Without it they are laid over it. */
+    uploadsReplaceFolder?: boolean;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
     inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch";
@@ -296,6 +298,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
+        if (direction === "in" && file.kind === "directory" && provider.uploadsReplaceFolder) await rm(target, { recursive: true, force: true });
         await cp(source, target, { recursive: file.kind === "directory", verbatimSymlinks: true,
           filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
         if (file.mode) await chmod(target, file.mode);

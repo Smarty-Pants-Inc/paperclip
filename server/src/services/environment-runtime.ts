@@ -1,3 +1,4 @@
+import { homeLeftOutHeld, recordHomeLeftOutDestroyAsked } from "./home-left-out.fork.js";
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
@@ -2674,6 +2675,7 @@ function createSandboxEnvironmentDriver(
                   ...reusableLease.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } })));
               const removed = removeNow && await destroyReusableSandboxLease({
                 environment: input.environment,
+                discard: seenDestroyed,
                 lease: reusableLease,
                 failureReason: replacementReason ?? "resume_failed",
               });
@@ -3749,6 +3751,7 @@ function createSandboxEnvironmentDriver(
         lease: input.lease,
         failureReason: input.failureReason ?? "lease_destroyed",
         ownedCleanupAttemptId: input.ownedCleanupAttemptId,
+        discard: input.operatorDiscard,
       });
     },
   };
@@ -3965,6 +3968,8 @@ function createSandboxEnvironmentDriver(
     ownedCleanupAttemptId?: string;
     /** Fork: this call is made by whileReplacedSandboxUnused. */
     unused?: true;
+    /** Fork: an operator discards the sandbox, or its provider sees it destroyed. Nothing in it is kept then. */
+    discard?: boolean;
   }): Promise<EnvironmentLease | null> {
     // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
     const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -3993,6 +3998,13 @@ function createSandboxEnvironmentDriver(
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
+      return null;
+    }
+    // Fork: also a replacement stops a sandbox that alone has folders of its agent's home, and never destroys it.
+    if (!input.discard && await homeLeftOutHeld(db, input.lease)) {
+      await recordHomeLeftOutDestroyAsked(db, { id: input.lease.id, companyId: input.lease.companyId, providerLeaseId: input.lease.providerLeaseId! });
+      const [current] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id)));
+      if (current) await prepareOwedWarmSandboxStop(db, current, { claimAttemptId: input.ownedCleanupAttemptId });
       return null;
     }
     let cleanupStatus: "success" | "failed" = "success";
@@ -4922,14 +4934,18 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   // Decide on the current row: a warm close just before this destroy may have stamped a backup.
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
+  if (!row) return false;
+  // Fork: a sandbox with folders of the agent's home that no save holds is kept, stopped, for a time.
+  const homeHeld = await homeLeftOutHeld(db, row);
   // Fork: a replaced sandbox is kept, stopped, also when its last save is older than its last turn.
-  if (!row || !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
+  if (!homeHeld && !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
     AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running'))`;
   const stopping = await prepareOwedWarmSandboxStop(db, row, {
     claimAttemptId: options.ownedClaimAttemptId, condition: and(options.condition, runNotLive) });
+  if (homeHeld && stopping) await recordHomeLeftOutDestroyAsked(db, { id: row.id, companyId: row.companyId, providerLeaseId: row.providerLeaseId! });
   logger.warn({ leaseId: row.id, runId: row.heartbeatRunId, providerLeaseId: row.providerLeaseId, failureReason,
     stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
   return true;
@@ -5139,6 +5155,7 @@ export function environmentRuntimeService(
         lease,
         failureReason: input.failureReason,
         ownedCleanupAttemptId: attemptId,
+        operatorDiscard: input.operatorDiscard,
       });
       return released ?? (input.runId ? null : lease);
     } catch (error) {

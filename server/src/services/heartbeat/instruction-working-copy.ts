@@ -11,6 +11,7 @@ import { claimWarmNativeInstructionCopy, nativeSessionWorkspaceScope, reserveWar
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
 import { captureRunAttemptScope } from "../run-attempt-owner.js";
+import { homeLeftOutTurnNotice } from "../home-left-out.fork.js";
 import type { HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
@@ -271,6 +272,17 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         if (isAgentDirectoryCopy(instructionCopy) && instructionCopy.receipt?.checkpointState === "refused") {
           context.paperclipWake = { ...parseObject(context.paperclipWake), agentFilesNotice: REFUSED_AGENT_FILES_NOTICE };
         }
+      }
+    }
+    const issueId = readNonEmptyString(context.issueId), providerLeaseId = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
+      ? executionTarget.sandboxLeaseAcquisition?.providerLeaseId : undefined;
+    if (issueId && providerLeaseId) {
+      // Fork: folders of its home that the last save doesn't hold, told once for each change of the list. It never stops a turn.
+      const notice = await homeLeftOutTurnNotice(db, { companyId: agent.companyId, agentId: agent.id, runId: readRun().id, issueId, providerLeaseId,
+        goesOn: taskSessionForRun !== null }).catch(err => { logger.warn({ err, runId: readRun().id }, "could not tell an agent what its saved home doesn't hold"); return null; });
+      if (notice) {
+        const wake = parseObject(context.paperclipWake);
+        context.paperclipWake = { ...wake, agentFilesNotice: [readNonEmptyString(wake.agentFilesNotice), notice].filter(Boolean).join("\n\n") };
       }
     }
     return runtimeConfig;

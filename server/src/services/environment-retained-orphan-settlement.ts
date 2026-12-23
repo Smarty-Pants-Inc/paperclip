@@ -1,3 +1,4 @@
+import { homeLeftOutHeld, homeLeftOutHeldSql } from "./home-left-out.fork.js";
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -141,6 +142,7 @@ function localAlwaysHeldSql() {
 function alwaysHeldSql() {
   return sql`(${localAlwaysHeldSql()}
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
+    or ${homeLeftOutHeldSql()}
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     -- A prepared native workspace bound to this exact sandbox, for a run with
     -- workspace access. This is deliberately no wider than the settle's own
@@ -305,6 +307,7 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
+  if (await homeLeftOutHeld(tx, lease, now)) return "home_left_out_of_save";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
   if (shutdown?.state === "pending") return "legacy_shutdown_fence";
   const [other] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(

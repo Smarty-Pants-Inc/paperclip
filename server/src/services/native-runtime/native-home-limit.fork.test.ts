@@ -1,0 +1,162 @@
+// Fork: what of an agent's home stays out of a save that would be too large. The sandbox's own find and awk list real files.
+import { execFile } from "node:child_process";
+import { cp, mkdir, mkdtemp, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
+import { homeFoldersLeftOut, homeLeftOutEntries, homePackageBrokeOff, homeSaveStepOf, measureHomeLeftOut, nativeHomeLimit, slowSandboxes, type HomeSaveStep, type HomeUnit } from "./native-home-limit.fork.js";
+import { syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
+
+const run = promisify(execFile), roots: string[] = [], real = { ...nativeHomeLimit }, home = "pi-sessions/one/pi-home";
+afterEach(async () => { Object.assign(nativeHomeLimit, real); await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
+
+let asked: string[] = [];
+const execute = (fail: (script: string) => boolean = () => false): CommandManagedRuntimeRunner["execute"] => async ({ command, args = [] }) => {
+  asked.push(args[1]!);
+  const common = { signal: null, startedAt: new Date().toISOString(), pid: null };
+  if (fail(args[1]!)) return { ...common, exitCode: null, timedOut: true, stdout: "", stderr: "" };
+  const { stdout, stderr } = await run(command, args, { maxBuffer: 64 * 1024 * 1024 });
+  return { ...common, exitCode: 0, timedOut: false, stdout, stderr };
+};
+async function box(files: Record<string, number>) {
+  const root = await mkdtemp(join(tmpdir(), "home-limit-"));
+  roots.push(root); asked = [];
+  for (const [path, bytes] of Object.entries({ [`${home}/agent/settings.json`]: 2, "runner-state.json": 2, ...files })) {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), ""); await truncate(join(root, path), bytes);
+  }
+  return root;
+}
+const measure = (root: string, runner = { execute: execute() }, excludeEntries: string[] = [], step: HomeSaveStep = 0) =>
+  measureHomeLeftOut({ runner, stateDirectory: root, home, excludeEntries, step });
+const inHome = (files: Record<string, number>) => Object.fromEntries(Object.entries(files).map(([path, bytes]) => [`${home}/${path}`, bytes]));
+const unit = (path: string, bytes: number, files = 1, copy = false): HomeUnit => ({ path, bytes, files, copy });
+
+describe("the largest folders of a home", () => {
+  const limits = { maxBytes: 100, maxFiles: 100, kept: 0.9 };
+  it("leaves nothing out of a home that fits", () => {
+    expect(homeFoldersLeftOut({ bytes: 100, files: 100 }, [unit("a", 100, 100)], ["a"], limits)).toBeUndefined();
+  });
+  it("never takes Pi's own folder, however large it is beside the others", () => {
+    const units = [unit("agent", 80), unit("agent/sessions", 79), unit("notes", 10), unit("notes/a", 9), unit("data", 30), unit("data/b", 30)];
+    expect(homeFoldersLeftOut({ bytes: 120, files: 6 }, units, ["agent", "notes", "data"], limits)).toEqual({ reason: "too_large", paths: ["data/b"], missed: ["data/b"] });
+  });
+  it("saves the conversation alone when even the smallest rest doesn't fit", () => {
+    const units = [unit("agent", 200), unit("notes", 10), unit("scratch", 5), unit("My files", 1)];
+    expect(homeFoldersLeftOut({ bytes: 216, files: 4 }, units, ["agent", "notes", "scratch", "My files"], limits))
+      .toEqual({ reason: "too_large", paths: ["My files", "notes", "scratch"], missed: ["My files", "notes"] });
+  });
+  it("tells a person neither about a work copy under scratch nor about what a tool fills again", () => {
+    const units = [unit("scratch", 100, 1), unit("scratch/pc", 100, 1, true), unit("web", 100), unit("web/node_modules", 100), unit("reports", 100), unit("reports/may", 100)];
+    expect(homeFoldersLeftOut({ bytes: 300, files: 3 }, units, ["scratch", "web", "reports"], limits))
+      .toEqual({ reason: "too_large", paths: ["reports/may", "scratch/pc", "web/node_modules"], missed: ["reports/may"] });
+  });
+  it("never takes a program's settings or its own session files, however large, nor a folder around them", () => {
+    const units = [unit(".local", 150), unit(".local/state", 120), { ...unit(".local/state/tool", 90), own: true }, unit(".local/state/logs", 30), unit(".local/share", 30), unit("config", 5), unit("notes", 40)];
+    expect(homeFoldersLeftOut({ bytes: 195, files: 7 }, units, [".local", "config", "notes"], { ...limits, maxBytes: 110 })?.paths).toEqual([".local/share", ".local/state/logs", "notes"]);
+  });
+  it("puts back what went before a larger one did", () => {
+    const units = [unit("work", 105), unit("work/it's *", 95), unit("work/a", 10), unit("notes", 8), unit("notes/a", 8)];
+    expect(homeFoldersLeftOut({ bytes: 113, files: 5 }, units, ["work", "notes"], limits)?.paths).toEqual(["work"]);
+  });
+  it("takes the folder around a name that no checkpoint can leave out", () => {
+    const units = [unit("work", 200), unit("work/it's *", 199), unit("work/a", 1)];
+    expect(homeFoldersLeftOut({ bytes: 200, files: 2 }, units, ["work"], limits)?.paths).toEqual(["work"]);
+  });
+});
+
+describe("a home measured in its sandbox", () => {
+  it("is left whole when it fits, with one command and nothing written", async () => {
+    const root = await box(inHome({ "data/one-large-file": 300 * 1024 * 1024, "notes/a.md": 5 })), before = await readdir(root, { recursive: true });
+    expect(await measure(root)).toBeUndefined();
+    expect(asked).toHaveLength(1);
+    expect(await readdir(root, { recursive: true })).toEqual(before);
+  });
+  it("goes into the save whole when it fits, byte for byte in size", async () => {
+    const root = await box({ ...inHome({ "data/one-large-file": 300 * 1024 * 1024, "My files/a.md": 5 }), "pi-sessions/one/session.jsonl": 9 });
+    const runner = { execute: execute(), async syncOut(operations: { operationId: string; files: { sourcePath: string; targetPath: string }[] }[]) {
+      for (const file of operations.flatMap(operation => operation.files)) await cp(file.sourcePath, file.targetPath, { recursive: true });
+      return { operations: operations.map(({ operationId, files }) => ({ operationId, filesTransferred: files.length, bytesTransferred: 0 })) };
+    } } as unknown as CommandManagedRuntimeRunner;
+    const saved = await mkdtemp(join(tmpdir(), "home-saved-")); roots.push(saved);
+    const out = async (excludeEntries: string[]) => { await syncRemoteRunnerDirectoryOut({ runner, sourcePath: root, targetPath: join(saved, "all/runner"), mode: 0o700, excludeEntries }); };
+    await out(homeLeftOutEntries(home, await measure(root)));
+    await captureNativeHarnessArchive(join(saved, "all"), join(saved, "archive"));
+    expect((await stat(join(saved, "all/runner", home, "data/one-large-file"))).size).toBe(300 * 1024 * 1024);
+    expect((await stat(join(saved, "archive"))).size).toBeGreaterThan(300 * 1024 * 1024);
+    await rm(join(saved, "all"), { recursive: true });
+    await out([`${home}/My files`, `${home}/data`]);
+    expect((await readdir(join(saved, "all/runner", home))).sort(), "a name with a space can stay out").toEqual(["agent"]);
+  }, 60_000);
+  it("is cut by size, also by one large file, and by the number of files", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 1000, maxFiles: 40 });
+    expect(await measure(await box(inHome({ "core": 5000, "notes/a.md": 5 })))).toEqual({ reason: "too_large", paths: ["core"], missed: ["core"] });
+    const many = Object.fromEntries(Array.from({ length: 60 }, (_, n) => [`scratch/pc/src/${n}`, 1]));
+    expect(await measure(await box(inHome({ ...many, "scratch/pc/.git/HEAD": 1, "scratch/notes.md": 5 }))))
+      .toEqual({ reason: "too_large", paths: ["scratch/pc"], missed: [] });
+  });
+  it("counts nothing that the save leaves out anyway", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 1000 });
+    const root = await box(inHome({ "go/pkg/mod/a": 5000, "notes/a.md": 5 }));
+    expect(await measure(root, { execute: execute() }, [`${home}/go/pkg`])).toBeUndefined();
+  });
+  it("stays out, but for Pi's own folder, when its listing takes too long in the sandbox or never answers", async () => {
+    const root = await box(inHome({ "notes/a.md": 5, "scratch/pc/a": 1, "My files/a": 1 }));
+    const alone = { reason: "not_measured", paths: ["My files", "notes", "scratch"], missed: ["My files", "notes"] };
+    expect(await measure(root, { execute: execute(script => script.includes("-mindepth")) })).toEqual(alone);
+    expect(asked).toHaveLength(2);
+    nativeHomeLimit.listSeconds = 0.000001;
+    expect(await measure(root)).toEqual(alone);
+    await expect(measure(root, { execute: execute(() => true) })).rejects.toThrow("home_not_listed");
+  });
+  it("says nothing about a session without a home", async () => {
+    const root = await mkdtemp(join(tmpdir(), "home-limit-")); roots.push(root);
+    expect(await measure(root)).toBeUndefined();
+  });
+  it("keeps a large file of an agent's earlier session and lets the logs beside it go", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 1000 });
+    const root = await box(inHome({ ".local/state/tool/sessions/one.jsonl": 800, ".local/state/other/log": 700, ".local/state/third/talk.jsonl": 20, "notes/a.md": 5 }));
+    expect(await measure(root)).toEqual({ reason: "too_large", paths: [".local/state/other"], missed: [] });
+  });
+  it("is not tried again from a sandbox that was too slow for it: first without the home, then the conversation's file alone", async () => {
+    const root = await box(inHome({ "notes/a.md": 5, "config/tool": 1, "scratch/a": 1, ".local/share/a": 1, ".local/state/log/a": 1, ".local/state/tool/sessions/one": 1 })), broke = new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
+    const large = { bytes: 1_700_000_000, files: 34_000 }, longAgo = Date.now() - 300_000, brokeOff = (step: HomeSaveStep, size: typeof large | undefined = large, at = longAgo, error: Error = broke) => homePackageBrokeOff("box", step, size, at, error);
+    try {
+      expect(brokeOff(0, large, Date.now()), "it ended at once").toBe(false);
+      expect(brokeOff(0, { bytes: 5_000_000, files: 100 }), "a small home is not what takes long").toBe(false);
+      expect(brokeOff(0, large, longAgo, new Error("runner_harness_state_mismatch"))).toBe(false);
+      expect(slowSandboxes.has("box")).toBe(false);
+      expect(brokeOff(0)).toBe(true);
+      const first = await measure(root, undefined, [], slowSandboxes.get("box"));
+      expect(first).toEqual({ reason: "too_slow", paths: [".local/share", ".local/state/log", "notes", "scratch"], missed: ["notes"] });
+      expect(asked, "nothing is measured").toHaveLength(1);
+      expect(brokeOff(1, undefined)).toBe(true);
+      const second = await measure(root, undefined, [], slowSandboxes.get("box"));
+      expect(second).toEqual({ reason: "too_slow", paths: [".local", "agent", "config", "notes", "scratch"], missed: ["notes"] });
+      expect(brokeOff(2, undefined), "nothing smaller is left").toBe(false);
+      expect([homeSaveStepOf(undefined), homeSaveStepOf({ ...first!, reason: "too_large" }), homeSaveStepOf(first), homeSaveStepOf(second)]).toEqual([0, 0, 1, 2]);
+    } finally { slowSandboxes.delete("box"); }
+  });
+  // Seen on a real conversation: 3,980 MB in 89,967 files, one checkout with its packages. It fits, and only trying shows whether in time.
+  it("goes along whole with 3,980 MB in 90,000 files", async () => {
+    const root = await box(inHome({ "scratch/notes.md": 5 }));
+    await run("sh", ["-c", 'mkdir -p "$1/.git" "$1/node_modules" && cd "$1/node_modules" && seq 89950 | xargs touch && truncate -s 3980M big', "fill", join(root, home, "scratch/app")]);
+    expect(await measure(root)).toBeUndefined();
+  }, 60_000);
+  // Seen on a real conversation of 0.6 MB: two checkouts with their packages, 262,044 files and 11.6 GB.
+  it("lists 262,044 files in well under a minute and names the two checkouts", async () => {
+    const root = await box(inHome({ "scratch/notes.md": 5 }));
+    for (const [name, count] of [["pc", 140_000], ["up", 122_000]] as const) {
+      const at = join(root, home, "scratch", name);
+      await run("sh", ["-c", `mkdir -p "$1/.git" "$1/node_modules/.bin" && cd "$1/node_modules" && seq ${count} | xargs touch && truncate -s 5800M big && ln -s ../1 .bin/one`, "fill", at]);
+    }
+    const started = Date.now(), leftOut = await measure(root), took = Date.now() - started;
+    process.stdout.write(`LISTED 262,000 files in ${took} ms\n`);
+    expect(leftOut).toEqual({ reason: "too_large", paths: ["scratch/pc", "scratch/up"], missed: [] });
+    expect(homeLeftOutEntries(home, leftOut)).toEqual([`${home}/scratch/pc`, `${home}/scratch/up`]);
+    expect(took).toBeLessThan(30_000);
+  }, 180_000);
+});

@@ -1,3 +1,4 @@
+import { nextHomeLeftOutExpiryAt } from "./home-left-out.fork.js";
 import { and, eq, or, sql } from "drizzle-orm";
 import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -108,9 +109,10 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
+  const homeExpiry = await nextHomeLeftOutExpiryAt(db);
   const warmStop = await nextWarmSandboxStopAt(db);
   const replaced = await nextReplacedSandboxCleanupAt(db, backoffMs);
-  const deadlines = [row?.next, creation?.next, expiry, warmStop, replaced].filter((value): value is string | number => value != null).map(Number);
+  const deadlines = [row?.next, creation?.next, expiry, homeExpiry, warmStop, replaced].filter((value): value is string | number => value != null).map(Number);
   const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);
