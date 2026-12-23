@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, issueComments, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, heartbeatRuns, issueComments, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -34,9 +34,13 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     return t.drain();
   }
+  /** The server's own work, its clock moved on by five minutes each time, until its last look at the failed run says this. */
+  async function until(kind: string) {
+    for (let minutes = 0; !(await checks()).some(check => check?.kind === kind); minutes += 5) await pass(minutes);
+  }
   /** The server has looked at the failed run, and waits for the other task. */
   async function waiting() {
-    for (const minutes of [0, 0, 1, 5]) await pass(minutes);
+    await until("dependency_wait");
     expect(await t.runs(), "nothing starts while the other task is open").toHaveLength(2);
     expect(await checks()).toContainEqual(expect.objectContaining({ kind: "dependency_wait" }));
   }
@@ -51,8 +55,28 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
   const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
   const checks = async () => (await t.holds()).map(hold => hold.evidence.freshContinuationCheck as { kind: string; reason: string | null } | undefined);
 
-  /** The task waits for another one. A person writes, and the provider refuses a transfer of that run before its turn. */
-  async function failedStart() {
+  /** Who wrote, or the person that the agent's run worked for when it wrote. */
+  type Author = "person" | "agent for the same person" | "agent for another person" | "agent for nobody known" | "agent without a run"
+    | "agent for the same person, whose run went on for another";
+  async function write(author: Author) {
+    if (author === "person") {
+      return (await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: WORDS, authorType: "user", authorUserId: t.owner }).returning())[0]!;
+    }
+    const agentId = randomUUID(), runId = randomUUID(), another = randomUUID();
+    await t.db.insert(authUsers).values({ id: another, name: "Somebody", email: `${another}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(agents).values({ id: agentId, companyId: t.companyId, name: `Colleague ${agentId}`, role: "engineer", status: "active",
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await t.db.insert(heartbeatRuns).values({ id: runId, companyId: t.companyId, agentId, status: "running", startedAt: new Date(),
+      responsibleUserId: author === "agent for another person" ? another : author === "agent for nobody known" ? null : t.owner });
+    const comment = await issueService(t.db).addComment(t.issueId, WORDS,
+      { agentId, ...(author === "agent without a run" ? { onBehalfOfUserId: t.owner } : { runId }) });
+    await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(),
+      ...(author.endsWith("for another") ? { responsibleUserId: another } : {}) }).where(eq(heartbeatRuns.id, runId));
+    return comment;
+  }
+
+  /** The task waits for another one. Somebody writes, and the provider refuses a transfer of that run before its turn. */
+  async function failedStart(authors: readonly Author[] = ["person"]) {
     const otherTask = randomUUID();
     await t.say("Check March.");
     const [first] = await t.drain();
@@ -63,10 +87,14 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
     await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: otherTask, relatedIssueId: t.issueId, type: "blocks" });
     await issueService(t.db).update(t.issueId, { status: "blocked" });
     t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/");
-    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: WORDS }).returning();
-    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: t.owner,
-      payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
-      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", refreshTools: true } });
+    const comments = [];
+    for (const author of authors) comments.push(await write(author));
+    const last = comments.at(-1)!, ids = comments.map(comment => comment.id);
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      ...(last.authorAgentId ? { requestedByActorType: "agent", requestedByActorId: last.authorAgentId } : { requestedByActorType: "user", requestedByActorId: t.owner }),
+      payload: { issueId: t.issueId, commentId: last.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: last.id, ...(ids.length > 1 ? { wakeCommentIds: ids } : {}),
+        source: "issue.comment", wakeReason: "issue_commented", refreshTools: true } });
     const failed = (await t.drain())[1]!;
     expect(failed).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
     expect(failed.error).toContain("the transfer was refused");
@@ -81,8 +109,8 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
     await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId });
   }
 
-  boxIt("is taken up again by the server when the other task is done, in the same conversation", async () => {
-    const { first, otherTask } = await failedStart();
+  boxIt.each(["person", "agent for the same person", "agent for the same person, whose run went on for another"] as const)("is taken up again by the server when the other task is done, in the same conversation: %s", async author => {
+    const { first, otherTask } = await failedStart([author]);
     await waiting();
     await finish(otherTask);
     expect(await nextRun()).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
@@ -92,6 +120,22 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
     expect((await task()).status).not.toBe("blocked");
     await pass(65);
     expect(await t.runs(), "once").toHaveLength(3);
+  }, 300_000);
+
+  // An agent that worked for somebody else, or for nobody known, brings that access along. Its comment gets a conversation of its own.
+  boxIt.each([
+    ["agent for another person", ["agent for another person"]],
+    ["agent for nobody known", ["agent for nobody known"]],
+    ["agent without a run on record", ["agent without a run"]],
+    ["agent for the same person, next to one for another", ["agent for another person", "agent for the same person"]],
+  ] as const)("is answered in a new conversation when the failed start carried the comment of an %s", async (_, authors) => {
+    const { first, otherTask } = await failedStart(authors);
+    await waiting();
+    await finish(otherTask);
+    const run = await nextRun();
+    expect(run.status, run.error ?? "answer").toBe("succeeded");
+    expect(run.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
 
   const say = (change: Record<string, unknown>) => issueService(t.db).update(t.issueId, { ...change, actorUserId: t.owner } as never);
@@ -122,6 +166,7 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
       await decide(otherTask);
       await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId });
     }
+    await until("person_owned");
     for (const minutes of [0, 0, 1, 5, 65]) await pass(minutes);
     expect(await t.runs()).toHaveLength(2);
     expect(await checks()).toContainEqual(expect.objectContaining({ kind: "person_owned", reason: "blocked_by_another_decision" }));
