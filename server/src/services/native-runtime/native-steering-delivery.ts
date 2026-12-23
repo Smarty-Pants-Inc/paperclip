@@ -90,7 +90,8 @@ export function nativeSteeringReserved(result: Record<string, unknown> | null | 
 
 /**
  * Fork: somebody has stopped or paused the turn before the receipt of a message that was sent into it was settled. That turn answers
- * nobody any more, so the message goes on waiting for a run of its own. Whose own Stop it was gets their messages back another way.
+ * nobody any more, so the message goes on waiting for a run of its own. What the person who pressed Stop had typed in Paperclip goes back
+ * to their input box; a message that came from outside under their account doesn't (person-stop-before-turn.ts), and waits like the others.
  * The caller holds the issue and the wake.
  */
 export async function waitsAfterStop(tx: Pick<Tx, "select">, { companyId, runId, commentId }: { companyId: string; runId: string; commentId: string }) {
@@ -99,9 +100,9 @@ export async function waitsAfterStop(tx: Pick<Tx, "select">, { companyId, runId,
   const stop = run?.result?.personStop as { userId?: unknown } | undefined;
   if (run?.result?.pauseTurnStop || run?.result?.treeHoldTurnStop) return true;
   if (!stop) return false;
-  const [comment] = await tx.select({ author: issueComments.authorUserId }).from(issueComments)
+  const [comment] = await tx.select({ author: issueComments.authorUserId, outside: sql<string | null>`${issueComments.metadata}->>'sourceChannel'` }).from(issueComments)
     .where(and(eq(issueComments.id, commentId), eq(issueComments.companyId, companyId)));
-  return comment !== undefined && comment.author !== stop.userId;
+  return comment !== undefined && (comment.author !== stop.userId || Boolean(comment.outside));
 }
 
 /** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */

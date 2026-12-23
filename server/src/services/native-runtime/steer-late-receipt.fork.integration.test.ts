@@ -5,11 +5,12 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { activityLog, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, runIdentityContexts } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, runIdentityContexts } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { createBoardQueuedCommentSteering } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { settleLateSteers } from "../../modules/wake-queue/adapters/late-steering-receipt.fork.js";
 import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -54,8 +55,9 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     steered: await steered(), model: (await t.model()).map(e => `${e.event} ${e.thread.slice(0, 9)}${e.event === "answer" ? ` ${e.text!.slice(0, 300)}` : ""}`) })}\n`);
 
   /** The person writes on the task while the turn runs. */
-  async function writes(person: string, body: string, wakeup: (...wake: Parameters<Wakeup>) => Promise<unknown> = t.heartbeat.wakeup) {
-    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body }).returning();
+  async function writes(person: string, body: string, wakeup: (...wake: Parameters<Wakeup>) => Promise<unknown> = t.heartbeat.wakeup, sourceChannel?: "github") {
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body,
+      metadata: sourceChannel ? { version: 1, sourceChannel, sections: [] } : null }).returning();
     void Promise.resolve(wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
       payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } })).catch(() => undefined);
@@ -87,25 +89,26 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
 
   /** Messages wait in the queue until their person presses Steer. */
   const untilPressed = (on: boolean) => instanceSettingsService(t.db).updateExperimental({ enableQueuedMessageSteerCountdown: on });
-  /** The task as Ben's page has it now, with his first waiting message, and what a press of Steer on it says. */
-  async function bensPage(run: { id: string }) {
-    const actor = { actorType: "user" as const, actorId: ben, agentId: null, runId: null, agentApiKeyId: null };
+  /** The task as the person's page has it now, with the first waiting message, and what a press of Steer on it says. */
+  async function pageOf(person: string, run: { id: string }) {
+    const actor = { actorType: "user" as const, actorId: person, agentId: null, runId: null, agentApiKeyId: null };
     const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
     const read = async () => readBoardQueuedComments({ executor: t.db, issue: issue!, activeRun: (await t.runs())[0]!, actor });
     await expect.poll(async () => (await read()).queueId, { timeout: 20_000 }).toBeTruthy();
     const { queueId, revision, entries } = await read();
-    const pressed = [{ issue: issue!, actor, queueId: queueId!, revision, targetRunId: run.id, commentId: entries[0]!.comment.id }, { userId: ben, source: "session" } as never] as const;
+    const pressed = [{ issue: issue!, actor, queueId: queueId!, revision, targetRunId: run.id, commentId: entries[0]!.comment.id }, { userId: person, source: "session" } as never] as const;
     return { pressed, press: () => createBoardQueuedCommentSteering(t.db)(...pressed)
       .then(() => "steered", error => String(error.code ?? error.details?.code ?? error.message)) };
   }
 
+  const bensPage = (run: { id: string }) => pageOf(ben, run);
   /** Ben presses Steer. The model has his words and says nothing about them until the press has given up. */
-  async function pressGivesUp(wakeup?: (...wake: Parameters<Wakeup>) => Promise<unknown>) {
+  async function pressGivesUp(wakeup?: (...wake: Parameters<Wakeup>) => Promise<unknown>, person = ben, sourceChannel?: "github") {
     const run = await annasTurn(wakeup);
     await t.hold("steer");
-    await writes(ben, WORDS);
-    expect(await (await bensPage(run)).press()).toBe(crossProcessWorkEnabled() ? "native_steer_pending" : "steering_timeout");
-    expect([(await t.steers()).length, await steered()]).toEqual([1, [["Ben", "pending"]]]);
+    await writes(person, WORDS, undefined, sourceChannel);
+    expect(await (await pageOf(person, run)).press()).toBe(crossProcessWorkEnabled() ? "native_steer_pending" : "steering_timeout");
+    expect([(await t.steers()).length, await steered()]).toEqual([1, [[nameOf(person), "pending"]]]);
     return run;
   }
   const waiting = async () => (await t.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
@@ -156,21 +159,25 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
   const receipts = async (run: { id: string }) => (await t.db.select({ at: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
     sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'`))).map(event => event.at);
 
-  boxIt.each([["has read it", "one server"], ["hands it back", "one server"], ["has read it", "servers that share the work"], ["hands it back", "servers that share the work"]] as const)(
-    "is answered in a run of its own when another person stops the turn, and the late receipt comes after that: the model %s, %s", async (how, servers) => {
-    if (servers !== "one server") {
-      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-      leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
-    }
+  const SERVERS = ["one server", "servers that share the work"] as const;
+  async function on(servers: (typeof SERVERS)[number]) {
+    if (servers === "one server") return;
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
+  }
+  // Ben's message, or one that came in under Anna's own account from a conversation outside Paperclip: that one doesn't go back to her input box.
+  boxIt.each(SERVERS.flatMap(servers => [["has read it", "Ben", servers], ["hands it back", "Ben", servers], ["has read it", "Anna from outside", servers], ["hands it back", "Anna from outside", servers]] as const))(
+    "is answered in a run of its own when Anna stops the turn, and the late receipt comes after that: the model %s, written by %s, %s", async (how, writer, servers) => {
+    await on(servers);
     if (how === "hands it back") await t.returnSteers();
-    const run = await pressGivesUp(), stopped = stops(run);
+    const outside = writer !== "Ben", run = await (outside ? pressGivesUp(undefined, t.owner, "github") : pressGivesUp()), stopped = stops(run);
     await expect.poll(async () => Boolean((await t.runs())[0]!.resultJson?.personStop), { timeout: 15_000 }).toBe(true);
     await t.release("steer");
     await expect.poll(async () => (await receipts(run)).length, { timeout: 25_000 }).toBe(1);
     await t.release("answer");
     expect(await stopped).toBe(200);
     // What the end of the stopped turn leaves to do comes a moment after it.
-    await expect.poll(async () => (await finish()).slice(1).map(row => [row.status, nameOf(row.responsibleUserId)]), { timeout: 40_000, interval: 500 }).toEqual([["succeeded", "Ben"]]);
+    await expect.poll(async () => (await finish()).slice(1).map(row => [row.status, nameOf(row.responsibleUserId)]), { timeout: 40_000, interval: 500 }).toEqual([["succeeded", outside ? "Anna" : "Ben"]]);
     expect(await delivered()).toEqual({ steered: 1, opened: 1 });
   }, 200_000);
 
@@ -190,6 +197,41 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     await expect.poll(waiting, { timeout: 15_000 }).toBe(0);
     await knowsItsOpening(run);
     await finish();
+  }, 200_000);
+
+  // On servers that share the work the end of the run waits for this: there the press settles it under the lock of the run's owner.
+  boxIt("goes on waiting when its press would settle it only after the end of the run", async () => {
+    await isChat();
+    const run = await annasTurn(), locker = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await t.hold("steer");
+    await writes(t.owner, WORDS);
+    const said = (await pageOf(t.owner, run)).press();
+    await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+    // The model has it, and what settles the press hangs at the task. Everybody else's questions are answered.
+    await locker.execute(sql`begin`);
+    await locker.execute(sql`select id from issues where id = ${t.issueId} for update`);
+    await t.release("steer");
+    await expect.poll(async () => (await receipts(run)).length, { timeout: 15_000 }).toBe(1);
+    const hanging = async () => await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ pid: number }>;
+    // The two that follow the receipt: whose run it is now, and the queue.
+    await expect.poll(async () => (await hanging()).length, { timeout: 8_000 }).toBe(2);
+    const hung = await hanging();
+    for (const { pid } of hung) process.kill(pid, "SIGSTOP");
+    try {
+      await locker.execute(sql`rollback`);
+      await locker.$client.end();
+      // Nothing of this agent starts after the turn.
+      await t.db.update(agents).set({ status: "paused", pauseReason: "budget", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
+      await t.release("answer");
+      await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 60_000 }).toBe("succeeded");
+      await expect.poll(async () => (await t.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, run.id)))[0]?.status, { timeout: 20_000 }).toBe("completed");
+      expect(await waiting()).toBe(1);
+    } finally { for (const { pid } of hung) process.kill(pid, "SIGCONT"); }
+    expect(await said).toBe("queued_comment_stale_target");
+    // The press looks once more, without waiting for it. Then the agent may work again.
+    await expect.poll(async () => (await steered())[0]?.[1]).toBe("accepted");
+    await settleLateSteers(t.db, { companyId: t.companyId, issueId: t.issueId });
+    expect(await waiting()).toBe(1);
   }, 200_000);
 
   boxIt.each([["is heard once", false], ["is taken together with the opening of a chat", true]] as const)("%s when the press comes to another server than the one that has the run", async (_name, chat) => {
