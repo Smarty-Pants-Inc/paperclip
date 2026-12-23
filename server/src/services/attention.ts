@@ -1,3 +1,4 @@
+import { readSetupWait } from "./setup-wait.fork.js";
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
@@ -1662,6 +1663,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       );
       const prefix = companyConfig.prefix;
       const collected: AttentionItem[] = [];
+      const waitingRunIds: string[] = []; // Fork: the failed runs whose tasks wait for a computer.
       // Raw audience inputs and important-change facts captured per item during
       // collection, keyed by dedup key, then resolved once after dedup.
       // Presentation-only references are also tracked by dedup key so project,
@@ -1941,6 +1943,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getRecoveryIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
+          // Fork: a task that waits for a computer goes on by itself. It needs a person only once Paperclip stops trying.
+          const setupWait = readSetupWait(recovery.evidence);
+          if (setupWait && !setupWait.stoppedAt) {
+            if (typeof recovery.evidence?.latestRunId === "string") waitingRunIds.push(recovery.evidence.latestRunId);
+            continue;
+          }
           const isChat = sourceIssue.conversationAgentId != null;
           const chatPersonActionable = isChat
             && isPersonActionableChatRecovery(recovery.cause, recovery.evidence);
@@ -2410,7 +2418,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const unresolvedErrors = erroredAgents.flatMap(agent => agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
+        // Fork: nor does the agent need a person because of a run whose task only waits. Any other error of the agent still shows.
+        const waitingErrors = new Set(erroredAgents.length && waitingRunIds.length ? (await readDb.select({ agentId: heartbeatRuns.agentId, error: heartbeatRuns.error })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, waitingRunIds))))
+          .flatMap(run => run.error ? [`${run.agentId}:${run.error}`, `${run.agentId}:${run.error.slice(0, 499)}…`] : []) : []);
         for (const agent of erroredAgents) {
+          if (waitingErrors.has(`${agent.id}:${agent.errorReason}`)) continue;
           const shownError = withoutAgentErrorForSupportSession(options.actor, agent).errorReason;
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;

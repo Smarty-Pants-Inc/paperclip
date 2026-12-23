@@ -12,13 +12,18 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { attentionService } from "../services/attention.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { nativeStatusReassessmentWork } from "../services/native-runtime/native-status-reassessment-work.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE } from "../services/provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { requestTaskRetry } from "../services/task-retry.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { currentAiBlockedTaskRecovery } from "../services/satisfied-connection-intents.js";
@@ -63,12 +68,15 @@ describe("a task on hold after a failed setup", () => {
 
     let contracts = 0;
     // The machine provider: it has none to give until the test says so.
-    const machines = { available: false };
+    const machines = { available: false, workspace: true };
     const local = environmentRuntimeService(db).getDriver("local")!;
     const heartbeat = heartbeatService(db, { environmentRuntime: environmentRuntimeService(db, { drivers: [{ ...local,
       async acquireRunLease(input) {
         if (!machines.available) throw new Error("No machine of the requested size is available");
         return local.acquireRunLease(input);
+      }, async realizeWorkspace(input) {
+        if (!machines.workspace) throw new Error("mount: /srv/internal: wrong fs type");
+        return local.realizeWorkspace!(input);
       } }] }) });
     const app = (runId?: string) => {
       const server = express();
@@ -138,12 +146,16 @@ describe("a task on hold after a failed setup", () => {
       ["issue_continuation_needed", "issue_recovery_action_restored"].includes(String(run.contextSnapshot?.wakeReason)));
     /** The task's next run cannot get a machine. A finished task is first sent back to work by its person. The agent's
      * only slot is taken meanwhile, so that the queued run starts on the server that has no machines. */
-    const failSetup = async () => {
+    const failSetup = async (message?: string) => {
       const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
       if ((await task()).status === "done") {
         await patch({ status: "todo" });
         await expect.poll(async () => (await runs()).at(-1)?.status).toBe("queued");
         await reassess();
+      } else if (message) {
+        const response = await request(app()).post(`/api/issues/${issueId}/comments`).send({ body: message });
+        expect(response.status, JSON.stringify(response.body)).toBe(201);
+        await expect.poll(async () => (await runs()).at(-1)?.status).toBe("queued");
       } else {
         await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
           payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
@@ -189,7 +201,26 @@ describe("a task on hold after a failed setup", () => {
     const blockedRecords = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.entityId, issueId))).orderBy(asc(activityLog.createdAt)))
       .filter(row => (row.details?.status ?? row.details?.toStatus) === "blocked").map(row => `${row.actorType}:${row.action}`);
-    return { companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
+    /** What the person sees: the task's card, the hold's text and the entries that ask somebody to act. */
+    const shown = async () => {
+      const card = await taskInterruptionPresentation(db, await task());
+      const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.status, "active")));
+      const feed = await attentionService(db).list(companyId, { userId, view: "all" });
+      return { state: card?.state, canRetry: card?.canRetry, setupWait: card?.setupWait, holdText: hold?.nextAction,
+        asks: feed.items.filter(item => item.sourceKind === "recovery_action").length,
+        agentErrors: feed.items.filter(item => item.sourceKind === "agent_error_alert").length };
+    };
+    /** A person presses the card's button, and the run starts on the server that knows the machines. */
+    const retry = async () => {
+      const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session", idempotencyKey: randomUUID(),
+        observedRunId: (await runs()).at(-1)!.id });
+      expect(receipt).toMatchObject({ accepted: true });
+      await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+    };
+    return { shown, retry, companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
       failSetup, sweep, age, later, blockedRecords };
   }
   const HOLD = "system:issue.updated", REPEAT = "system:issue.status_decision_recorded";
@@ -272,6 +303,49 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.continuations()).map(run => run.status)).toEqual(["failed", "succeeded"]);
   }, 120_000);
 
+  it("says that it waits for a computer, and that a person's Try now changes nothing about it", async () => {
+    const f = await fixture();
+    await f.failSetup("Please add the April prices.");
+    const message = "This run couldn’t get a computer yet. Your message is saved, and the agent starts automatically as soon as there is one.";
+    const waiting = { state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting for a computer", message }, holdText: message, asks: 0, agentErrors: 0 };
+    expect.soft(await f.shown()).toEqual(waiting);
+    await f.retry();
+    expect((await f.runs()).map(run => run.errorCode)).toEqual(["setup_failed", "setup_failed"]);
+    expect.soft(await f.shown()).toEqual(waiting);
+    f.machines.available = true;
+    expect.soft(await f.sweep()).toMatchObject({ outcome: "repaired" });
+    expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
+  }, 120_000);
+
+  it("says that it waits to start when the workspace could not be set up", async () => {
+    const f = await fixture();
+    Object.assign(f.machines, { available: true, workspace: false });
+    await f.failSetup("Please add the April prices.");
+    const message = "This task’s workspace couldn’t be set up yet, so no work has started. Your message is saved, and Paperclip tries again automatically.";
+    expect.soft(await f.shown()).toEqual({ state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting to start", message },
+      holdText: message, asks: 0, agentErrors: 0 });
+    // Another failure of the same agent still asks for a person.
+    await db.update(agents).set({ status: "error", errorReason: "The agent's own command was not found" }).where(eq(agents.id, f.agentId));
+    expect.soft((await f.shown()).agentErrors).toBe(1);
+    f.machines.workspace = true;
+    expect.soft(await f.sweep()).toMatchObject({ outcome: "repaired" });
+    expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
+  }, 120_000);
+
+  it("says that nothing starts by itself after a person blocked the task", async () => {
+    const f = await heldTask();
+    expect((await f.shown()).setupWait?.message).toBe("This run couldn’t get a computer yet. The agent starts automatically as soon as there is one.");
+    await f.patch({ status: "blocked" });
+    expect((await f.shown()).setupWait).toEqual({ state: "blocked", title: "This task is blocked", message: "Nothing starts until it’s unblocked." });
+    // Unlike the sweep, the person's own Retry starts the work: so the card keeps its button.
+    f.machines.available = true;
+    expect(await f.sweep()).toMatchObject({ outcome: "ok" });
+    expect(await f.continuations()).toEqual([]);
+    expect((await f.shown()).canRetry).toBe(true);
+    await f.retry();
+    expect((await f.runs()).at(-1)?.status).toBe("succeeded");
+  }, 120_000);
+
   it("outlasts a long shortage of machines", async () => {
     const f = await heldTask();
     // Twelve tries over eighteen hours, all without a machine.
@@ -283,8 +357,8 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.continuations()).map(run => run.errorCode)).toEqual(Array(12).fill("setup_failed"));
     // One notice for the whole wait. It says that the task goes on by itself, and it names the latest try.
     const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
-    expect(notices.map(notice => notice.presentation?.title)).toEqual(["Waiting for a machine"]);
-    expect(notices[0]!.body).toContain("It tries again by itself");
+    expect(notices.map(notice => notice.presentation?.title)).toEqual(["Waiting for a computer"]);
+    expect(notices[0]!.body).toContain("starts automatically as soon as there is one");
     expect(notices[0]!.metadata?.sourceRunId).toBe((await f.runs()).at(-1)!.id);
     expect(notices[0]!.updatedAt.getTime()).toBeGreaterThan(notices[0]!.createdAt.getTime());
     f.machines.available = true;
@@ -304,11 +378,34 @@ describe("a task on hold after a failed setup", () => {
     }
     expect(hours).toBeGreaterThan(24);
     expect(await activeHolds()).toMatchObject([{ cause: "fresh_continuation_limit_reached", ownerType: "board" }]);
+    expect.soft(await f.shown()).toMatchObject({ asks: 1, canRetry: true, setupWait: { state: "stopped", title: "Still no computer after 2 days",
+      message: "Paperclip has stopped trying. Nothing starts until you press Retry." } });
     const count = (await f.continuations()).length;
     f.machines.available = true;
     expect(await f.sweep((hours + 4) * 60)).toMatchObject({ outcome: "ok", verdict: { reason: "board_confirmation" } });
     expect(await f.continuations()).toHaveLength(count);
     expect((await f.task()).status).toBe("blocked");
+  }, 180_000);
+
+  it("does not call input that the server refuses to send a wait, and asks a person after eight tries as before", async () => {
+    const f = await fixture();
+    f.machines.available = true;
+    // A protected value of the task holds the task's own id, which is never rewritten: the real input builder refuses every try.
+    const [earlier] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "cancelled",
+      finishedAt: new Date(), contextSnapshot: { issueId: f.issueId } }).returning();
+    await createRunOutputSecretStore(db).registerAll(f.companyId, earlier!.id, [f.issueId]);
+    expect((await f.failSetup()).error).toBe(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    expect.soft(await f.shown()).toMatchObject({ state: "failed", canRetry: true, setupWait: undefined, asks: 1 });
+    const limit = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, "fresh_continuation_limit_reached")))).length;
+    let tries = 0;
+    while (!await limit() && tries < 14) {
+      tries += 1;
+      await f.sweep(tries * 90);
+      await f.later(90);
+    }
+    expect(await limit(), `a person was asked after ${tries} tries`).toBe(1);
+    expect(tries).toBeLessThanOrEqual(10);
   }, 180_000);
 
   it("starts no second run beside a queued one", async () => {

@@ -3,7 +3,7 @@ import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusTex
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
 import { readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
-import { AlertCircle, LoaderCircle, PauseCircle } from "lucide-react";
+import { AlertCircle, Clock, LoaderCircle, PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
 import { Button } from "./ui/button";
@@ -237,7 +237,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, canChangeEnvironment = false, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -278,6 +278,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   issueId?: string;
   agentName?: string;
   agentConfigHref?: string;
+  /** The reader may change the agent's environment. The server is authoritative. */
+  canChangeEnvironment?: boolean;
   preconfiguredHome?: boolean;
   projectName?: string;
 }) {
@@ -333,6 +335,28 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const heldRefusal = presentation?.retryRefusal?.message;
   if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
     className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{heldRefusal}</p>);
+  // Fork: a task that waits for a computer goes on by itself: a quiet line, and Retry only tries at once. When Paperclip
+  // stopped trying, the person decides.
+  const setupWait = presentation?.setupWait;
+  if (setupWait && !takingLonger && !personStopped) {
+    const waits = setupWait.state === "waiting", quiet = setupWait.state !== "stopped";
+    const retryAllowed = canRetry && presentation?.canRetry === true;
+    const environment = !setupWait.checkEnvironment ? null : canChangeEnvironment && agentConfigHref
+      ? <>If it fails again, <Link to={agentConfigHref} className="underline underline-offset-2">check the agent’s environment</Link>.</>
+      : <>If it fails again, ask an admin to check the agent’s environment.</>;
+    return statusCopy(`${setupWait.title}. ${setupWait.message}${environment ? " If it fails again, check the agent’s environment." : ""}`, <div className={cn(!compact && "pt-4", className)}>
+      <div role="status" aria-label="Task status" data-testid={waits ? "task-waiting-for-computer" : quiet ? "task-setup-blocked" : "task-no-computer"} className={quiet
+        ? "flex items-center gap-3 text-sm text-muted-foreground"
+        : "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"}>
+        {waits ? <Clock className="mt-0.5 size-4 shrink-0 self-start" aria-hidden="true" />
+          : quiet ? <PauseCircle className="mt-0.5 size-4 shrink-0 self-start" aria-hidden="true" />
+          : <AlertCircle className="size-5 shrink-0 self-start text-destructive" aria-hidden="true" />}
+        <span className="min-w-0 flex-1"><span className="block font-medium text-foreground">{setupWait.title}</span>{setupWait.message}{environment ? <> {environment}</> : null}</span>
+        {retryAllowed && <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0 text-foreground max-sm:h-11" disabled={optimistic || retryWaiting || observedRunPending}
+          onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Trying…" : waits ? "Try now" : "Retry"}</Button>}
+      </div>
+    </div>);
+  }
   if (savedMessageBlocked && !presentation?.runtimeSecretFailure && (!retryRefused || presentation?.state !== "failed")) presentation = { state: "failed", responsibility: "system", canRetry,
     intentId: null, nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null };
   // Only C31 owns this new explanation/remedy path, including during optimism.
