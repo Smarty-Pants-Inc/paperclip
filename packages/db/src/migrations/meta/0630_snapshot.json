@@ -1,6 +1,6 @@
 {
   "id": "f7203b97-0874-4866-a0e4-2d55ea63d0cc",
-  "prevId": "73557369-52f1-45b2-bcfb-51268132225b",
+  "prevId": "fde9e37b-42fa-4682-be03-8d8113248118",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -45956,6 +45956,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "primary_agent_id": {
+          "name": "primary_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "primary_agent_named_by_user_id": {
+          "name": "primary_agent_named_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "revoked_at": {
           "name": "revoked_at",
           "type": "timestamp with time zone",
@@ -46045,6 +46057,19 @@
             "id"
           ],
           "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "invites_primary_agent_id_agents_id_fk": {
+          "name": "invites_primary_agent_id_agents_id_fk",
+          "tableFrom": "invites",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "primary_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

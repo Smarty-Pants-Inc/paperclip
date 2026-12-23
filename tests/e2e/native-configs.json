@@ -33,6 +33,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-invite-binds-primary.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },

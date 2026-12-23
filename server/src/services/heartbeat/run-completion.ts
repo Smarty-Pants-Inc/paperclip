@@ -194,19 +194,18 @@ interface RunCompletionOutput {
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
-  /** The run's own native records stopped reaching its log; read after settleDeferredLogRecovery. */
-  readonly nativeLogIncomplete?: boolean;
+  completeNativeLog?: () => Promise<boolean>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
 }
 
 /**
- * A native run whose own records stopped reaching its log holds a short log. Record no size and no digest for it, as for a
- * stalled final write, so the settled-run repair can still replay the missing records instead of the log reading as complete.
+ * Fork: an open object log has no size to record, and its row has none since the log was begun. A read of the ended run can have
+ * completed the log meanwhile, so an unknown size must not replace the one that the read recorded.
  */
-function unsealIncompleteNativeLog<T extends { bytes: number | null; sha256?: string | null }>(output: RunCompletionOutput, summary: T): T {
-  return output.nativeLogIncomplete ? { ...summary, bytes: null, sha256: null } : summary;
+function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | null; sha256?: string | null } | null) {
+  return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
 }
 
 interface RunCompletionSession {
@@ -874,7 +873,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     } | null = null;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
-      logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => runLogStore.finalize(handle)));
+      // Fork: a log that lacks committed events is not closed.
+      const whole = await output.completeNativeLog?.() ?? true;
+      logSummary = await measureRunPhase("completion.output", () => whole
+        ? runLogStore.finalize(handle)
+        : runLogStore.finalize(handle, { leaveOpen: true }));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -1005,8 +1008,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       stdoutExcerpt: output.stdoutExcerpt,
       stderrExcerpt: output.stderrExcerpt,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const deferFailedStatusBroadcast = outcome === "failed";
@@ -2082,7 +2084,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => runLogStore.finalize(handle)));
+        const whole = await output.completeNativeLog?.() ?? true;
+        logSummary = await measureRunPhase("completion.output", () => whole
+          ? runLogStore.finalize(handle)
+          : runLogStore.finalize(handle, { leaveOpen: true }));
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
@@ -2159,8 +2164,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }),
       stdoutExcerpt: output.stdoutExcerpt,
       stderrExcerpt: output.stderrExcerpt,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const failedRunReportOptions = {

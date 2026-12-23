@@ -116,6 +116,13 @@ function matchesPublishedEvent(source: unknown, published: unknown) {
   return nativeSha256(published) === nativeSha256(matchPublishedImageOmissions(source, published));
 }
 
+/** Fork: JSON text can hold a number that reads as Infinity, and the canonical form writes that like null. Such a record is no proof. */
+function isComparableObject(value: unknown): value is Record<string, unknown> {
+  const finite = (part: unknown): boolean => typeof part === "number" ? Number.isFinite(part)
+    : !part || typeof part !== "object" || Object.values(part).every(finite);
+  return !!value && typeof value === "object" && !Array.isArray(value) && finite(value);
+}
+
 /** Recover a compactor omission contained within one source-backed JSON string.
  * Retained properties may have any order: JSONB does not retain writer ordering.
  * Reconstruct the complete envelope, prove the exact compactor output, and then
@@ -218,13 +225,16 @@ export function createNativeRunLogCoverageVerifier(
       envelope = restored;
     }
     if (envelope?.type !== "paperclip.prp.event") return;
-    let event: PrpEvent;
+    let event: PrpEvent | Record<string, unknown> | undefined;
     try {
       const parsed = validatePrpEvent(envelope.event);
-      if (!parsed.ok) throw unproven();
-      event = parsed.event;
-    } catch {
-      throw unproven();
+      if (parsed.ok) event = parsed.event;
+    } catch { /* Decided below. */ }
+    if (!event) {
+      // Fork: redaction can lengthen a string past the event schema's limit. For such a record the comparison below, of the
+      // complete record with its redacted source event, is the proof.
+      if (!options?.redactChunks || !isComparableObject(envelope.event)) throw unproven();
+      event = envelope.event;
     }
     expected ??= await next();
     if (

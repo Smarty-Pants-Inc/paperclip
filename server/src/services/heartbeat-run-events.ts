@@ -99,7 +99,8 @@ type NativeSourceEventInput = AppendHeartbeatRunEventInput & Required<Pick<Appen
 type RunEventWakes = { recovery: boolean; reassessment: boolean; progress: boolean; response: boolean; retention: boolean };
 
 export type HeartbeatRunEventRunUpdate = Partial<Pick<typeof heartbeatRuns.$inferInsert,
-  "legacyProcessSettlement" | "processPid" | "processGroupId" | "processHostHash" | "processStartedAt" | "contextSnapshot">>;
+  "legacyProcessSettlement" | "processPid" | "processGroupId" | "processHostHash" | "processStartedAt" | "contextSnapshot" |
+  "logBytes" | "logSha256" | "logExcerptRef" | "stdoutExcerpt" | "stderrExcerpt">>;
 
 export interface AppendHeartbeatRunEventResult {
   row: typeof heartbeatRunEvents.$inferSelect;

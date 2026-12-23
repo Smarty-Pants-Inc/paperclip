@@ -445,14 +445,15 @@ describe.skipIf(!endpoint)("the server's run log store and the proof a re-attach
     });
     await output.begin(row!);
     await output.settleDeferredLogRecovery();
+    const whole = await output.completeNativeLog();
     const warnings = await db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.runId, run.ids.runId), eq(heartbeatRunEvents.eventType, "lifecycle")));
     const observed = {
       reported: warnings.some(event => event.message === "Run log persistence is incomplete"),
-      incomplete: (output as { nativeLogIncomplete?: boolean }).nativeLogIncomplete === true,
+      incomplete: whole === false,
     };
     process.stdout.write(`EXPORT_FAILED ${JSON.stringify(observed)}\n`);
     expect(observed).toEqual({ reported: true, incomplete: true });
-    await store.finalize(output.handle!);
+    await store.finalize(output.handle!, { leaveOpen: true });
   }, 120_000);
 });

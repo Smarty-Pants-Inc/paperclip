@@ -338,6 +338,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         await flush(state);
         await Promise.allSettled([...state.admitting]);
         await flush(state);
+        if (finalizeOptions?.leaveOpen) return { bytes: null, sha256: null, compressed: false };
         state.writer = await state.journal.close(state.writer, publicationSignal(state));
         if (finalizeOptions?.computeDigest === false)
           return { bytes: state.writer.head.end, sha256: null, compressed: false };
@@ -358,10 +359,14 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         state.releaseUploadDemand();
       }
     },
+    async closedSourceCursor(handle, bytes, signal) {
+      const head = (await journal(handle.logRef, "interactive").head(signal, bytes))?.head;
+      return head?.closed && !head.deleted && head.end === bytes ? head.sourceCursor : null;
+    },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
       const store = journal(handle.logRef, opts.priority ?? "interactive"),
-        snapshot = await store.head(opts.signal) ?? writers.get(handle)?.writer;
+        snapshot = await store.head(opts.signal, opts.recordedBytes) ?? writers.get(handle)?.writer;
       if (!snapshot || snapshot.head.deleted) throw notFound("Run log not found");
       const offset = Math.max(0, opts.offset ?? 0),
         limit = opts.limitBytes ?? 256_000;
