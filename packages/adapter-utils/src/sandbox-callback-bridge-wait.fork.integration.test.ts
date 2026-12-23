@@ -539,6 +539,8 @@ describe("file bridge across a pause", () => {
         await bridge.abandon!();
       }
       expect(await until(() => wait.endedAt !== null, 15_000)).toBe(true);
+      // A failure that the ended wait causes is reported just after its end.
+      await until(() => failures.length > 0, 300);
       expect(commands).toHaveLength(action === "stop" ? 1 : 0);
       if (action === "stop") expect(commands[0]!.spawnargs.at(-1)).toContain('kill "$pid"');
       expect(failures).toEqual([]);
