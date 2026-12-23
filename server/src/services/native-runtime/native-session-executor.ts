@@ -53,6 +53,7 @@ import { runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
+import { onlyUndeliveredStartsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -11107,8 +11108,17 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal";
-    state = await readRemoteRunnerState({ runner: target.runner,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    const runner = target.runner, stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution));
+    const { companyId, issueId, agentId, runId: currentRunId } = input.execution.binding, goodRunId = prior.runId;
+    state = await readRemoteRunnerState({ runner, stateDirectory }).catch(async (error: unknown) => {
+      // Fork: a start whose server was killed had put this Runner's state aside and never got a Runner of its own. Its
+      // archive bears this Runner's name; everything below still holds for what is read from there.
+      if (!(error instanceof Error) || !error.message.startsWith("runner_remote_state_unavailable: exit=1 timedOut=false") || typeof goodRunId !== "string"
+        || !await onlyUndeliveredStartsSince(input.db, { companyId, issueId, agentId, normalizedSessionId: nativeSessionKey(input.execution), goodRunId, currentRunId })) throw error;
+      await showArchivedState(runner, posix.join(stateDirectory, "runner-state.json"), posix.join(posix.dirname(stateDirectory), "authority-epochs",
+        `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`, "runner-state.json")).catch(() => { throw error; });
+      return readRemoteRunnerState({ runner, stateDirectory });
+    });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,

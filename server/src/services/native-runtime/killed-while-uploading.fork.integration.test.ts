@@ -33,11 +33,14 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
       .filter(row => row.status === "current").map(row => row.runId), { timeout: 60_000 }).toEqual([last.id]);
   }
 
-  boxIt("goes on in the saved conversation", async () => {
+  boxIt.each(["awake", "asleep"] as const)("goes on in the saved conversation, the sandbox was %s", async box => {
+    // The real provider stops a sandbox that it takes back, and says so.
+    if (box === "asleep") t.provider.stopsAtRelease = true;
     await turn("Check March.");
     await turn("Check April too.");
     expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" }))
       .toMatchObject({ closed: 1, failed: 0 });
+    if (box === "asleep") for (const live of t.boxes.values()) live.halt();
     const other = await t.otherServer();
     let killed = false;
     t.provider.refuse = ({ direction }) => {
@@ -71,5 +74,6 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
     expect(later, "the same conversation goes on").toEqual(later.map(() => ({ event: "resume", thread: opened!.thread })));
     expect((await t.runs()).find(run => run.id === cutOff!.id)!.status).toBe("failed");
     expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+    if (box === "asleep") expect(t.boxes.size, "the same sandbox").toBe(1);
   }, 400_000);
 });

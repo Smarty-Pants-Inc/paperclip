@@ -287,6 +287,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     answers: (providerLeaseId: string) => boolean;
     /** Asked at each word of a Runner. True: from then on nothing of the server reaches it. */
     cutOff?: () => boolean;
+    /** A release stops the box and says so, as the real provider does. */
+    stopsAtRelease?: boolean;
     /** A stopped box comes back with a new boot, as a real one does. */
     bootsAnew?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
@@ -391,7 +393,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
-    if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentReleaseLease") {
+      if (!provider.stopsAtRelease) return undefined;
+      boxes.get(id)?.halt();
+      return { state: "stopped", providerLeaseId: id };
+    }
     if (method === "environmentStopLease") {
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };

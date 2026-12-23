@@ -1,7 +1,8 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
 import { nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { cameAfter } from "./native-run-order.fork.js";
 
 /** Fork: a start that goes on with a saved conversation has one opening order, the attachment. This one wrote it down and
  * ended before it had recorded a Runner, for example because its server was killed while it brought files into the sandbox.
@@ -19,4 +20,19 @@ export async function attachmentNeverLeft(db: Pick<Db, "select">, { companyId, r
   return run?.launched === false && run.reported === false && Boolean(issueId && normalizedSessionId && runnerInstanceId)
     && nativeRunnerNeverAuthenticated(db, { companyId, issueId: issueId!, runId },
       { runId, normalizedSessionId: normalizedSessionId!, runnerInstanceId: runnerInstanceId! }, "attach");
+}
+
+/** Fork: a start that never had a Runner of its own can still have put the last Runner's state aside. True when that is all
+ * that came after `goodRunId` in this conversation: at least one start, and none that was more than its opening order. */
+export async function onlyUndeliveredStartsSince(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; normalizedSessionId: string; goodRunId: string; currentRunId: string;
+}): Promise<boolean> {
+  const { companyId } = input;
+  const starts = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.goodRunId), ne(heartbeatRuns.id, input.currentRunId),
+    cameAfter(input.goodRunId))).limit(33);
+  if (!starts.length || starts.length > 32) return false;
+  for (const start of starts) if (!await attachmentNeverLeft(db, { companyId, runId: start.id })) return false;
+  return true;
 }
