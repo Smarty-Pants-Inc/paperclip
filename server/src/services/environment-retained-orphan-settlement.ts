@@ -141,11 +141,14 @@ function localAlwaysHeldSql() {
 }
 
 /** Fork: the sandbox still has the only copy of a turn that broke off. It stays until that is recorded, or can't be any more.
+ * Every run that worked in it is asked, not only the last one: another conversation can have gone on there since.
  * Without an object store there is no record, so nothing waits for one. */
 function brokenOffTurnInSandboxSql() {
   // Asked for each query: some of these conditions are built once, when their file is loaded, and the settings may not be read by then.
   const inSandbox: SQLWrapper = { getSQL: () => hasDurableNativeHarnessStorage()
-    ? sql`exists (select 1 from heartbeat_runs broken where broken.id = ${environmentLeases.heartbeatRunId} and ${brokenOffWithoutRecordSql("broken")})` : sql`false` };
+    ? sql`exists (select 1 from environment_leases had join heartbeat_runs broken on broken.id = had.heartbeat_run_id and broken.company_id = had.company_id
+      where had.company_id = ${environmentLeases.companyId} and had.provider = ${environmentLeases.provider} and had.provider_lease_id = ${environmentLeases.providerLeaseId}
+      and ${brokenOffWithoutRecordSql("broken")})` : sql`false` };
   return sql`${inSandbox}`;
 }
 

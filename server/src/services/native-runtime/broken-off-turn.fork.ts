@@ -124,6 +124,8 @@ export async function recordBrokenOffTurn(input: { db: Db; companyId: string; ru
   return nothing("no_conversation");
 
   async function nothing(reason: NothingToTake) {
+    // A start that took the sandbox over changes what lies there.
+    await input.assertHeld();
     await markNothingToTake(db, input, reason);
     return reason;
   }

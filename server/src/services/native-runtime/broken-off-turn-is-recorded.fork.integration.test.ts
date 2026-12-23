@@ -81,13 +81,13 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
     { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true });
 
   /** The server's background work, with the pass that index.ts registers for stopped runs besides. */
-  async function serverWorks(done: () => Promise<boolean>, ms: number) {
+  async function serverWorks(done: () => Promise<boolean>, ms: number, skipMs?: number) {
     const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
     await t.heartbeat.registerCancelledWorkspacePreservationWork(work, () => true).ready;
     let late!: ReturnType<typeof setTimeout>;
     // A turn that nobody ended can hold the clean-up of the work itself. The test then says what it saw, not only that time was up.
     const over = new Promise<"late">(resolve => { late = setTimeout(() => resolve("late"), ms + 20_000); });
-    try { if (await Promise.race([serverWorksUntil(t, done, ms), over]) === "late" && !await done()) throw new Error(`The server did not come to rest:\n${await seen()}`); }
+    try { if (await Promise.race([serverWorksUntil(t, done, ms, skipMs), over]) === "late" && !await done()) throw new Error(`The server did not come to rest:\n${await seen()}`); }
     finally { clearTimeout(late); await Promise.race([work.stop(), new Promise(resolve => setTimeout(resolve, 10_000))]); }
   }
 
@@ -504,15 +504,12 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       };
       const taken = take(cut.id);
       await expect.poll(() => reached, { timeout: 30_000 }).toBe(true);
-      // Its save arrives after all, and then the person writes.
+      // Its save arrives after all, and then the person writes. The transfer goes on for as long as it likes.
       await undo();
       await t.say(NEXT);
       const answered = t.drain();
-      await new Promise(resolve => setTimeout(resolve, 3_000));
-      expect(await t.heard(NEXT), "the start waits for the sandbox, it takes no other").toBe(0);
-      expect([...t.boxes.keys()]).toHaveLength(1);
-      letGo();
-      await taken;
+      try { await expect.poll(() => t.heard(NEXT), { timeout: 40_000 }).toBe(1); } finally { letGo(); }
+      expect(await taken, "the pass looks again later").toBeInstanceOf(Date);
       const last = (await answered).at(-1)!;
       expect(last.status, await seen()).toBe("succeeded");
       expect(last.nativeSessionId, "the same conversation").toBe(first.nativeSessionId);
@@ -521,6 +518,100 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       expect((await t.turns()).at(-1)!.before, "it knows every turn before").toBe(2);
       expect((await saves()).filter(row => row.runId === cut.id && row.status === RECORD), "a save that came meanwhile needs no record").toEqual([]);
       expect(await owed(cut.id)).toBe(false);
+    });
+  }, 420_000);
+
+  boxIt("lets go of the sandbox when a message comes: that is answered at once, in the same sandbox, and the turn stays owed", async () => {
+    await onTask(async () => {
+      const { cut, box } = await inItsTurn();
+      await t.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, t.issueId));
+      // The conversation didn't come through when its files were rescued.
+      brokenOffTurnPass.quietMs = 60 * 60_000;
+      t.provider.refuse = ({ direction, from }) => direction === "out" && /sessions\/[^/]+|checkpoint/u.test(from);
+      await end("a newer commit overtakes its review", cut.id, box);
+      const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, cut.id)))[0]!;
+      await serverWorks(async () => await mark(cut.id) !== undefined && (await lease()).status === "released", 90_000);
+      const before = await mark(cut.id);
+      expect(before, await seen()).toMatchObject({ state: "owed" });
+      brokenOffTurnPass.quietMs = 0;
+      inItsLastDays();
+      let letGo!: () => void, reached = false;
+      const gate = new Promise<void>(resolve => { letGo = resolve; });
+      t.provider.refuse = async ({ direction, from }) => {
+        if (direction !== "out" || reached || !/sessions\/[^/]+|checkpoint/u.test(from)) return false;
+        reached = true;
+        await gate;
+        return false;
+      };
+      const taken = take(cut.id);
+      try {
+        await expect.poll(() => reached, { timeout: 30_000 }).toBe(true);
+        await t.say(NEXT);
+        // The pass has the sandbox of the task, so the message can't even begin before that lets go. No clock is moved on here.
+        await serverWorks(async () => await t.heard(NEXT) > 0, 30_000, 0);
+        expect(await t.heard(NEXT), await seen()).toBe(1);
+        expect(await taken, "it looks again later").toBeInstanceOf(Date);
+        expect(await mark(cut.id), "that was no failed try").toEqual(before);
+        expect([...t.boxes.keys()], await seen()).toHaveLength(1);
+      } finally { letGo(); }
+      expect((await t.drain()).at(-1)!.status, await seen()).toBe("succeeded");
+      expect((await ofRun(cut.id)).filter(row => row.status !== RECORD), "nothing half taken is kept").toEqual([]);
+      expect(await mark(cut.id), "nor is it called gone").toEqual(before);
+    });
+  }, 420_000);
+
+  boxIt("keeps its sandbox from removal, too, when another conversation went on in it and was saved", async () => {
+    await onTask(async () => {
+      const { first, cut } = await stoppedTurn(), live = (await t.histories())[0]!;
+      await t.say(NEXT, { forceFreshSession: true });
+      const last = (await t.drain()).at(-1)!;
+      expect(last.status, await seen()).toBe("succeeded");
+      expect(last.nativeSessionId, "another conversation").not.toBe(first.nativeSessionId);
+      expect([...t.boxes.keys()], "in the same sandbox").toHaveLength(1);
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 25 * 60 * 60_000));
+      await expect.poll(async () => {
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        return (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, last.id)))[0]!.status;
+      }, { timeout: 60_000, interval: 1_000 }).toBe("released");
+      const [{ id: _old, ...folder }] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, t.issueId)) as [typeof executionWorkspaces.$inferSelect];
+      const [other] = await t.db.insert(executionWorkspaces).values({ ...folder, name: "Another folder", metadata: {} }).returning();
+      await t.db.update(issues).set({ executionWorkspaceId: other!.id }).where(eq(issues.id, t.issueId));
+      const removable = () => t.db.select({ recordId: environmentLeases.id, companyId: environmentLeases.companyId, runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
+        .where(and(eq(environmentLeases.issueId, t.issueId), releasableRetainedOrphanCondition()));
+      const [listed] = await removable();
+      expect(listed, "the last lease stands for the sandbox").toMatchObject({ runId: last.id });
+      await brokeOff(cut.id);
+      expect(await owed(cut.id)).toBe(true);
+      expect(await removable(), "the turn before is in no save").toEqual([]);
+      const remove = () => settleRetainedOrphanSandbox(t.db, listed as never, { now: new Date(), proof: { reason: "test" } as never });
+      expect(await remove()).toEqual({ settled: false, reason: "broken_off_turn_not_recorded" });
+      expect(await take(cut.id), await seen()).toBeNull();
+      await expectRecord(first, cut.id, live);
+      expect(await removable(), "now it is recorded").toHaveLength(1);
+      expect(await remove()).toMatchObject({ settled: true });
+    });
+  }, 420_000);
+
+  boxIt("is not booked as stopped when its sandbox started and nobody could stop it again", async () => {
+    await onTask(async () => {
+      const { cut } = await stoppedTurn();
+      await brokeOff(cut.id);
+      inItsLastDays();
+      const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, cut.id)))[0]!;
+      expect(t.running.size).toBe(0);
+      // The provider starts it, says that it couldn't, and then takes no stop.
+      t.provider.resume = () => "broken";
+      t.provider.stop = () => Promise.reject(new Error("Boat could not be reached"));
+      try { expect(await take(cut.id)).toBeInstanceOf(Date); }
+      finally { t.provider.resume = undefined; t.provider.stop = undefined; }
+      expect(t.running.size, "it runs, and it is paid for").toBe(1);
+      expect((await lease()).metadata?.remoteExecutionTermination, await seen()).toBeUndefined();
+      // No other try for the record is needed: the ordinary clean-up stops it.
+      await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.size; }, { timeout: 30_000, interval: 1_000 }).toBe(0);
+      expect(await lease(), await seen()).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      expect([...t.boxes.keys()], "with its disk").toHaveLength(1);
+      expect(await owed(cut.id)).toBe(true);
     });
   }, 420_000);
 
