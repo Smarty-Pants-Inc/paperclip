@@ -771,6 +771,7 @@ export {
   awsSecretsManagerProviderConfigSchema,
   gcpSecretManagerProviderConfigSchema,
   vaultProviderConfigSchema,
+  onePasswordProviderConfigSchema,
   secretProviderConfigPayloadSchema,
   createSecretBindingSchema,
   rotateSecretSchema,
