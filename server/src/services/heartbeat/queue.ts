@@ -341,7 +341,8 @@ const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredSc
 
 /** Fork: a person's message that waited behind a run that fell, and whose wait names no hold: it was saved while that run worked.
  * The end of that run's hold releases it like one that names the hold, as long as the task has had no newer run. Not after a
- * Stop, and not after a fresh continuation, which releases what waits itself. */
+ * Stop, and not after a fresh continuation, which releases what waits itself. A run's context can be many megabytes: newer runs are looked
+ * for by their own column first, each by its index, and the context is asked only of a run that has no such column. */
 const waitedBehindFallenRunSql = sql`(${issueRecoveryActions.outcome} = 'restored' and ${issueRecoveryActions.evidence}->'freshContinuation' is null
   and ${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' is null
   and coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
@@ -354,9 +355,13 @@ const waitedBehindFallenRunSql = sql`(${issueRecoveryActions.outcome} = 'restore
       and fallen.agent_id = ${agentWakeupRequests.agentId} and fallen.status in ('failed', 'timed_out', 'interrupted')
       and ${agentWakeupRequests.requestedAt} >= fallen.created_at
       and task.execution_run_id is null and task.assignee_agent_id = fallen.agent_id and task.status not in ('done', 'cancelled')
-      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id
-        and (newer.native_issue_id = task.id or newer.context_snapshot->>'issueId' = task.id::text)
-        and (newer.created_at, newer.id) > (fallen.created_at, fallen.id) and not ${endedBeforeStartingWorkSql("newer")})))`;
+      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id and newer.native_issue_id = task.id
+        and newer.created_at >= fallen.created_at and (newer.created_at, newer.id) > (fallen.created_at, fallen.id)
+        and not ${endedBeforeStartingWorkSql("newer")})
+      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id and newer.native_issue_id is null
+        and newer.context_snapshot->>'issueId' = task.id::text
+        and newer.created_at >= fallen.created_at and (newer.created_at, newer.id) > (fallen.created_at, fallen.id)
+        and not ${endedBeforeStartingWorkSql("newer")})))`;
 
 /** A person's saved request that waits on a hold that has since resolved, in dispatch order. */
 function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: string; agentId?: string }, cutoff: HoldReadCutoff) {
