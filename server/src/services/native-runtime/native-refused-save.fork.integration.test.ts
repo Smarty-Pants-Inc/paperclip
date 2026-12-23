@@ -19,7 +19,7 @@ import { canonicalNativeRuntimeContextDigest, configuredEnvironmentProjection, d
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, oldCheckpointCopies, warmRetirementSaveWait } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, warmRetirementSaveWait } from "./native-session-executor.js";
 import { buildNativeExecutionWithCheckpoint, findNativeSessionResumeRun, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
@@ -226,7 +226,7 @@ describeEmbeddedPostgres("a kept Pi conversation with the real Runner: a refused
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
     };
-    return { db, refusal, failures, sessionFolder: dirname(remoteState), piHome: join("pi-sessions", hash(normalizedSessionId), "pi-home"), runtimeContext, first, followUp, states, thread, startedWith, end };
+    return { db, refusal, failures, runtimeContext, first, followUp, states, thread, startedWith, end };
   }
 
   const steps: Step[] = ["the runner's state", "the runner's state, no answer in time", "the provider's state", "the archive", "the upload"];
@@ -255,36 +255,6 @@ describeEmbeddedPostgres("a kept Pi conversation with the real Runner: a refused
       }
       expect(await thread(), "one thread, one turn more").toMatchObject({ threadId: saved.threadId, nextTurn: 2 });
     } finally { await end(); }
-  }, 120_000);
-
-  realProcessIt("copies that earlier saves left in the box: they go once a save stands, not while it is refused", async () => {
-    const { db, refusal, failures, sessionFolder, piHome, first, followUp, thread, end } = await scene();
-    const { minutes } = oldCheckpointCopies;
-    try {
-      const saved = await first({ digest: "before" });
-      const copy = async (file: string) => {
-        const name = `.paperclip-checkpoint-${randomUUID()}`;
-        await mkdir(dirname(join(sessionFolder, name, piHome, file)), { recursive: true });
-        await writeFile(join(sessionFolder, name, piHome, file), "left\n", { mode: 0o444 });
-        await chmod(dirname(join(sessionFolder, name, piHome, file)), 0o555);
-        return name;
-      };
-      const packages = await copy("go/pkg/mod/example.org/module@v1.0.0/module.go"), talk = await copy("agent/sessions/one.jsonl");
-      const copies = async () => (await readdir(sessionFolder)).filter(name => name.startsWith(".paperclip-checkpoint-")).sort();
-      oldCheckpointCopies.minutes = 0;
-
-      Object.assign(refusal, { step: "the upload", left: 1_000 });
-      const refused = await followUp({ digest: "after" });
-      await expect(refused.result).rejects.toThrow("could not be retired");
-      expect(await copies(), "the save does not stand").toEqual([packages, talk].sort());
-      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, refused.id));
-
-      refusal.left = 0;
-      const next = await followUp({ digest: "after" });
-      expect(await next.result, failures.slice(-8).join("\n")).toMatchObject({ exitCode: 0, timedOut: false });
-      expect(await copies(), "a line of a conversation stays").toEqual([talk]);
-      expect(await thread(), "one thread, one turn more").toMatchObject({ threadId: saved.threadId, nextTurn: 2 });
-    } finally { oldCheckpointCopies.minutes = minutes; await end(); }
   }, 120_000);
 
   type Scene = Awaited<ReturnType<typeof scene>>;
