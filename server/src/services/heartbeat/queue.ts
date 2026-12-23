@@ -3,6 +3,7 @@ import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
+import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { refusedStartKeepsSession } from "../native-runtime/native-turn-start-refusal.js";
@@ -7837,6 +7838,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             authorizedRetryRunId,
             reconciledActionId: reconciledRecoveryActionId,
             contextSnapshot: runContext,
+            // Fork: a report that waited with a refused turn has nobody else to deliver it: whoever starts the task again starts the turn it waits for.
+            takesChildReports: async () => ["user", "agent"].includes(String(opts.requestedByActorType))
+              && await lastTurnRefused(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId }) !== null,
             async authorizeAdoption(adopted) {
               // A Retry can take comments without naming any. Ordinary task
               // wakes can also take more than the one that triggered them.

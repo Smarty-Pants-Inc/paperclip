@@ -649,33 +649,41 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         expect(t.turns.at(-1)!.message).toContain("Please count the mangoes.");
       }, 120_000);
 
-    it.each(["alone", "with a message"])("the report of a child that is done goes on waiting with the held review (%s)", async how => {
-      const t = await begin(OPUS, [OPUS]), child = randomUUID(), report = "A violet pond has 789 frogs.";
-      await onlyOwnModel(t, t.agentId);
-      await t.db.insert(issues).values({ id: child, parentId: t.issueId, companyId: t.companyId, title: "Count the frogs", status: "done", assigneeAgentId: t.agentId, responsibleUserId: t.owner });
-      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
-      const parent = (await issueService(t.db).getWakeableParentAfterChildCompletion(t.issueId, { issueId: child, summary: report }))!;
-      const payload = { completedChildIssueId: child, nativeChildCompletionDecisionId: randomUUID(), childIssueIds: parent.childIssueIds, childIssueSummaries: parent.childIssueSummaries, childIssueSummaryTruncated: false, onboardingCompletion: false };
-      // The decision of the child's last run saves it while the parent's turn runs.
-      t.gate.duringTurn = async () => {
-        t.gate.duringTurn = undefined;
-        await t.db.transaction(tx => enqueueWake({ tx: tx as unknown as typeof t.db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId, reason: "issue_children_completed",
-          idempotencyKey: `issue_children_completed:${t.issueId}:${child}`, payload, contextSnapshot: payload }));
-        await t.heartbeat.dispatchPendingNativeStatusWakeups();
-        if (how === "with a message") await writes(t, "Please count the mangoes.");
-      };
-      await t.run();
-      await drain(t);
-      await drain(t);
-      expect(models(t)).toEqual([OPUS, OPUS]);
-      expect((await task(t)).status).toBe("blocked");
-      expect(await hasUnstartedChildReport(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId })).toBe(true);
-      t.gate.refuses = undefined;
-      await t.message("Here is another text.");
-      await drain(t);
-      expect(models(t)).toEqual([OPUS, OPUS, OPUS]);
-      if (how === "with a message") expect(t.turns.at(-1)!.message, "the message").toContain("Please count the mangoes.");
-    }, 120_000);
+    it.each((["alone", "then a message", "after a message"] as const).flatMap(how => (["blocked", "in_review", "backlog"] as const).map(status => [how, status] as const)))(
+      "the report of a child that is done waits with the held review, and the turn that a person starts has it (%s, the task is held in %s)", async (how, status) => {
+        const t = await begin(OPUS, [OPUS]), child = randomUUID(), report = "A violet pond has 789 frogs.";
+        await onlyOwnModel(t, t.agentId);
+        await t.db.insert(issues).values({ id: child, parentId: t.issueId, companyId: t.companyId, title: "Count the frogs", status: "done", assigneeAgentId: t.agentId, responsibleUserId: t.owner });
+        await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+        const parent = (await issueService(t.db).getWakeableParentAfterChildCompletion(t.issueId, { issueId: child, summary: report }))!;
+        const payload = { completedChildIssueId: child, nativeChildCompletionDecisionId: randomUUID(), childIssueIds: parent.childIssueIds, childIssueSummaries: parent.childIssueSummaries, childIssueSummaryTruncated: false, onboardingCompletion: false };
+        // The decision of the child's last run saves it while the parent's turn runs.
+        t.gate.duringTurn = async () => {
+          t.gate.duringTurn = undefined;
+          if (status !== "blocked") await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+          if (how === "after a message") await writes(t, "Please count the mangoes.");
+          await t.db.transaction(tx => enqueueWake({ tx: tx as unknown as typeof t.db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId, reason: "issue_children_completed",
+            idempotencyKey: `issue_children_completed:${t.issueId}:${child}`, payload, contextSnapshot: payload }));
+          await t.heartbeat.dispatchPendingNativeStatusWakeups();
+          if (how === "then a message") await writes(t, "Please count the mangoes.");
+        };
+        await t.run();
+        await drain(t);
+        await drain(t);
+        expect(models(t)).toEqual([OPUS, OPUS]);
+        expect((await task(t)).status).toBe(status);
+        const waits = () => hasUnstartedChildReport(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId });
+        expect(await waits()).toBe(true);
+        t.gate.refuses = undefined;
+        await t.message("Here is another text.");
+        await drain(t);
+        const told = t.turns.at(-1)!.message;
+        expect(told).toContain("Here is another text.");
+        expect(told.split(report), "the report, once").toHaveLength(2);
+        if (how !== "alone") expect(told, "the message").toContain("Please count the mangoes.");
+        expect(await waits()).toBe(false);
+        expect(models(t), "one turn for all of it").toEqual([OPUS, OPUS, OPUS]);
+      }, 120_000);
 
     it("the same while the task is in review and nobody has the review: neither the message that waited nor the server's own repair starts it, and it is held", async () => {
       const t = await begin(OPUS, [OPUS]);
