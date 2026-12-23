@@ -85,10 +85,17 @@ export async function markAnsweredAfterTurn(db: Reads, task: { id: string; compa
   for (const entry of entries) if (held.has(entry.comment)) entry.automaticHold = "behind_held";
 }
 
-/** Whether this saved comment may go into what the task's agent works on now. Without a turn it waits: nothing else asks on this way in. */
+/**
+ * Whether this saved comment may go into what the task's agent works on now. A message that brings no person may. Without a turn a
+ * person's message waits: nothing else asks on this way in.
+ */
 export async function commentJoinsRunningTurn(db: Reads, comment: { companyId: string; issueId: string; commentId: string }): Promise<boolean> {
-  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, nativeSessionId: heartbeatRuns.nativeSessionId })
-    .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId)))
-    .where(and(eq(issues.id, comment.issueId), eq(issues.companyId, comment.companyId)));
-  return run !== undefined && !(await messagesAnsweredAfterThisTurn(db, run, comment.issueId, [comment.commentId])).size;
+  const [message] = await db.select(authorOf).from(issueComments)
+    .where(and(eq(issueComments.id, comment.commentId), eq(issueComments.companyId, comment.companyId), eq(issueComments.issueId, comment.issueId)));
+  const person = personOfMessage(message);
+  if (!person) return true;
+  const [task] = await db.select({ runId: issues.executionRunId }).from(issues).where(and(eq(issues.id, comment.issueId), eq(issues.companyId, comment.companyId)));
+  const [run] = task?.runId ? await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, nativeSessionId: heartbeatRuns.nativeSessionId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, task.runId), eq(heartbeatRuns.companyId, comment.companyId))) : [];
+  return run !== undefined && !await answeredAfterThisTurn(db, run, comment.issueId, person);
 }
