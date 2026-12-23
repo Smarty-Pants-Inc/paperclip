@@ -1415,7 +1415,7 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts > native runner restart recovery: checkpoint-cost > keeps checkpoint SQL independent of streamed output volume with a real Postgres writer",
    "file": "server/src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts",
-   "error": "AssertionError: expected # to be greater than #",
+   "error": "AssertionError: expected # to be greater than 0",
    "at": "expect(checkpointWrites).toBeGreaterThan(0); // The collector …",
    "since": "2026-12-22",
    "seen": "51077412210, 51092367530, 51092472242, 51092625564 and 107 more"
@@ -1439,7 +1439,7 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > holds only a bounded number of 40 large results while the file store is late, and answers the others at once",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "error": "to have a length of # but got",
+   "error": "to have a length of 40 but got fewer",
    "at": "await vi.waitFor(() => expect(ran).toHaveLength(count), { timeou…",
    "since": "2026-12-23",
    "seen": "51192781793, 51193012693, 51193709655, 51200747518 and 12 more"
@@ -1447,7 +1447,7 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > holds only a bounded number of 40 large results while the file store is late, and answers the others at once",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "error": "{ held: #, uploads: # } to deeply equal { held: #, uploads: # }",
+   "error": "{ held: #, uploads: # } to deeply equal { held: 18, uploads: 2 }",
    "at": "await vi.waitFor(() => expect({ held: held(), uploads: store.upl…",
    "since": "2026-12-23",
    "seen": "51250901809"
@@ -1455,7 +1455,7 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > saves the results of one company while another company's burst fills its own share",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "error": "{ held: # } to deeply equal { held: # }",
+   "error": "{ held: # } to deeply equal { held: 18 }",
    "at": "await vi.waitFor(() => expect({ held: held() }).toEqual({ held: …",
    "since": "2026-12-23",
    "seen": "51192781793, 51193012693, 51193709655, 51200747518 and 15 more"
@@ -1567,7 +1567,7 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/chat-final-with-own-card.fork.integration.test.ts > the final text of a chat run that makes its own card or ends yielded > an answer waiting for its own new run survives a pause and a resume, carrying the opening",
    "file": "server/src/services/native-runtime/chat-final-with-own-card.fork.integration.test.ts",
-   "error": "AssertionError: expected +# to be #",
+   "error": "AssertionError: expected +# to be 1 // Object.is equality",
    "at": "expect(runs.length + waitingWake).toBe(1);",
    "since": "2026-12-23",
    "seen": "51053763974, 51053954195, 51066006023, 51068907529 and 9 more"
@@ -1647,7 +1647,7 @@
   {
    "title": "@paperclipai/ui src/components/prompt-injection-prevention/PromptInjectionPreventionSettings.test.tsx > defers fetching models on passive mount until the model input is interacted with or connection changes",
    "file": "ui/src/components/prompt-injection-prevention/PromptInjectionPreventionSettings.test.tsx",
-   "error": "AssertionError: expected to have a length of # but got +#",
+   "error": "AssertionError: expected to have a length of 1 but got fewer",
    "at": "expect(container.querySelectorAll(\"datalist option\")).toHaveLength…",
    "since": "2026-12-23",
    "seen": "51092472242, 51200895508, #3809, #3830"
@@ -1661,16 +1661,9 @@
    "seen": "#3814, #3796; bare line 2 of 8 beside 8 busy loops (51272341243)"
   },
   {
-   "title": "@paperclipai/server src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts > a person stops a native writer on SSH > Stop then a new comment: unverified history",
-   "file": "server/src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts",
-   "error": "Error: EACCES: permission denied, unlink '/tmp/#/t/paperclip-maintenance-#/instances/maintenance-test/runtime-context-#/bundles/#/AGENTS.md'",
-   "since": "2026-12-23",
-   "seen": "#3843: clean-up race of the test home"
-  },
-  {
    "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > holds only a bounded size of 16 large results while the file store is late, and answers the others at once",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "error": "AssertionError: expected [ { tool: 'read_file', …(#) }, …(#) ] to have a length of # but got #",
+   "error": "AssertionError: expected [ { tool: 'read_file', …(#) }, …(#) ] to have a length of 16 but got fewer",
    "at": "await vi.waitFor(() => expect(ran).toHaveLength(count), { timeou…",
    "since": "2026-12-23",
    "seen": "51257080566, 51257187077, #3627, #3783 and others: the file wavers under load"
@@ -1682,14 +1675,6 @@
    "at": "await expect.poll(async () => (await queue())[0]?.source?.kind, { timeout: 15_000 }).toBe(\"interaction\");",
    "since": "2026-12-23",
    "seen": "#3783, #3617: green in the repeat with #3648 and #3783"
-  },
-  {
-   "title": "[fork-parallel] › tests/e2e/chat-messages-stay-in-log.fork.journey.ts › a waiting message moves at once also while messages wait behind a new session",
-   "file": "tests/e2e/chat-messages-stay-in-log.fork.journey.ts",
-   "error": "Error: the server has not been asked yet",
-   "at": "expect(await stored(), \"the server has not been asked yet\").toEqual([first, second, third, after]);",
-   "since": "2026-12-23",
-   "seen": "ux-lead-2, Dec 23 09:42Z: green in two sister runs"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-first-stop-fence.fork.integration.test.ts > first-turn admission during a warm Codex launch > checks authority after opening: cap question",
@@ -1706,6 +1691,38 @@
    "at": "expect(second.error, proof).toBeNull();",
    "since": "2026-12-23",
    "seen": "#3774, #3830: one of the wavering variants"
+  },
+  {
+   "title": "@paperclipai/ui src/hooks/useIssuePlanDocument.test.tsx > does not overwrite a separately fetched plan when task detail finishes later: null",
+   "file": "ui/src/hooks/useIssuePlanDocument.test.tsx",
+   "error": "AssertionError: expected { id: 'plan-id', …(#) } to deeply equal null",
+   "at": "expect(client.getQueryData(planKey)).toEqual(newerPlan);",
+   "since": "2026-12-23",
+   "seen": "ten runs since Dec 22, #3756"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/streamed-text.fork-restart.integration.test.ts > streamed text on the native controller > keeps the pending provider FIFO exactly once on stop",
+   "file": "server/src/services/native-runtime/streamed-text.fork-restart.integration.test.ts",
+   "error": "AssertionError: expected undefined to be '#' // Object.is equality",
+   "at": "expect(spec.environment[setting]).toBe(interval);",
+   "since": "2026-12-23",
+   "seen": "six runs since Dec 22, #3756"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/last-blocker-removal.fork.integration.test.ts > removing the last dependency of a blocked task > still backs off on failures with an unchanged, already completed blocker",
+   "file": "server/src/__tests__/last-blocker-removal.fork.integration.test.ts",
+   "error": "AssertionError: expected [ { …(#) } ] to deeply equal []",
+   "at": "expect(await wakes()).toEqual([]);",
+   "since": "2026-12-23",
+   "seen": "five runs since Dec 22, #3807"
+  },
+  {
+   "title": "[chromium] › tests/e2e/signoff-policy.spec.ts › Signoff execution policy › happy path: executor → review → approval → done",
+   "file": "tests/e2e/signoff-policy.spec.ts",
+   "error": "Error: Fixture run # ended as failed (errorCode=adapter_failed)",
+   "at": "expect([\"queued\", \"running\"], `Fixture run ${runId} ended as ${status} (errorCode=${run!.errorCode ?? \"unavailable\"})`).toContain(status);",
+   "since": "2026-12-23",
+   "seen": "same error in 51052340826, 51056475999, 51140266119, 51156315957"
   }
  ],
  "byDesign": [],

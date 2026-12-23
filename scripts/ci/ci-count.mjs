@@ -6,7 +6,7 @@
  * error, and compares them with scripts/ci/known-reds.json:
  *   standing      red on the line's own full run; the same title is enough, another error than there is reported
  *   intermittent  red by chance; the whole title (with its file), the error AND the failing line of the test have to match.
- *                 A failure without such a line passes only if its error says more than "something was not as expected"
+ *                 A number that the test expected is part of the error. No row for a line that asks whether a message is there
  *   byDesign      red on purpose; matched the same way, and the named twin has to be green in this run
  *   jobs          steps that are red without a test title; every error in the step has to be a named one
  *   unhandled     errors outside any test that Vitest reports on the line's own full run
@@ -32,12 +32,26 @@ const strip = (text) => text.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{
 export const plain = (title) => title.replace(/\s+/g, ' ').replace(/:\d+:\d+(?= ›)/, '').replace(/ \((?:retry #\d+|[\d.]+m?s)\)/g, '').trim();
 /** The made-up parts of a temporary path; what the path names stays: /tmp/#/t/native-restart-#/idle-close-state/#/runner. */
 const tempPath = (path) => path.split('/').map((part) => part.replace(/^pv-.*/, '#').replace(/-[A-Za-z0-9]{6}$/, '-#')).join('/');
-/** Errors differ in ids, times and paths between runs; compare what is left. */
-export const errorShape = (error) => error.replace(/\/tmp\/[^\s'"`]+/g, tempPath).replace(/[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d+(?:\.\d+)?/g, '#').replace(/\s+/g, ' ').trim();
+const MADE_UP = /[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d{4}-\d\d-\d\dT[\d:.]+Z?|\d+(?:\.\d+)?/g;
+/**
+ * Errors differ in ids, times and paths between runs; compare what is left. What a test expected keeps its numbers, and a
+ * length says on which side it missed: 15 of 16 calls may be a slow machine, 17 of 16 is a call that ran twice.
+ */
+export const errorShape = (error) => {
+  const text = error.replace(/\/tmp\/[^\s'"`]+/g, tempPath).replace(/\s+/g, ' ').trim();
+  const [, seen, wanted] = /^(.*?Error: expected .*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
+  return seen.replace(MADE_UP, '#') + wanted
+    .replace(/( to have a length of (\d+) but got )\+?(\d+)/, (_, words, want, got) => `${words}${Number(got) < Number(want) ? 'fewer' : 'more'}`)
+    .replace(MADE_UP, (found) => (/^\d{1,4}$/.test(found) ? found : '#'));
+};
+/** Is this the error that the row names? A # in the row stands for any number. */
+const covers = (row, error) => new RegExp(row.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/#/g, '[#\\d.]+')).test(errorShape(error));
 
 const ERROR_LINE = /(?:^|\s)(?:\w*Error\b|Error:|Test timeout|expected |Hook timed out|Unhandled)/;
 /** What Playwright prints under an error to explain it. Any other paragraph there is an error of its own ("Tearing down ... exceeded"). */
-const DETAIL = /^(?:Error Context|attachment #|Call [Ll]og|Locator|Expected|Received|Timeout|Usage|Retry #|expect\((?:received|locator)\)|at |- |tests\/|─|>|\||\d+ \|)/;
+const DETAIL = /^(?:Error Context|attachment #|Call [Ll]og|(?:Locator|Expected|Received|Timeout)\b[^:]{0,40}:(?!\S)|Usage|Retry #|expect\((?:received|locator)\)|at |- |tests\/|─|>|\||\d+ \|)/;
+/** A changed file with tests, and the ones among them whose run no log shows: Cargo, Python and Go print no path here. */
+export const holdsTests = (file) => /\.(?:test|spec|journey)\.[cm]?[jt]sx?$|\.rs$|(?:^|\/)(?:test_[^/]*|[^/]*_test)\.(?:py|go)$|(?:^|\/)tests?\/.*\.(?:py|go|sh|bats)$/.test(file);
 const COMMON = /\b(?:to[A-Z]\w*|expect|locator|failed|AssertionError|TypeError|Error|expected|received|to|be|not|have|deeply|equal|a|length|of|but|got|Object|is|equality|Test|timed|out|in|ms|less|greater|than|null|undefined|true|false)\b|[\W_]/g;
 
 /** Does the row say more than "something was not as expected"? */
@@ -67,8 +81,9 @@ export function readFailures(log, dirs = {}) {
       const starts = browser ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line)) : !errors.length && next < index + 30 && ERROR_LINE.test(line);
       if (starts) {
         const text = line.trim().slice(0, 300);
-        // Lines up to the code frame are one error: "toBeVisible() failed", then "element(s) not found".
-        if (open) open.error = `${open.error} | ${text}`.slice(0, 400);
+        // "toBeVisible() failed", then "element(s) not found": one error in two lines. Every other line starts one of its own,
+        // and an error without a code frame, such as a timeout before the known one, stays without a line and is never known.
+        if (open && /^Error: element\(s\) not found/.test(text)) open.error = `${open.error} | ${text}`.slice(0, 400);
         else errors.push(open = { error: text, at: '' });
         continue;
       }
@@ -170,13 +185,13 @@ export const jobErrors = (log) => [...new Set(strip(log).split('\n').filter((lin
 const matching = (rows, failure) => {
   if (failure.suite) return [];
   const mine = rows.filter((row) => plain(row.title) === failure.title);
-  const fits = (row, { error, at }) => error && errorShape(error).includes(errorShape(row.error)) && plain(row.at ?? '') === at;
+  const fits = (row, { error, at }) => error && at && covers(row.error, error) && plain(row.at ?? '') === at;
   return mine.length && failure.errors.every((shown) => mine.some((row) => fits(row, shown))) ? mine : [];
 };
 
 /** A row that can't tell faults apart would wave through a new one: refuse the whole list. */
 export function checkKnown(known) {
-  const loose = [...(known.intermittent ?? []), ...(known.byDesign ?? [])].filter((row) => !row.title || !row.error || !telling(row));
+  const loose = [...(known.intermittent ?? []), ...(known.byDesign ?? [])].filter((row) => !row.title || !row.error || !row.at || /length of #|to deeply equal \{[^}]*: #/.test(row.error) || !telling(row));
   if (loose.length) throw new Error(`Rows that would cover other faults too: ${loose.map((row) => `${row.title}: ${row.error ?? 'no error'}`).join('; ')}`);
   return known;
 }
@@ -201,7 +216,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
     if (/^\[stalled-file-reporter\] stopping the run/m.test(strip(job.log))) { verdict.unread.push(`${job.name}: stopped at a stuck file`); continue; }
     for (const failure of readFailures(job.log, dirs)) if (!seen.has(failure.title)) seen.set(failure.title, { ...failure, job: job.name });
     for (const error of outsideErrors(job.log)) {
-      if (!known.unhandled?.some((text) => errorShape(error).includes(errorShape(text)))) verdict.own.push({ title: `outside any test in ${job.name}`, error, job: job.name });
+      if (!known.unhandled?.some((text) => covers(errorShape(text), error))) verdict.own.push({ title: `outside any test in ${job.name}`, error, job: job.name });
     }
     const parts = redParts(job.log);
     for (const part of parts.length ? parts : [{ name: '', text: job.log }]) {
@@ -209,7 +224,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
       const errors = jobErrors(part.text).filter((line) => !/^Process completed with exit code/.test(line));
       const row = (known.jobs ?? []).find((entry) => new RegExp(entry.job).test(job.name));
       // Every error of the part has to be a known one: a second, new error must not hide behind the first.
-      const fresh = errors.filter((line) => !row?.errors.some((text) => errorShape(line).includes(errorShape(text))));
+      const fresh = errors.filter((line) => !row?.errors.some((text) => covers(errorShape(text), line)));
       if (row && errors.length && !fresh.length) continue;
       const shown = fresh[0] ?? errors[0] ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
       verdict.own.push({ title: `job ${job.name}${part.name ? `: ${part.name}` : ''}`, error: shown.slice(0, 300), job: job.name });
@@ -226,7 +241,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
     if (standing.has(failure.title)) {
       verdict.standing += 1;
       const before = standing.get(failure.title);
-      if (before && failure.error && errorShape(before) !== errorShape(failure.error)) verdict.changed.push(failure);
+      if (before && failure.error && !covers(errorShape(before), failure.error)) verdict.changed.push(failure);
       continue;
     }
     if (matching(known.byDesign ?? [], failure).some((row) => row.twin && twinGreen(row.twin))) { verdict.byDesign.push(failure); continue; }
@@ -245,7 +260,7 @@ export function describe(verdict, runId, tip) {
   const text = verdict.state === 'pending' ? `no verdict, ${verdict.unread.length} job(s) without a result: ${verdict.unread[0]}`
     : verdict.state === 'success' ? `0 OWN (${verdict.standing} standing, ${verdict.chance.length} known by chance)`
       : verdict.own.length ? `${verdict.own.length} to read: ${verdict.own.map((entry) => entry.title.split(/ [>›] /).at(-1)).join('; ')}`
-        : `own test did not run: ${verdict.notRun.map((file) => file.split('/').at(-1)).join('; ')}`;
+        : `no log shows that this ran: ${verdict.notRun.map((file) => file.split('/').at(-1)).join('; ')}`;
   return (head + text).slice(0, 140);
 }
 
@@ -253,7 +268,7 @@ export function report(verdict, line) {
   const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows.map((row) => (typeof row === 'string' ? `- ${row}` : `- ${row.title}\n  - \`${row.error || 'no error line found'}\` (${row.job})`)), ''] : []);
   return [`## ${line}`, '', `${verdict.titles} failing titles, ${verdict.standing} of them standing on the line.`, '',
     ...list('To read: the change\'s own until cleared', verdict.own), ...list('No result', verdict.unread),
-    ...list('Own test files that did not run', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
+    ...list('Own test files of which no log shows that they ran', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
     ...list('Red by design (twin green)', verdict.byDesign), ...list('Standing, but with another error than on the line', verdict.changed)].join('\n');
 }
 
@@ -267,10 +282,14 @@ async function gh(args, tries = 4) {
 }
 
 /** A log carries colour codes. gh 2.107 prints them only with this flag, and an older gh does not know the flag. */
+let colours = ['--allow-escape-sequences'];
 async function jobLog(path) {
-  try { return await gh(['--allow-escape-sequences', path], 1); } catch (error) {
-    if (!/unknown flag/.test(String(error.stderr))) return gh(['--allow-escape-sequences', path]);
-    return gh([path]);
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await gh([...colours, path], 1); } catch (error) {
+      if (colours.length && /unknown flag/.test(String(error.stderr))) { colours = []; continue; }
+      if (attempt >= 5) throw error;
+      await new Promise((done) => setTimeout(done, attempt * 3_000));
+    }
   }
 }
 
@@ -286,7 +305,7 @@ async function main() {
   const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion}|@json']))
     .trim().split('\n').map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name));
   const files = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate', '--jq', '.[]|select(.status!="removed")|.filename'])).trim().split('\n') : [];
-  const ownTests = files.filter((file) => /\.(test|spec|journey)\.(ts|tsx|mjs|js)$/.test(file));
+  const ownTests = files.filter(holdsTests);
   // Green logs are needed only to see that the change's own tests ran and that a twin is green.
   const wanted = listed.filter((job) => job.conclusion === 'failure' || ((ownTests.length || known.byDesign?.length) && job.conclusion === 'success'));
   for (let index = 0; index < wanted.length; index += 6) {
@@ -307,6 +326,10 @@ async function main() {
   const verdict = judge({ jobs: listed, known, ownTests, dirs });
   // The status names the commit of the line that the run stands on, so that a reader sees whether the line has moved since.
   const commit = (await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '.head_sha'])).trim();
+  // A run speaks only for a head that is part of the commit it tested; a late start can name another one.
+  const head = values.pr ? process.env.HEAD_SHA || (await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '.head.sha'])).trim() : '';
+  const held = head && (await gh([`repos/${repo}/compare/${head}...${commit}`, '--jq', '.merge_base_commit.sha'], 2).catch(() => '')).trim();
+  if (held !== head) { verdict.unread.unshift(`the run does not hold ${head.slice(0, 8)}`); verdict.state = 'pending'; }
   const tip = values.base || (await gh([`repos/${repo}/compare/${values.line}...${commit}`, '--jq', '.merge_base_commit.sha'], 1).catch(() => '')).trim() || 'unknown';
   const line = describe(verdict, run, tip);
   const text = report(verdict, line);
@@ -314,8 +337,8 @@ async function main() {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   if (values.out) writeFileSync(values.out, JSON.stringify({ line, ...verdict }, null, 1));
   if (values.post && values.pr) {
-    const head = (await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '.head.sha'])).trim();
-    if (process.env.HEAD_SHA && process.env.HEAD_SHA !== head) { console.log(`The head moved to ${head.slice(0, 8)}; nothing posted.`); return; }
+    const now = (await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '.head.sha'])).trim();
+    if (now !== head || held !== head) { console.log(`The head is ${now.slice(0, 8)}, and the run ${held === head ? 'stands on' : 'does not hold'} ${head.slice(0, 8)}; nothing posted.`); return; }
     await gh(['-X', 'POST', `repos/${repo}/statuses/${head}`, '-f', `state=${verdict.state}`, '-f', `context=${values.post}`, '-f', `description=${line}`]);
   }
 }
