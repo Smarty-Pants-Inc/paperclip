@@ -16,7 +16,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const support = await getEmbeddedPostgresTestSupport();
 
-type Person = { id: string; cookie: string };
+type Person = { id: string; cookie: string; email: string; password: string };
 type Reply = { status: number; body: any };
 
 describe.skipIf(!support.supported)("a used invite and a person whose access an admin ended", () => {
@@ -93,13 +93,22 @@ describe.skipIf(!support.supported)("a used invite and a person whose access an 
   }, 120_000);
 
   async function signUp(name: string): Promise<Person> {
+    const email = `${name.toLowerCase()}-${randomUUID().slice(0, 6)}@example.test`, password = randomUUID();
     const response = await fetch(`${origin}/api/auth/sign-up/email`, { method: "POST", redirect: "manual",
       headers: { "content-type": "application/json", origin },
-      body: JSON.stringify({ name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 6)}@example.test`, password: randomUUID() }) });
+      body: JSON.stringify({ name, email, password }) });
+    return session(response, { email, password });
+  }
+
+  async function session(response: Response, signIn: Pick<Person, "email" | "password">): Promise<Person> {
     expect(response.status).toBe(200);
     const body = await response.json() as { user: { id: string } };
-    return { id: body.user.id, cookie: response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ") };
+    return { id: body.user.id, ...signIn, cookie: response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ") };
   }
+
+  /** The same person in a browser that has no session yet. */
+  const signIn = async ({ email, password }: Person) => session(await fetch(`${origin}/api/auth/sign-in/email`, { method: "POST", redirect: "manual",
+    headers: { "content-type": "application/json", origin }, body: JSON.stringify({ email, password }) }), { email, password });
 
   async function api(person: Person, method: string, path: string, body?: unknown): Promise<Reply> {
     const response = await fetch(`${origin}/api${path}`, { method, headers: { cookie: person.cookie, origin, "content-type": "application/json" },
@@ -162,5 +171,26 @@ describe.skipIf(!support.supported)("a used invite and a person whose access an 
     expect(replay).toMatchObject({ status: 202, body: { id: first.body.id, status: "approved" } });
     expect(await member(person)).toMatchObject({ status: "active", membershipRole: "operator" });
     expect(await reach(person)).toEqual(IN);
+  }, 120_000);
+
+  it("a person who only lost their browser's sign-in signs in again and is in as before; the used invite changes nothing", async () => {
+    const person = await signUp("Returning");
+    const used = await newInvite();
+    const first = await accept(person, used);
+    expect(first.status).toBe(202);
+    const before = await member(person), told = { status: 409, body: { error: "You already belong to this company" } };
+    expect(await accept(person, used)).toMatchObject(told);
+
+    expect((await fetch(`${origin}/api/auth/sign-out`, { method: "POST", headers: { cookie: person.cookie, origin, "content-type": "application/json" }, body: "{}" })).status).toBe(200);
+    expect((await api(person, "GET", `/companies/${companyId}`)).status).toBe(401);
+    expect((await accept(person, used)).status).toBe(401);
+
+    const again = await signIn(person);
+    expect(again.id).toBe(person.id);
+    expect(await reach(again)).toEqual(IN);
+    expect(await accept(again, used), "the used invite says it, as before the sign-out").toMatchObject(told);
+    expect(await reach(again)).toEqual(IN);
+    // The same member as before, not a second one.
+    expect(await member(again)).toMatchObject({ id: before.id, status: "active", membershipRole: "operator" });
   }, 120_000);
 });
