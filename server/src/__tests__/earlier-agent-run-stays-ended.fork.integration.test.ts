@@ -74,6 +74,30 @@ describe("a queued run of the agent that had the task before", () => {
     expect((await f.wakes()).filter(wake => wake.agentId === f.first || wake.status === "deferred_issue_execution")).toEqual([{ agentId: f.first, status: "cancelled" }]);
   }, 120_000);
 
+  it.each(["paused", "free"])("ends early only when its agent can't take it up now: %s", async state => {
+    const f = await fixture();
+    await f.wake(f.first);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, f.first), eq(heartbeatRuns.status, "running")));
+    if (state === "paused") await db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, f.first));
+    await f.handOver(f.second);
+    const present = await f.wake(f.second);
+    if (state === "paused") {
+      expect(present).toMatchObject({ agentId: f.second, status: "queued" });
+      expect((await f.runs())[0]).toEqual({ agent: 1, ...ENDED });
+    } else {
+      // The earlier agent ends the run itself when it takes it up, and the wake that waited gets the task's one run.
+      expect(present).toBeNull();
+      expect((await f.wakes()).filter(wake => wake.agentId === f.second)).toMatchObject([{ status: "deferred_issue_execution" }]);
+      await f.free();
+      expect((await f.runs())[0]).toEqual({ agent: 1, status: "cancelled", errorCode: "issue_assignee_changed", started: false });
+    }
+    if (state === "paused") await f.free();
+    const runs = await f.runs();
+    expect(runs.filter(run => run.agent !== 1)[0]).toEqual({ agent: 2, status: "succeeded", errorCode: null, started: true });
+    expect(runs.filter(run => run.agent === 1), "the earlier run and no other").toHaveLength(1);
+    expect((await f.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  }, 120_000);
+
   it("does not hide a run that the task's agent already has", async () => {
     const f = await fixture();
     await f.wake(f.first);
