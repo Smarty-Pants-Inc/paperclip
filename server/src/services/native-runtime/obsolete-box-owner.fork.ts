@@ -21,7 +21,7 @@ async function lastRunnerOnBox(db: Db, box: Box): Promise<string | null> {
 }
 
 /** Whether another live server still holds this run's session warm: until its recorded close, its exit, or its idle time. */
-async function anotherServerHoldsWarmSession(db: Db, companyId: string, runId: string): Promise<boolean> {
+export async function anotherServerHoldsWarmSession(db: Db, companyId: string, runId: string): Promise<boolean> {
   const [last] = await db.select({ owner: nativeRunFinalizations, finishedAt: heartbeatRuns.finishedAt, profile: heartbeatRuns.runnerProfileJson })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
       eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
