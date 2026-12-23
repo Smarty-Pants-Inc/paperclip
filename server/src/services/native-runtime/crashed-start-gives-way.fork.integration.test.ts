@@ -186,23 +186,29 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await readFile(good), "the good state is where it was").toEqual(saved);
   }, 400_000);
 
-  /** Retry is pressed after two falls while the fallen Runner's process record is still out of sight, so it is refused. */
-  async function refusedRetry(first: Awaited<ReturnType<typeof savedConversation>>) {
+  /** Retry is pressed after two falls while the fallen Runner's process record is still out of sight, so it is refused.
+   * With `again`, so is the server's own next start, for the same reason. */
+  async function refusedRetry(first: Awaited<ReturnType<typeof savedConversation>>, again = false) {
     let live: string | undefined;
     t.provider.beforeArchive = async path => { live = path; };
     await fall(() => t.say(WORDS), false, () => live);
     await secondFall(true, () => live);
     const marker = join(dirname(live!), "runner-process.identity");
     await rename(marker, `${marker}.unseen`);
-    expect(await pressRetry()).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
-      error: expect.stringContaining("runner_remote_authority_archive_failed") });
+    const refused = { status: "failed", nativeSessionId: first.nativeSessionId, error: expect.stringContaining("runner_remote_authority_archive_failed") };
+    expect(await pressRetry()).toMatchObject(refused);
+    if (again) {
+      await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(5);
+      expect((await t.runs()).at(-1)).toMatchObject(refused);
+    }
     await rename(`${marker}.unseen`, marker);
   }
 
-  boxIt("the server's next start goes on from the last good turn after a refused Retry", async () => {
+  boxIt.each([["a refused Retry", 5], ["a refused Retry and a start of its own refused for the same reason", 6]] as const)(
+    "the server's next start goes on from the last good turn after %s", async (_, runs) => {
     const first = await sleepingConversation();
-    await refusedRetry(first);
-    await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(5);
+    await refusedRetry(first, runs === 6);
+    await expect.poll(async () => (await pass(40)).length, { timeout: 60_000 }).toBe(runs);
     await expectSameConversation(first, 3);
     expect(t.boxes.size).toBe(1);
   }, 400_000);
