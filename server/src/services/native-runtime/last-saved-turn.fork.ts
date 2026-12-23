@@ -20,6 +20,7 @@ import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-marker.js";
 import { sandboxSeenDestroyed } from "../reusable-sandbox-resume-replacement.js";
+import { historyStoreStaysAhead } from "./history-step-back.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
@@ -72,25 +73,13 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   // A session can have replaced its conversation since that save. The one that was given up on purpose stays given up.
   const conversation = (run: typeof newest) => record(record(run.profile).sessionCheckpoint).providerSessionId;
   if (typeof conversation(saved) !== "string" || conversation(saved) !== conversation(newest)) return null;
-  if (await historyStoreIsOn(db, session)) {
+  if (await historyStoreStaysAhead(db, and(eq(environmentLeases.companyId, session.companyId), inArray(environmentLeases.heartbeatRunId, [session.currentRunId, session.newestRunId])))) {
     logger.info({ runId: session.currentRunId, lostRunId: newest.id, savedRunId: saved.id }, "a conversation can't go back to its last saved turn: its history store is ahead of it");
     return null;
   }
   // A start that failed before it had a turn is one of the runs, not one of the answers.
   return { savedRunId: saved.id, missingRunIds: missing.map(run => run.id), answers: missing.filter(run => run.resultId).length,
     from: saved.save !== null ? "store" : "server" };
-}
-
-/**
- * With a history store Pi seals every turn there while it runs, and begins the next one only where the store ends. A conversation
- * that went back would be behind the store, and its next message would fail without an answer. Until the store can go back too,
- * such a start does what it did before. The provider's add-on gets that store from the environment, and from nowhere else.
- */
-async function historyStoreIsOn(db: Db, session: Session & { currentRunId: string; newestRunId: string }): Promise<boolean> {
-  const [on] = await db.select({ id: environments.id }).from(environmentLeases).innerJoin(environments, eq(environments.id, environmentLeases.environmentId))
-    .where(and(eq(environmentLeases.companyId, session.companyId), inArray(environmentLeases.heartbeatRunId, [session.currentRunId, session.newestRunId]),
-      sql`${environments.config}->>'piHistoryConfig' is not null`)).limit(1);
-  return on !== undefined;
 }
 
 type Inspect = ReturnType<typeof environmentRuntimeService>["inspectRunLeaseAllocation"];

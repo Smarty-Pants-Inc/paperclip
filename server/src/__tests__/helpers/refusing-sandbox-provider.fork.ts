@@ -61,7 +61,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
@@ -90,6 +90,13 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
+    // With a history store Pi leaves beside the conversation where it is sealed.
+    if (existsSync(shared + "/stamps")) {
+      const own = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/" + createHash("sha256").update(process.env.PAPERCLIP_NORMALIZED_SESSION_ID).digest("hex");
+      mkdirSync(own, { recursive: true, mode: 0o700 });
+      writeFileSync(own + "/pi-history-settle.json", JSON.stringify({ v: 1, runId: process.env.PAPERCLIP_RUN_ID, receiptVersionId: "v-" + process.env.PAPERCLIP_RUN_ID,
+        sessionId: thread, end: 1, throughSha256: "0".repeat(64), leafId: "leaf" }));
+    }
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
@@ -550,6 +557,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** The next turn begins and goes on without an end, until its Runner is gone. */
     endlessNextTurn: () => writeFile(join(shared, "next-turn-endless"), ""),
+    /** Pi stamps each turn as sealed in a history store. */
+    stampsHistory: () => writeFile(join(shared, "stamps"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),

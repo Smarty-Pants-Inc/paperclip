@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -149,6 +149,26 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect(said.text).not.toContain(CUT);
     expect(told.filter(body => body === PERSON)).toEqual([]);
     expect(putAside(box)).toEqual([]);
+  }, 420_000);
+
+  // The other side of that: history-step-back.fork.ts.
+  boxIt("goes on from the last saved turn when the history store may go back with it", async () => {
+    vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
+    try {
+      await t.stampsHistory();
+      await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"00000000-0000-4000-8000-000000000001"}'::jsonb` })
+        .where(eq(environments.name, `Box ${t.issueId}`));
+      const { first, box } = await crash();
+      await t.say(WORDS);
+      const { more, last, said, opens, told, seen } = await next(240_000);
+      expect(more, seen).toBe(1);
+      expect(last.status, seen).toBe("succeeded");
+      expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+      expect(said.before, seen).toBe(1);
+      expect(last.runnerProfileJson?.historyContinueAfter).toEqual({ sessionId: opens[0]!.thread, runId: first.id, receiptVersionId: `v-${first.id}`,
+        box: "kept", boxId: [...t.boxes].find(([, held]) => held === box)![0] });
+      expect(told.filter(body => body === PERSON), seen).toHaveLength(1);
+    } finally { vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); }
   }, 420_000);
 
   boxIt("goes on at the second try when the save did not reach the sandbox at the first", async () => {
