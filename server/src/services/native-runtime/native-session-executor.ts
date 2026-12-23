@@ -14694,6 +14694,8 @@ type NativeSessionExecutionInput = Omit<Parameters<typeof executePaperclipNative
 export async function executePaperclipNativeSession({ clippedChatWakeComment, ...input }: {
   /** Run-local text attested by heartbeat; not part of the persisted launch input. */
   clippedChatWakeComment?: ClippedChatWakeComment;
+  /** Fork: why this run's turn is the long one, for a conversation that is still to be resumed (runtime-selection.ts). */
+  longWakeReason?: string;
   responsibilitiesEnabled?: boolean;
   codeModeEnabled?: boolean;
   getFreshSessionHandoff?: () => Promise<string | null>;
@@ -16660,6 +16662,19 @@ async function executePaperclipNativeSessionAttempt(
   let nativeSessionExecuteStartedAtMs = Date.now();
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
+  // Fork: why a kept conversation got its whole task again, so that nobody has to guess. Said once, when the turn went to
+  // it: a new conversation opened in its place starts with the whole task by nature.
+  let longWakeReason = input.longWakeReason;
+  const recordLongWake = async (eventType: string) => {
+    if (!longWakeReason || !["turn.submitted", "turn.started", "turn.accepted"].includes(eventType)) return;
+    const reason = longWakeReason;
+    longWakeReason = undefined;
+    if (sessionStartupMode === "bootstrap") return;
+    // It explains the turn and never decides anything about it.
+    await input.onEvent?.({ eventType: "native.long_wake_message", stream: "system", level: "info",
+      message: `The kept conversation got the long wake message (${reason}).`,
+      payload: { reason, promptChars: input.execution.task.prompt.length } }).catch(() => undefined);
+  };
   let turnSubmittedAtMs: number | null = null;
   let turnStartedAtMs: number | null = null;
   let firstAgentEventRecorded = false;
@@ -16966,6 +16981,7 @@ async function executePaperclipNativeSessionAttempt(
           await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
           trace.setBudgetStart("warm");
         }
+        await recordLongWake(event.eventType);
         const dotAssignmentOffered = input.execution.provider.kind === "openai_dot"
           && event.eventType === "external_provider.dispatch_requested"
           && event.payload.kind !== "authority_revoked";

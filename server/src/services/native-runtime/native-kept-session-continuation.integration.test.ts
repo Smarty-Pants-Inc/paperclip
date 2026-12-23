@@ -146,7 +146,7 @@ describe("the opening of a kept native session's next turn", () => {
 
   // Paths that need the full framing for a reason keep it.
   it.each([
-    ["an agent-instructions update", { agentInstructionsUpdate: "Your instructions changed." }],
+    ["a refused change of the agent's own files", { agentFilesNotice: "Your change was put back." }],
     ["a recovery wake", { recovery: { cause: "process_lost", attemptCount: 1 } }],
   ])("keeps the full framing for %s", async (_label, extraWake) => {
     const issue = await task();
@@ -307,6 +307,8 @@ describe("the opening of a kept native session's next turn", () => {
   // The compact turn carries events, not the assignment. A kept session holds the assignment of the last run that
   // delivered one; each run records its digest (a session control run only carries its predecessor's). The next opening
   // is compact only while the assignment's digest is unchanged; any change to any part of it takes the full framing.
+  // These runs recorded no statuses beside the digest, as a run of an older server did: then a changed status is a change
+  // like any other. kept-conversation-short-turn-causes.fork.integration.test.ts has the runs that recorded them.
   const planDocumentId = randomUUID(), parentId = randomUUID();
   const assignment = (issue: Awaited<ReturnType<typeof task>>,
     change: { criteria?: string; parentStatus?: string; title?: string; wakeCommentIds?: string[] } = {}) =>
@@ -421,7 +423,8 @@ describe("the opening of a kept native session's next turn", () => {
     }, 60_000);
 
   // The task's own status and priority travel on the wake, not in the assignment: a person's change to either between
-  // two no-comment monitor turns (with or without a Compact now) takes the full framing, which prints them.
+  // two no-comment monitor turns (with or without a Compact now) takes the full framing, which prints them. A run that
+  // recorded its statuses beside the digest names a changed status in the compact turn instead (the fork test above).
   it.each([
     ["its status", false, { status: "in_review" }],
     ["its status", true, { status: "in_review" }],

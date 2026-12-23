@@ -3,6 +3,7 @@ import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt, fitsShortTurn, leftOutMessagesNote, newestInShortTurn } from "./native-continuation.js";
 import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
+import type { StatusChanges } from "../heartbeat/assignment-statuses.fork.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
   NativeAcpxAgent,
@@ -66,6 +67,8 @@ export interface BuildNativeExecutionInput {
    */
   onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>,
     history: OpeningHistoryReceipt) => void;
+  /** Fork: hears why a resumed session's previous turn gave no compact one (native-continuation.ts). */
+  onLongWake?: (reason: string) => void;
   onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
   companyId: string;
   runId: string;
@@ -100,6 +103,8 @@ export interface BuildNativeExecutionInput {
     /** The previous run submitted no task brief (a session control run): the session holds an older brief. */
     deliveredNoBrief?: boolean;
     githubReviewConfigurationKeys?: string[];
+    /** Fork: the statuses that changed since that turn, when nothing else of the assignment did. */
+    statusChanges?: StatusChanges | null;
     nativeExecutionInput?: {
       binding: { companyId: string; runId: string; issueId: string; agentId: string };
       session: { normalizedSessionId: string | null };
@@ -332,7 +337,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ? buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
         previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
-        allowExternalChat: true, issue: input.issue,
+        allowExternalChat: true, issue: input.issue, statusChanges: input.previousTurn.statusChanges, onLong: input.onLongWake,
       }) : undefined;
   // Fork: without a form of its own, the kept conversation gets the bootstrap: it says what the conversation saw before.
   const seenBefore = normalizePaperclipWakePayload(wakePayload)?.executionContinuation?.resumeDelta;

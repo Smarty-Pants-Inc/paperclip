@@ -980,7 +980,7 @@ const PROJECT_PREPARED_CONTEXT_PATHS = [
   ["connectionInstructions"], ["paperclipWake", "connectionInstructions"],
   ["paperclipWake", "connectorSkillInstructions"], ["paperclipWake", "mcpAppContext"],
   ["paperclipTaskMarkdown"], ["paperclipTaskMarkdownCompact"], ["paperclipTaskMarkdownAssignment"],
-  ["paperclipTaskMarkdownAssignmentCompact"], ["paperclipTaskBriefSha256"], ["paperclipTurnContext"],
+  ["paperclipTaskMarkdownAssignmentCompact"], ["paperclipTaskBriefSha256"], ["paperclipTaskBriefStatuses"], ["paperclipTurnContext"],
 ];
 /** A session that a person chose to resume, with its directory. The run after that one goes on with the task's session. */
 const RESUMED_SESSION_CONTEXT_PATHS = [["resumeFromRunId"], ["resumeSessionDisplayId"], ["resumeSessionParams"]];
@@ -4648,6 +4648,7 @@ export function heartbeatService(
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
             registeredTaskValues: runtimeSelection.registeredTaskValues,
+            longWakeReason: runtimeSelection.longWakeReason,
             settingsChanged: preparedSession.settingsChanged,
             ...resumeAuthorizationsFor(runtimeSelection),
             getFreshSessionHandoff,
