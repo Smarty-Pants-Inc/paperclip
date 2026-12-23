@@ -1179,7 +1179,7 @@ describeEmbeddedPostgres("issue review attention", () => {
     // 1. Blocked root -> explicit blocker with active executionRunId (covered)
     // 2. Blocked root -> explicit blocker with queued wake (covered)
     // 3. Blocked root -> explicit blocker with pending wake_assignee interaction (covered)
-    // 4. Blocked root -> explicit blocker with revision_requested approval (covered)
+    // 4. Blocked root -> explicit blocker with revision_requested approval (needs attention: the agent's move)
     // 5. Blocked root -> explicit blocker with agent-owned active recovery action + live recovery run (covered)
     // 6. Blocked root -> open child assigned to paused agent + hidden open child (needs attention on visible child)
     const liveBlockerRunId = randomUUID();
@@ -1403,8 +1403,9 @@ describeEmbeddedPostgres("issue review attention", () => {
       blockingTreeLive: true,
     });
     expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByApprovalRootId)!)).toMatchObject({
-      state: "covered",
-      blockingTreeLive: true,
+      state: "needs_attention",
+      blockingTreeLive: false,
+      terminalBlockerIssueId: approvalBlockerId,
     });
     expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByRecoveryRootId)!)).toMatchObject({
       state: "covered",

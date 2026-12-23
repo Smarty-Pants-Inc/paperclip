@@ -102,6 +102,7 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -4528,6 +4529,8 @@ export type PreloadedBlockerAttentionFacts = {
     issueId: string;
     status: string;
     continuationPolicy?: string;
+    /** The Inbox's own test (`activeIssueInteractionCondition`): false once a person has dealt with the request. */
+    active: boolean;
   }[];
   pendingOrRevisionApprovals?: readonly {
     companyId: string;
@@ -5865,6 +5868,7 @@ async function readIssueBlockerAttentionBatch(
               (row) =>
                 row.companyId === companyId &&
                 row.status === "pending" &&
+                row.active &&
                 explicitWaitCandidateIdSet.has(row.issueId),
             )
             .map((row) => ({
@@ -5889,6 +5893,7 @@ async function readIssueBlockerAttentionBatch(
                   and(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
+                    activeIssueInteractionCondition(),
                     inArray(issueThreadInteractions.issueId, chunk),
                   ),
                 )),
@@ -5896,13 +5901,14 @@ async function readIssueBlockerAttentionBatch(
           }
           return out;
         })(),
+    // An approval sent back for changes is the agent's move, so only a pending one covers the task.
     preloaded?.pendingOrRevisionApprovals !== undefined
       ? Promise.resolve(
           preloaded.pendingOrRevisionApprovals
             .filter(
               (row) =>
                 row.companyId === companyId &&
-                (row.status === "pending" || row.status === "revision_requested") &&
+                row.status === "pending" &&
                 explicitWaitCandidateIdSet.has(row.issueId),
             )
             .map((row) => ({ issueId: row.issueId })),
@@ -5921,7 +5927,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(issueApprovals.companyId, companyId),
-                    sql`${approvals.status} in ('pending', 'revision_requested')`,
+                    sql`${approvals.status} = 'pending'`,
                     inArray(issueApprovals.issueId, chunk),
                   ),
                 )),
