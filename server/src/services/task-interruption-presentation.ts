@@ -1,3 +1,4 @@
+import { setupWaitCards } from "./setup-wait.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
@@ -1484,6 +1485,13 @@ export async function taskInterruptionPresentations(
   const [, redactionOutcome] = await Promise.all([restoreHoldsPromise, redactionPromise]);
 
   applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
+  // Fork: a task that waits for a computer says so. `state` stays what it is, so the sweep reads the same facts.
+  const setupWaits = await setupWaitCards(db, companyId, activeIssues.flatMap(issue => {
+    const presentation = result.get(issue.id);
+    return issue.status === "blocked" && presentation?.state === "failed" && presentation.canRetry && presentation.observedRunId
+      ? [{ issueId: issue.id, runId: presentation.observedRunId }] : [];
+  }));
+  for (const [issueId, setupWait] of setupWaits) result.set(issueId, { ...result.get(issueId)!, setupWait });
   await emitTaskInterruptionFailures({
     db,
     companyId,
