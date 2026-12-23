@@ -267,6 +267,9 @@ import {
   elicitationResponseForCard,
   formElicitationOf,
   MCP_ELICITATION_MAX_FORMS_PER_ROUND,
+  MCP_ELICITATION_ROUND_CARD_KEY_PREFIX,
+  MCP_RECORDED_CALL_CARD_KEY_PREFIX,
+  MCP_TASK_INPUT_CARD_KEY_PREFIX,
   openElicitationState,
   sealElicitationState,
   type McpElicitationResponse,
@@ -8685,7 +8688,9 @@ export function createToolGatewayService(
   /**
    * The question card a provider's form becomes. Only people answer it: an
    * agent answering its own tool's question would consent on nobody's behalf.
-   * Answering wakes the assignee through the question-response outbox.
+   * Answering wakes the assignee through the question-response outbox. Its key
+   * names the gateway row that keeps the form (connected-app-questions.ts), so
+   * a person's own primary agent is refused it too.
    */
   async function createElicitationCard(input: {
     companyId: string; issueId: string; agentId: string | null; appName: string;
@@ -8803,7 +8808,7 @@ export function createToolGatewayService(
     const interaction = await createElicitationCard({
       companyId: input.session.companyId, issueId: input.session.issueId, agentId: input.session.agentId,
       appName, request: input.request,
-      idempotencyKey: input.idempotencyKey ?? `mcp-elicitation:${input.invocationId}`,
+      idempotencyKey: input.idempotencyKey ?? `${MCP_RECORDED_CALL_CARD_KEY_PREFIX}${input.invocationId}`,
     });
     return stopForElicitation({
       session: input.session, tool: input.tool, invocationId: input.invocationId,
@@ -8831,7 +8836,7 @@ export function createToolGatewayService(
   const mcpElicitationCallIdentity = (continuationKey: string, routingIdentity: string) =>
     createHmac("sha256", mcpTaskSecret()).update("paperclip:mcp-elicitation-call:v1\0").update(continuationKey).update("\0").update(routingIdentity).digest("hex");
   const mcpElicitationCardKey = (roundId: string, key: string) =>
-    `mcp-elicit:${roundId}:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+    `${MCP_ELICITATION_ROUND_CARD_KEY_PREFIX}${roundId}:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
 
   /**
    * Save a round of form questions, then put each on a card, then end the
@@ -9196,7 +9201,7 @@ export function createToolGatewayService(
   const mcpTasksEnabled = async () => (await instanceSettingsService(db).getExperimental().catch(() => null))?.enableMcpTasks === true;
   const mcpTaskScope = (row: Pick<McpTaskRow, "companyId" | "connectionId">) => ({ companyId: row.companyId, connectionId: row.connectionId });
   const mcpTaskInputKey = (row: McpTaskRow, key: string) =>
-    `mcp-task-input:${row.id}:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+    `${MCP_TASK_INPUT_CARD_KEY_PREFIX}${row.id}:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
   const mcpTaskArgumentsIdentity = (parameters: unknown) => toolRequestIdentityHash(parameters ?? {}, options.toolActionSigningSecret);
 
   function mcpTaskPendingError() {
@@ -9836,7 +9841,7 @@ export function createToolGatewayService(
       const cardCount = plan.waitingForm && row.issueId && !plan.waitingForm.hasCard
         ? (await db.select({ count: sql<number>`count(*)::int` }).from(issueThreadInteractions).where(and(
             eq(issueThreadInteractions.companyId, row.companyId), eq(issueThreadInteractions.issueId, row.issueId),
-            sql`${issueThreadInteractions.idempotencyKey} like ${`mcp-task-input:${row.id}:%`}`)))[0]?.count ?? 0
+            sql`${issueThreadInteractions.idempotencyKey} like ${`${MCP_TASK_INPUT_CARD_KEY_PREFIX}${row.id}:%`}`)))[0]?.count ?? 0
         : Infinity;
       if (!plan.unsupported && plan.waitingForm && row.issueId && cardCount < MCP_TASK_MAX_CARDS) {
         const card = await createElicitationCard({

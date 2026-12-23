@@ -224,6 +224,11 @@ export function commentsToTaskChatItems(
       text: comment.body,
       ...(kind === "human" && comment.metadata?.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
       ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
+      // A person's own main agent answered for them: name the person ("Answered for you").
+      ...(comment.questionReceipt?.resolvedForUserId ? {
+        answeredForLabel: comment.questionReceipt.resolvedForUserId === ctx.currentUserId
+          ? "you" : ctx.userLabelMap?.get(comment.questionReceipt.resolvedForUserId) ?? "another person",
+      } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,

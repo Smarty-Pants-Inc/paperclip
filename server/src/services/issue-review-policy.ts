@@ -1,11 +1,17 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { activityLog, type Db } from "@paperclipai/db";
+import { activityLog, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { IssueReviewPolicy } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 
 export interface IssueReviewVerdictActor {
   type: "agent" | "user";
   id: string;
+  /**
+   * A person's own primary agent answering for that person (their switch on, their own message started the run).
+   * The policy lets it in only where it lets the person in, and never on a review that the person, this agent or
+   * another of the person's primary agents sent.
+   */
+  forUserId?: string | null;
 }
 
 export interface IssueReviewRequester extends IssueReviewVerdictActor {
@@ -110,6 +116,15 @@ export async function assertIssueReviewVerdictActorAllowed(
 
   if (policy === "human_only") {
     if (input.actor.type === "user") return;
+    if (input.actor.type === "agent" && input.actor.forUserId) {
+      if (!(await reviewSentByPersonOrTheirAgents(db, input.issue, input.actor.id, input.actor.forUserId))) return;
+      throw forbidden("Whoever sent this task for review cannot also approve or reject it; someone else must submit the verdict.", {
+        code: "review_policy_denied",
+        policy,
+        allowedActor: "authenticated_user_with_issue_write_access",
+        remediation: "Ask a person other than whoever sent it for review to approve or reject it in Paperclip.",
+      });
+    }
     throw forbidden(
       "Only a signed-in person can approve or reject this review; an agent cannot submit the verdict.",
       {
@@ -133,7 +148,11 @@ export async function assertIssueReviewVerdictActorAllowed(
       },
     );
   }
-  if (requester.type !== input.actor.type || requester.id !== input.actor.id) return;
+  const sentByActor = requester.type === input.actor.type && requester.id === input.actor.id;
+  const sentForPerson = input.actor.type === "agent" && input.actor.forUserId
+    ? await reviewSentByPersonOrTheirAgents(db, input.issue, input.actor.id, input.actor.forUserId)
+    : false;
+  if (!sentByActor && !sentForPerson) return;
 
   throw forbidden(
     "Whoever sent this task for review cannot also approve or reject it; someone else must submit the verdict.",
@@ -144,4 +163,29 @@ export async function assertIssueReviewVerdictActorAllowed(
       remediation: "Have someone else with access to this task submit the verdict.",
     },
   );
+}
+
+/**
+ * Whether the review was sent by the person, by this agent, or by another primary agent of the person. A person's own
+ * primary agent never gives the verdict on such a review for them. Read in the task's company only: the requester is
+ * an agent of that company, and a person's primary agent there is always one of its own agents, so no other company's
+ * rows are read.
+ */
+async function reviewSentByPersonOrTheirAgents(
+  db: Db,
+  issue: ReviewPolicyIssue,
+  agentId: string,
+  personUserId: string,
+): Promise<boolean> {
+  const requester = await resolveIssueReviewRequester(db, issue);
+  if (!requester) return true;
+  if (requester.type === "user") return requester.id === personUserId;
+  if (requester.id === agentId) return true;
+  const [owned] = await db
+    .select({ id: userCompanyPreferences.id })
+    .from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, issue.companyId), eq(userCompanyPreferences.userId, personUserId),
+      eq(userCompanyPreferences.primaryAgentId, requester.id)))
+    .limit(1);
+  return Boolean(owned);
 }
