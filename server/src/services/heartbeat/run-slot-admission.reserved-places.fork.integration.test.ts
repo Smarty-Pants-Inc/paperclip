@@ -93,6 +93,29 @@ describe.skipIf(!support.supported)("places the board reserved for an agent", ()
     expect((await f.statuses(...runs)).filter(status => status === "running")).toHaveLength(3);
   }, 60_000);
 
+  it.each(["", "true"])("starts no more than the limit plus the numbers when a place moves on while the runs go on, cross-process work: '%s'", async crossProcess => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
+    const f = await server({ limit: "1", fill: 1 });
+    const third = await f.agent("Third"), give = (agentId: string, reservedRuns: number) =>
+      db.update(agents).set({ runtimeConfig: { heartbeat: { reservedRuns } } }).where(eq(agents.id, agentId));
+    const first = await f.run(f.mail.id);
+    await f.drain();
+    expect(await f.statuses(first)).toEqual(["running"]);
+    await give(f.mail.id, 0); await give(f.other.id, 1);
+    const second = await f.run(f.other.id);
+    await f.drain();
+    expect(await f.statuses(first, second)).toEqual(["running", "queued"]);
+    expect((await executionProjectionsForRuns(db, f.company.id, [second.id])).get(second.id)?.cause).toBe("server_at_capacity");
+    await give(f.other.id, 0); await give(third.id, 1);
+    const last = await f.run(third.id);
+    await f.drain();
+    expect(await f.statuses(first, second, last)).toEqual(["running", "queued", "queued"]);
+    // The place is free where it is now, once a run has ended.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.id));
+    await f.drain();
+    expect(await f.statuses(second, last)).toEqual(["queued", "running"]);
+  }, 60_000);
+
   it("counts a reserved run toward the shared limit", async () => {
     // One of two places is free: the reserved run takes it, and the other agent's run finds the server full.
     const f = await server({ fill: 1 });

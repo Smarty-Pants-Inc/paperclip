@@ -5,8 +5,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { serverRunAtCapacitySql } from "./run-slot-admission.js";
 
-// The claim of a run holds the lock every claim on the server waits for. What a reserved place adds under it must stay one
-// read of the running runs through an index, whatever the agent's history is.
+// The claim of a run holds the lock every claim on the server waits for. What a reserved place adds under it must stay two
+// reads of the running runs through an index, the agent's and the server's, whatever the agent's history is.
 describe("the cost of a reserved place under the admission lock", () => {
   let pg: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
@@ -20,7 +20,7 @@ describe("the cost of a reserved place under the admission lock", () => {
     "Rows Removed by Filter"?: number; "Shared Hit Blocks": number; "Shared Read Blocks": number; Plans?: Plan[] };
   const nodes = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)];
 
-  it("adds one indexed read for such an agent and no count for others, with 100,000 finished and 130 live runs", async () => {
+  it("adds two indexed reads for such an agent and no count for others, with 100,000 finished and 130 live runs", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Team", issuePrefix: "CST" });
     await db.execute(sql`insert into agents (company_id, name, runtime_config) select ${companyId}, 'Agent ' || n,
@@ -51,10 +51,10 @@ describe("the cost of a reserved place under the admission lock", () => {
       const before = await measure(`${mode}, as before`);
       const withPlace = await measure(`${mode}, agent with places`, await queued("Agent 1"));
       const without = await measure(`${mode}, agent without`, await queued("Agent 2"));
-      // The run's own (queued) row, for both; the count of the running runs, only for the agent with places.
+      // The run's own (queued) row, for both; the counts of the running runs, only for the agent with places.
       const counts = (all: Plan[]) => all.filter(node => !["heartbeat_runs_pkey", "heartbeat_runs_queued_created_idx"].includes(node["Index Name"]!)).length;
       expect(counts(without)).toBe(counts(before));
-      expect(counts(withPlace)).toBe(counts(before) + 1);
+      expect(counts(withPlace)).toBe(counts(before) + 2);
       // It reads the running runs, never the agent's finished ones.
       for (const node of withPlace) expect(node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0)).toBeLessThanOrEqual(135);
     }

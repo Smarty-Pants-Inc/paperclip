@@ -36,14 +36,15 @@ export function memberOwnAgentSql(companyId: SQL | typeof heartbeatRuns.companyI
     where ${p.primaryAgentId} = ${agentId} and ${p.companyId} = ${companyId})`;
 }
 
-export function serverRunHasRoomSql(limit: number) {
-  return sql<boolean>`(select count(*) < ${limit}::bigint from (
+// Fork: `besides` is room beside the limit. Then every running run is counted, not only as many as the limit.
+export function serverRunHasRoomSql(limit: number, besides?: SQL) {
+  const most = besides ? sql.empty() : sql` limit ${limit}::bigint`;
+  return sql<boolean>`(select count(*) < ${limit}::bigint${besides ? sql` + ${besides}` : sql.empty()} from (
     select 1 from ${companies} cross join lateral (
       select 1 from ${heartbeatRuns}
       where ${heartbeatRuns.companyId} = ${companies.id} and ${heartbeatRuns.status} = 'running'
-        and not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}
-      limit ${limit}::bigint
-    ) as company_running limit ${limit}::bigint
+        and not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}${most}
+    ) as company_running${most}
   ) as server_running)`;
 }
 
@@ -52,7 +53,7 @@ export function serverRunAtCapacitySql(limit: number, runId?: string) {
   const room = serverRunHasRoomSql(limit);
   if (runId === undefined) return sql`select not ${room} as at_capacity`;
   return sql`select not (case when ${room} then true else exists (select 1 from ${heartbeatRuns}
-    where ${heartbeatRuns.id} = ${runId} and ${reservedPlaceFreeSql()}) end) as at_capacity`;
+    where ${heartbeatRuns.id} = ${runId} and ${reservedPlaceFreeSql(undefined, limit)}) end) as at_capacity`;
 }
 
 export async function serverRunAtCapacity(db: Pick<Db, "execute">, runId?: string): Promise<boolean> {
@@ -130,17 +131,20 @@ function supersessionSql() {
  * passes the server run limit. Unlike a run of reservedRunSql it counts toward that limit, passes no other limit (this
  * process's owned-run limit and its start ramp hold for it), and is admitted under the server's admission lock, where the
  * running runs are counted once more. Without a number nothing is counted. `freeSince` asks for a place that no
- * finished run of the agent gave back after that time.
+ * finished run of the agent gave back after that time. The server never starts more than its limit plus the sum of these
+ * numbers: when a place moves to another agent, it is free there only once a run has ended.
  */
-export function reservedPlaceFreeSql(freeSince?: Date) {
+export function reservedPlaceFreeSql(freeSince?: Date, limit = serverRunLimit()) {
   const r = heartbeatRuns;
   const { notSuperseded, readyAgain } = supersessionSql();
   const settled = freeSince ? sql` and not exists (select 1 from ${r} as ended where ended.company_id = ${agents.companyId}
       and ended.agent_id = ${agents.id} and ended.finished_at > ${freeSince.toISOString()}::timestamptz)` : sql.empty();
+  const bounded = limit === null ? sql.empty()
+    : sql` and ${serverRunHasRoomSql(limit, sql`(select coalesce(sum(${reservedRunsSql()}), 0) from ${agents})`)}`;
   return sql<boolean>`(${r.status} = 'queued' and (${notSuperseded} or ${readyAgain}) and exists (select 1 from ${agents}
     where ${agents.id} = ${r.agentId} and ${agents.companyId} = ${r.companyId} and case when ${reservedRunsSql()} > 0
       then (select count(*) from ${r} as own where own.company_id = ${agents.companyId} and own.agent_id = ${agents.id}
-        and own.status = 'running') < ${reservedRunsSql()}${settled} else false end))`;
+        and own.status = 'running') < ${reservedRunsSql()}${settled}${bounded} else false end))`;
 }
 
 /** Fork: of these queued runs, the ones the server run limit does not hold now. */
