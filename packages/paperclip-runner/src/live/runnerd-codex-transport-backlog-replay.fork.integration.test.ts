@@ -220,7 +220,8 @@ describe("live events", () => {
   it.each(["a first session", "a session whose replay has ended"])("wait with the Runner of %s when a driver leaves more of them unread than its queue holds", async (kind) => {
     const { runner, first, attach, applied, restore, core } = await session();
     let transport = first.transport, read = runner.lastSourceSeq;
-    if (kind !== "a first session") {
+    if (kind === "a first session") await readThrough(transport.notifications()[Symbol.asyncIterator](), read);
+    else {
       await first.detachControllerForRestart();
       await restore();
       const acked = runner.ackedSourceSeq;

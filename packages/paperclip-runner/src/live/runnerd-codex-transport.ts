@@ -4738,7 +4738,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
   // Fork: it is told how far the Runner's backlog reaches.
-  readonly #queue = new NotificationQueue(() => this.#core?.replayedThroughSourceSeq ?? 0, () => this.#admittedThroughSourceSeq);
+  readonly #queue = new NotificationQueue(() => this.#hasReader ? this.#core?.replayedThroughSourceSeq ?? 0 : 0, () => this.#admittedThroughSourceSeq);
   readonly #startedAt = new Date().toISOString();
   readonly #evidence: CapabilityRunnerdProcessEvidence;
   #handler: CodexServerRequestHandler = async () => ({
@@ -4781,6 +4781,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Fork: the size of events that are committed and not in the driver's queue yet. */
   readonly #eventBytes = new WeakMap<object, number>();
   readonly #heldEventWaiters = createStateChangeWaiterSet();
+  /**
+   * Fork: somebody reads, or will: the notifications were asked for once, or a conversation is taken over, whose driver asks for them
+   * when it has its session. Nothing waits for a reader who may never come (#holdEvent).
+   */
+  #hasReader = false;
   /** Fork: the next run is being attached. */
   #leavingRun = false;
   /** Fork: the oldest Runner event with something in the driver's hands that the transcript has not kept yet. */
@@ -5012,7 +5017,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   constructor(readonly options: CapabilityRunnerdCodexTransportOptions) {
     // Fork: a read can be what a held event waits for.
-    this.#queue.onRead = () => this.#wakeHeldEvent();
+    this.#queue.onRead = () => {
+      this.#hasReader = true;
+      this.#wakeHeldEvent();
+    };
     this.#authorityRunId = options.recoveryLaunch ? () => {
       const owner = options.authorityRunId;
       if (typeof owner !== "string" || !owner.trim()) throw new Error("native_runner_recovery_launch_requirements_invalid");
@@ -7950,6 +7958,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   async #resume(): Promise<void> {
+    this.#hasReader = true; // Fork
     const work = () => this.#withAdmissionClock(() => this.#withStartupSteps("resume", () => this.#resumeWork()));
     return this.options.measureOperation ? this.options.measureOperation("runner.transport.resume", work) : work();
   }
@@ -10524,7 +10533,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #holdEvent(nextSourceSeq: number, evictedSourceSeq: number | null): Promise<void> | null {
     const core = this.#core;
     if (core === null || (this.#closed && !this.#controllerDetachedForRestart) || !this.#eventIdentity
-      || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity)) return null;
+      || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity) || !this.#hasReader) return null;
     if (!this.#leavingRun && this.#liveStreamIsFull(core)) {
       this.#heldForSourceSeq = null;
       return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);

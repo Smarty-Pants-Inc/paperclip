@@ -250,6 +250,14 @@ describe("the next turn starts before the driver has read the last one's backlog
   }, 40_000);
 });
 
+describe("a live stream that nobody has ever asked for", () => {
+  it("goes on: the Runner does not wait for a reader who may never come", async () => {
+    const { runner } = await session();
+    runner.emit(...deltas(9_000));
+    await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(runner.lastSourceSeq), { timeout: 20_000 });
+  }, 40_000);
+});
+
 describe("a turn that ended while no controller was attached", () => {
   it.each([
     { count: 1_500, bytes: 40 }, { count: 3_300, bytes: 4_000 }, { count: 9_000, bytes: 40 }, { count: 20_000, bytes: 40 },
