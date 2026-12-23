@@ -1,4 +1,5 @@
-// A config change starts one new session, not a fresh session on each subsequent comment.
+// A config change is taken over once: the next unchanged turn compares with the changed run, not with the original again.
+// The agent's own settings keep the conversation; the task's own agent settings still start one new session, not one per comment.
 // Exercise preparation, event projection, checkpoint publication and selection. No provider is started.
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -28,7 +29,10 @@ describe("the task session after a blocked comment turn", () => {
   });
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  it("reuses the new session when the next blocked comment turn computes the same fingerprint", async () => {
+  it.each([
+    ["the kept session after a change of the agent's settings", false],
+    ["the new session after a change of the task's own agent settings", true],
+  ])("reuses %s when the next blocked comment turn computes the same fingerprint", async (_session, taskSettings) => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), blockerId = randomUUID();
     const task = { companyId, agentId, issueId }, adapterType = "paperclip_runner";
     await db.insert(companies).values({ id: companyId, name: "Session", issuePrefix: `S${companyId.slice(0, 7)}` });
@@ -62,7 +66,7 @@ describe("the task session after a blocked comment turn", () => {
         session: { taskSession, taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null, explicitResumeSessionParams: null,
           explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec(adapterType) },
         config: { runtimeConfig: { ...agent!.adapterConfig, paperclipRuntimeSkills: skills },
-          agentIdentity: undefined, issueAssigneeOverrides: null, originalAiIssueOverrides: null, managedAiRuntime: undefined,
+          agentIdentity: undefined, issueAssigneeOverrides: updated && taskSettings ? { adapterConfig: { reasoningEffort: "high" } } : null, originalAiIssueOverrides: null, managedAiRuntime: undefined,
           aiBinding: undefined, requestedAiBinding: undefined, routineEnvContext: { env: null }, runtimeSkillEntries: skills,
           secretManifest: [{ configPath: "env.TEST", envKey: "TEST", secretId, bindingId, version: updated ? 2 : 1, outcome: "success" }] },
         workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
@@ -110,8 +114,9 @@ describe("the task session after a blocked comment turn", () => {
     const changed = await turn(true);
     const saved = readConfigFingerprintFromSessionParams((await session())?.sessionParamsJson);
     const same = await turn(true);
-    expect(changed.sessionId).not.toBe(original.sessionId);
-    expect(changed.freshness.changedCategories).toEqual(["adapterConfig", "secrets", "runtimeSkills"]);
+    expect(changed.sessionId === original.sessionId).toBe(!taskSettings);
+    const categories = ["adapterConfig", "secrets", "runtimeSkills", ...(taskSettings ? ["issueOverrides"] : [])];
+    expect([...changed.freshness.changedCategories].sort()).toEqual(categories.sort());
     expect(same.freshness.nextFingerprint).toBe(changed.freshness.nextFingerprint);
     // If publication refused the fresh turn's goal source, preparation compares against the original again.
     expect(same.selected).toBe(changed.runId);
