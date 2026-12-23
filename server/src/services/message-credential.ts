@@ -81,6 +81,9 @@ export function credentialMayAnswer(credential: string | null | undefined): bool
   return Boolean(credential && MAY_ANSWER.has(credential));
 }
 
+/** The bare form, with no version named: a check that names one would pass over a real id that has another. */
+const isUuid = (id: string) => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
+
 /**
  * From now on no message that these chats hold can answer for the person. Each keeps its own mark, with `:changed` behind it,
  * so it still says who sent it. Nobody raises a mark again, and what the person writes afterwards counts. It is not asked which
@@ -90,6 +93,8 @@ export function credentialMayAnswer(credential: string | null | undefined): bool
  * the person to write again. The rows are locked in one order, so two such changes at once cannot block each other.
  */
 async function endMarks(db: Db, companyIds: string[], chats: SQL): Promise<void> {
+  // Company ids are UUIDs. Any other text names no company, so no message has a mark to end, and the database would refuse it.
+  if (!companyIds.some(isUuid)) return;
   await db.execute(sql`
     with held as (
       select message.id from issue_comments message
