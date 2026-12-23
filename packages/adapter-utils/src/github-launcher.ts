@@ -214,7 +214,9 @@ ${options.brokerFile ? String.raw`
           if (arg === '--' || arg.startsWith('-')) continue;
           remote = arg; break;
         }
-        const result = spawnSync(git, [...prefix, 'remote', 'get-url', ...(command === 'push' ? ['--push'] : []), remote], { env, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
+        // Marked like the command's own child, so a PATH shim that calls this launcher back is refused at once.
+        const result = spawnSync(git, [...prefix, 'remote', 'get-url', ...(command === 'push' ? ['--push'] : []), remote],
+          { env: { ...env, PAPERCLIP_GITHUB_OPERATION_ACTIVE: '1' }, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
         return result.status === 0 ? normalizeRepo(result.stdout.trim()) : undefined;
       };
       if (program === 'gh') {
