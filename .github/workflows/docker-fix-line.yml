@@ -1,9 +1,15 @@
 name: Docker fix-line
 
 on:
-  # Images are built by hand only, for a named candidate or a dated test, never
-  # at every landing: each build stores another image. Dispatch only works for a
-  # workflow file on the default branch, so this file lives there too.
+  # An image is built for a landed cut, or by hand for a named candidate or a
+  # dated test, never at every landing: each build stores another image.
+  # A cut is a landed change of release/cut.json. GitHub reads this trigger from
+  # the pushed line's own copy of this file, so both lines need the same copy.
+  push:
+    branches: [fix-line, future-line]
+    paths: [release/cut.json]
+  # Dispatch only works for a workflow file on the default branch, so this file
+  # lives there too.
   workflow_dispatch:
     inputs:
       ref:
@@ -12,13 +18,43 @@ on:
         required: true
 
 jobs:
+  # The path filter above is not enough, see image-cut.mjs. A push that cuts
+  # nothing ends here, green and without an image.
+  cut:
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.cut.outputs.build }}
+    steps:
+      - name: Checkout the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Does this push cut a build?
+        id: cut
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          LINE: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/image-cut.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+
   build-and-push:
-    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch'
+    needs: cut
+    # A dispatch skips the cut job, and a skipped job would skip this one too.
+    if: >-
+      !cancelled() && github.repository == 'Smarty-Pants-Inc/paperclip' &&
+      (github.event_name == 'workflow_dispatch' || needs.cut.result == 'success' && needs.cut.outputs.build == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Each dispatch keeps its own group.
+    # Each run keeps its own group.
     concurrency:
-      group: docker-fix-line-dispatch-${{ github.run_id }}
+      group: docker-fix-line-${{ github.run_id }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -28,11 +64,11 @@ jobs:
       - name: Checkout event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           fetch-depth: 2
           persist-credentials: false
 
-      # The full SHA of what was checked out: the resolved dispatch ref.
+      # The full SHA of what was checked out: the cut, or the resolved dispatch ref.
       # Everything below tags and labels with it.
       - name: Resolve source commit
         id: source
