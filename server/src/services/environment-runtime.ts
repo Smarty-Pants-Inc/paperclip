@@ -36,6 +36,7 @@ import {
   anySaveOpens,
   lastTurnsOpen,
   waitForOnlyCopy,
+  answerNeverGivenOut,
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
@@ -2550,7 +2551,10 @@ function createSandboxEnvironmentDriver(
           // A run that could not retire its predecessor's Runner on this
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
-          const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          let unretiredOwner: { predecessorRunId: string | null } | null = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          // Fork: the same without a word from its Runner: that session can be long gone when the next message comes.
+          const stuckRunId = unretiredOwner || input.adapterType !== "paperclip_runner" ? null : await answerNeverGivenOut(db, reusableLease);
+          if (stuckRunId) unretiredOwner = { predecessorRunId: stuckRunId };
           const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
             providerConfirmedAbsent,
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
@@ -2559,6 +2563,7 @@ function createSandboxEnvironmentDriver(
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
           }) : null;
           const unretiredOwnerPlan = await planForOwner();
+          if (stuckRunId && !unretiredOwnerPlan) unretiredOwner = null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
@@ -2736,6 +2741,10 @@ function createSandboxEnvironmentDriver(
               heartbeatRunId: input.heartbeatRunId!, onlyCopy: mayHoldOnlyCopy, destroyUnconfirmed })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
             retiredFirst = true;
           };
+          if (stuckRunId && replacingUnretiredOwner) {
+            mayHoldOnlyCopy = true;
+            await giveUp();
+          }
           if (noSaveForReplacement && !providerLease) {
             savedConversationLost = await noSaveOpens();
             mayHoldOnlyCopy = !await seenDestroyed();

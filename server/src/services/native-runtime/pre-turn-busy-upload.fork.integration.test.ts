@@ -675,7 +675,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 120_000);
 
-  boxIt.each([false, true])("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s", async delayed => {
+  boxIt.each([[false, "at once"], [true, "at once"], [false, "when its session is long gone"], [true, "when its session is long gone"]] as const)("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s, the next message comes %s", async (delayed, when) => {
     const first = await firstTurn();
     const [box] = t.boxes.keys();
     t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
@@ -687,6 +687,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
     const extra = "Once more, please.";
+    // The idle close of its old session fails twice, and this server lets it go.
+    if (when !== "at once") await expect.poll(async () => {
+      const left = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      return left.closed + left.busy + left.failed;
+    }, { timeout: 30_000, interval: 1_000 }).toBe(0);
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
@@ -699,6 +704,13 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.heard(extra)).toBe(1);
     expect(await t.answerCount()).toBe(3);
+    // It costs nothing more and keeps its disk, with the only copy of that turn.
+    for (let i = 0; i < 3; i++) {
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb, '{reusableSandboxKeptAfterReplacement,recordedAt}',
+        to_jsonb(${new Date(Date.now() - 6 * 60_000).toISOString()}::text), false)` }).where(eq(environmentLeases.providerLeaseId, box!));
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+    expect({ runs: t.running.has(box!), there: t.boxes.has(box!) }).toEqual({ runs: false, there: true });
   }, 200_000);
 
   boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
