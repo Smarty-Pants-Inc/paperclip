@@ -491,7 +491,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           order by a.created_at desc limit 1
         ) latest`) : [],
       taskInterruptionPresentations(database, companyId, issueRows.map(issue => ({ id: issue.id, companyId: issue.companyId,
-        status: issue.status, assigneeAgentId: issue.assigneeAgentId, projectId: issue.projectId }))),
+        status: issue.status, assigneeAgentId: issue.assigneeAgentId, projectId: issue.projectId })), { setupWaits: false }),
       // Saved-work recoveries the recovery queue still owes: exactly what its
       // worker selects, so "pending" means the worker will start it.
       database.select({ issueId: issueRecoveryActions.sourceIssueId, actionId: issueRecoveryActions.id, runId: heartbeatRuns.id,
@@ -1163,10 +1163,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       reason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
       payload: { issueId: issue.id, mutation: "assigned_work_invariant" },
       // A scheduled retry may win between the claim and wake admission.
-      ...(facts.latestRun?.workspaceWait ? { issueStateGuard: {
+      // Fork: and a person may block or close the task there: their decision stands.
+      issueStateGuard: {
         companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
-        withoutSuccessorOfRunId: facts.latestRun.id,
-      } } : {}),
+        ...(facts.latestRun?.workspaceWait ? { withoutSuccessorOfRunId: facts.latestRun.id } : {}),
+      },
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
         source: ASSIGNED_WORK_CONTINUATION_SOURCE, assignedWorkViolation: claimed.reason,

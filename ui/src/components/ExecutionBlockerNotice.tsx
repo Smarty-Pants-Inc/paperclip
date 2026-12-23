@@ -341,17 +341,18 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   if (setupWait && !takingLonger && !personStopped) {
     const waits = setupWait.state === "waiting", quiet = setupWait.state !== "stopped";
     const retryAllowed = canRetry && presentation?.canRetry === true;
+    const message = retryAllowed ? setupWait.message : setupWait.readerMessage ?? setupWait.message;
     const environment = !setupWait.checkEnvironment ? null : canChangeEnvironment && agentConfigHref
       ? <>If it fails again, <Link to={agentConfigHref} className="underline underline-offset-2">check the agent’s environment</Link>.</>
       : <>If it fails again, ask an admin to check the agent’s environment.</>;
-    return statusCopy(`${setupWait.title}. ${setupWait.message}${environment ? " If it fails again, check the agent’s environment." : ""}`, <div className={cn(!compact && "pt-4", className)}>
+    return statusCopy(`${setupWait.title}. ${message}${environment ? " If it fails again, check the agent’s environment." : ""}`, <div className={cn(!compact && "pt-4", className)}>
       <div role="status" aria-label="Task status" data-testid={waits ? "task-waiting-for-computer" : quiet ? "task-setup-blocked" : "task-no-computer"} className={quiet
         ? "flex items-center gap-3 text-sm text-muted-foreground"
         : "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"}>
         {waits ? <Clock className="mt-0.5 size-4 shrink-0 self-start" aria-hidden="true" />
           : quiet ? <PauseCircle className="mt-0.5 size-4 shrink-0 self-start" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 self-start text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1"><span className="block font-medium text-foreground">{setupWait.title}</span>{setupWait.message}{environment ? <> {environment}</> : null}</span>
+        <span className="min-w-0 flex-1"><span className="block font-medium text-foreground">{setupWait.title}</span>{message}{environment ? <> {environment}</> : null}</span>
         {retryAllowed && <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0 text-foreground max-sm:h-11" disabled={optimistic || retryWaiting || observedRunPending}
           onClick={onRetry} data-testid="task-execution-retry">{optimistic ? "Trying…" : waits ? "Try now" : "Retry"}</Button>}
       </div>

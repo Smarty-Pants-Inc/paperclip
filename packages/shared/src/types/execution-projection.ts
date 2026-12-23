@@ -184,6 +184,8 @@ export interface TaskInterruptionPresentation {
    * and a person decides. `blocked`: a person blocked the task meanwhile. Plain-language copy only. `state` stays "failed", because nothing is scheduled at a set time.
    */
   setupWait?: { state: "waiting" | "stopped" | "blocked"; title: string; message: string;
+    /** The message for a person who cannot press Retry. */
+    readerMessage?: string;
     /** Name the agent's environment as the place to look: a link for who may change it. */
     checkEnvironment?: true };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
