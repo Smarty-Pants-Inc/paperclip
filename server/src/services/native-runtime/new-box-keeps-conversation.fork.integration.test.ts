@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect } from "vitest";
 import { environmentLeases, environments, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -189,12 +190,16 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     t.provider.refuse = async () => {
       const second = (await t.runs())[1];
       const [row] = second ? await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id)) : [];
-      if (row?.resultId) await (stopping ??= t.heartbeat.cancelRun(second!.id, "Cancelled by a user"));
+      if (row?.resultId) await (stopping ??= t.heartbeat.cancelRun(second!.id, "Cancelled by a user").catch((error: { details?: { code?: string } }) => {
+        // Servers that share their work write such a Stop down for the server that has the run, and say so.
+        if (!crossProcessWorkEnabled() || error.details?.code !== "native_stop_pending") throw error;
+      }));
       return false;
     };
     await t.say("Check May.", {}, other.wakeup);
     expect(stopping, "stopped with its result in").toBeDefined();
-    expect((await t.runs())[1]!.status).toBe("cancelled");
+    // There the turn has ended before its server hears of the Stop, and its result stands.
+    expect((await t.runs())[1]!.status).toBe(crossProcessWorkEnabled() ? "succeeded" : "cancelled");
     t.provider.refuse = () => false;
     await expectSameConversation(first);
   }, 280_000);
