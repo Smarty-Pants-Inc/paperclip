@@ -18,7 +18,7 @@ import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
-import { stoppedExecutionProven } from "./superseded-review-stop.js";
+import { finalizationEnded, stoppedExecutionProven } from "./superseded-review-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -1599,16 +1599,6 @@ function isFilesHoldClosedByTheSystem(hold: typeof issueRecoveryActions.$inferSe
   return hold.status === "resolved" && hold.outcome === "blocked" && hold.fingerprint === `native-workspace:${runId}`
     && kept.policy === "preserve_without_replay_v1" && kept.replay === "blocked" && kept.runId === runId
     && typeof kept.recordedAt === "string" && hold.resolvedAt?.getTime() === Date.parse(kept.recordedAt);
-}
-
-/** Fork: nothing finalizes the run any more. The committer locks this row before the task, so nobody waits for it here: a row
- * that somebody holds is still in use. The sweep of waiting requests looks again. */
-async function finalizationEnded(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">): Promise<boolean> {
-  const key = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id));
-  const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner })
-    .from(nativeRunFinalizations).where(key).for("update", { skipLocked: true });
-  if (!coordinator) return !(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(key)).length;
-  return !coordinator.leaseOwner && ["committed", "applied", "terminal_failure"].includes(coordinator.phase);
 }
 
 /** Fork: a stop can be proven long after the save of the run's files was given up. The cleanup that proves it looks at that

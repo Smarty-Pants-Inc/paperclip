@@ -48,15 +48,24 @@ export async function stoppedExecutionProven(db: Db, run: StoppedRun): Promise<b
     || await recordedLocalExecutionStopped(db, run);
 }
 
+/** Nothing finalizes the run any more. The committer locks this row before the task, so nobody waits for it here: a row
+ * that somebody holds is still in use. The sweep of waiting requests looks again. */
+export async function finalizationEnded(tx: Db, run: Pick<Run, "id" | "companyId">): Promise<boolean> {
+  const key = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id));
+  const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner })
+    .from(nativeRunFinalizations).where(key).for("update", { skipLocked: true });
+  if (!coordinator) return !(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(key)).length;
+  return !coordinator.leaseOwner && ["committed", "applied", "terminal_failure"].includes(coordinator.phase);
+}
+
 /** Clears the hold that the release of a superseded review left while its Runner was still ending. Files that recovery
  * still saves have their own hold, and it stays. Returns whether the stop is proven. */
 export async function settleSupersededReviewHold(db: Db, scope: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
-    // The shared lock order: task, coordinator, run, recovery actions.
+    // The shared lock order: task, coordinator (never waited for), run, recovery actions.
     const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
-    await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId))).for("update");
+    if (!await finalizationEnded(tx, { id: scope.runId, companyId: scope.companyId })) return false;
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId),
       eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.nativeIssueId, scope.issueId))).for("update");
     if (!task || !run || !await supersededReviewStopProven(tx, run)) return false;

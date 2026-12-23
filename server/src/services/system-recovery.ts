@@ -120,7 +120,7 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
             await handOffProviderCrash(tx as unknown as Db, sibling, "recovery_exhausted", now);
           } else {
             const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-              .where(and(eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
+              .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
             if (assigned) {
               await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
               await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");

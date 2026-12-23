@@ -366,6 +366,27 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
     expect(f.starts).toEqual([f.newestId]);
   }, 120_000);
 
+  // The committer of a run's result locks the run's finalization, then the task. A cleanup that waited for the first with the
+  // task in its hands stopped them both.
+  it("doesn't wait for a finalizer that is just writing, and the newest review starts once afterwards", async () => {
+    const f = await stoppedReview("first delivery");
+    await f.boxStops();
+    let cleanup: Promise<unknown> | undefined, ended = false;
+    await f.db.transaction(async tx => {
+      await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId)).for("update");
+      cleanup = f.cleanup().then(() => "ended", error => error).finally(() => { ended = true; });
+      const waits = async () => ((await f.db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+        and wait_event_type = 'Lock' and query like '%native_run_finalizations%'`)) as unknown as unknown[]).length > 0;
+      await expect.poll(async () => ended || await waits(), { timeout: 20_000 }).toBe(true);
+      expect.soft(ended).toBe(true);
+      await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
+    });
+    expect(await cleanup).toBe("ended");
+    // The sweep of waiting requests looks again.
+    await f.queue();
+    expect(f.starts).toEqual([f.newestId]);
+  }, 120_000);
+
   it("starts the newest review once when nothing had run in the box yet, and the box was destroyed", async () => {
     const f = await stoppedReview("first delivery");
     const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
