@@ -18,7 +18,10 @@ export async function workspaceArchive(input: {
   /**
    * `check` applies capture's own refusal rules to `cwd` without reading file
    * bodies or writing anything, so an agent can repair its workspace before the
-   * save runs. It accepts and refuses exactly what capture does for these rules.
+   * save runs. It accepts and refuses exactly what capture does for these rules,
+   * with one difference: its connectivity check reads the source repository, so
+   * for a full clone it also reads the index of every other linked worktree,
+   * which capture's copy does not hold. A missing object there is refused here.
    */
   kind: "capture" | "restore" | "check";
   cwd?: string;
@@ -130,16 +133,21 @@ export async function workspaceArchive(input: {
     const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(relative), target));
     return resolved !== ".." && !resolved.startsWith("../");
   };
-  const git = (cwd: string, args: string[], stdin?: string) => new Promise<string>((resolve, reject) => {
+  // The commit-graph and the multi-pack-index are optional caches over the object store (git-config core.commitGraph,
+  // core.multiPackIndex): ignoring them changes no object, ref or index, and a stale or damaged one cannot refuse a save.
+  const git = (cwd: string, args: string[], stdin?: string, output?: { stdout: string; stderr: string }) => new Promise<string>((resolve, reject) => {
     check();
-    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
       signal: input.signal, timeout: gitTimeoutMs(), maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
         GIT_AUTHOR_NAME: "Paperclip", GIT_COMMITTER_NAME: "Paperclip", GIT_AUTHOR_EMAIL: "workspace@paperclip.invalid", GIT_COMMITTER_EMAIL: "workspace@paperclip.invalid",
         GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
-    }, (error, stdout) => error ? reject(error) : inputError ? reject(inputError) : resolve(stdout));
+    }, (error, stdout, stderr) => {
+      if (output) Object.assign(output, { stdout, stderr });
+      return error ? reject(error) : inputError ? reject(inputError) : resolve(stdout);
+    });
     // Git can exit before it reads all of its input, for example when it
     // rejects a ref update. The write then fails with EPIPE. Report git's own
     // failure; the input error matters only if git claims success.
@@ -641,14 +649,36 @@ export async function workspaceArchive(input: {
     const root = captureRoot = await fs.realpath(input.cwd!);
     const entries = await walk(root, true);
     repositoryOrder = [...new Set(directories)];
+    // An fsck that is not git's own report of a missing object leaves its repository unjudged, never the workspace: the
+    // later repositories are still checked while the budget lasts, and a definite refusal from any of them is the answer.
+    // With none, the check ends as inconclusive (the first such fsck failure), as it did for that repository alone.
+    let inconclusive: { error: unknown } | undefined;
     for (const relative of repositoryOrder) {
+      if (inconclusive && deadline !== undefined && Date.now() >= deadline) break;
       const repo = path.join(root, relative);
       repositoryNames.set(repo, relative || ".");
       try {
         const settings = await portableGitSettings(repo);
         await assertGitOperationComplete(repo);
-        if (await gitStateHash(repo, "shallow") !== null
-          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true")) await gitObjectFiles(repo);
+        const offline = await gitStateHash(repo, "shallow") !== null
+          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
+        if (offline) await gitObjectFiles(repo);
+        // The save's own connectivity check (`git fsck --connectivity-only`: every reachable object is present, refs and index included), run here so a repository git refuses is refused
+        // inside the agent's turn, not at the save. The save's heavier hashing of every loose object and pack stays at the save (it costs ~20 s on a Paperclip-sized history).
+        // Capture checks a shallow or partial clone in place, reflogs included, and a full clone's copy, which has no reflogs.
+        // A refusal only on git's own report of a missing object: an fsck exit code (below 128) with its missing-object bit (02, ERROR_REACHABLE in
+        // git's builtin/fsck.c) and an output line naming the object, or a ref or index entry pointing at one. Git dying (128), a killed, timed-out
+        // or wrapped child, or any other fsck error is not a refusal: the save after the turn decides.
+        const fsck = { stdout: "", stderr: "" };
+        // The lines matched are git's whole lines for a missing object (`missing <type> <oid>`) and for a ref naming one
+        // (`error: <ref>: invalid sha1 pointer <oid>`), with a full SHA-1 or SHA-256 object name.
+        await git(repo, ["fsck", "--connectivity-only", "--no-dangling", ...(offline ? [] : ["--no-reflogs"])], undefined, fsck).catch((error: { code?: unknown }) => {
+          if (input.signal?.aborted) throw error;
+          if (typeof error?.code === "number" && error.code < 128 && (error.code & 2) !== 0
+            && (/^missing (?:commit|tree|blob|tag) (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stdout)
+              || /^error: [^\s:]+: invalid sha1 pointer (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stderr))) fail("git_object_missing");
+          inconclusive ??= { error };
+        });
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
         let operation: string | null = null, linkedWorktree = false;
@@ -666,6 +696,7 @@ export async function workspaceArchive(input: {
         throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
       }
     }
+    if (inconclusive) throw inconclusive.error;
     return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
   }
   if (input.kind === "capture") {
@@ -1191,7 +1222,7 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
   const validation = [
     "remote_workspace_archive_changed", "remote_workspace_archive_unsupported_filename",
     "remote_workspace_archive_online_source_git_requires_shared_fence",
-    "remote_workspace_archive_unsafe_git_link", "remote_workspace_archive_invalid_git_repository",
+    "remote_workspace_archive_unsafe_git_link", "remote_workspace_archive_invalid_git_repository", "remote_workspace_archive_git_object_missing",
     "remote_workspace_archive_unsafe_symlink",
     "remote_workspace_archive_unsupported_entry", "remote_workspace_archive_source_missing",
     "remote_workspace_archive_source_invalid", "remote_workspace_archive_credential_in_git_remote",
