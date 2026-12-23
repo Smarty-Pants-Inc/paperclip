@@ -2,12 +2,18 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { expect } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, documents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { errorHandler } from "../../middleware/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { heartbeatService } from "../heartbeat.js";
 
@@ -18,7 +24,7 @@ const MODEL = "example/model";
 describeEmbeddedPostgres("a Pi task that enters and leaves Plan mode", () => {
   const fixture = nativeRestartFixture();
 
-  for (const lifecycleMode of ["per_turn", "warm"]) realProcessIt(`goes on in the same conversation, each time with Pi started anew (${lifecycleMode})`, async () => {
+  for (const lifecycleMode of ["per_turn", "warm"]) for (const back of ["the person changes the mode", "the person approves the plan"]) realProcessIt(`goes on in the same conversation, each time with Pi started anew (${lifecycleMode}, ${back})`, async () => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -53,7 +59,7 @@ createInterface({input:process.stdin}).on('line', line => {
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start') { thread = 'conversation-' + readFileSync(log, 'utf8').split('"new"').length; say('new', thread, process.pid); }
   if (method === 'thread/resume') say('resumed', thread = params.threadId, process.pid);
-  if (method === 'turn/start') say('turn', params.threadId, process.pid);
+  if (method === 'turn/start') say('turn', params.threadId, process.pid, JSON.stringify(params.input));
   child.stdin.write(line.replaceAll(JSON.stringify(thread), JSON.stringify(KNOWN))+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -63,7 +69,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-      adapterConfig: { provider: "pi_rpc", model: MODEL, lifecycleMode }, runtimeConfig: {}, permissions: {} });
+      adapterConfig: { provider: "pi_rpc", model: MODEL, lifecycleMode }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {} });
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const { adapterConfig } = await agentInstructionsService(db).materializeManagedBundle(agent!, { "AGENTS.md": "Work carefully." });
     await db.update(agents).set({ adapterConfig }).where(eq(agents.id, agentId));
@@ -116,19 +122,41 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeReason: "issue_commented" } });
       await drain();
     };
+    /** The person's click on "Approve plan", through the web page's own route. */
+    const approve = async () => {
+      const [card] = await db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.status, "pending")));
+      expect(card).toMatchObject({ kind: "request_confirmation", payload: { target: { key: "plan" } } });
+      // The route's own server must not start the work: it has no scripted Pi. The agent's one place is taken meanwhile.
+      const place = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: place, companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+      const app = express();
+      app.use(express.json(), (req, _res, next) => {
+        (req as unknown as { actor: unknown }).actor = { type: "board", userId: owner, companyIds: [companyId], source: "session", isInstanceAdmin: true };
+        next();
+      });
+      app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(root, "storage")))), errorHandler);
+      await request(app).post(`/api/issues/${issueId}/interactions/${card!.id}/accept`).send({}).expect(200);
+      await expect.poll(async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))).length).toBe(1);
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, place));
+      await drain();
+    };
     try {
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
       await drain();
       await say("planning", "Make a plan for May first.");
-      await say("standard", "Now do it.");
+      if (back === "the person approves the plan") await approve(); else await say("standard", "Now do it.");
     } finally { for (const bundle of transports) await bundle.transport.close().catch(() => undefined); }
 
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
     expect(runs.map(run => [run.status, run.error])).toEqual([["succeeded", null], ["succeeded", null], ["succeeded", null]]);
-    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line) as [string, string, number]);
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line) as [string, string, number, string?]);
     expect(lines.map(([what, thread]) => [what, thread])).toEqual([["new", "conversation-1"], ["turn", "conversation-1"],
       ["resumed", "conversation-1"], ["turn", "conversation-1"], ["resumed", "conversation-1"], ["turn", "conversation-1"]]);
     expect(homes.map(home => home?.includes(`/agents/${agentId}/`))).toEqual([true, true, true]);
+    // In the conversation that made the plan, the approval is news: the turn has to say it, and which revision it is.
+    const [plan] = await db.select({ revisionId: documents.latestRevisionId }).from(documents)
+      .innerJoin(issueDocuments, eq(issueDocuments.documentId, documents.id)).where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")));
+    if (back === "the person approves the plan") for (const text of ["Implement the accepted plan on this issue.", `Approved plan: revision 1 ${plan!.revisionId}`]) expect(lines.at(-1)![3]).toContain(text);
     // Pi reads its tools at its start, so the process of one mode never serves the other.
     expect(new Set(lines.map(([, , pid]) => pid)).size).toBe(3);
   }, 200_000);
