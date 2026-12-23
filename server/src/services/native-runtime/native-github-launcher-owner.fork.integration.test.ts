@@ -1,7 +1,7 @@
 // Fork: two servers and one sandbox. The server that lost a run ends it without having noticed the loss, after the next one has laid
 // its GitHub launchers. Real broker, bridge, launchers and shell; the sandbox is a folder, and `gh` prints the token it was given.
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -12,14 +12,21 @@ const run = promisify(execFile), binding = { companyId: "company", agentId: "age
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function sandbox() {
+async function sandbox({ hashes = true } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "gh-owner-")), bin = path.join(root, "real-bin");
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   await mkdir(bin);
   await writeFile(path.join(bin, "gh"), `#!${process.execPath}\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");`, { mode: 0o700 });
+  // A box without the two tools that hash a file has every other one.
+  const tools = path.join(root, "tools");
+  if (!hashes) {
+    await mkdir(tools);
+    for (const name of await readdir("/usr/bin")) if (!["sha256sum", "shasum"].includes(name)) await symlink(path.join("/usr/bin", name), path.join(tools, name));
+  }
+  const boxPath = hashes ? {} : { PATH: `${tools}:${path.dirname(process.execPath)}` };
   const execute: CommandManagedRuntimeRunner["execute"] = async input => {
     const startedAt = new Date().toISOString();
-    const child = run(input.command, input.args ?? [], { cwd: input.cwd ?? root, env: { ...process.env, ...input.env }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
+    const child = run(input.command, input.args ?? [], { cwd: input.cwd ?? root, env: { ...process.env, ...input.env, ...boxPath }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
     child.child.stdin?.on("error", () => undefined);
     child.child.stdin?.end(input.stdin ?? "");
     return { ...await child, exitCode: 0, signal: null, timedOut: false, pid: null, startedAt };
@@ -54,6 +61,13 @@ it("keeps the next server's launchers when the server that lost the run ends it 
 
 it("removes its own launchers when nobody has taken the run", async () => {
   const box = await sandbox(), only = await box.server("only");
+  expect(await box.gh(only.env)).toBe("only");
+  await only.stop();
+  await expect(access(only.env.PAPERCLIP_GITHUB_LAUNCHER_DIR!)).rejects.toThrow();
+}, 60_000);
+
+it("removes its own launchers in a box that has no tool to hash a file", async () => {
+  const box = await sandbox({ hashes: false }), only = await box.server("only");
   expect(await box.gh(only.env)).toBe("only");
   await only.stop();
   await expect(access(only.env.PAPERCLIP_GITHUB_LAUNCHER_DIR!)).rejects.toThrow();

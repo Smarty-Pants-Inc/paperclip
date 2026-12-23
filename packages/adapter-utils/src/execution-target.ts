@@ -1783,8 +1783,9 @@ export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocat
   if (input.target?.kind === "remote") {
     const result = await adapterExecutionTargetCommandRunner(input.target).execute({
       // The file's hash, never its token, is on the command line.
+      // Only another file's hash, really computed, keeps the directory: a box that cannot compute one is cleaned as before.
       command: "sh", args: ["-c", input.onlyOfBroker
-        ? `f=${shellQuote(path.posix.join(directory, "broker.json"))}; [ ! -f "$f" ] || case "$({ sha256sum "$f" || shasum -a 256 "$f"; } 2>/dev/null)" in ${createHash("sha256").update(githubBrokerFile(input.onlyOfBroker)).digest("hex")}*) ;; *) exit 0;; esac; rm -rf -- ${shellQuote(directory)}`
+        ? `f=${shellQuote(path.posix.join(directory, "broker.json"))}; h=$({ sha256sum < "$f" || shasum -a 256 < "$f"; } 2>/dev/null); h=\${h%% *}; [ \${#h} -eq 64 ] && [ "$h" != ${createHash("sha256").update(githubBrokerFile(input.onlyOfBroker)).digest("hex")} ] || rm -rf -- ${shellQuote(directory)}`
         : `rm -rf -- ${shellQuote(directory)}`],
       cwd: input.target.remoteCwd, timeoutMs: githubPreparationTimeoutMs(input.target, 5_000),
     });
