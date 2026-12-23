@@ -176,17 +176,6 @@ function runnersOf(pid: number): number {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
 }
 
-/** The Runners of this box stop answering, and live (SIGSTOP), or go on (SIGCONT). */
-function signalRunners(pid: number, signal: "SIGSTOP" | "SIGCONT"): number {
-  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
-  const own = network(pid);
-  if (!own || own === network(process.pid)) return 0;
-  const ids = readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })());
-  for (const id of ids) process.kill(Number(id), signal);
-  return ids.length;
-}
-
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
   const files = join(root, "files");
   await mkdir(files, { recursive: true });
@@ -224,17 +213,28 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), signalRunners: (signal: "SIGSTOP" | "SIGCONT") => signalRunners(pid, signal), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
     const stopped = new Promise(resolve => init.once("close", resolve));
     try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
     await stopped;
-  } };
+  }, signalRunners: (signal: "SIGSTOP" | "SIGCONT") => signalRunners(pid, signal) };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
 type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+
+/** The Runners of this box stop answering, and live (SIGSTOP), or go on (SIGCONT). */
+function signalRunners(pid: number, signal: "SIGSTOP" | "SIGCONT"): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return 0;
+  const ids = readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })());
+  for (const id of ids) process.kill(Number(id), signal);
+  return ids.length;
+}
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
 export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -389,7 +389,6 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
-      // A box that is gone is reported so, as the real provider does. It is not an error.
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
