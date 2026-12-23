@@ -62,7 +62,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, watch } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -74,7 +74,15 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id;
+// While the test holds the answer, the model works on: its turn is open and takes additions, but it reports nothing yet.
+const working = shared + "/hold-answer", held = [];
+watch(shared, () => { if (!existsSync(working)) for (const line of held.splice(0)) answer(line); });
 createInterface({ input: child.stdout }).on("line", line => {
+  const { method } = JSON.parse(line);
+  if (method && (held.length || (method === "item/tool/call" && existsSync(working)))) held.push(line);
+  else answer(line);
+});
+function answer(line) {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
@@ -82,7 +90,7 @@ createInterface({ input: child.stdout }).on("line", line => {
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
-});
+}
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "thread/start") {
@@ -103,6 +111,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/steer") log({ event: "steer", thread, text: JSON.stringify(params.input) });
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
@@ -117,6 +126,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/interrupt") held.length = 0;
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
@@ -470,9 +480,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
     return comment!;
   };
-  /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
+  /** What reached the model: the conversations it opened, each turn with the turns it already knew, and what was added to one. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -483,8 +493,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** The model works on its turns until the returned function lets it answer. */
+    async holdAnswer() {
+      await writeFile(join(shared, "hold-answer"), "");
+      return () => rm(join(shared, "hold-answer"), { force: true });
+    },
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
-    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
     histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
