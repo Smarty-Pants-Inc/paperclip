@@ -28,7 +28,7 @@ describeEmbeddedPostgres("a turn that the history guard ended", () => {
     await writeFile(t.mode, mode);
     const known = new Set((await t.runs()).filter(run => run.status !== "scheduled_retry").map(run => run.id));
     await start();
-    const run = (await t.runs()).find(run => !known.has(run.id) && run.status !== "scheduled_retry")!;
+    const run = (await t.runs()).findLast(run => !known.has(run.id) && run.status !== "scheduled_retry")!;
     const [notice] = await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "provider.notice.recorded")));
     expect(notice?.payload).toMatchObject({ prpEvent: { sourceKind: "runner", payload: { category: "warning", scope: "turn",
@@ -204,19 +204,79 @@ describeEmbeddedPostgres("a turn that the history guard ended", () => {
     expect(new Set((await t.opens()).slice(1))).toEqual(new Set([t.resume]));
   }, 180_000);
 
-  realProcessIt("counts from the start again once an hour has passed since the first cut", async () => {
+  /** A turn of this conversation that the guard ended so long ago. */
+  async function earlierCut(t: Task, minutes: number) {
+    const [like] = (await t.runs()).filter(run => run.status === "cancelled" && run.nativeSessionId);
+    const [notice] = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, like!.id), eq(heartbeatRunEvents.eventType, "provider.notice.recorded")));
+    const id = randomUUID(), at = new Date(Date.now() - minutes * MINUTE);
+    await t.db.insert(heartbeatRuns).values({ ...like!, id, wakeupRequestId: null, runnerInstanceId: null, retryOfRunId: null, createdAt: at, startedAt: at, finishedAt: at });
+    const { id: _id, ...event } = notice!;
+    await t.db.insert(heartbeatRunEvents).values({ ...event, runId: id, sourceInstanceId: null, sourceEventId: null, sourceSeq: null } as never);
+    return id;
+  }
+
+  realProcessIt("does not count a cut that is more than an hour old", async () => {
     const t = await open();
     await cut(t);
     const [first] = await waiting(t);
-    const context = first!.contextSnapshot as { executionRetryAccounting: Record<string, unknown> };
-    expect(context.executionRetryAccounting).toMatchObject({ historyCutContinuations: 1 });
-    await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...context, executionRetryAccounting: { ...context.executionRetryAccounting,
-      historyCutContinuations: 3, historyCutWindowStartedAt: new Date(Date.now() - 61 * MINUTE).toISOString() } } }).where(eq(heartbeatRuns.id, first!.id));
+    // Two more cuts of the last hour and a bit, older than the one above.
+    for (const minutes of [62, 61]) await earlierCut(t, minutes);
     await cut(t, "cut", async () => { await t.heartbeat.promoteDueScheduledRetries(first!.scheduledRetryAt!); await t.drain(); });
     const [next] = await waiting(t);
-    expect(secondsToGo(next!)).toBe(5);
+    expect(secondsToGo(next!), "only the one before").toBe(120);
     expect((await task(t)).status).toBe("in_progress");
   }, 90_000);
+
+  /** A sub-task is done, and its report waits to start the parent's next turn. */
+  async function report(t: Task) {
+    const child = randomUUID();
+    await t.db.insert(issues).values({ id: child, companyId: t.companyId, parentId: t.issueId, status: "done", title: "Check April" });
+    await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_children_completed", status: "queued", requestedByActorType: "system", requestedByActorId: "native-status-committer",
+      payload: { issueId: t.issueId, completedChildIssueId: child, _paperclipWakeContext: { issueId: t.issueId, wakeReason: "issue_children_completed",
+        nativeChildCompletionDecisionId: randomUUID(), completedChildIssueId: child,
+        childIssueSummaries: [{ id: child, title: "Check April", status: "done", summary: "April is in." }] } } });
+  }
+
+  realProcessIt.each(["a sub-task's report", "a person's message"])("the cuts before count on, unless a person started the turn: %s", async kind => {
+    const t = await open(undefined, true);
+    await cut(t);
+    await cut(t, "cut", async () => { await t.heartbeat.promoteDueScheduledRetries((await waiting(t))[0]!.scheduledRetryAt!); await t.drain(); });
+    expect(secondsToGo((await waiting(t))[0]!)).toBe(120);
+    const third = await cut(t, "cut", kind === "a person's message" ? () => message(t) : async () => {
+      await report(t);
+      // The report takes the continuation's place, is handed over, and its own run starts.
+      await t.heartbeat.promoteDueScheduledRetries((await waiting(t))[0]!.scheduledRetryAt!);
+      await t.drain();
+      await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
+      await t.drain(); await t.drain();
+    });
+    expect(third.scheduledRetryReason).not.toBe("pi_history_cut");
+    expect(secondsToGo((await waiting(t))[0]!)).toBe(kind === "a person's message" ? 5 : 600);
+  }, 120_000);
+
+  realProcessIt("keeps what the page says together with the block, and names no save of another conversation", async () => {
+    const t = await open(undefined, true);
+    // The first run saved its own conversation; this task has since begun a new one, which was never saved.
+    await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+    const transact = t.db.transaction.bind(t.db);
+    let withBlock: unknown;
+    t.db.transaction = (async (...args: unknown[]) => {
+      const value = await (transact as (...a: unknown[]) => Promise<{ issue?: { id: string; status: string }; decision?: { runId: string } } | undefined>)(...args);
+      // The server could stop right here: after the block, before the run's own row says how it ended.
+      if (value?.issue?.id === t.issueId && value.issue.status === "blocked" && value.decision?.runId)
+        withBlock ??= { stop: (await t.runs()).find(run => run.id === value.decision!.runId)?.resultJson?.historyCutStop ?? null };
+      return value;
+    }) as typeof t.db.transaction;
+    try {
+      await cut(t, "cut-unsaved");
+      for (let more = 0; more < 3; more += 1)
+        await cut(t, "cut-unsaved", async () => { await t.heartbeat.promoteDueScheduledRetries((await waiting(t))[0]!.scheduledRetryAt!); await t.drain(); });
+    } finally { t.db.transaction = transact; }
+    expect((await task(t)).status).toBe("blocked");
+    expect(withBlock).toEqual({ stop: { cuts: 4, place: "task", lastSavedAt: null } });
+    expect((await taskInterruptionPresentation(t.db, await task(t)))?.historyCutStop).toEqual({ cuts: 4, place: "task", lastSavedAt: null });
+  }, 120_000);
 
   /** A person's message as the task's page sends it. */
   async function message(t: Task) {
@@ -250,13 +310,7 @@ describeEmbeddedPostgres("a turn that the history guard ended", () => {
     // The run is the executor's, and no turn is reserved yet.
     t.edits.duringSetup = async () => {
       t.edits.duringSetup = undefined;
-      const child = randomUUID();
-      await t.db.insert(issues).values({ id: child, companyId: t.companyId, parentId: t.issueId, status: "done", title: "Check April" });
-      await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", triggerDetail: "system",
-        reason: "issue_children_completed", status: "queued", requestedByActorType: "system", requestedByActorId: "native-status-committer",
-        payload: { issueId: t.issueId, completedChildIssueId: child, _paperclipWakeContext: { issueId: t.issueId, wakeReason: "issue_children_completed",
-          nativeChildCompletionDecisionId: randomUUID(), completedChildIssueId: child,
-          childIssueSummaries: [{ id: child, title: "Check April", status: "done", summary: "April is in." }] } } });
+      await report(t);
     };
     await t.heartbeat.promoteDueScheduledRetries(next!.scheduledRetryAt!);
     await t.drain();

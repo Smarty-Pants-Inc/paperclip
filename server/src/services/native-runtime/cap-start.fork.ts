@@ -12,7 +12,7 @@ import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE } from "./status-arbiter.js";
-import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_HINT, NATIVE_HISTORY_CUT_NOTICE } from "./native-history-cut.fork.js";
+import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_HINT, NATIVE_HISTORY_CUT_NOTICE, NATIVE_HISTORY_CUT_WINDOW_MS } from "./native-history-cut.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 /** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
@@ -323,4 +323,25 @@ export async function withdrawContinuationOfStoppedRun(db: Db, source: Pick<Run,
     if (next.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: message })
       .where(and(eq(agentWakeupRequests.companyId, next.companyId), eq(agentWakeupRequests.id, next.wakeupRequestId), eq(agentWakeupRequests.runId, next.id)));
   });
+}
+
+/** How often the history guard has cut this task's turns before `run`: within the last hour, and since a person last started one.
+ * Counted from the runs themselves, because a sub-task's report or a timer can take the continuation's place and carries no count. */
+export async function historyCutsBefore(db: Db, run: Pick<Run, "id" | "companyId" | "agentId">, issueId: string, now = new Date()) {
+  const rows = await db.select({ id: heartbeatRuns.id,
+    // A Retry's link goes on into the server's own continuations; only a run that is not one of those was started by it.
+    byPerson: sql<boolean>`exists (select 1 from agent_wakeup_requests wake where wake.id = heartbeat_runs.wakeup_request_id and wake.requested_by_actor_type = 'user')
+      or (heartbeat_runs.scheduled_retry_reason is null and coalesce(heartbeat_runs.context_snapshot->>'taskRetryRequestId', '') <> '')`,
+    cut: sql<boolean>`exists (select 1 from heartbeat_run_events notice where notice.company_id = ${run.companyId} and notice.run_id = heartbeat_runs.id
+      and notice.event_type = ${NATIVE_HISTORY_CUT_NOTICE.eventType} and notice.payload->'prpEvent'->>'sourceKind' = 'runner'
+      and notice.payload->'prpEvent'->'payload'->>'summary' ~ ${NATIVE_HISTORY_CUT_NOTICE.pattern})` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, run.agentId),
+      or(eq(heartbeatRuns.id, run.id), gt(heartbeatRuns.finishedAt, new Date(now.getTime() - NATIVE_HISTORY_CUT_WINDOW_MS)))))
+    .orderBy(desc(heartbeatRuns.createdAt));
+  let cuts = 0;
+  for (const row of rows) {
+    if (row.id !== run.id && row.cut) cuts += 1;
+    if (row.byPerson) break;
+  }
+  return cuts;
 }

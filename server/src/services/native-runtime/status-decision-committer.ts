@@ -962,6 +962,8 @@ async function materializeDecisionEffect(input: {
       )
       .returning({ id: issues.id });
     if (!bound) throw new Error("native_blocker_binding_not_persisted");
+    if (effect.historyCutStop) await input.tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+      || ${JSON.stringify({ historyCutStop: effect.historyCutStop })}::jsonb` }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     if (effect.stallCause) {
       // Fork: an incident that is the board's already. It wakes the waiting tasks' agents (recovery/blocker-stall-wakeups.ts)
       // with the same words, and adds no second card for a person. Another open incident on the task does so itself.
@@ -1009,7 +1011,7 @@ async function materializeDecisionEffect(input: {
             : materializeNativeToolReceiptLimitContinuation;
       const retryId = await materialize({
         tx: input.tx as unknown as Db, companyId: input.companyId,
-        issueId: input.issue.id, runId: input.runId, agentId: effect.agentId,
+        issueId: input.issue.id, runId: input.runId, agentId: effect.agentId, attempt: effect.attempt,
       });
       return { effectKind: effect.kind, targetType: "heartbeat_run", targetId: retryId,
         ...(!retryId ? { deliveryState: "skipped" as const } : {}), payload: { cause: effect.cause, summary: effect.summary } };
@@ -1026,7 +1028,7 @@ async function materializeDecisionEffect(input: {
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
-      if (run && (executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0 || executionRetryAttemptCount(run, NATIVE_HISTORY_CUT_CODE) > 0)) capAccounting = executionRetryAccounting(run);
+      if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a

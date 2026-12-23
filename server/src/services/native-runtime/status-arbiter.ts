@@ -7,7 +7,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUAT
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_HISTORY_CUT_CODE, NATIVE_HISTORY_CUT_EXHAUSTED_CODE, NATIVE_HISTORY_CUT_MAX_CONTINUATIONS,
-  nativeHistoryCutExhaustedAction, type NativeHistoryCutPlace } from "./native-history-cut.fork.js";
+  nativeHistoryCutExhaustedAction, type NativeHistoryCutPlace, type NativeHistoryCutStop } from "./native-history-cut.fork.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
@@ -92,8 +92,10 @@ export type NativeStatusEffect =
       action: string;
       /** Fork: also tell the agents whose tasks wait for this one (the parent's first of all), under this cause. */
       stallCause?: string;
+      /** Fork: what the page says beside the reason. Saved on the run together with the block. */
+      historyCutStop?: NativeHistoryCutStop;
     }
-  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string }
+  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string; /** Fork: counted by the finalizer. */ attempt?: number }
   | {
       kind: "record_finalization_error";
       cause: string;
@@ -323,10 +325,11 @@ export function arbitrateNativeStatus(input: {
   toolCallLimitBlockerNeedsPerson?: boolean;
   /** Fork: the Pi driver's history guard ended this turn (its verified notice on the turn), and nobody asked for a Stop. */
   historyCut?: boolean;
-  /** Fork: continuations after such a cut that this chain already spent in the open window. */
+  /** Fork: such cuts of this task before this one, within the hour and since a person last acted. */
   historyCutContinuationCount?: number;
-  /** Fork: where the conversation is held, for the words to a person once those continuations are spent. */
+  /** Fork: where the conversation is held and when it was last saved, for the words to a person once those continuations are spent. */
   historyCutPlace?: NativeHistoryCutPlace;
+  historyCutSavedAt?: string | null;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -567,17 +570,20 @@ export function arbitrateNativeStatus(input: {
       statusAction: "preserve", toStatus: input.priorIssueStatus,
       reasonCode: NATIVE_HISTORY_CUT_CODE, unblockDescriptor: null,
       effects: [
-        { kind: "schedule_retry", cause: NATIVE_HISTORY_CUT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId },
+        { kind: "schedule_retry", cause: NATIVE_HISTORY_CUT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId,
+          attempt: (input.historyCutContinuationCount ?? 0) + 1 },
         ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
       ],
     };
-    const action = nativeHistoryCutExhaustedAction((input.historyCutContinuationCount ?? 0) + 1, input.historyCutPlace ?? "task");
+    const cuts = (input.historyCutContinuationCount ?? 0) + 1, place = input.historyCutPlace ?? "task";
+    const action = nativeHistoryCutExhaustedAction(cuts, place);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "blocked", toStatus: "blocked",
       reasonCode: NATIVE_HISTORY_CUT_EXHAUSTED_CODE,
       unblockDescriptor: { owner: "board", action },
-      effects: [{ kind: "bind_blocker", owner: "board", action, stallCause: NATIVE_HISTORY_CUT_EXHAUSTED_CODE }],
+      effects: [{ kind: "bind_blocker", owner: "board", action, stallCause: NATIVE_HISTORY_CUT_EXHAUSTED_CODE,
+        historyCutStop: { cuts, place, lastSavedAt: input.historyCutSavedAt ?? null } }],
     };
   }
   if (input.nativeReviewOutcome) {

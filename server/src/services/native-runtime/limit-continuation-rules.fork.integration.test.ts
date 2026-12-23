@@ -20,8 +20,8 @@ import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continua
 describeEmbeddedPostgres("between a turn that a limit ended and its continuation", () => {
   const open = piConversationFixture();
   type Task = Awaited<ReturnType<typeof open>>;
-  const LIMITS = ["cap"];
-  const NOTE = { cap: "Continue from where the previous run stopped", cut: "the conversation could not be saved in time" } as Record<string, string>;
+  const LIMITS = ["cap", "cut", "cut-unsaved"];
+  const NOTE = { cap: "Continue from where the previous run stopped", cut: "the conversation could not be saved in time", "cut-unsaved": "the conversation could not be saved in time" } as Record<string, string>;
   const waiting = async (t: Task) => (await t.runs()).find(run => run.status === "scheduled_retry");
   const turns = async (t: Task) => (await readFile(t.turns, "utf8")).trim().split("\n").length;
   const due = async (t: Task) => { await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 25 * 60_000)); return t.drain(); };

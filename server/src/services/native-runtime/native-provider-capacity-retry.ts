@@ -29,6 +29,8 @@ type NativeRetryTarget = {
   issueId: string;
   runId: string;
   agentId: string;
+  /** Fork: which attempt this is, where the caller counts it itself. */
+  attempt?: number;
 };
 
 type NativeRetryLane = {
@@ -209,7 +211,7 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.retryOfRunId, run.id),
   )).limit(1);
   if (existing) return existing.id;
-  const attempt = executionRetryAttemptCount(run, lane.reason) + 1;
+  const attempt = input.attempt ?? executionRetryAttemptCount(run, lane.reason) + 1;
   if (attempt > lane.maxRetries) throw new Error(lane.exhaustedError);
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
