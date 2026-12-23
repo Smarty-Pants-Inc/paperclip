@@ -315,17 +315,19 @@ const WAITS_FOR_ONLY_COPY = "waitsForOnlyCopy";
 /**
  * Fork: the start itself waits, as a run does whose sandbox stops answering in the middle of its turn: failed starts, one a minute,
  * would hold back every automatic run of the company. The time counts from the first try of the first start that found the sandbox so,
- * and a server that starts again goes on with it. The answer is the sandbox when it is back, "destroyed", or "over": the time is, or
- * the need for it.
+ * and a server that starts again goes on with it; after a Stop the next message has all of it again. The answer is the sandbox when
+ * it is back, "destroyed", or "over": the time is, or the need for it.
  */
 export async function waitForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string; askedSince: number; isStillNeeded?: () => Promise<boolean>;
   ask: () => Promise<Back | null>; isDestroyed: () => Promise<boolean> }): Promise<Back | "destroyed" | "over"> {
-  const { lease, runId } = input, mark = lease.metadata?.[WAITS_FOR_ONLY_COPY] as { runId?: unknown; since?: unknown } | undefined;
-  let since = mark && mark.runId === lease.heartbeatRunId ? Date.parse(String(mark.since)) : Number.NaN;
-  if (!Number.isFinite(since)) {
-    since = input.askedSince;
+  const { lease, runId } = input, mark = lease.metadata?.[WAITS_FOR_ONLY_COPY] as { runId?: unknown; since?: unknown; by?: unknown } | undefined;
+  const [before] = typeof mark?.by === "string" ? await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, mark.by))) : [];
+  let since = mark && mark.runId === lease.heartbeatRunId && before?.status !== "cancelled" ? Date.parse(String(mark.since)) : Number.NaN;
+  if (!Number.isFinite(since)) since = input.askedSince;
+  if (mark?.by !== runId || Date.parse(String(mark.since)) !== since) {
     await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [WAITS_FOR_ONLY_COPY]:
-      { runId: lease.heartbeatRunId, since: new Date(since).toISOString() } })}::jsonb` }).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id)));
+      { runId: lease.heartbeatRunId, since: new Date(since).toISOString(), by: runId } })}::jsonb` }).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id)));
   }
   const waits = async () => (await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, lease.companyId),
     eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))))[0];
@@ -449,6 +451,8 @@ export async function retireReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId?: string;
+  /** No save of its conversation opens, whatever its lease says of one: the cleanup only ever stops it (replacedSandboxUnsaved). */
+  onlyCopy?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -456,6 +460,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   // Fork: even a destroy can become a stop-only release. Never resume this predecessor.
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(), disposition: "retire",
+    ...(input.onlyCopy ? { onlyCopy: true } : {}),
   } };
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({

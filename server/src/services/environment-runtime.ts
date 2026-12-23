@@ -2491,6 +2491,8 @@ function createSandboxEnvironmentDriver(
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
         let savedConversationLost = false;
+        // Fork: no save of the conversation opens, and that sandbox is not proven gone. It is stopped and keeps its disk.
+        let mayHoldOnlyCopy = false;
         let replacementReason:
           | "not_found"
           | "expired"
@@ -2647,10 +2649,11 @@ function createSandboxEnvironmentDriver(
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
             replacementPlan = await planFor(idleStartWaitSpent);
-            // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then kept as it is.
+            // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then given up with its disk.
             if (!replacementPlan && canWait()) {
               replacementPlan = await planFor(true);
               noSaveForReplacement = replacementPlan !== null;
+              if (noSaveForReplacement) replacementPlan = "retire";
             }
             if (!replacementPlan) {
               throw new ReusableSandboxResumeError({
@@ -2696,7 +2699,17 @@ function createSandboxEnvironmentDriver(
             if (noSaveForReplacement && !await seenDestroyed()) await waitForSandbox();
             else if (await isStillNeeded() && !await seenDestroyed()) await waitForSandbox(isStillNeeded);
           }
-          if (noSaveForReplacement) savedConversationLost = !providerLease && !await anySaveOpens(db, reusableLease);
+          // Fork: marked before the new one is asked for. A wake can have started it, so it owes a stop whatever becomes of the new one.
+          const giveUp = async () => {
+            if (!await retireReplacedReusableSandboxLease({ db, lease: reusableLease, companyId: input.companyId,
+              heartbeatRunId: input.heartbeatRunId!, onlyCopy: mayHoldOnlyCopy })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
+            retiredFirst = true;
+          };
+          if (noSaveForReplacement && !providerLease) {
+            savedConversationLost = !await anySaveOpens(db, reusableLease);
+            mayHoldOnlyCopy = !await seenDestroyed();
+            if (mayHoldOnlyCopy) await giveUp();
+          }
           if (!providerLease && replacementReason !== "resume_failed") {
             // Fork: an expired reply is not authority to destroy the only
             // copy of a newer turn, even when an older save verifies.
@@ -2722,12 +2735,12 @@ function createSandboxEnvironmentDriver(
             ) {
               // Fork: a sandbox that its provider sees destroyed holds nothing that a refusal could protect. No save opens either, so
               // the start gets another sandbox and answers in a new conversation. One that is not proven gone may hold the only copy:
-              // it is waited for, and is then kept as it is. Refused for good, nobody would ever answer.
+              // it is waited for, and is then stopped with its disk. Refused for good, nobody would ever answer.
               if (!await seenDestroyed()) {
                 if (!canWait()) throw new RunnerHarnessBackupUnavailableError(reusableLease.providerLeaseId);
                 await waitForSandbox();
                 if (!providerLease && !await seenDestroyed()) {
-                  replacementPlan = "keep";
+                  mayHoldOnlyCopy = true;
                   replacementReason = "resume_failed";
                 }
               }
@@ -2743,18 +2756,14 @@ function createSandboxEnvironmentDriver(
               // The wake may have started it, so it owes a stop whatever becomes of the new one. A provider without a stop
               // takes a saved box down at once; a box with the only copy of a turn is marked for the cleanup like any other.
               const removeNow = gone || (!pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentStopLease")
-                && !(input.adapterType === "paperclip_runner" && await replacedSandboxUnsaved(db, { ...reusableLease, metadata: {
+                && !mayHoldOnlyCopy && !(input.adapterType === "paperclip_runner" && await replacedSandboxUnsaved(db, { ...reusableLease, metadata: {
                   ...reusableLease.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } })));
               const removed = removeNow && await destroyReusableSandboxLease({
                 environment: input.environment,
                 lease: reusableLease,
                 failureReason: replacementReason ?? "resume_failed",
               });
-              if (!removed && !gone) {
-                if (!await retireReplacedReusableSandboxLease({ db, lease: reusableLease, companyId: input.companyId,
-                  heartbeatRunId: input.heartbeatRunId! })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
-                retiredFirst = true;
-              }
+              if (!removed && !gone) await giveUp();
             }
           }
         }
@@ -2899,7 +2908,7 @@ function createSandboxEnvironmentDriver(
           ),
           metadata: pluginLeaseMetadata,
           markReplacedSandbox: (replacementReason === "resume_failed" || retiredFirst || !reusableLease) && replacedLease && input.heartbeatRunId
-            ? (tx, replacementLeaseId) => (retiredFirst || !reusableLease || (triedLease && replacementPlan === "keep") ? nameReusableSandboxReplacement
+            ? (tx, replacementLeaseId) => (retiredFirst || !reusableLease ? nameReusableSandboxReplacement
                 : replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
                 db: tx, lease: replacedLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
               })

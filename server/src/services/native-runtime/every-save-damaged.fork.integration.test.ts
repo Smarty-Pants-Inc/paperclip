@@ -3,9 +3,9 @@
 // queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model are stand-ins.
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
@@ -36,6 +36,16 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   const connection = async (t: Awaited<ReturnType<typeof refusingSandboxTask>>) => (await t.db.select().from(heartbeatRunEvents)
     .where(and(eq(heartbeatRunEvents.runId, (await t.runs())[1]!.id), eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(asc(heartbeatRunEvents.seq)))
     .map(event => event.payload?.state).filter(state => state === "not_responding" || state === "back");
+  /** The cleanup looks at the old sandbox, some minutes later each time. */
+  const cleanUp = async (t: Awaited<ReturnType<typeof refusingSandboxTask>>, box: string) => {
+    for (let pass = 0; pass < 3; pass++) {
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb,
+        '{reusableSandboxKeptAfterReplacement,recordedAt}', to_jsonb(${new Date(Date.now() - 6 * 60_000).toISOString()}::text))` })
+        .where(and(eq(environmentLeases.providerLeaseId, box), sql`${environmentLeases.metadata} ? 'reusableSandboxKeptAfterReplacement'`));
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+    return { there: t.boxes.has(box), runs: t.running.has(box), others: [...t.running].filter(id => id !== box).length };
+  };
   const answered = async (t: Awaited<ReturnType<typeof refusingSandboxTask>>, skipMs?: number) => {
     await t.drain();
     if (!await t.heard(WORDS)) await serverWorksUntil(t, async () => await t.heard(WORDS) > 0, 120_000, skipMs);
@@ -74,7 +84,12 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       expect(await connection(t)).toEqual(["not_responding"]);
       expect(opens, seen).toEqual(["start", "start"]);
       expect(notices).toEqual([NEW]);
-      expect(t.boxes.has(box!), "the sandbox with the only copy is kept").toBe(true);
+      // It has run all the time, and answers no stop either. From the moment that it does it costs nothing more, and its disk stays.
+      t.provider.stop = async () => { throw new Error("The sandbox did not answer"); };
+      expect(await cleanUp(t, box!), "its stop is owed").toEqual({ there: true, runs: true, others: 1 });
+      t.provider.stop = undefined;
+      expect(await cleanUp(t, box!), "stopped, with the only copy").toEqual({ there: true, runs: false, others: 1 });
+      expect(await cleanUp(t, box!), "and it stays").toEqual({ there: true, runs: false, others: 1 });
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
   }, 300_000);
 
@@ -95,7 +110,31 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
   }, 300_000);
 
-  boxIt.each(["damaged", "gone from the store"])("answers the person's message in a new conversation when every save is %s", async how => {
+  boxIt("waits for the whole time again when the message after a Stop comes", async () => {
+    const t = await neverSaved(), usual = { ...onlyCopyWait };
+    try {
+      Object.assign(onlyCopyWait, { ms: 25_000, everyMs: 8_000 });
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      await t.say("Check April too.");
+      const start = t.drain();
+      await expect.poll(() => connection(t), { timeout: 30_000 }).toEqual(["not_responding"]);
+      await t.heartbeat.cancelRun((await t.runs())[1]!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+      await start;
+      // The time of that first wait is long over.
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{waitsForOnlyCopy,since}',
+        to_jsonb(${new Date(Date.now() - 60 * 60_000).toISOString()}::text))` }).where(sql`${environmentLeases.metadata} ? 'waitsForOnlyCopy'`);
+      const asked: number[] = [];
+      t.provider.resume = () => asked.push(Date.now()) > 1 ? undefined as never : "expired";
+      await t.say(WORDS);
+      const { opens, seen } = await answered(t, 0);
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens.filter(event => event === "start"), "the sandbox was back, and the same conversation goes on").toHaveLength(1);
+    } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
+  }, 300_000);
+
+  /** One answered turn, saved; then nothing of that save opens any more, in the store or on this server. */
+  async function everySave(how: string) {
     const t = await refusingSandboxTask(fixture);
     try {
       resetBacklogContinuationPacingForTests(t.db);
@@ -111,6 +150,31 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       for (const name of readdirSync(t.controller, { recursive: true }).map(String)) {
         if (name.includes("failover-backups") && name.endsWith("runner-state.json")) writeFileSync(join(t.controller, name), "{}");
       }
+      return t;
+    } catch (error) { await t.close(); throw error; }
+  }
+
+  // The lease still names a save as new as the turn. The cleanup must not take that for one that opens.
+  boxIt.each([["damaged", false], ["gone from the store", true]] as const)("keeps the disk of a sandbox that is there when every save is %s (its provider has no stop: %s)", async (how, cannotStop) => {
+    const t = await everySave(how), usual = { ...onlyCopyWait };
+    try {
+      t.provider.cannotStop = cannotStop;
+      const [box] = [...t.boxes.keys()];
+      Object.assign(onlyCopyWait, { ms: 10_000, everyMs: 8_000 });
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      await t.say(WORDS);
+      const { notices, opens, seen } = await answered(t, 0);
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens, seen).toEqual(["start", "start"]);
+      expect(notices).toEqual([NEW]);
+      expect(await cleanUp(t, box!)).toEqual({ there: true, runs: false, others: 1 });
+    } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
+  }, 300_000);
+
+  boxIt.each(["damaged", "gone from the store"])("answers the person's message in a new conversation when every save is %s", async how => {
+    const t = await everySave(how);
+    try {
       for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
       await t.say(WORDS);
       await t.drain();
