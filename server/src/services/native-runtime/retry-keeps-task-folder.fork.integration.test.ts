@@ -7,7 +7,7 @@ import { asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -110,8 +110,11 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   boxIt.each([
     ["an upload was refused", (method: string, params: Record<string, any>) => method === "environmentSyncIn" && JSON.stringify(params).includes("runtime-context.json")],
     ["no box was to be had", (method: string) => method === "environmentAcquireLease" || method === "environmentResumeLease"],
-  ] as const)("goes on in the saved conversation after a start for which %s", async (_what, when) => {
+  ] as const)("goes on in the saved conversation after a start for which %s, in a shared_workspace without a project or another task", async (_what, when) => {
     const first = await firstTurn(), working = refuse(when);
+    const bound = await t.db.select({ mode: executionWorkspaces.mode, projectWorkspaceId: executionWorkspaces.projectWorkspaceId, taskId: issues.id }).from(issues)
+      .innerJoin(executionWorkspaces, eq(executionWorkspaces.id, issues.executionWorkspaceId)).where(eq(executionWorkspaces.id, folder(first).workspaceId));
+    expect(bound).toEqual([{ mode: "shared_workspace", projectWorkspaceId: null, taskId: t.issueId }]);
     await t.say(WORDS);
     await t.drain();
     working();
