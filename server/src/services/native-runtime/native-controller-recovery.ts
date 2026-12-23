@@ -568,7 +568,8 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
   if (!current) return { kind: "missing_evidence", reason: "current_binding" };
-  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
+  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true,
+    passFallenStarts: true });
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
     // proof. Read only IDs, and retain the selector's existing 32-row boundary.

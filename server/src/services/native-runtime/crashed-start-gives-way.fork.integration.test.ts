@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -39,19 +39,24 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   /** One finished turn. Its session then closes as idle and its box stops, as before a message on the next morning. */
   async function sleepingConversation() {
+    const first = await savedConversation();
+    expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" }))
+      .toMatchObject({ closed: 1, failed: 0 });
+    for (const box of t.boxes.values()) box.halt();
+    return first;
+  }
+
+  async function savedConversation() {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id)))
       .some(b => b.status === "current"), { timeout: 30_000 }).toBe(true);
-    expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" }))
-      .toMatchObject({ closed: 1, failed: 0 });
-    for (const box of t.boxes.values()) box.halt();
     return first!;
   }
 
-  /** The server's own periodic work, one minute later. */
-  async function pass() {
-    const later = new Date(Date.now() + 60_000);
+  /** The server's own periodic work, some minutes later. */
+  async function pass(minutes = 1) {
+    const later = new Date(Date.now() + minutes * 60_000);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
     await settleUnrecoverableExecutions(t.db, later);
@@ -81,6 +86,31 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return fallen;
   }
 
+  /** The server's own repeat falls too, and its files are saved. From here the person has to act. */
+  async function secondFall(cutOff: boolean, live: () => string | undefined) {
+    const second = await fall(async () => { await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3); }, cutOff, live);
+    await expect.poll(async () => { await pass(); return (await t.holds()).map(h => h.evidence.systemRecovery as { state: string } | undefined)
+      .filter(save => save && save.state !== "complete").length; }, { timeout: 60_000 }).toBe(0);
+    expect((await t.runs()).at(-1)!.id).toBe(second.id);
+  }
+
+  async function pressRetry() {
+    const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+      actorSource: "local_implicit", observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
+    expect(retry.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+    return (await t.drain()).at(-1)!;
+  }
+
+  /** The last start answered in the first turn's conversation and box, once. */
+  async function expectSameConversation(first: Awaited<ReturnType<typeof savedConversation>>, resumes: number) {
+    const last = (await t.runs()).at(-1)!, [opened] = await t.opens();
+    expect(last, last.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
+    expect(await t.opens()).toEqual([opened, ...Array.from({ length: resumes }, () => ({ event: "resume", thread: opened!.thread }))]);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }
+
   boxIt.each([["Retry", false], ["Retry", true], ["the server's own repeat", true]] as const)(
     "%s goes on with the saved conversation, the fallen Runner cut off: %s", async (next, cutOff) => {
     const first = await sleepingConversation();
@@ -89,25 +119,35 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await fall(() => t.say(WORDS), cutOff && next !== "Retry", () => live);
     const saved = await readFile(archive!);
     if (next === "Retry") {
-      const second = await fall(async () => { await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3); }, cutOff, () => live);
-      // The person presses once the files are saved.
-      await expect.poll(async () => { await pass(); return (await t.holds()).map(h => h.evidence.systemRecovery as { state: string } | undefined)
-        .filter(save => save && save.state !== "complete").length; }, { timeout: 60_000 }).toBe(0);
-      expect((await t.runs()).at(-1)!.id).toBe(second.id);
-      const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
-        actorSource: "local_implicit", observedRunId: second.id, idempotencyKey: randomUUID() });
-      expect(retry.accepted).toBe(true);
-      await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
-      await t.drain();
+      await secondFall(cutOff, () => live);
+      await pressRetry();
     } else await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
-    const runs = await t.runs(), last = runs.at(-1)!, [opened] = await t.opens();
-    expect(runs).toHaveLength(next === "Retry" ? 4 : 3);
-    expect(last, last.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
-    expect(await t.opens()).toEqual([opened, ...runs.slice(1).map(() => ({ event: "resume", thread: opened!.thread }))]);
-    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
-    expect(await t.heard(WORDS)).toBe(1);
+    const starts = next === "Retry" ? 3 : 2;
+    expect(await t.runs()).toHaveLength(starts + 1);
+    await expectSameConversation(first, starts);
     expect(t.boxes.size).toBe(1);
     expect(await readFile(archive!)).toEqual(saved);
+  }, 400_000);
+
+  /** Retry is pressed after two falls while the fallen Runner's process record is still out of sight, so it is refused. */
+  async function refusedRetry(first: Awaited<ReturnType<typeof savedConversation>>) {
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), false, () => live);
+    await secondFall(true, () => live);
+    const marker = join(dirname(live!), "runner-process.identity");
+    await rename(marker, `${marker}.unseen`);
+    expect(await pressRetry()).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
+      error: expect.stringContaining("runner_remote_authority_archive_failed") });
+    await rename(`${marker}.unseen`, marker);
+  }
+
+  boxIt("the server's next start goes on from the last good turn after a refused Retry", async () => {
+    const first = await sleepingConversation();
+    await refusedRetry(first);
+    await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(5);
+    await expectSameConversation(first, 3);
+    expect(t.boxes.size).toBe(1);
   }, 400_000);
 
   boxIt("anything less than a Runner proved gone without a turn keeps its place", async () => {

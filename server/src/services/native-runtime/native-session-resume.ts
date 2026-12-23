@@ -27,6 +27,7 @@ import { lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { fellOpeningConversation } from "./fallen-start.fork.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
@@ -451,6 +452,9 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Fork: look for the last good turn behind starts that fell while the conversation opened, or that never reached a
+   * Runner. Only for the journal to go on from. Admission keeps naming the fallen start itself, as its repeat must. */
+  passFallenStarts?: boolean;
 };
 
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
@@ -587,6 +591,10 @@ async function isUnstartedInheritedFollowUp(
     const failed = await preTurnFailure(db, { ...input, runId: run.id });
     if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure")
       && !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
+    if (input.passFallenStarts && checkpoint.terminal == null && run.runnerProfileJson.nativeControllerRecovery == null
+      && (await fellOpeningConversation(db, { ...input, runId: run.id }) || (!await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: run.id })
+        && await nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true })))
+      && !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id)) return true;
   }
   if (run.supersededByFreshContinuation) return false;
   // Fork: the controller journal can exist without any provider work. Only
