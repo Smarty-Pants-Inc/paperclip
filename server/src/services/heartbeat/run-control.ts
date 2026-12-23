@@ -1622,10 +1622,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
+    // The spacing keeps passes from repeating a refusal. A gate that just cleared makes that refusal out of date.
+    const gateCleared = Boolean(scope.requestId && scope.gateCleared);
     const waits = await db.select({
       id: agentWakeupRequests.id,
       companyId: agentWakeupRequests.companyId,
       agentId: agentWakeupRequests.agentId,
+      updatedAt: agentWakeupRequests.updatedAt,
       issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
     })
       .from(agentWakeupRequests)
@@ -1642,7 +1645,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        gateCleared ? undefined : lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const seen = new Set<string>();
@@ -1655,7 +1658,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const [claimed] = await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(
         eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        // One pass claims it: the spacing, or for a cleared gate the time that this pass read (whole milliseconds).
+        lte(agentWakeupRequests.updatedAt, new Date(gateCleared ? wake.updatedAt.getTime() + 1 : Date.now() - 30_000)),
       )).returning({ id: agentWakeupRequests.id });
       if (!claimed) continue;
       // Match normal admission's deterministic current blocker selection. An

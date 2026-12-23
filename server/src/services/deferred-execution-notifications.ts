@@ -6,6 +6,8 @@ export type DeferredExecutionScope = { companyId: string; requestId?: string; im
 export type DeferredReceiptRecoveryOptions = {
   companyId?: string;
   requestId?: string;
+  /** The last gate of `requestId` just cleared: consider it now, however recently another pass touched it. */
+  gateCleared?: boolean;
   onError?: (error: unknown) => void;
   onDeferredDeadline?: (at: number) => void;
 };

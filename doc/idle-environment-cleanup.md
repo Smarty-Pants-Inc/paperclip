@@ -51,6 +51,9 @@ settlement and uncertainty handling through the shared DB implementation.
 - `sandbox-creation-operations.ts`: admission, atomic lease transfer, and bounded
   recovery. An unavailable database stops admission before external creation.
 - `sandbox-stop-and-retain.ts`: persisted Stop intent and its settlement.
+  A stop receipt also signals the messages saved for the lease's task, as an
+  ordinary lease release does. It never waits for a message that another
+  transaction holds. Normal admission decides whether each message starts.
 - `native-workspace-export-resume.ts` and `native-workspace-export-retry.ts`:
   terminal-export cleanup, resumed-export cleanup claims, and settlement.
 - `workspace-recovery.ts`: verified copyback schedules destruction.

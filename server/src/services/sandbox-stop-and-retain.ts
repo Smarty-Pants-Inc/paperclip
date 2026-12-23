@@ -1,5 +1,7 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
@@ -327,6 +329,14 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
       })}::jsonb`,
     }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
     const settled = updated[0];
+    if ((stopped || gone) && settled) {
+      // A stop-only receipt bypasses environmentService.releaseLease. Messages saved behind the ended run waited for
+      // this stop: reconsider them now, as that release does. The receipt never waits for a message that another
+      // transaction holds: a deadlock there would undo it and cause another stop RPC. The signal still names that message.
+      await notifyDeferredExecutionWork(tx, { companyId: settled.companyId });
+      await promoteDeferredWorkIntents(tx, { companyId: settled.companyId, trigger: "lock_released",
+        issueId: settled.issueId, runId: settled.heartbeatRunId, underRunLock: true });
+    }
     if (stopped && settled?.executionWorkspaceId) {
       // A confirmed stop can free an ended writer. Recheck the workspace
       // from the successful update, never from a stale cleanup attempt.

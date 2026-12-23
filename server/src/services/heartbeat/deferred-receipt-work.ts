@@ -176,9 +176,11 @@ export function registerDeferredReceiptWork(
         else if (kind === "task_chat") await owner.settleTaskChat(scope);
         else {
           const failed = (error: unknown) => { if (!(error instanceof PersistedExecutionWaitRefusal)) errors.push(error); };
-          try { await owner.resume({ ...scope, onError: failed,
+          try { await owner.resume({ ...scope, gateCleared: entry.gateCleared, onError: failed,
             onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); } }); }
           catch (error) { failed(error); }
+          // Another pass can refuse the message on what it read before the gate cleared. Look once more after its spacing.
+          if (next === null && entry.gateCleared) next = Date.now() + 30_000;
         }
         if (errors.length) throw new AggregateError(errors, `Deferred receipt ${entry.id} could not settle`);
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false, gateCleared: false };
