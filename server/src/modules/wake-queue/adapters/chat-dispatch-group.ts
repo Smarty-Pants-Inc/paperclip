@@ -86,6 +86,22 @@ export async function readChatDispatchGroup(tx: Executor, issue: ChatDispatchIss
   return { members, revision, queueId: members[0].wake.id, activeRun: run };
 }
 
+/** Fork: the messages of a chat that still wait for its agent, in the order they go out, also those behind a head that goes
+ * out alone or is held. Null when `listed`, what the queue names already, is all of them. */
+export async function readChatWaitingCommentIds(tx: Executor, issue: ChatDispatchIssue, listed: readonly string[], claimed: ReadonlySet<string>) {
+  const agentId = issue.assigneeAgentId;
+  if (!agentId || agentId !== issue.conversationAgentId) return null;
+  const rows = await tx.select({ payload: sql<Record<string, unknown>>`jsonb_build_object('_paperclipWakeContext',
+      jsonb_build_object('wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds'))` })
+    .from(agentWakeupRequests).where(groupWakeScope(issue, agentId)).orderBy(...wakeDispatchOrder);
+  const ids = [...new Set(rows.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)))].filter(id => !claimed.has(id));
+  const others = ids.filter(id => !listed.includes(id));
+  const undelivered = others.length ? await undeliveredLegacyUserCommentIds(tx as Db, issue.companyId, issue.id, agentId, others) : [];
+  if (!undelivered.length) return null;
+  const waiting = new Set([...listed, ...undelivered]);
+  return ids.filter(id => waiting.has(id));
+}
+
 // Call with the issue lock already held. Lock wake rows in identity order,
 // then the run, and re-read before interpreting the caller's aggregate token.
 export async function lockChatDispatchGroup(tx: Executor, issue: ChatDispatchIssue, target: {
