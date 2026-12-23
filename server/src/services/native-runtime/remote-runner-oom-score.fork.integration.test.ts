@@ -78,7 +78,8 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
 
   type Options = { sudo?: boolean; pack?: "raises its tools" | "does not"; outsideManager?: boolean; managerAt?: number; runnerAt?: number };
   /** A fresh service manager for the user, and the launcher as the server uses it. */
-  async function sandbox(options: Options, runnerInstanceId: string, files: Record<string, string>, copies: Record<string, string>) {
+  async function sandbox(options: Options, runnerInstanceId: string, files: Record<string, string>, copies: Record<string, string>,
+    records?: string) {
     const folder = await mkdtemp(join(base, "box-")), pack = join(folder, "pack"), binary = join(folder, "paperclip-runnerd");
     await mkdir(join(pack, "cli"), { recursive: true });
     await mkdir(join(folder, "filesystem/codex-home"), { recursive: true });
@@ -105,8 +106,8 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     };
     const launcher = createRemoteRunnerProcessLauncher({
       target: { kind: "remote", transport: "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: folder } as never,
-      runner: { execute }, remoteBinary: binary, processIdentityPath: join(folder, "identity"), stateDirectory: join(folder, "state"),
-      diagnosticsDirectory: join(folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => pack,
+      runner: { execute }, remoteBinary: binary, processIdentityPath: join(folder, "identity"), stateDirectory: join(records ?? folder, "state"),
+      diagnosticsDirectory: join(records ?? folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => pack,
     });
     return { folder, binary, manager, launcher,
       stop: () => root('systemctl stop "user@$1.service"; systemctl stop "$2.scope" 2>/dev/null || :', uid, USER) };
@@ -180,15 +181,16 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   // The real Runner with its real event journal, connected to the server's real control plane. The provider is the fake
   // Codex app server. Its turn calls a tool of the server's, and a container's load fills the memory before the answer.
   realProcessIt("a turn of the real Runner goes on while a container's load fills the memory, and its record is whole", async () => {
-    // Kept afterwards, with the Runner's own state: this folder holds the record of the run.
+    // The record of the run, the server's and the Runner's, is written outside the user's home. Nothing here removes it.
     const controller = await mkdtemp(join(tmpdir(), "runner-oom-turn-")), runnerInstanceId = "runner-oom-turn";
-    const box = await sandbox({}, runnerInstanceId, {}, { "paperclip-runnerd": defaultCapabilityRunnerdBinary(), codex: fakeCodexAppServer });
+    const records = await root('d=$(mktemp -d /var/tmp/runner-oom-turn-XXXXXX); chown "$1" "$d"; echo "$d"', USER);
+    const box = await sandbox({}, runnerInstanceId, {}, { "paperclip-runnerd": defaultCapabilityRunnerdBinary(), codex: fakeCodexAppServer }, records);
     let core!: DurablePrpControlPlane, handle: ReturnType<typeof box.launcher> | undefined, tools = 0, runner = "";
     const server = createServer();
     server.on("upgrade", (request, socket, head) => core.handleUpgrade(request, socket, "/runner", head));
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as { port: number };
-    const bundle = createRunnerdCodexTransport({ runnerBinary: box.binary, runnerStateDirectory: join(box.folder, "state"), stateDirectory: controller,
+    const bundle = createRunnerdCodexTransport({ runnerBinary: box.binary, runnerStateDirectory: join(records, "state"), stateDirectory: controller,
       runnerFilesystemRoot: join(box.folder, "filesystem"), sourceCodexHome: join(controller, "no-sign-in"),
       codexCommand: join(box.folder, "codex"), codexArgs: ["--state-file", join(box.folder, "provider.json"), "--emit-tool-call"],
       runnerProcessLauncher: spec => {
@@ -222,7 +224,6 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       expect(await scoreOf(runner)).toBe(-400);
     } finally {
       await box.stop();
-      await root('cp -a "$1/state" "$2/runner-state"; chown -R "$3" "$2/runner-state"', box.folder, controller, String(process.getuid!()));
       await bundle.transport.close().catch(() => undefined);
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
