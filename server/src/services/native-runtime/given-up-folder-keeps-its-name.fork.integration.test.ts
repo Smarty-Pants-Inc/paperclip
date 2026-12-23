@@ -5,7 +5,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { eq, inArray, sql } from "drizzle-orm";
@@ -190,13 +190,46 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
   }), 240_000);
 
+  boxIt("begins a new conversation in a folder with a new name after Reset Sessions, and stays in it", () => onTask(async () => {
+    const { saved, old, before } = await folderGivenUp();
+    await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+    await t.say(WORDS);
+    const last = await answered(WORDS), runs = await seen();
+    expect.soft(last.status, runs).toBe("succeeded");
+    expect.soft(last.nativeSessionId, runs).not.toBe(saved.nativeSessionId);
+    expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(0);
+    expect.soft(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
+    // The box woke up in the folder that was given up. The new one stands beside it, not in it, so another box can have it too.
+    expect.soft(dirname(folder(last).remoteCwd), runs).toBe(dirname(old.remoteCwd));
+    expect.soft(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    t.provider.resume = () => "expired";
+    await t.say(MORE);
+    const next = await answered(MORE), later = await seen();
+    expect.soft(next.nativeSessionId, later).toBe(last.nativeSessionId);
+    expect((await t.turns()).at(-1)!.before, "the turns it knows in another box").toBe(1);
+  }), 240_000);
+
+  /** The first person's turns read as her. The stand-in model calls no tool, so a trigger writes the row that the native read path
+   * writes before such a read (recordPersonScopedRead). */
+  const readsAsItsPerson = () => t.db.execute(sql.raw(`
+    create or replace function given_up_person_read() returns trigger language plpgsql as $$ begin
+      insert into person_scoped_reads (company_id, run_id, first_source) values (new.company_id, new.run_id, 'get_task_context') on conflict do nothing;
+      return new; end $$;
+    drop trigger if exists given_up_person_read on heartbeat_run_events;
+    create trigger given_up_person_read after insert on heartbeat_run_events for each row
+      when (new.event_type = 'turn.started' and new.agent_id = '${t.agentId}') execute function given_up_person_read();`));
+
   // Who may go on in the conversation is decided where it is on every task, before the folder is chosen. So another person gets
-  // after a folder was given up what he gets on a healthy task. Her private task stays out of his text.
-  boxIt.each([["on the company's AI key goes on in it", false]] as const)(
-    "another person %s, as on a healthy task", async (_what, ownAccount) => {
-      const anew = ownAccount;
+  // after a folder was given up what he gets on a healthy task: the same conversation, or a new one with an AI account of his own,
+  // or where the conversation holds what was read with the first person's access. Her private task stays out of his text.
+  boxIt.each([["on the company's AI key goes on in it", false, false], ["with an AI account of his own begins a new one", true, false],
+    ["begins a new one where it had read as the first person", false, true]] as const)(
+    "another person %s, as on a healthy task", async (_what, ownAccount, readAsPerson) => {
+      const anew = ownAccount || readAsPerson;
       for (const healthy of [true, false]) await onTask(async () => {
         await onCompanyKey();
+        if (readAsPerson) await readsAsItsPerson();
         await t.db.insert(issues).values({ companyId: t.companyId, parentId: t.issueId, title: PRIVATE, visibility: "private", status: "todo",
           createdByUserId: t.owner, responsibleUserId: t.owner });
         const given = healthy ? null : await folderGivenUp();

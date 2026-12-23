@@ -654,7 +654,10 @@ export async function prepareRemoteWorkspace(input: {
   // files under that name it is never used again: this restore could replace them (`isRetiredOwnAllocation`).
   const keptName = sameAllocation || migration ? null : input.conversationFolder?.directory ?? publishedWorkspaceDirectory(input.workspace, initial);
   const nameRefused = keptName !== null && folderHoldsAbandonedFiles(input.workspace.metadata, input.lease.providerLeaseId, keptName);
-  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
+  // Fork: a woken sandbox can name the folder it last worked in as its own directory. A folder inside that one would sit among
+  // another conversation's files, under a path that no other sandbox has.
+  const home = target.remoteCwd.split("/.paperclip-workspaces/")[0]!;
+  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(home, ".paperclip-workspaces",
     (nameRefused ? null : keptName) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
   if (input.conversationFolder) logger.info({ runId: input.runId, workspaceId: input.workspace.id, epoch: initial.epoch,
     sessionId: input.conversationFolder.sessionId, folder: sameAllocation ? "same" : migration ? "migrated" : keptName && !nameRefused ? "same_name" : "new",
