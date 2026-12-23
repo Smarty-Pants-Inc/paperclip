@@ -1040,6 +1040,14 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
   return "provider_error";
 }
 
+const RESERVED_INTERNAL_USER_SECRET_KEY_RE = /^(?:tool_app\.|tool_oauth\.|ai_[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}$)/i;
+
+export function assertBindableUserSecretKey(key: string) {
+  if (RESERVED_INTERNAL_USER_SECRET_KEY_RE.test(key.trim())) {
+    throw unprocessable(`Reserved internal user secret key cannot be bound: ${key}`);
+  }
+}
+
 function assertSafeEnvName(key: string) {
   if (looksLikeCredentialToken(key)) {
     throw unprocessable(SECRET_SHAPED_ENV_NAME_ERROR);
@@ -2851,6 +2859,7 @@ function createSecretService(db: Db | DbTransaction) {
         continue;
       }
       if (binding.type === "user_secret_ref") {
+        assertBindableUserSecretKey(binding.key);
         normalized[key] = binding;
         continue;
       }
@@ -7027,6 +7036,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
         if (binding.type === "user_secret_ref") {
+          assertBindableUserSecretKey(binding.key);
           await resolveUserSecretDefinition(companyId, { definitionKey: binding.key }, bindingDb, {
             envKey: key,
             configPath: `${pathPrefix}.${key}`,
@@ -7197,6 +7207,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.type === "secret_ref") {
           preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
         } else if (binding.type === "user_secret_ref") {
+          assertBindableUserSecretKey(binding.key);
           preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
         }
       }
@@ -7421,6 +7432,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.type === "secret_ref") {
           preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
         } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          assertBindableUserSecretKey(binding.key);
           preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
         }
       }
@@ -7431,6 +7443,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.type === "secret_ref") {
           preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: key });
         } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          assertBindableUserSecretKey(binding.key);
           preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: key });
         }
       }
