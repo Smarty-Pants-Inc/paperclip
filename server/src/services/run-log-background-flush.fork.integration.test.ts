@@ -533,6 +533,7 @@ describe("the log of a run that nobody watches", () => {
   it("does not go on waiting once a process that serves pages falls silent", async () => {
     const run = await startRun();
     const controller = await run.controller({ backgroundMs: LONG_MS });
+    const clock = await startRun(), ticker = await clock.controller();
     // One more server process, which the controller hears beside the ones that go on.
     const peer = startProcess("run-log-peer.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString, PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS: String(LONG_MS) });
     const exited = once(peer, "exit");
@@ -541,11 +542,17 @@ describe("the log of a run that nobody watches", () => {
     peer.kill("SIGKILL");
     await exited;
     const silentFrom = Date.now();
-    // Its lease ends 20 to 30 seconds from here. A piece that comes before that must not wait its own 30 seconds to the end.
-    await new Promise<void>(resolve => setTimeout(resolve, 15_000));
+    // Observe fifteen ordinary writes on a separate run. Our piece should then be released by the
+    // missing peer's lease, not spend a further thirty seconds waiting for its own deadline.
+    let end = 0;
+    for (let tick = 0; tick < 15; tick++) {
+      await ticker.tell({ do: "line", text: "tick\n" });
+      end = (await objects.published(clock.runId, publication => publication.end > end)).end;
+    }
     await controller.emit(text("first"));
     const { at } = await objects.published(run.runId, publication => publication.end > 0);
     expect(at - silentFrom).toBeLessThan(LONG_MS + LONG_MS / 3);
+    await ticker.finish();
     await controller.finish();
   }, 120_000);
 
