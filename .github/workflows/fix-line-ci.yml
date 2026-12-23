@@ -12,6 +12,8 @@ on:
   push:
     branches: [fix-line, future-line]
   workflow_dispatch:
+  # count-start.yml runs this suite on a pull request.
+  workflow_call:
 
 permissions:
   actions: read

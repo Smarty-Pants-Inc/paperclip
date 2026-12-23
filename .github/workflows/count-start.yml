@@ -1,0 +1,73 @@
+name: Count start
+
+# Starts the full run (fix-line-ci.yml) for a pull request, on the merge GitHub makes of its head and its line. When the
+# run has ended, count-sign.yml on `master` judges it and sets the status; nothing here may set one that counts.
+# A ready pull request gets one run for each head. The label `count-again` starts a new one, also for a draft.
+# There is no ci/count/ branch here: GitHub's token may not create a branch whose workflow files differ from the default
+# branch's, and the line's do.
+# Any other label, and a new head that goes back to draft, makes a run named "No count" with nothing in it.
+run-name: >-
+  ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+  ((github.event.action == 'labeled' && github.event.label.name == 'count-again') ||
+  (!github.event.pull_request.draft && (github.event.action == 'ready_for_review' || (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]')))) &&
+  format('Count #{0}', github.event.pull_request.number) || 'No count' }}
+
+on:
+  pull_request:
+    # pr.yml sends a new head back to draft, and it is counted when it is ready again. Only an update by the merge queue
+    # stays ready, so that one is counted at once.
+    types: [ready_for_review, labeled, synchronize]
+    branches: [future-line]
+
+permissions: {}
+
+concurrency:
+  # A new head or a new request stops the run that is going. Any other label is a group of its own.
+  group: count-start-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  # Every pull request is counted, also one that changes this suite, the count script or its list: count-sign.yml takes the
+  # script and the list as they stand on fix-line, and looks harder at a change to the suite. This job checks out nothing.
+  check:
+    name: Is a run due
+    # The same condition as in run-name.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'count-again') ||
+      (!github.event.pull_request.draft && (github.event.action == 'ready_for_review' || (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write # take the label off, so that it can be set again
+    outputs:
+      start: ${{ steps.look.outputs.start }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Take the label off
+        if: contains(github.event.pull_request.labels.*.name, 'count-again')
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels/count-again" --silent || true
+      - name: See whether this head needs a run
+        id: look
+        env:
+          ACTION: ${{ github.event.action }}
+        run: |
+          if [[ "$ACTION" != labeled ]]; then
+            ended="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 \
+              --jq '[.workflow_runs[] | select(.display_title == "Count #" + env.NUMBER and .status == "completed" and .conclusion != "cancelled")] | length')"
+            if [[ "$ended" != 0 ]]; then echo 'This head has had its run. The label count-again starts another.'; exit 0; fi
+          fi
+          echo start=yes >> "$GITHUB_OUTPUT"
+
+  suite:
+    needs: [check]
+    if: needs.check.outputs.start == 'yes'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/fix-line-ci.yml
