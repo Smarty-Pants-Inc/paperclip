@@ -53,6 +53,8 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     commands.length = 0;
     subscribe("child_process", onCommand);
     vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", String(LOOK_MS));
+    // One wait in the box is one long look. Keep it well below SILENT_MS, as the idle maximum is.
+    vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS", "1000");
     t = await refusingSandboxTask(fixture);
     // The company has GitHub connected, so each session gets a bridge. No account answers for this run; the bridge says so.
     const applicationId = randomUUID(), connectionId = randomUUID();
