@@ -1,0 +1,38 @@
+Commit: c7c99aad1e82a9fad0ff907381c25da389d4bb5a
+Merge base: 0a0cb51b482c643262bf853717390fdfef4cc875
+Test: 460bd8ecd9eeeb7c6ccc3c272861eb0069a04fab1b433b147f7b74ceb25434a5  tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+Support: 9318094962eb1732c62d6b0804eabd95c67b1d3c636dfa7cbc5287ecfd1051eb  tests/perf/agent-chat/test-support.mjs
+Linux; Playwright 1.62.1; Google Chrome for Testing 151.0.7922.34
+Run as a non-root user. Absolute checkout prefixes and trailing spaces omitted.
+Network: new network namespace; interfaces: lo dummy0
+Default route: dummy0 (dummy interface, no peer)
+Routes: 2
+Node: 24.22.1
+UI: 031a30fe6664410c07299929a7d4e5ada408fd202a70f003514aa90ca73f4da1  ui/dist/index.html
+Command: node --test --test-reporter=spec tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T00:17:52Z
+▶ agent chat startup browser spec
+  ✔ the browser spec refuses ?host= before any write (4994.723663ms)
+  ✔ without a saved chat the browser spec needs a database before any write (2133.664586ms)
+  ✔ the browser spec refuses a name that does not end in _test before any write (2117.886716ms)
+  ✔ the browser spec refuses another host before any write (2185.780552ms)
+  ✔ the browser spec refuses a malformed address before any write (2505.429948ms)
+  ✔ the browser spec seeds without printing a database notice (9727.676947ms)
+  ✔ even with a saved chat the browser spec refuses ?host= before any write (2309.272994ms)
+  ✔ a full-history read with an empty query fails "cold long chat" (6395.113876ms)
+  ✔ a full-history read with an empty query fails "older comment link" (6493.743472ms)
+  ✔ a dropped reply prints no agent key, and the key is revoked (6001.778251ms)
+  ✔ a lost 201 response from key creation still leaves the new key revoked (5973.147136ms)
+✔ agent chat startup browser spec (72579.002639ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 72716.577744
+End UTC: 2026-12-23T00:19:05Z
+Exit: 0
+TCP listeners after exit: 0
