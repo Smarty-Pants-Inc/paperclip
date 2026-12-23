@@ -38,6 +38,7 @@ import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
+import { checkBeforeFolderStop, checkOldRetainedFolders } from "../remote-workspace-folder-recovery.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
 import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
@@ -2176,6 +2177,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           runId: row.heartbeatRunId ?? undefined, details: { attempt: attempts + 1, reason: "environment_deleted" },
         });
         if (useRecordedTeardown) {
+          if (hasStopOnlyCleanup(lease) && lease.metadata?.remoteFolderCheck) {
+            await checkBeforeFolderStop(db, environmentRuntime, { ...row, metadata: lease.metadata })
+              .catch(() => logger.warn({ leaseId: row.id }, "Folder check deferred; stopping the source"));
+          }
           // Tear the sandbox down from the recorded provider config and the
           // cleanup-authorized secret versions. Preserve any provider receipt;
           // a completed retry must grant the same evidence as initial cleanup.
@@ -2304,6 +2309,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
 
     if (deferredFlushFailed) throw new Error("Deferred orphan cleanup flush failed");
+    // A slow disk must not delay normal teardown or an explicit Retry.
+    if (!manualRetry) await checkOldRetainedFolders(db, environmentRuntime).catch(() => {
+      logger.warn("Retained workspace check deferred to the next hourly pass");
+    });
     return { swept, destroyed, capped };
   }
 

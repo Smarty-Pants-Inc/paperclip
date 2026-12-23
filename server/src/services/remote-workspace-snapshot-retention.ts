@@ -543,6 +543,7 @@ export async function clearRemoteWorkspaceLocationForReleasedLease(input: { db: 
   for (const workspace of workspaces) {
     const authority = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!authority?.location || authority.dirty || !authority.snapshotId || authority.writerRunId
+      || workspace.metadata?.remoteWorkspaceFolderCheck || workspace.metadata?.remoteWorkspaceCaptureRequired
       || authority.location.providerLeaseId !== input.lease.providerLeaseId || authority.location.environmentId !== input.lease.environmentId) continue;
     const [saved] = await input.db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
       eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),

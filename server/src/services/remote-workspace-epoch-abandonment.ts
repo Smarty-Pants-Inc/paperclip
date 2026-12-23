@@ -11,6 +11,31 @@ export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspa
 export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 30;
 export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
+/** Keep one recoverable receipt per root. A handoff can leave the old
+ * disk behind without abandoning the replacement writer's own epoch. */
+export function retainedWorkspaceEpochs(workspace: Pick<typeof executionWorkspaces.$inferSelect, "metadata" | "providerRef">,
+  input: { epoch: number; runId: string | null; snapshotId: string | null; location: NonNullable<RemoteWorkspaceAuthority["location"]> }) {
+  const { location } = input;
+  const prior = Array.isArray(workspace.metadata?.remoteWorkspaceAbandonedEpochs)
+    ? workspace.metadata.remoteWorkspaceAbandonedEpochs as unknown[] : [];
+  const abandoned = { schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: input.epoch, runId: input.runId,
+    snapshotId: input.snapshotId, location, providerRef: workspace.providerRef,
+    ...(workspace.metadata?.nativeWorkspaceMigration !== undefined ? { nativeWorkspaceMigration: workspace.metadata.nativeWorkspaceMigration } : {}),
+    abandonedAt: new Date().toISOString(), retainUntil: new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() };
+  const held = (receipt: unknown) => {
+    const value = receipt as { schema?: unknown; released?: unknown; location?: { providerLeaseId?: unknown } } | null;
+    return value?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && value.released == null
+      && typeof value.location?.providerLeaseId === "string";
+  };
+  const sameRoot = (receipt: unknown) => {
+    const value = receipt as { location?: { providerLeaseId?: unknown; remoteCwd?: unknown } };
+    return held(receipt) && value.location?.providerLeaseId === location.providerLeaseId && value.location?.remoteCwd === location.remoteCwd;
+  };
+  const kept = [...prior.filter(receipt => !sameRoot(receipt)), abandoned];
+  const releasedHistory = kept.filter(receipt => !held(receipt)).slice(-20);
+  return kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt));
+}
+
 /**
  * Ends an epoch whose unsaved files cannot be verified, without applying them.
  * The last committed save stays the workspace's content. The writer, its dirty
@@ -35,25 +60,16 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     throw new Error("remote_workspace_authority_changed");
   }
   const next: RemoteWorkspaceAuthority = { ...current, epoch: current.epoch + 1, writerRunId: null, dirty: false, location: null };
-  const prior = Array.isArray(workspace.metadata?.remoteWorkspaceAbandonedEpochs)
-    ? workspace.metadata.remoteWorkspaceAbandonedEpochs as unknown[] : [];
-  const abandoned = { schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: current.epoch, runId: input.runId,
-    snapshotId: current.snapshotId, location, providerRef: workspace.providerRef,
-    ...(workspace.metadata?.nativeWorkspaceMigration !== undefined ? { nativeWorkspaceMigration: workspace.metadata.nativeWorkspaceMigration } : {}),
-    abandonedAt: new Date().toISOString(), retainUntil: new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() };
-  const held = (receipt: unknown) => {
-    const value = receipt as { schema?: unknown; released?: unknown; location?: { providerLeaseId?: unknown } } | null;
-    return value?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && value.released == null
-      && typeof value.location?.providerLeaseId === "string";
-  };
-  const sameRoot = (receipt: unknown) => {
-    const value = receipt as { location?: { providerLeaseId?: unknown; remoteCwd?: unknown } };
-    return held(receipt) && value.location?.providerLeaseId === location.providerLeaseId && value.location?.remoteCwd === location.remoteCwd;
-  };
-  const kept = [...prior.filter(receipt => !sameRoot(receipt)), abandoned];
-  const releasedHistory = kept.filter(receipt => !held(receipt)).slice(-20);
   const metadata: Record<string, unknown> = { ...workspace.metadata, remoteWorkspace: next,
-    remoteWorkspaceAbandonedEpochs: kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt)) };
+    remoteWorkspaceAbandonedEpochs: retainedWorkspaceEpochs(workspace, input) };
+  // The standard hold now protects these files; a second lease pin would
+  // outlive recovery, discard or expiry.
+  if (current.snapshotId && (metadata.remoteWorkspaceCaptureRequired || metadata.remoteWorkspaceFolderCheck)) {
+    const { unpinFolderCheck } = await import("./remote-workspace-folder-check.js");
+    await unpinFolderCheck(tx, input);
+    delete metadata.remoteWorkspaceCaptureRequired;
+    delete metadata.remoteWorkspaceFolderCheck;
+  }
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
   await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });

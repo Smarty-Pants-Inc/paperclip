@@ -22,6 +22,11 @@ export function createMaintenanceS3Boundary() {
         res.setHeader('content-type', 'application/xml');
         reply(200, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${keys.map(key => `<Contents><Key>${xml(key)}</Key><Size>${objects.get(key)!.bytes.length}</Size></Contents>`).join('')}</ListBucketResult>`); return;
       }
+      // Fork: the clean-up of a save that another server had finished first asks for its unfinished uploads. There are none here.
+      if (req.method === 'GET' && !key && url.searchParams.has('uploads')) {
+        res.setHeader('content-type', 'application/xml');
+        reply(200, '<ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'); return;
+      }
       if (!key || [...url.searchParams.keys()].some(key => key !== 'x-id')) throw new Error('Unknown S3 fixture operation/query');
       if (req.method === 'PUT') {
         const chunks: Buffer[] = []; let length = 0;

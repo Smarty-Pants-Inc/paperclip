@@ -343,8 +343,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
+  // A stopped box answers nothing until it is resumed. Some providers start it for any command; a caller must not count on that.
+  const asleep = new Set<string>();
+  const NEEDS_A_BOX_AWAKE = ["environmentExecute", "environmentSyncIn", "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+    if (asleep.has(id) && NEEDS_A_BOX_AWAKE.includes(method))
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat request failed: the box is stopped" });
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
@@ -358,6 +363,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
+      asleep.delete(id);
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
       return { providerLeaseId: id, metadata: { remoteCwd } };
@@ -365,6 +371,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
       boxOf(id).halt();
+      asleep.add(id);
       return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
@@ -441,6 +448,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     });
     return {
       child,
+      /** This server's own clean-up pass over the boxes. */
+      sweep: () => new Promise<void>((resolve, reject) => {
+        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+        child.send({ ask });
+      }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());

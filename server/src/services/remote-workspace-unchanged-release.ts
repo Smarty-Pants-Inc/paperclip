@@ -11,6 +11,7 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
+import { folderBinding, pinFolderCheck, type FolderComparison } from "./remote-workspace-folder-check.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import {
   proveRemoteWorkspaceUnchanged, readUnchangedBaseline, UNCHANGED_BASELINE_KEY,
@@ -94,15 +95,15 @@ export function isSavedWorkspaceRepository(
 }
 
 /**
- * Hand a workspace on at its saved version when its writer ended without
- * changing it (see proveRemoteWorkspaceUnchanged). The caller holds the
- * workspace row lock. Returns null, changing nothing, when the proof fails or
- * the writer run is locked by another transaction; its full save still applies.
+ * Release a no-work writer under the workspace lock. A save has a transport:
+ * it must capture on a miss. Transaction-only callers transfer an outstanding
+ * folder check to the next preparation instead of dropping the conversation.
  */
 export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
   workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
   callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; wakeWaiters?: boolean;
   retiredAttachmentOnly?: boolean;
+  comparison?: FolderComparison | null;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -112,19 +113,23 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
     eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId))).for("update", { skipLocked: true });
   if (!writer) return null;
   const proof = await proveRemoteWorkspaceUnchanged(tx as unknown as Db, { workspace, authority,
-    callerOwnsWriter: input.callerOwnsWriter,
+    callerOwnsWriter: input.callerOwnsWriter, comparison: input.comparison,
     allowWithRequiredWorkspaceRecovery: input.allowWithRequiredWorkspaceRecovery,
     retiredAttachmentOnly: input.retiredAttachmentOnly,
     isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
-  if (!proof.proven) {
+  if (!proof.proven && (proof.reason !== "folder_check_required" || input.comparison !== undefined)) {
     logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");
     return null;
   }
+  const folder = proof.proven ? proof.folder : "pending";
   const at = new Date();
+  if (folder !== "restored") await pinFolderCheck(tx, folderBinding(workspace, authority));
   const released: RemoteWorkspaceAuthority = { ...authority, dirty: false, writerRunId: null };
   if (input.wakeWaiters !== false) await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: released,
-    [UNCHANGED_BASELINE_KEY]: { ...proof.baseline, releasedAt: at.toISOString() } }, updatedAt: at })
+    // Even a metadata match is not permission to destroy the source.
+    remoteWorkspaceFolderCheck: folder === "restored" ? undefined : folderBinding(workspace, authority),
+    [UNCHANGED_BASELINE_KEY]: { ...proof.baseline, folder, releasedAt: at.toISOString() } }, updatedAt: at })
     .where(eq(executionWorkspaces.id, workspace.id)).returning();
   await persistRunReference(tx, workspace.companyId, runId, remoteWorkspaceRunReference(workspace.id, released, "saved"));
   await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
@@ -133,7 +138,8 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   if (input.wakeWaiters !== false) await wakeWorkspaceBusyWaitersInTx(tx as unknown as Db, { companyId: workspace.companyId,
     runId, contextSnapshot: null, scheduledRetryReason: null, now: at });
   await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
-    action: "workspace.snapshot_skipped_unchanged", entityType: "execution_workspace", entityId: workspace.id, runId,
+    action: folder === "pending" ? "workspace.folder_check_required" : "workspace.snapshot_skipped_unchanged",
+    entityType: "execution_workspace", entityId: workspace.id, runId,
     details: { snapshotId: authority.snapshotId, epoch: authority.epoch } });
   return { workspace: saved!, authority: released };
 }
