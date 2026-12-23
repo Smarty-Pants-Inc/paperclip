@@ -65,6 +65,24 @@ already pending claim remain covered by its existing deadline. Deletion removes
 work; an already scheduled reconciliation observes that removal. Independent SQL
 writers and another server process are not covered by these process-local signals.
 
+## A release held for an earlier session
+
+A run can borrow the sandbox of the run before it. The earlier run's warm session
+is saved only when it closes. If that close is busy or fails, the release of the
+borrower keeps the sandbox running and marks its lease with `warmCloseOwed`, for
+five minutes from the mark. The task's next run waits for that lease. After the
+five minutes, the release stops and keeps the sandbox.
+
+Nothing polls such a lease. One of these has to bring the release back:
+
+| Borrower | What brings the release back |
+| --- | --- |
+| Its runtime was chosen (`runtimeMode` is `native`) | The deferral that its release records (`releaseDeferral`) |
+| It was stopped, or it failed before its runtime was chosen | The server named in the mark (`borrowedCloseBootId`): the orphan-lease worker looks again every 30 seconds and at the end of the hold. Other servers leave the sandbox alone until then |
+
+A mark with neither is looked at only after another cleanup signal for the same
+company, lease or run, or once its server is gone.
+
 ## Creation ownership
 
 A creation operation retains company, original environment, run, request identity,
