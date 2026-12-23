@@ -1,3 +1,4 @@
+import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
@@ -2792,7 +2793,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(!providerDispatchStarted && !signal.aborted
         ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null),
     };
-    const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", {
+    const setupFailureWrite = await writeSetupFailure(runId, () => setRunStatusIfRunning(runId, "failed", {
       error: message,
       errorCode: setupFailureErrorCode,
       finishedAt: new Date(),
@@ -2821,11 +2822,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
     }, { setupFailure: true, deferLiveStatusBroadcast: true,
-      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
-    if (!setupFailureWrite.updated) {
+    if ("unwritten" in setupFailureWrite) {
+      // Fork: said above, by name. The run has not left its state.
+    } else if (!setupFailureWrite.updated) {
       logger.info(
         {
           runId,
