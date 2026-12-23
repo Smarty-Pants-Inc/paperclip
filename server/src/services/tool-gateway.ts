@@ -3939,7 +3939,6 @@ export function createToolGatewayService(
       actionRequest.previewMarkdown?.trim() ||
       buildHumanizedActionPreview({
         tool: input.tool,
-        parameters: input.parameters,
         argumentsSummary: input.argumentsSummary,
         target: approvalTarget,
       });
@@ -15358,7 +15357,6 @@ export function createToolGatewayService(
         }
         const previewMarkdown = buildHumanizedActionPreview({
           tool,
-          parameters: requestedParameters,
           argumentsSummary: argumentValidation.summary,
           target: approvalTarget,
         });

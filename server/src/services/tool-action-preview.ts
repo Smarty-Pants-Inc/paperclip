@@ -1,4 +1,5 @@
-import { redactEventPayload, redactSensitiveText } from "../redaction.js";
+import { redactSensitiveText } from "../redaction.js";
+import { redactedToolPreviewText } from "./tool-content-guards.js";
 
 const REDACTED_ARGUMENT_SENTINEL = "***REDACTED***";
 
@@ -243,20 +244,12 @@ function collectFlattenedFields(
   }
 }
 
-function resolveRedactedArgumentsObject(input: {
-  parameters?: unknown;
-  argumentsSummary: { summary: string };
-}): Record<string, unknown> | null {
-  if (input.parameters !== undefined) {
-    const redacted = isPlainObject(input.parameters)
-      ? redactEventPayload(input.parameters)
-      : input.parameters;
-    return isPlainObject(redacted) ? redacted : null;
-  }
-
+function resolveRedactedArgumentsObject(summary: { summary: string }): Record<string, unknown> | null {
+  // Only the validated summary includes the run's registered-value masks.
+  // Withheld or incomplete text must never fall back to the original arguments.
   let parsed: unknown;
   try {
-    parsed = JSON.parse(input.argumentsSummary.summary);
+    parsed = JSON.parse(redactedToolPreviewText(summary));
   } catch {
     return null;
   }
@@ -267,6 +260,7 @@ export function buildHumanizedActionPreview(input: {
   tool: ToolActionPreviewTool;
   /** Reviewed native targets replace argument rows; do not echo their underlying values. */
   target?: { preview: string } | null;
+  /** Accepted for existing callers, never used to render the card. */
   parameters?: unknown;
   argumentsSummary: { summary: string };
 }): string {
@@ -277,7 +271,7 @@ export function buildHumanizedActionPreview(input: {
       : actionName;
 
   if (input.target) return `${trustLine} · ${input.target.preview}`;
-  const parsed = resolveRedactedArgumentsObject(input);
+  const parsed = resolveRedactedArgumentsObject(input.argumentsSummary);
   if (!parsed) return trustLine;
 
   const unwrapped = unwrapEnvelopeObject(parsed);
