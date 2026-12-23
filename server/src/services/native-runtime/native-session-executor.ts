@@ -21350,7 +21350,8 @@ async function removeRemoteCheckpointSnapshot(
   await runner
     .execute({
       command: "sh",
-      args: ["-c", `rm -rf -- '${escapedSnapshot}'`],
+      // Fork: with the archive it was made from, which a command that was cut off leaves behind.
+      args: ["-c", `rm -rf -- '${escapedSnapshot}' '${escapedSnapshot}.tar'`],
       bypassSession: true,
       timeoutMs: 30_000,
     })
@@ -22119,6 +22120,10 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         ],
         bypassSession: true,
         timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+      }).catch(async (error: unknown) => {
+        // Fork: a command whose end nobody can confirm left what it had made, gigabytes for a large home.
+        await removeRemoteCheckpointSnapshot(input.runner, snapshotPath!);
+        throw error;
       });
       if (snapshotResult.exitCode !== 0 || snapshotResult.timedOut) {
         // A partial copy would hold sandbox disk that the next save needs.
