@@ -8,7 +8,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE } from "./native-agent-blocker.j
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE } from "./native-environment-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
-import { CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+import { CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, isRunLimitContinuationCode } from "./native-tool-call-limit.js";
 import { NATIVE_RUN_FAILED_RETRY_CAUSE, type NativeStatusDecision } from "./status-arbiter.js";
 
 function inputFreeRetry(issueId: string, excludedIds: string[]) {
@@ -96,11 +96,12 @@ export async function nativeStatusRetryTakenOver(db: Db, input: {
   return Boolean(taken);
 }
 
-export async function personStoppedRun(db: Db, run: { companyId: string; id: string }) {
+export async function personStoppedRun(db: Db, run: { companyId: string; id: string }, countMiss = true) {
   const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).for("share");
   if (!row) return false;
   if (personStopOutcome(row.resultJson) === "confirmed") return true;
+  if (!countMiss) return false;
   const [receipt] = await db.select({ runId: personStopReceipts.runId }).from(personStopReceipts)
     .where(eq(personStopReceipts.runId, run.id)).limit(1);
   return Boolean(receipt);
@@ -152,6 +153,9 @@ const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_REC
 
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
   const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
-  if (!input.decision.effects.some(held) || !await personStoppedRun(db, { companyId: input.companyId, id: input.runId })) return input.decision;
+  // Fork: a miss alone does not drop a run-limit continuation here. It is planned, and its own start check (capStart)
+  // cancels it for the Stop unless a later turn began: the task then waits for the person, and no sweep starts it again.
+  const limitOnly = input.decision.effects.filter(held).every(effect => effect.kind === "schedule_retry" && isRunLimitContinuationCode(effect.cause));
+  if (!input.decision.effects.some(held) || !await personStoppedRun(db, { companyId: input.companyId, id: input.runId }, !limitOnly)) return input.decision;
   return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
 }

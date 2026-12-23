@@ -18,9 +18,9 @@ type Run = typeof heartbeatRuns.$inferSelect;
 export const CAP_SOURCE_STOP = { errorCode: "operator_interrupted", reason: "The previous run was stopped by a person." } as const;
 
 // Fork: a control-plane fence alone (for example, cleanup) is not a person's Stop.
-function stoppedByPerson(runId: string, result: Run["resultJson"]) {
+async function stoppedByPerson(tx: Db, run: Pick<Run, "id" | "companyId">, result: Run["resultJson"]) {
   const startup = parseObject(result?.startupCancellation);
-  return Boolean(capSourceTurnStopped(runId, result) || startup.requestedByUserId ||
+  return Boolean(await capSourceTurnStopped(tx, run, result) || startup.requestedByUserId ||
     parseObject(startup.requestedBy).type === "board" || result?.cancelledByUserId ||
     ["user", "board"].includes(String(result?.cancelledByActorType ?? result?.interruptedByActorType)) ||
     readRunCancellation(result)?.initiator.type === "user");
@@ -45,7 +45,7 @@ export async function acknowledgedCapSourceStop(tx: Db, run: Pick<Run, "id" | "c
     eq(heartbeatRuns.nativeIssueId, run.nativeIssueId), eq(heartbeatRuns.runtimeMode, "native"),
     sql`not exists (select 1 from ${heartbeatRunEvents} e where e.company_id = ${run.companyId}
       and e.run_id = ${run.id} and (e.event_type like 'turn.%' or e.event_type like 'tool.execution.%'))`));
-  return !!source && stoppedByPerson(run.retryOfRunId, source.result);
+  return !!source && stoppedByPerson(tx, { id: run.retryOfRunId, companyId: run.companyId }, source.result);
 }
 
 /** Called with the task and attempt locked, before the first turn reservation.
@@ -84,7 +84,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
   // Fork: the decision can commit before Stop lands on its still-running
   // source. Keep that row locked through promotion, claim or reservation.
-  const stopped = prior && stoppedByPerson(source, prior.result);
+  const stopped = prior && await stoppedByPerson(tx, { id: source, companyId: run.companyId }, prior.result);
   if (cause === "check" && sourceSettled && !stopped) {
     // Use the same authorities as a new turn. Governance includes linked
     // approvals (also revision requests); child reports can be held by a

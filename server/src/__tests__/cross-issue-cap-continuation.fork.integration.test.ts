@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, heartbeatRuns,
-  issueComments, issues, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
+  issueComments, issues, nativeRunFinalizations, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -145,18 +145,23 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
         controlPlaneSourceInstanceId: "cross-issue-cap-test" });
       await port.openRun({ identity: { companyId, agentId: worker.id, issueId: t.issueId, runId, sessionId: t.sessionId },
         backendKind: "mock", sourceInstanceId: runnerInstanceId });
-      const toolLimit = async () => {
-        const schemaVersion = 1;
-        const notice = {
+      const schemaVersion = 1;
+      let sourceSeq = 0;
+      const append = async (event: Pick<PrpEvent, "eventType" | "payload"> & { turnId: string; itemId?: string }) => {
+        sourceSeq += 1;
+        expect((await port.appendEvent({
           schema: `paperclip.prp.event.v${schemaVersion}`, schemaVersion, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
-          sourceEventId: `${runnerInstanceId}:${runId}:1`, sourceSeq: 1, runId, normalizedSessionId: t.sessionId,
-          turnId: `turn-${runId}`, itemId: "limit", eventType: "provider.notice.recorded", priority: 0, emittedAt: new Date().toISOString(),
-          payload: { schema: `paperclip.provider.notice.v${schemaVersion}`, noticeId: "limit", severity: "warning", category: TOOL_LIMIT,
-            scope: "turn", recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." },
-        } as PrpEvent;
-        expect((await port.appendEvent(notice)).disposition).toBe("committed");
+          sourceEventId: `${runnerInstanceId}:${runId}:${sourceSeq}`, sourceSeq, runId, normalizedSessionId: t.sessionId,
+          priority: 0, emittedAt: new Date().toISOString(), ...event,
+        } as PrpEvent)).disposition).toBe("committed");
       };
-      return { runId, port, toolLimit, token: createLocalAgentJwt(worker.id, companyId, "paperclip_runner", runId, userId)! };
+      const toolLimit = (turnId = `turn-${runId}`) => append({ turnId, itemId: "limit", eventType: "provider.notice.recorded",
+        payload: { schema: `paperclip.provider.notice.v${schemaVersion}`, noticeId: "limit", severity: "warning", category: TOOL_LIMIT,
+          scope: "turn", recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." },
+      } as unknown as Parameters<typeof append>[0]);
+      const turn = (eventType: "turn.started" | "turn.completed", turnId = `turn-${runId}`) =>
+        append({ turnId, eventType, payload: {} } as unknown as Parameters<typeof append>[0]);
+      return { runId, port, toolLimit, turn, token: createLocalAgentJwt(worker.id, companyId, "paperclip_runner", runId, userId)! };
     };
     type Run = Awaited<ReturnType<typeof start>>;
 
@@ -182,7 +187,8 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
 
     /** The run ends: the Runner reports its result and Paperclip finalizes it. */
     const end = async (t: Task, run: Run, how: "plain reply" | "extra evidence" | "real finish" | "failed" | "cancelled" | Blocker = "plain reply",
-      beforeFinalize?: () => Promise<void>, suppressImmediateRecovery = true, afterDecision?: () => Promise<void>) => {
+      beforeFinalize?: () => Promise<void>, suppressImmediateRecovery = true, afterDecision?: () => Promise<void>,
+      turnId = `turn-${run.runId}`, afterResult?: () => Promise<void>) => {
       const result: PrpStructuredRunResult = typeof how === "object"
         ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked", summary: how.unblockAction, blocker: how,
           completionClaim: { contractRevision: t.revision, objectiveSatisfied: false,
@@ -200,7 +206,8 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
           verification: [], attentionRequests: [] } as PrpStructuredRunResult;
       const terminal: PrpTerminalState = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: result.reportedWorkDisposition,
         ...(how === "failed" || how === "cancelled" ? { turnTerminalState: how, runTerminalState: how } : {}) };
-      await run.port.completeRun({ result, terminal, turnId: `turn-${run.runId}`, callerResultId: `${run.runId}:result` });
+      await run.port.completeRun({ result, terminal, turnId, callerResultId: `${run.runId}:result` });
+      await afterResult?.();
       if (afterDecision) {
         await finalizeNativeRun({ db, runId: run.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
         await afterDecision();
@@ -520,11 +527,11 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(stopped.issue.unblockDescriptor ?? null).toBeNull();
   }, 180_000);
 
-  async function expectStopped(w: Awaited<ReturnType<typeof world>>, t: Awaited<ReturnType<typeof w.task>>) {
+  async function expectStopped(w: Awaited<ReturnType<typeof world>>, t: Awaited<ReturnType<typeof w.task>>, state = "waiting_for_user") {
     const { db, companyId } = w;
     const sweep = assignedWorkSweep(db, { enqueueWakeup: heartbeatService(db).wakeup, now: () => new Date(Date.now() + 600_000) });
     const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
-    expect.soft(await taskInterruptionPresentation(db, issue!)).toMatchObject({ state: "waiting_for_user", canRetry: true });
+    expect.soft(await taskInterruptionPresentation(db, issue!)).toMatchObject({ state, canRetry: state === "waiting_for_user" });
     expect.soft(await sweep.checkIssue({ companyId, issueId: t.issueId })).toMatchObject({ verdict: { reason: "user_stop" } });
   }
 
@@ -565,7 +572,212 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${comment.id}`)), { timeout: 30_000 }).toEqual([{ status: "succeeded" }]);
   }, 120_000);
 
-  it.each(["empty pending", "missed hold", "missed turn"])("continues a quiet cap when the source mark is only a returned-input receipt: %s", async kind => {
+  type World = Awaited<ReturnType<typeof world>>;
+  type Task = Awaited<ReturnType<World["task"]>>;
+  type Run = Awaited<ReturnType<World["start"]>>;
+  const limits = ["writes to other tasks", "tool calls"] as const, serverCounts = ["one process", "several processes"] as const;
+  const eachServer = limits.flatMap(limit => serverCounts.map(count => [limit, count] as const));
+  const processes = (count: string) => vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", count === "several processes" ? "true" : "");
+  const person = { "Content-Type": "application/json" };
+  const asPerson = async (path: string, method = "GET", body?: unknown) => {
+    const response = await fetch(`${server.apiUrl}/api${path}`, { method, headers: { ...person, Cookie: cookie, Origin: server.apiUrl },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json().catch(() => null) as any };
+  };
+  const pressStop = (runId: string) => asPerson(`/heartbeat-runs/${runId}/cancel`, "POST", {});
+  const readRun = async (w: World, runId: string) =>
+    (await w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.id, runId))))[0]!;
+
+  /** A Pi run that reached the limit in a turn that is still open. */
+  async function atLimit(w: World, t: Task, limit: string, continuation?: string) {
+    const run = await w.start(t, continuation);
+    await w.db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } })
+      .where(eq(heartbeatRuns.id, run.runId));
+    await run.turn("turn.started");
+    if (limit === "tool calls") await run.toolLimit();
+    else await w.writeUntilRefused(run);
+    return run;
+  }
+  /** The scheduler takes up what the server planned behind the run, as it does when a continuation is due. */
+  async function continuations(w: World, t: Task, run: Run) {
+    for (const retry of (await w.outcome(t, run.runId)).retries) if (retry.status === "scheduled_retry") await w.promote(retry);
+    return (await w.outcome(t, run.runId)).retries;
+  }
+  /** Nothing goes on by itself: no planned run is left or starts, the page waits for the person, and the sweep stands down. */
+  async function expectNoContinuation(w: World, t: Task, run: Run, state = "waiting_for_user") {
+    const planned = await continuations(w, t, run);
+    expect.soft(planned.filter(retry => retry.status !== "cancelled" || retry.startedAt)).toEqual([]);
+    expect.soft((await w.outcome(t, run.runId)).issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+    await expectStopped(w, t, state);
+  }
+  /** Presses Stop while the run's row is held, and ends the run before the server gets to it. */
+  async function pressAsRunEnds(w: World, runId: string) {
+    let release = () => {}, held = () => {};
+    const pressed = new Promise<void>(resolve => { release = resolve; });
+    const locked = new Promise<void>(resolve => { held = resolve; });
+    const ending = w.db.transaction(async tx => {
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+      held();
+      await pressed;
+      await tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    });
+    await locked;
+    const answer = pressStop(runId);
+    await expect.poll(async () => (await w.db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks where not granted`))[0]!.waiting,
+      { timeout: 15_000 }).toBeGreaterThan(0);
+    release();
+    await ending;
+    return answer;
+  }
+
+  // The turn is over by itself, so there is nothing to interrupt. The run still runs, and the task must not go on.
+  it.each(eachServer.flatMap(([limit, count]) => ["after the turn", "as the turn ends", "as the run ends"]
+    .filter(moment => moment !== "as the turn ends" || count === "several processes").map(moment => [moment, limit, count] as const)))(
+    "a Stop %s cancels the continuation at the limit on %s (%s)", async (moment, limit, count) => {
+      processes(count);
+      const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+      let answer: ReturnType<typeof pressStop> | undefined;
+      if (moment === "as the turn ends") {
+        answer = pressStop(run.runId);
+        await expect.poll(async () => (await readRun(w, run.runId)).resultJson?.personStopAttempts, { timeout: 15_000 }).toMatchObject([{ state: "pending" }]);
+      }
+      await run.turn("turn.completed");
+      if (moment === "after the turn") await (answer = pressStop(run.runId));
+      expect((await readRun(w, run.runId)).status).toBe("running");
+      const ended = await w.end(t, run, "plain reply", undefined, true, async () => {
+        if (moment === "as the run ends") answer = pressAsRunEnds(w, run.runId);
+        await answer;
+      });
+      expect((await answer)!.status).toBe(200);
+      expect(ended.decision.reasonCode).toBe(limit === "tool calls" ? TOOL_LIMIT : CODE);
+      // The turn itself is unchanged: its result stands, and the press is not shown as an interrupt.
+      const source = await readRun(w, run.runId);
+      expect(source.status).toBe("succeeded");
+      expect(source.resultJson).not.toHaveProperty("personStop");
+      await expectNoContinuation(w, t, run);
+    }, 120_000);
+
+  it.each(eachServer)("a Stop after an earlier turn does not cancel what a later turn plans at the limit on %s (%s)", async (limit, count) => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    await run.turn("turn.completed");
+    expect((await pressStop(run.runId)).status).toBe(200);
+    const later = `turn-${run.runId}-later`;
+    await run.turn("turn.started", later);
+    if (limit === "tool calls") await run.toolLimit(later);
+    await run.turn("turn.completed", later);
+    const result = await w.end(t, run, "plain reply", undefined, true, undefined, later);
+    expect(result.retries).toHaveLength(1);
+    expect(await continuations(w, t, run)).toMatchObject([{ status: "queued" }]);
+  }, 120_000);
+
+  it.each(eachServer.flatMap(([limit, count]) => ["after the turn", "once the continuation is planned"].map(moment => [moment, limit, count] as const)))(
+    "a person's waiting message still goes on after a Stop %s at the limit on %s (%s)", async (moment, limit, count) => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    const message = await asPerson(`/issues/${t.issueId}/comments`, "POST", { body: "Please also update the changelog." });
+    expect(message.status).toBe(201);
+    await run.turn("turn.completed");
+    const press = async () => { expect((await pressStop(run.runId)).status).toBe(200); };
+    if (moment === "after the turn") await press();
+    await w.end(t, run, "plain reply", undefined, true, moment === "after the turn" ? undefined : press);
+    const planned = await continuations(w, t, run);
+    // The worker that a cancelled continuation notifies: it delivers the messages that wait on the task.
+    await heartbeatService(w.db).resumeDeferredExecutionReceipts({ companyId: w.companyId });
+    const [next] = await w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.issueId, t.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${message.body.id}`));
+    expect(next).toBeDefined();
+    expect(["queued", "running"]).toContain(next!.status);
+    expect(planned.filter(retry => retry.id !== next!.id && (retry.status !== "cancelled" || retry.startedAt))).toEqual([]);
+  }, 120_000);
+
+  it.each(serverCounts)("a Stop keeps the timer that the run itself set (%s)", async count => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, "tool calls");
+    const nextCheckAt = new Date(Date.now() + 3_600_000).toISOString();
+    const set = await fetch(`${server.apiUrl}/api/issues/${t.issueId}`, { method: "PATCH", headers: { ...person, Authorization: `Bearer ${run.token}` },
+      body: JSON.stringify({ executionPolicy: { mode: "normal", commentRequired: true, stages: [],
+        monitor: { nextCheckAt, notes: "Look at the release page again.", scheduledBy: "assignee" } } }) });
+    expect(set.status, await set.clone().text()).toBe(200);
+    await run.turn("turn.completed");
+    expect((await pressStop(run.runId)).status).toBe(200);
+    const { issue } = await w.end(t, run);
+    expect(issue).toMatchObject({ monitorNextCheckAt: new Date(nextCheckAt), monitorNotes: "Look at the release page again." });
+    expect((await continuations(w, t, run)).filter(retry => retry.status !== "cancelled" || retry.startedAt)).toEqual([]);
+    expect((await w.outcome(t, run.runId)).issue).toMatchObject({ monitorNextCheckAt: new Date(nextCheckAt) });
+  }, 120_000);
+
+  it.each(serverCounts)("a Stop while the accepted answer is still being saved lets the save finish, and the next message goes on in the same conversation (%s)", async count => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, "tool calls");
+    await run.turn("turn.completed");
+    // The answer is accepted; the finalizer, which waits for the saved files, has not run yet.
+    const { issue } = await w.end(t, run, "plain reply", undefined, true, undefined, undefined, async () => {
+      expect((await pressStop(run.runId)).status).toBe(200);
+      expect((await readRun(w, run.runId))).toMatchObject({ status: "running", resultJson: { personStop: { userId } } });
+    });
+    const [saved] = await w.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.runId));
+    expect(saved).toMatchObject({ phase: "committed", resultId: expect.any(String) });
+    expect((await readRun(w, run.runId)).status).toBe("succeeded");
+    expect(issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+    await expectNoContinuation(w, t, run, "resolved");
+    const message = await asPerson(`/issues/${t.issueId}/comments`, "POST", { body: "Please finish the remaining notes." });
+    expect(message.status).toBe(201);
+    const next = async () => w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.issueId, t.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${message.body.id}`));
+    await expect.poll(async () => (await next()).length, { timeout: 15_000 }).toBe(1);
+    expect(shouldResetTaskSessionForWake((await next())[0]!.contextSnapshot as Record<string, unknown>)).toBe(false);
+  }, 120_000);
+
+  it.each(serverCounts)("a Stop on a run that has already ended changes nothing: only the waiting continuation can be stopped (%s)", async count => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, "tool calls");
+    await run.turn("turn.completed");
+    const [planned] = (await w.end(t, run)).retries;
+    expect(planned).toMatchObject({ status: "scheduled_retry" });
+    // The page's Stop button names a run that is queued or running. The waiting continuation is neither yet.
+    expect(await asPerson(`/issues/${t.issueId}/active-run`)).toMatchObject({ status: 200, body: null });
+    expect(await asPerson(`/issues/${t.issueId}/live-runs`)).toMatchObject({ status: 200, body: [] });
+    const before = (await readRun(w, run.runId)).resultJson;
+    expect((await pressStop(run.runId)).status).toBe(200);
+    expect((await readRun(w, run.runId)).resultJson).toEqual(before);
+    expect(await continuations(w, t, run)).toMatchObject([{ id: planned!.id, status: "queued" }]);
+    expect(await asPerson(`/issues/${t.issueId}/live-runs`)).toMatchObject({ body: [{ id: planned!.id }] });
+    expect((await pressStop(planned!.id)).status).toBe(200);
+    expect(await readRun(w, planned!.id)).toMatchObject({ status: "cancelled", startedAt: null });
+  }, 120_000);
+
+  // A provider other than Pi has no Stop of one turn: Stop cancels the whole run. After the accepted result there is nothing to cancel.
+  it.each(serverCounts.flatMap(count => ["without a request id", "with a request id"].map(id => [id, count] as const)))(
+    "a Stop %s on another provider's run that has just finished cancels its continuation (%s)", async (id, count) => {
+      processes(count);
+      const w = await world("codex_app_server"), t = await w.task(), run = await w.start(t);
+      await w.writeUntilRefused(run);
+      const { retries } = await w.end(t, run, "plain reply", undefined, true, async () => {
+        const press = await asPerson(`/heartbeat-runs/${run.runId}/cancel`, "POST", id === "with a request id" ? { cancellationRequestId: randomUUID() } : {});
+        expect(press.status).toBe(200);
+      });
+      expect(retries).toMatchObject([{ scheduledRetryReason: CODE }]);
+      const source = await readRun(w, run.runId);
+      expect(source.status).toBe("succeeded");
+      expect(source.resultJson).not.toHaveProperty("executionCancellation");
+      await expectNoContinuation(w, t, run);
+    }, 120_000);
+
+  it.each(eachServer)("a second Stop, and a Stop on the waiting continuation, are answered at the limit on %s (%s)", async (limit, count) => {
+    processes(count);
+    const w = await world(), t = await w.task(), run = await atLimit(w, t, limit);
+    await run.turn("turn.completed");
+    expect((await Promise.all([pressStop(run.runId), pressStop(run.runId)])).map(press => press.status)).toEqual([200, 200]);
+    const [planned] = (await w.end(t, run)).retries;
+    expect(planned).toMatchObject({ status: "scheduled_retry" });
+    expect(await pressStop(planned!.id)).toMatchObject({ status: 200, body: { status: "cancelled" } });
+    expect(await pressStop(planned!.id)).toMatchObject({ status: 200, body: { status: "cancelled" } });
+    // The person stopped the continuation itself: the ordinary state of a stopped run.
+    await expectNoContinuation(w, t, run, "resolved");
+  }, 120_000);
+
+  it.each(["empty pending", "missed hold", "missed turn"])("continues a quiet cap when the source mark is only a returned-input receipt, and not after a press: %s", async kind => {
     const w = await world(), t = await w.task();
     const { run, retries } = await w.cappedRun(t);
     const requestedAt = new Date().toISOString(), mark = { requestedAt, userId, returned: [randomUUID()] };
@@ -576,6 +788,12 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     await w.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(receipt)}::jsonb` })
       .where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.id, run.runId)));
     const cap = retries[0]!;
+    // Nobody pressed in the first case. In the other two a person did, and the press found its turn over.
+    if (kind !== "empty pending") {
+      expect(await w.promote(cap)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
+      await expectStopped(w, t);
+      return;
+    }
     expect(await w.promote(cap)).toMatchObject({ outcome: "promoted" });
     expect(await createPostgresRunDispatchAdapter(w.db).cancelStaleQueuedRun({ companyId: w.companyId,
       runId: cap.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "not_stale" });

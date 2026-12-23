@@ -4,7 +4,8 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
 
-export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
+/** The newest turn the Runner reported for a run, open or over. */
+export async function readLatestNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
   const activeEvents = ["turn.started", "turn.accepted"];
   const [event] = await db.select({ type: heartbeatRunEvents.eventType,
     turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`,
@@ -13,7 +14,12 @@ export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: st
     inArray(heartbeatRunEvents.eventType, [...activeEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is not null`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  return event && activeEvents.includes(event.type) ? event.turnId : null;
+  return event?.turnId ? { turnId: event.turnId, active: activeEvents.includes(event.type) } : null;
+}
+
+export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
+  const latest = await readLatestNativeTurn(db, companyId, runId);
+  return latest?.active ? latest.turnId : null;
 }
 
 export type NativeCommandOwner = { bootId: string; generation: number };
