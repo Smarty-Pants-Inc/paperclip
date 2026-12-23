@@ -39,7 +39,7 @@ export function completedGithubAction(a: string): string {
         OR (${a}.result->>'code' = 'assessment_owns_check' AND EXISTS (
           SELECT 1 FROM chat_github_reviews review WHERE review.id::text = ${a}.result->>'reviewId'
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id AND review.assessment IS NOT NULL))))
-      OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('connection_changed', 'stale_head', 'pull_closed')
+      OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('connection_changed', 'stale_head', 'pull_closed', 'review_replaced')
         AND (${a}.result->>'code' <> 'stale_head' OR NOT EXISTS (
           SELECT 1 FROM chat_github_reviews review JOIN chat_deliveries delivery
             ON delivery.id::text = review.delivery_id AND delivery.endpoint_id = review.endpoint_id

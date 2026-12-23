@@ -79,6 +79,12 @@ export interface GitHubReviewEventContext {
   draft: boolean;
   labels: string[];
   previousHeadSha?: string;
+  /**
+   * Set when this `opened` context came from a `labeled` delivery: the label
+   * that delivery added. GitHub cannot create a PR with labels, so the label
+   * that completes the required set is the only notice a labeled PR gives.
+   */
+  addedLabel?: string;
   /** Latest assessed commit, which may precede several unreviewed pushes. */
   priorReviewedHeadSha?: string;
 }
