@@ -5,8 +5,9 @@ name: Refresh Lockfile (future-line, once)
 # - It runs once, on the push to future-line that lands this file. It has no schedule and no dispatch, runs only
 #   on its first attempt, and refuses any later run of this workflow or a push that does not change this file.
 #   The first run (2026-12-16T10:36:19Z) stopped when the REST branch create was refused (HTTP 403); it had only
-#   deleted the stale refresh branch. Runs created at or before that time (RE_ARMED_AFTER) do not count against
-#   the one invocation.
+#   deleted the stale refresh branch. The second one (2026-12-16T12:05:48Z) refreshed the locks. Armed once more for
+#   the upstream merge of December 23: runs created at or before that second run (RE_ARMED_AFTER) do not count
+#   against the one invocation.
 # - It never creates or deletes a branch. The branch chore/refresh-lockfile is created outside Actions, at exactly
 #   this run's GITHUB_SHA (the push's after sha), by a token that may change workflow files: the workflow token
 #   cannot create a ref when the base differs from master in workflow files. The run waits for the branch (up to
@@ -38,7 +39,7 @@ concurrency:
 env:
   BASE_BRANCH: future-line
   THIS_FILE: .github/workflows/refresh-lockfile-future-line-once.yml
-  RE_ARMED_AFTER: "2026-12-16T10:36:19Z"
+  RE_ARMED_AFTER: "2026-12-16T12:05:48Z"
   KEEPER_WAIT_SECONDS: 900
   KEEPER_POLL_SECONDS: 15
   REFRESH_BRANCH: chore/refresh-lockfile
@@ -48,6 +49,9 @@ env:
   LOCKFILES: pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml
   PROOF_FILES: tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
   SDK_PINS: tests/runner-e2e/source-sdk-public-inputs.json
+  # As on fix-line: a dependency whose range changed gets the lowest version it allows, not the newest of that hour, so the
+  # result is the same at any time and a release of today can't fail the three-day age check. Locked versions stay.
+  npm_config_resolution_mode: lowest-direct
 
 jobs:
   refresh:
