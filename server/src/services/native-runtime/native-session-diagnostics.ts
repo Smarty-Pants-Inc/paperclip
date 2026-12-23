@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { logger } from "../../middleware/logger.js";
 import { isNativeSandboxDiskFullReport } from "./native-sandbox-disk-full.js";
 
 export interface NativeDiagnosticOwner {
@@ -10,12 +12,14 @@ export interface NativeDiagnosticOwner {
 export interface NativeDiagnosticLease {
   retire(): void;
   sandboxDiskFullObserved(): boolean;
+  /** Told each time the Runner is replaced while this lease's run owns the session, also in a retained session. */
+  onRunnerReplaced(observe: (exit: RunnerReplacedDiagnostic) => void): void;
 }
 
 export type NativeIdleDiagnosticKind = "transport_close_requested" | "session_diagnostic" | "runner_replaced";
 
 /** How a runnerd replaced in-run ended: bounded fields only, never Runner text. */
-type RunnerReplacedDiagnostic = { exitCode: number | null; signal: string | null };
+export type RunnerReplacedDiagnostic = { exitCode: number | null; signal: string | null };
 
 export type WarmNativeCloseOrigin = "failed_turn" | "turn_release" | "plugin_finish_release"
   | "idle_timer" | "warm_expiry" | "warm_sweep" | "predecessor_retirement" | "instruction_preparation";
@@ -51,7 +55,7 @@ const warmCloseReasons = new Set([
 ]);
 
 type Sink = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean };
+type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean; runnerReplaced?: (exit: RunnerReplacedDiagnostic) => void };
 const sessions = new WeakMap<object, NativeSessionDiagnostics>();
 
 export class NativeSessionDiagnostics {
@@ -71,6 +75,23 @@ export class NativeSessionDiagnostics {
     this.lastOwner = { ...initialOwner };
   }
 
+  /**
+   * Diagnostics whose reports are logged. They are made here, not inside the executor: a session keeps its diagnostics for as long as it is
+   * alive, and a closure made inside the executor keeps that function's whole context (the run's control plane among it).
+   */
+  static logging(owner: NativeDiagnosticOwner, normalizedSessionId: string): NativeSessionDiagnostics {
+    return new NativeSessionDiagnostics(owner, owner,
+      (reported, diagnosticKind, detail) => {
+        const attributes = { companyId: reported.companyId, runId: reported.runId, diagnosticKind };
+        if (diagnosticKind === "runner_replaced") logger.warn({ ...attributes, ...detail }, "Native session Runner was replaced in-run");
+        else if (detail) {
+          logger.info({ ...attributes, ...detail, normalizedSessionId,
+            sessionScopeDigest: createHash("sha256").update(reported.sessionScope).digest("hex") }, "Native session transport close requested");
+        } else logger.info(attributes, "Native session diagnostic without an active run recorder");
+      },
+      failed => logger.warn({ companyId: failed.companyId, runId: failed.runId }, "Native session diagnostic recording failed"));
+  }
+
   activate(owner: NativeDiagnosticOwner, sink?: Sink): NativeDiagnosticLease {
     if (!owner.runId || owner.companyId !== this.scope.companyId || owner.sessionScope !== this.scope.sessionScope)
       throw new Error("native_diagnostic_owner_scope_mismatch");
@@ -82,6 +103,7 @@ export class NativeSessionDiagnostics {
     return {
       retire: () => { if (this.active === epoch) this.active = undefined; },
       sandboxDiskFullObserved: () => epoch.sandboxDiskFull === true,
+      onRunnerReplaced: observe => { epoch.runnerReplaced = observe; },
     };
   }
 
@@ -93,6 +115,59 @@ export class NativeSessionDiagnostics {
 
   observeClose<T>(origin: WarmNativeCloseOrigin, reason: string, close: () => T): T {
     return closeContext.run({ channel: this, origin, reason }, close);
+  }
+
+  private closeTimingsSeen: Readonly<Record<string, number>> | undefined;
+
+  /** The Runner's own step durations for a close that settled: names and whole milliseconds only, bounded, never transport text. */
+  closeTimings(timings: Readonly<Record<string, number>>): void {
+    const kept: Record<string, number> = {};
+    for (const [name, value] of Object.entries(timings).slice(0, 32)) {
+      if (/^[A-Za-z]{1,40}$/.test(name) && Number.isFinite(value) && value >= 0) kept[name] = Math.round(value);
+    }
+    this.closeTimingsSeen = kept;
+  }
+
+  /** The timings of the last settled close, once. */
+  takeCloseTimings(): Readonly<Record<string, number>> | undefined {
+    const seen = this.closeTimingsSeen;
+    this.closeTimingsSeen = undefined;
+    return seen;
+  }
+
+  private closeSettledSeen = false;
+
+  /** Fork: the transport's own receipt that a close ended in good order and its settled checkpoint is saved (onCloseSettled). */
+  closeSettled(): void {
+    this.closeSettledSeen = true;
+    this.sessionOver();
+  }
+
+  private over: true | (() => void) | undefined;
+
+  /** Fork: this session has ended. Its transport gave the receipt above, or found the Runner's process gone (onRunnerGone). */
+  sessionOver(): void {
+    const tell = this.over;
+    this.over = true;
+    if (typeof tell === "function") tell();
+  }
+
+  /** Fork: a session is open here. What was told of a transport given up while it opened speaks for no session. */
+  sessionOpened(): void {
+    this.over = undefined;
+  }
+
+  /** Fork: calls `tell` once, now or later, when the session that is open here has ended. */
+  whenSessionOver(tell: () => void): void {
+    if (this.over === true) tell();
+    else this.over = tell;
+  }
+
+  /** Fork: whether such a receipt arrived since it was last taken, once. */
+  takeCloseSettled(): boolean {
+    const seen = this.closeSettledSeen;
+    this.closeSettledSeen = false;
+    return seen;
   }
 
   /** The transport closed for a reason no owner gave (it lost its Runner), so its session is no longer live. */
@@ -138,6 +213,7 @@ export class NativeSessionDiagnostics {
   runnerReplaced(exit: { code: number | null; signal: string | null }): void {
     const exitCode = Number.isSafeInteger(exit.code) ? exit.code : null;
     const signal = typeof exit.signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(exit.signal) ? exit.signal : null;
+    this.active?.runnerReplaced?.({ exitCode, signal });
     const ended = `${exitCode === null ? "" : ` with code ${exitCode}`}${signal ? ` (signal ${signal})` : ""}`;
     this.report(() => this.reportDiagnostic(this.active?.owner ?? this.lastOwner, "runner_replaced", { exitCode, signal }));
     this.write(`[paperclip-runner] runnerd diagnostic: the runnerd this recovery replaced ended${ended || " with no exit code or signal"}\n`);

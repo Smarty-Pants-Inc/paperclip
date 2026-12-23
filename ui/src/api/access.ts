@@ -3,6 +3,14 @@ import { api, type RequestOptions } from "./client";
 
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
 
+export type InviteAgentDecision = {
+  bound: boolean;
+  agentId: string | null;
+  code: string | null;
+  message: string | null;
+  replayed?: boolean;
+};
+
 type InviteSummary = {
   id: string;
   companyId: string | null;
@@ -22,10 +30,21 @@ type InviteSummary = {
   invitedByUserName?: string | null;
   joinRequestStatus?: JoinRequest["status"] | null;
   joinRequestType?: JoinRequest["requestType"] | null;
+  /** The agent that accepting makes this person's primary agent, when the invite names one. */
+  primaryAgent?: { id: string; name: string } | null;
+  canFinishPrimaryAgent?: boolean;
+  /** Only the person's direct request can grant access again on a used link. */
+  canReplayHumanInvite?: boolean;
+  activeInviteMember?: boolean;
+  primaryAgentDecision?: InviteAgentDecision;
+};
+
+type HumanJoinRequestAccepted = JoinRequest & {
+  primaryAgent?: InviteAgentDecision;
 };
 
 type AcceptInviteInput =
-  | { requestType: "human" }
+  | { requestType: "human"; confirmPrimaryAgentId?: string | null }
   | {
     requestType: "agent";
     agentName: string;
@@ -242,10 +261,26 @@ export type CurrentBoardAccess = {
     companyId: string;
     membershipRole: HumanCompanyRole | "member" | null;
     status: "pending" | "active" | "suspended" | "archived";
+    permissionKeys?: PermissionKey[];
   }>;
   source: string;
   keyId: string | null;
 };
+
+export function evaluateBoardAccessPermission(
+  access: CurrentBoardAccess | Partial<Pick<CurrentBoardAccess, "source" | "isInstanceAdmin" | "memberships">> | undefined,
+  companyId: string,
+  permissionKey: PermissionKey,
+): "granted" | "denied" | "unknown" {
+  if (!access) return "unknown";
+  if (access.source === "local_implicit" || access.isInstanceAdmin) return "granted";
+  if (!Array.isArray(access.memberships)) return "unknown";
+  const membership =
+    access.memberships.find((item) => item.companyId === companyId && item.status === "active") ?? null;
+  if (!membership) return "denied";
+  if (!Array.isArray(membership.permissionKeys)) return "unknown";
+  return membership.permissionKeys.includes(permissionKey) ? "granted" : "denied";
+}
 
 function buildInviteListQuery(options: {
   state?: "active" | "revoked" | "accepted" | "expired";
@@ -283,12 +318,12 @@ export const accessApi = {
       input,
     ),
 
-  getInvite: (token: string) => api.get<InviteSummary>(`/invites/${token}`),
+  getInvite: (token: string, options?: RequestOptions) => api.get<InviteSummary>(`/invites/${token}`, options),
   getInviteOnboarding: (token: string) =>
     api.get<InviteOnboardingManifest>(`/invites/${token}/onboarding`),
 
   acceptInvite: (token: string, input: AcceptInviteInput) =>
-    api.post<AgentJoinRequestAccepted | JoinRequest | { bootstrapAccepted: true; userId: string }>(
+    api.post<AgentJoinRequestAccepted | HumanJoinRequestAccepted | { bootstrapAccepted: true; userId: string }>(
       `/invites/${token}/accept`,
       input,
     ),

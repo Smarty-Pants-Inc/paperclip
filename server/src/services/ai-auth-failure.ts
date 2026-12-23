@@ -1,3 +1,4 @@
+import { sql, type SQL } from "drizzle-orm";
 import { AI_PROVIDERS, AI_CONNECTION_CAPABILITIES, isAiConnectionCompatible, readProviderFailure, type AiConnectionBinding, type AiProvider } from "@paperclipai/shared";
 
 type AuthenticationFailure = {
@@ -45,13 +46,24 @@ const AUTHENTICATION_PROVIDERS = new Map<string, AiProvider>([
   ["gemini", "google"], ["antigravity", "google"], ["copilot", "github"],
 ]);
 
+/**
+ * The failure that decides an account repair. A typed account refusal that ended the run is stored apart from
+ * providerFailure, which keeps the first attempt's failure; the refusal names the fix, so it comes first.
+ */
+function accessFailure(run: AuthenticationFailure) {
+  const result = record(run.resultJson);
+  return readProviderFailure(record(result?.providerAccountRefusal)?.failure) ?? readProviderFailure(result?.providerFailure);
+}
+
 export function authenticationProvider(run: AuthenticationFailure): AiProvider | undefined {
-  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  const failure = accessFailure(run);
   if (failure?.category !== "authentication") return undefined;
   return AI_PROVIDERS.find(provider => provider === failure.provider) ?? AUTHENTICATION_PROVIDERS.get(failure.provider);
 }
 
 export function isAiAuthenticationRepairable(run: AuthenticationFailure, provider?: AiProvider): boolean {
+  const failure = accessFailure(run);
+  if (failure?.provider === "sandbox") return false;
   const failedProvider = authenticationProvider(run);
   if (provider && failedProvider && provider !== failedProvider) return false;
   return Boolean(failedProvider) || isAiAuthenticationFailure(run.errorCode) || isAiConnectionConfigurationFailure(run);
@@ -68,6 +80,39 @@ export function isAiAuthenticationFailure(code: string | null | undefined): bool
 /** Only a persisted blocked classification confirms that an inline repair owns recovery. */
 export function isAiAuthenticationBlocked(run: (AuthenticationFailure & { livenessState?: string | null }) | null | undefined): boolean {
   return run?.livenessState === "blocked" && isAiAuthenticationRepairable(run);
+}
+
+export const PROVIDER_ACCESS_FAILURE_CATEGORIES = ["authentication", "permission"] as const;
+
+/** Whether a failed run requires an AI account sign-in or reconnect (excludes sandbox and permission denials). */
+export function isAiAuthenticationActionRequired(run: AuthenticationFailure | null | undefined): boolean {
+  if (!run) return false;
+  const failure = accessFailure(run);
+  if (failure?.provider === "sandbox") return false;
+  return isAiAuthenticationRepairable(run) || failure?.category === "authentication";
+}
+
+/** Any provider authentication or permission refusal requires user action before retrying. */
+export function isProviderAccessActionRequired(run: AuthenticationFailure | null | undefined): boolean {
+  if (!run) return false;
+  const failure = accessFailure(run);
+  if (failure && (PROVIDER_ACCESS_FAILURE_CATEGORIES as readonly string[]).includes(failure.category)) return true;
+  return isAiAuthenticationRepairable(run);
+}
+
+/** SQL twin of the access readers above, for automatic-continuation queries: the stored account refusal's category,
+ * else `result_json.providerFailure.category`. */
+export function providerAccessFailureSql(alias: string): SQL {
+  const categories = sql.join(PROVIDER_ACCESS_FAILURE_CATEGORIES.map(value => sql`${value}`), sql`, `);
+  const result = sql.raw(`${alias}.result_json`);
+  return sql`coalesce(${result}#>>'{providerAccountRefusal,failure,category}', ${result}#>>'{providerFailure,category}', '') in (${categories})`;
+}
+
+/** Suppress immediate release-time recovery for blocked or failed provider access runs. */
+export function isProviderAccessRecoverySuppressed(
+  run: (AuthenticationFailure & { livenessState?: string | null }) | null | undefined,
+): boolean {
+  return (run?.livenessState === "blocked" || run?.livenessState === "failed") && isProviderAccessActionRequired(run);
 }
 
 export function aiBindingForAuthRecovery(

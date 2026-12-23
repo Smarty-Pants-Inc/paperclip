@@ -8,6 +8,7 @@ import { seedIssueDetailProjections } from "./issueDetailCache";
 import { isRestoredSavedRead } from "./persisted-query-cache";
 import {
   buildRecentIssueRunWindow,
+  chatHistoryReadKeys,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
   recentIssueActivityQueryKey,
@@ -36,7 +37,12 @@ function recentCommentsKey(ref: string): QueryKey {
 
 function isFresh(queryClient: QueryClient, key: QueryKey, now: number) {
   const state = queryClient.getQueryState(key);
-  return state?.data !== undefined && !state.isInvalidated && now - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
+  return (
+    state?.data !== undefined &&
+    !state.isInvalidated &&
+    !isRestoredSavedRead(queryClient, key) &&
+    now - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS
+  );
 }
 
 /**
@@ -49,11 +55,7 @@ export function hasFreshIssueChatFirstFrame(queryClient: QueryClient, refs: read
     const keys = [
       coreKey(ref),
       recentCommentsKey(ref),
-      recentIssueActivityQueryKey(ref),
-      recentIssueRunWindowQueryKey(ref),
-      queryKeys.issues.interactions(ref),
-      queryKeys.issues.attachments(ref),
-      queryKeys.issues.liveRuns(ref),
+      ...chatHistoryReadKeys(ref),
     ];
     if (!keys.every((key) => isFresh(queryClient, key, now))) return false;
     // The input facts of every saved recent comment, in the batches the chat reads.
@@ -136,7 +138,7 @@ export function seedIssueChatBootstrap(
     // `null` is an answer: the task has no active run.
     seedKey(queryClient, queryKeys.issues.activeRun(ref), item.activeRun, requestedAt, true);
   }
-  // Plan document and work-product projections, filled only where empty.
-  seedIssueDetailProjections(queryClient, item.issue, item.ref);
+  // Plan document and work-product projections, refreshed only when empty or stale and never with older responses.
+  seedIssueDetailProjections(queryClient, item.issue, item.ref, requestedAt);
   return true;
 }

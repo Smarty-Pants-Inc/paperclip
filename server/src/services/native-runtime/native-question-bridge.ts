@@ -17,7 +17,7 @@ import {
   type PaperclipQuestionSet,
 } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
-import { PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_UNMASKABLE, providerInputFailureCode, providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_UNMASKABLE, providerInputFailureCode, providerInputRedactor } from "../provider-input-redaction.js";
 import { unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -208,7 +208,7 @@ export async function projectNativeRuntimeRequest(input: {
       payload: toInteractionPayload(questionSet, request.requestId),
     },
     { agentId: input.binding.agentId, runId: input.binding.runId },
-    { supersedePendingSiblingInteractions: false },
+    { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
   ) as AskUserQuestionsInteraction;
   if (!existing) {
     await logActivity(input.db, {
@@ -326,8 +326,8 @@ export async function deliverNativeQuestionResponse(
   // The mask can make a text longer than the provider takes: the size is checked on what is SENT. Too long, it is not
   // sent; its delivery fails (bounded) and the person is told (question-response-delivery.ts).
   if (!deliveredQuestionResponseFits(interaction.payload.questionSet, interaction.payload.questions, masked as unknown as typeof response,
-    // The Runner applies the Codex limits to every question response except OpenCode's, which follows the portable contract.
-    { codexTextLimit: run.providerKind !== "opencode" })) {
+    // ACPX and OpenCode submit portable responses. Keep the stricter limit for unknown or older bindings.
+    { codexTextLimit: run.providerKind !== "opencode" && run.providerKind !== "acpx" })) {
     logger.warn({ reason: PROVIDER_INPUT_MASKED_TOO_LONG, runId: run.id, interactionId: interaction.id },
       "native question response not sent: masked, it is longer than the provider takes");
     throw new Error(PROVIDER_INPUT_MASKED_TOO_LONG);
@@ -340,12 +340,27 @@ export async function deliverNativeQuestionResponse(
     );
     return "queued";
   } catch (error) {
+    if (commandPayloadTooLarge(error)) {
+      // The same combined answers will never fit one runner command: retrying cannot succeed.
+      logger.warn(
+        { reason: PROVIDER_INPUT_ANSWER_TOO_LARGE, runId: run.id, interactionId: interaction.id },
+        "native question response not sent: the combined answers exceed one runner command",
+      );
+      throw new Error(PROVIDER_INPUT_ANSWER_TOO_LARGE);
+    }
     logger.warn(
       { err: error, runId: run.id, interactionId: interaction.id },
       "native question response remains durable for session recovery",
     );
     return "pending";
   }
+}
+
+function commandPayloadTooLarge(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const value = error as { code?: unknown; message?: unknown };
+  return value.code === "command_payload_too_large"
+    || (typeof value.message === "string" && value.message.includes("command_payload_too_large"));
 }
 
 async function deliverNativeQuestionResponseDurably(
@@ -409,6 +424,7 @@ export async function requestNativeQuestionRunCancellation(
   db: NativeQuestionMutationDb,
   interaction: NativeQuestionAuthorizationIdentity,
   cause: NativeQuestionCancellationCause,
+  options?: { onlyIfPending: boolean },
 ): Promise<string | null> {
   const run = await authorizedNativeRun(db, interaction);
   if (!run || !["queued", "running"].includes(run.status)) return null;
@@ -437,6 +453,15 @@ export async function requestNativeQuestionRunCancellation(
     eq(heartbeatRuns.nativeIssueId, interaction.issueId),
     eq(heartbeatRuns.runtimeMode, "native"),
     inArray(heartbeatRuns.status, ["queued", "running"]),
+    // Do not interrupt a turn that has already moved past the refused request, or replace an existing Stop.
+    options?.onlyIfPending ? sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null
+      and (select ${heartbeatRunEvents.eventType} from ${heartbeatRunEvents}
+        where ${heartbeatRunEvents.companyId} = ${interaction.companyId} and ${heartbeatRunEvents.runId} = ${run.id}
+          and ${heartbeatRunEvents.eventType} in ('runtime_request.created', 'runtime_request.resolved',
+            'runtime_request.cancelled', 'runtime_request.expired')
+          and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,request,requestId}',
+            ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,requestId}') = ${run.requestId}
+        order by ${heartbeatRunEvents.seq} desc limit 1) = 'runtime_request.created'` : undefined,
   )).returning({ id: heartbeatRuns.id }).then((rows) => rows[0]?.id ?? null);
 }
 

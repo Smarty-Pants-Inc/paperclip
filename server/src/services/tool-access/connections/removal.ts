@@ -1,3 +1,4 @@
+import { withPhotonConnectionRetirement } from "../../chat-channels/imessage-photon/company-retirement.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import { notifyVoiceChange } from "../../voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "../../chat-work-notifications.js";
@@ -14,7 +15,7 @@ import { actorBinding, connectionActorUserId } from "../actor.js";
 import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";
 import { stageSlackCloudEnrollmentIntent } from "../../chat-channels/slack/cloud-enrollment.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
-import type { ActorInfo } from "../types.js";
+import type { ActorInfo, ToolAccessMutationDb } from "../types.js"; // Fork: share the grant transaction.
 import { chatCredentialMutationLease } from "../../chat-credential-mutation-lease.js";
 import { removeSlackRegistration } from "../../chat-slack-registration-cleanup.js";
 import { chatEndpoints } from "@paperclipai/db";
@@ -200,6 +201,9 @@ async function removeConnection(
   ): Promise<ToolConnectionRemovalResult> {
     await actor?.managementContext?.reauthorize();
     const connection = await getConnectionRow(connectionId, companyId);
+    const retirement = await withPhotonConnectionRetirement(db, connection.id, connection.companyId,
+      () => removeConnectionUnlocked(connectionId, companyId, actor), connectionActorUserId(actor), actor?.managementContext);
+    if (retirement.handled) return retirement.value;
     const [endpoint] = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.connectionId, connection.id), eq(chatEndpoints.companyId, connection.companyId), eq(chatEndpoints.provider, "slack")));
     if (!endpoint) return removeConnectionUnlocked(connectionId, companyId, actor);
     return chatCredentialMutationLease(db)(endpoint, async lease => {
@@ -267,6 +271,9 @@ async function removeConnection(
       },
     });
     const signInRemoval = await antigravitySignIn.prepare(connection, grantRows, { removingConnection: true });
+    // Fork: intent gateway cleanup now runs inside the grant transaction.
+    let gatewayTokensRevoked = 0;
+    let gatewaySessionsRevoked = 0;
     const releasedWaitPublications: ActivityPublication[] = [];
     await db.transaction(async (tx) => {
       if (grantsToRevoke.length > 0) await tx
@@ -287,6 +294,7 @@ async function removeConnection(
             grantsToRevoke.map((row) => row.id),
           ),
         );
+      await removeIntentProfiles(tx); // Fork: revoke grants, intent profiles and their policies in one commit.
       // Usage limits reported on a removed account no longer hold work. The
       // release commits with the revocation, so waiting work never outlives it.
       await releaseProviderLimitWaits(tx as unknown as Db, {
@@ -384,11 +392,9 @@ async function removeConnection(
       "absent";
     let appProfileEntriesRemoved = 0;
     let appProfileBindingsRemoved = 0;
-    let gatewayTokensRevoked = 0;
-    let gatewaySessionsRevoked = 0;
-    const revokeGatewayCredentials = async (gatewayIds: string[]) => {
+    async function revokeGatewayCredentials(gatewayIds: string[], client: ToolAccessMutationDb) { // Fork: accept the caller's transaction.
       if (gatewayIds.length === 0) return;
-      const revokedTokens = await db
+      const revokedTokens = await client // Fork: keep gateway revocation atomic.
         .update(toolMcpGatewayTokens)
         .set({ revokedAt: now, updatedAt: now })
         .where(
@@ -402,7 +408,7 @@ async function removeConnection(
       gatewayTokensRevoked += revokedTokens.length;
       if (revokedTokens.length > 0) {
         gatewaySessionsRevoked += (
-          await db
+          await client // Fork: use the same transaction as the tokens.
             .update(toolGatewaySessions)
             .set({ revokedAt: now, updatedAt: now })
             .where(
@@ -418,7 +424,7 @@ async function removeConnection(
             .returning({ id: toolGatewaySessions.id })
         ).length;
       }
-    };
+    } // Fork: end shared gateway cleanup.
     if (appProfile) {
       appProfileEntriesRemoved = await db.transaction(async tx => {
         await tx.select({ id: toolProfiles.id }).from(toolProfiles)
@@ -463,57 +469,58 @@ async function removeConnection(
           .set({ status: "archived", defaultAction: "deny", updatedAt: now })
           .where(eq(toolProfiles.id, appProfile.id));
         appProfileOutcome = "archived";
-        await revokeGatewayCredentials(gatewayRows.map((row) => row.id));
+        await revokeGatewayCredentials(gatewayRows.map((row) => row.id), db); // Fork: retain the app path's existing client.
       }
     }
 
-    // Per-agent connection-intent grants and their Ask-first policies belong to
-    // this connection too; clean them up so a reconnect never inherits stale rules.
-    const intentProfiles = await db
-      .select({ id: toolProfiles.id })
-      .from(toolProfiles)
-      .where(
-        and(
-          eq(toolProfiles.companyId, connection.companyId),
-          sql`${toolProfiles.metadata}->>'source' = 'connection_intent'`,
-          sql`${toolProfiles.metadata}->>'connectionId' = ${connection.id}`,
-        ),
-      );
-    if (intentProfiles.length > 0) {
-      const intentProfileIds = intentProfiles.map((row) => row.id);
-      const intentGateways = await db
-        .select({ id: toolMcpGateways.id, profileId: toolMcpGateways.profileId })
-        .from(toolMcpGateways)
-        .where(and(
-          eq(toolMcpGateways.companyId, connection.companyId),
-          inArray(toolMcpGateways.profileId, intentProfileIds),
+    // Fork: an intent profile and both kinds of policy live and die together with the grant.
+    async function removeIntentProfiles(db: ToolAccessMutationDb) {
+      const intentProfiles = await db
+        .select({ id: toolProfiles.id })
+        .from(toolProfiles)
+        .where(
+          and(
+            eq(toolProfiles.companyId, connection.companyId),
+            sql`${toolProfiles.metadata}->>'source' = 'connection_intent'`,
+            sql`${toolProfiles.metadata}->>'connectionId' = ${connection.id}`,
+          ),
+        ).orderBy(toolProfiles.id).for("update"); // Fork: serialize against profile and grant edits.
+      if (intentProfiles.length > 0) {
+        const intentProfileIds = intentProfiles.map((row) => row.id);
+        const intentGateways = await db
+          .select({ id: toolMcpGateways.id, profileId: toolMcpGateways.profileId })
+          .from(toolMcpGateways)
+          .where(and(
+            eq(toolMcpGateways.companyId, connection.companyId),
+            inArray(toolMcpGateways.profileId, intentProfileIds),
+          ));
+        const gatewayProfileIds = new Set(intentGateways.map((row) => row.profileId));
+        await db.delete(toolProfileEntries).where(and(
+          eq(toolProfileEntries.companyId, connection.companyId),
+          inArray(toolProfileEntries.profileId, intentProfileIds),
         ));
-      const gatewayProfileIds = new Set(intentGateways.map((row) => row.profileId));
-      await db.delete(toolProfileEntries).where(and(
-        eq(toolProfileEntries.companyId, connection.companyId),
-        inArray(toolProfileEntries.profileId, intentProfileIds),
-      ));
-      await db.delete(toolProfileBindings).where(and(
-        eq(toolProfileBindings.companyId, connection.companyId),
-        inArray(toolProfileBindings.profileId, intentProfileIds),
-      ));
-      const deletableIds = intentProfileIds.filter((id) => !gatewayProfileIds.has(id));
-      const archivableIds = intentProfileIds.filter((id) => gatewayProfileIds.has(id));
-      if (deletableIds.length > 0) {
-        await db.delete(toolProfiles).where(inArray(toolProfiles.id, deletableIds));
+        await db.delete(toolProfileBindings).where(and(
+          eq(toolProfileBindings.companyId, connection.companyId),
+          inArray(toolProfileBindings.profileId, intentProfileIds),
+        ));
+        const deletableIds = intentProfileIds.filter((id) => !gatewayProfileIds.has(id));
+        const archivableIds = intentProfileIds.filter((id) => gatewayProfileIds.has(id));
+        if (deletableIds.length > 0) {
+          await db.delete(toolProfiles).where(inArray(toolProfiles.id, deletableIds));
+        }
+        if (archivableIds.length > 0) {
+          await db
+            .update(toolProfiles)
+            .set({ status: "archived", defaultAction: "deny", updatedAt: now })
+            .where(inArray(toolProfiles.id, archivableIds));
+          await revokeGatewayCredentials(intentGateways.map((row) => row.id), db); // Fork: use the removal transaction.
+        }
       }
-      if (archivableIds.length > 0) {
-        await db
-          .update(toolProfiles)
-          .set({ status: "archived", defaultAction: "deny", updatedAt: now })
-          .where(inArray(toolProfiles.id, archivableIds));
-        await revokeGatewayCredentials(intentGateways.map((row) => row.id));
-      }
+      await deleteConnectionIntentPolicies(db, {
+        companyId: connection.companyId,
+        connectionId: connection.id,
+      });
     }
-    await deleteConnectionIntentPolicies(db, {
-      companyId: connection.companyId,
-      connectionId: connection.id,
-    });
 
     // A local runtime already holds the injected credential inside a live child
     // process, so archiving rows is not enough — the process itself is an access

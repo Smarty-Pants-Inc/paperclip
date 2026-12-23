@@ -1,3 +1,4 @@
+import { initializeCompanySkills } from "./company-skills.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -26,7 +27,7 @@ import {
   heartbeatRuns,
   costEvents,
 } from "@paperclipai/db";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -38,8 +39,10 @@ import {
   rekeyCompanyIssueIdentifiers,
 } from "./issue-prefix.js";
 import { environmentService } from "./environments.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { builtInAgentService } from "./built-in-agents.js";
+import { linkCutoffActorId } from "./primary-agent-link-storage.js";
+import { announcePrimaryAgentLinksAfterSwitch, onPrimaryAgentLinkSwitchChanged } from "./primary-agent-links.js";
 import type { Company } from "@paperclipai/shared";
 
 
@@ -58,40 +61,65 @@ const SYSTEM_COMPANY_ACTOR: CompanyActivityActor = {
   runId: null,
 };
 
+type CompanyTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
+  const [agentCount] = await tx.select({ value: count() }).from(agents).where(and(
+    eq(agents.companyId, id),
+    notInArray(agents.status, ["paused", "terminated", "pending_approval"]),
+  ));
+
+  const [runCount] = await tx
+    .select({ value: count() })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, id),
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+    ));
+
+  await notifyChatInboundWakeNotices(tx, { companyId: id });
+  await tx
+    .update(agentWakeupRequests)
+    .set({
+      status: "cancelled",
+      error: "Cancelled because the company was archived",
+      finishedAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(and(
+      eq(agentWakeupRequests.companyId, id),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+      isNull(agentWakeupRequests.runId), notStopHeldAnswer,
+    ));
+
+  return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
+}
+
+/** The caller holds the company row. Ordinary archive also fences active
+ * runs; deletion refuses any run before calling this function. */
+export async function archiveCompanyInTransaction(tx: CompanyTx, id: string) {
+  await notifyRunDispatch(tx, { companyId: id });
+  await notifyGitHubCompanyChange(tx, id);
+  await notifyDeferredExecutionEligibility(tx, { companyId: id });
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
+  await notifyExternalObjectRefresh(tx, id);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+  await notifyStatusCardIssueChange(tx, id);
+  await notifyCompanyRetentionWork(tx, id);
+  await notifyChatInboundWakeNotices(tx, { companyId: id });
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
+  await tx
+    .update(companies)
+    .set({ status: "archived", updatedAt: new Date() })
+    .where(eq(companies.id, id));
+  return applyArchiveCascadeInTx(tx, id);
+}
+
 export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   const environmentsSvc = environmentService(db);
   const builtInAgents = builtInAgentService(db);
-
-  type CompanyTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-  async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
-    const [agentCount] = await tx.select({ value: count() }).from(agents).where(and(eq(agents.companyId, id), notInArray(agents.status, ["paused", "terminated", "pending_approval"])));
-
-    const [runCount] = await tx
-      .select({ value: count() })
-      .from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.companyId, id),
-        inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-      ));
-
-    await notifyChatInboundWakeNotices(tx, { companyId: id });
-    await tx
-      .update(agentWakeupRequests)
-      .set({
-        status: "cancelled",
-        error: "Cancelled because the company was archived",
-        finishedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(and(
-        eq(agentWakeupRequests.companyId, id),
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
-        isNull(agentWakeupRequests.runId), notStopHeldAnswer,
-      ));
-
-    return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
-  }
 
   async function finalizeArchive(
     id: string,
@@ -123,10 +151,12 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     status: companies.status,
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
+    stopReason: companies.stopReason,
+    stoppedAt: companies.stoppedAt,
+    aiBillingPolicy: companies.aiBillingPolicy,
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
-    spentMonthlyCents: companies.spentMonthlyCents,
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
     defaultDecisionOwnerUserId: companies.defaultDecisionOwnerUserId,
     budgetOwnerUserId: companies.budgetOwnerUserId,
@@ -137,17 +167,21 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     feedbackDataSharingConsentAt: companies.feedbackDataSharingConsentAt,
     feedbackDataSharingConsentByUserId: companies.feedbackDataSharingConsentByUserId,
     feedbackDataSharingTermsVersion: companies.feedbackDataSharingTermsVersion,
+    primaryAgentsCrossCompanyEnabled: companies.primaryAgentsCrossCompanyEnabled,
     logoAssetId: companyLogos.assetId,
     createdAt: companies.createdAt,
     updatedAt: companies.updatedAt,
   };
 
-  function enrichCompany<T extends { logoAssetId: string | null; status: string; pauseReason: string | null; lastResumedAt?: Date | null }>(company: T) {
+  function enrichCompany<
+    T extends { logoAssetId: string | null; status: string; pauseReason: string | null; spentMonthlyCents: number; lastResumedAt?: Date | null },
+  >(company: T) {
     const { lastResumedAt: _lastResumedAt, ...visible } = company;
     return {
       ...visible,
       status: company.status as Company["status"],
       pauseReason: company.pauseReason as Company["pauseReason"],
+      spentMonthlyCents: Number(company.spentMonthlyCents ?? 0),
       logoUrl: company.logoAssetId ? `/api/assets/${company.logoAssetId}/content` : null,
     };
   }
@@ -161,43 +195,34 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     };
   }
 
-  async function getMonthlySpendByCompanyIds(
-    companyIds: string[],
-    database: Pick<Db, "select"> = db,
-  ) {
-    if (companyIds.length === 0) return new Map<string, number>();
-    const { start, end } = currentUtcMonthWindow();
-    const rows = await database
-        .select({
-          companyId: costEvents.companyId,
-          spentMonthlyCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-        })
-      .from(costEvents)
-      .where(
-        and(
-          inArray(costEvents.companyId, companyIds),
-          gte(costEvents.occurredAt, start),
-          lt(costEvents.occurredAt, end),
-        ),
-      )
-      .groupBy(costEvents.companyId);
-    return new Map(rows.map((row) => [row.companyId, Number(row.spentMonthlyCents ?? 0)]));
-  }
-
-  async function hydrateCompanySpend<T extends { id: string; spentMonthlyCents: number }>(
-    rows: T[],
-    database: Pick<Db, "select"> = db,
-  ) {
-    const spendByCompanyId = await getMonthlySpendByCompanyIds(rows.map((row) => row.id), database);
-    return rows.map((row) => ({
-      ...row,
-      spentMonthlyCents: spendByCompanyId.get(row.id) ?? 0,
-    }));
+  /**
+   * The company's service accounts, read apart from the shared company query so that `list`, `listByIds` and `getById`
+   * return one shape and no directory row carries the list. A caller that reads one company for the board merges it in.
+   */
+  async function withServiceAccounts<T extends { id: string }>(database: Pick<Db, "select">, company: T) {
+    const found = await database
+      .select({ serviceAccountUserIds: companies.serviceAccountUserIds })
+      .from(companies)
+      .where(eq(companies.id, company.id))
+      .then((rows) => rows[0] ?? null);
+    return { ...company, serviceAccountUserIds: found?.serviceAccountUserIds ?? [] };
   }
 
   function getCompanyQuery(database: Pick<Db, "select">) {
+    const { start, end } = currentUtcMonthWindow();
     return database
-      .select(companySelection)
+      .select({
+        ...companySelection,
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(${costEvents.costCents}), 0)::double precision
+          from ${costEvents}
+          where ${and(
+            eq(costEvents.companyId, companies.id),
+            gte(costEvents.occurredAt, start),
+            lt(costEvents.occurredAt, end),
+          )}
+        )`,
+      })
       .from(companies)
       .leftJoin(companyLogos, eq(companyLogos.companyId, companies.id));
   }
@@ -266,11 +291,11 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     while (suffix <= MAX_ISSUE_PREFIX_ATTEMPTS) {
       const candidate = `${base}${issuePrefixSuffixForAttempt(suffix)}`;
       try {
-        const rows = await db
-          .insert(companies)
-          .values({ ...data, issuePrefix: candidate })
-          .returning();
-        return rows[0];
+        return await db.transaction(async tx => {
+          const [created] = await tx.insert(companies).values({ ...data, issuePrefix: candidate }).returning();
+          await initializeCompanySkills(tx, created!.id);
+          return created!;
+        });
       } catch (error) {
         if (!isIssuePrefixConflict(error)) throw error;
       }
@@ -282,11 +307,17 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   return {
     list: async () => {
       const rows = await getCompanyQuery(db);
-      const hydrated = await hydrateCompanySpend(rows);
-      return hydrated.map((row) => enrichCompany(row));
+      return rows.map((row) => enrichCompany(row));
     },
 
-    getById: async (id: string) => {
+    listByIds: async (ids: readonly string[]) => {
+      const uniqueIds = [...new Set(ids.filter((id) => UUID_RE.test(id)))];
+      if (uniqueIds.length === 0) return [];
+      const rows = await getCompanyQuery(db).where(inArray(companies.id, uniqueIds));
+      return rows.map((row) => enrichCompany(row));
+    },
+
+    getById: async (id: string, options: { withServiceAccounts?: boolean } = {}) => {
       // Non-UUID refs previously reached the uuid-typed query and threw a
       // DrizzleQueryError ("invalid input syntax for type uuid"), surfacing
       // as HTTP 500 from GET /api/companies/:companyId. Treat them as
@@ -296,8 +327,54 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(companies.id, id))
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
-      const [hydrated] = await hydrateCompanySpend([row], db);
-      return enrichCompany(hydrated);
+      const company = enrichCompany(row);
+      return options.withServiceAccounts === true ? withServiceAccounts(db, company) : company;
+    },
+
+    /**
+     * The setting's own route calls this after checking that a signed-in owner or instance admin sent it.
+     * The old value is read under the company's row lock, so two changes never log the same "from".
+     * One activity row per actual change; setting the value it already has writes nothing.
+     */
+    setPrimaryAgentsCrossCompany: async (id: string, enabled: boolean, actorUserId: string) => {
+      if (!UUID_RE.test(id)) return null;
+      const changed = await db.transaction(async (tx) => {
+        const [locked] = await tx
+          .select({ enabled: companies.primaryAgentsCrossCompanyEnabled })
+          .from(companies)
+          .where(eq(companies.id, id))
+          // Not a full lock: a Stop of a link holds its half and then refers to this row.
+          .for("no key update");
+        if (!locked) return null;
+        if (locked.enabled === enabled) return { publication: null };
+        await tx
+          .update(companies)
+          .set({ primaryAgentsCrossCompanyEnabled: enabled, updatedAt: new Date() })
+          .where(eq(companies.id, id));
+        const { activity, publication } = await persistActivity(tx as unknown as Db, {
+          companyId: id,
+          actorType: "user",
+          actorId: actorUserId,
+          action: "company.primary_agents_cross_company_updated",
+          entityType: "company",
+          entityId: id,
+          details: { from: locked.enabled, to: enabled },
+        });
+        // Keep the full actor on the activity. A long id must not roll back Off or its link audit.
+        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
+          kind: "company_setting", on: enabled,
+          actor: { actorType: "user", actorId: enabled ? actorUserId : linkCutoffActorId(actorUserId, activity.id) },
+        });
+        return { publication };
+      });
+      if (!changed) return null;
+      if (changed.publication) publishActivity(changed.publication);
+      // Turned back on: say hello to the other half of each link that is usable again. Nothing goes out on Off.
+      if (changed.publication && enabled) await announcePrimaryAgentLinksAfterSwitch(db, id);
+      const row = await getCompanyQuery(db)
+        .where(eq(companies.id, id))
+        .then((rows) => rows[0] ?? null);
+      return row ? enrichCompany(row) : null;
     },
 
     create: async (data: Omit<typeof companies.$inferInsert, "lastResumedAt">) => {
@@ -308,24 +385,35 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(companies.id, created.id))
         .then((rows) => rows[0] ?? null);
       if (!row) throw notFound("Company not found after creation");
-      const [hydrated] = await hydrateCompanySpend([row], db);
-      return enrichCompany(hydrated);
+      return withServiceAccounts(db, enrichCompany(row));
     },
 
     update: async (
       id: string,
       data: Partial<Omit<typeof companies.$inferInsert, "lastResumedAt">> & { logoAssetId?: string | null },
       actor: CompanyActivityActor = SYSTEM_COMPANY_ACTOR,
+      /** Set when the caller was not checked for the archive role. The status is read again under the row lock. */
+      options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
         if (data.status !== undefined || data.budgetMonthlyCents !== undefined) {
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
         }
-        const existing = await getCompanyQuery(tx)
+        const existing = await tx
+          .select({
+            id: companies.id,
+            status: companies.status,
+            logoAssetId: companyLogos.assetId,
+          })
+          .from(companies)
+          .leftJoin(companyLogos, eq(companyLogos.companyId, companies.id))
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
+          throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
+        }
 
         const { logoAssetId, ...companyPatch } = data;
         const willReactivate = existing.status !== "active" && companyPatch.status === "active";
@@ -382,7 +470,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
-          casesRekeyed: number;
         } | null = null;
         if (renamedPrefix) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
@@ -394,7 +481,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             previousIssuePrefix: renamedPrefix.fromPrefix,
             issuePrefix: renamedPrefix.toPrefix,
             issuesRekeyed: rekeyed.issues,
-            casesRekeyed: rekeyed.cases,
           };
         }
 
@@ -435,19 +521,17 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           await budgetServiceInTransaction(tx as unknown as Db, budgetPublications).upsertPolicy(id, {
             scopeType: "company", scopeId: id, amount: data.budgetMonthlyCents, isActive: data.budgetMonthlyCents > 0, windowKind: "calendar_month_utc",
           }, actor.actorType === "user" ? actor.actorId : null);
-          const [budgetUpdated] = await tx.select().from(companies).where(eq(companies.id, id));
-          Object.assign(updated, budgetUpdated);
         }
-        const [hydrated] = await hydrateCompanySpend([{
-          ...updated,
-          logoAssetId: logoAssetId === undefined ? existing.logoAssetId : logoAssetId,
-        }], tx);
+        const row = await getCompanyQuery(tx)
+          .where(eq(companies.id, id))
+          .then((rows) => rows[0] ?? null);
+        if (!row) return null;
 
         const shouldLogReactivation = willReactivate &&
           (existing.status === "archived" || agentsRestored > 0);
 
         return {
-          company: enrichCompany(hydrated),
+          company: await withServiceAccounts(tx, enrichCompany(row)),
           reactivated: shouldLogReactivation ? { agentsRestored } : null,
           archiveCascade,
           unarchived: willReactivate && existing.status === "archived",
@@ -512,36 +596,15 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         if (!existing) return null;
 
         const wasAlreadyArchived = existing.status === "archived";
-
-        if (!wasAlreadyArchived) {
-          await notifyRunDispatch(tx, { companyId: id });
-          await notifyGitHubCompanyChange(tx, id);
-          await notifyDeferredExecutionEligibility(tx, { companyId: id });
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
-          await notifyExternalObjectRefresh(tx, id);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-          await notifyStatusCardIssueChange(tx, id);
-          await notifyCompanyRetentionWork(tx, id);
-          await notifyChatInboundWakeNotices(tx, { companyId: id });
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
-          await tx
-            .update(companies)
-            .set({ status: "archived", updatedAt: new Date() })
-            .where(eq(companies.id, id));
-        }
-
-        const cascade = wasAlreadyArchived ? null : await applyArchiveCascadeInTx(tx, id);
+        const cascade = wasAlreadyArchived ? null : await archiveCompanyInTransaction(tx, id);
         if (!wasAlreadyArchived) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, id, "archived");
 
         const row = await getCompanyQuery(tx)
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
-        const [hydrated] = await hydrateCompanySpend([row], tx);
         return {
-          company: enrichCompany(hydrated),
+          company: enrichCompany(row),
           cascade,
         };
       });
@@ -557,7 +620,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return result.company;
     },
 
-    remove: (id: string) => deleteCompany(db, id),
+    remove: (id: string, actorUserId?: string | null) => deleteCompany(db, id, actorUserId),
 
     stats: () =>
       Promise.all([

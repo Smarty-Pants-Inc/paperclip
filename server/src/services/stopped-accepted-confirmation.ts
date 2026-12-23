@@ -80,19 +80,22 @@ export function confirmedNativePersonStopSql(input: {
   runtimeMode: SQLWrapper;
   resultJson: SQLWrapper;
 }): SQL<boolean> {
-  return sql<boolean>`coalesce(${input.status} = 'succeeded'
-    and ${input.runtimeMode} = 'native'
-    and jsonb_typeof(${input.resultJson}->'personStop') = 'object'
-    and jsonb_typeof(${input.resultJson}#>'{personStop,requestedAt}') = 'string'
-    and ${input.resultJson}#>>'{personStop,requestedAt}' ~ '[^[:space:]]'
-    and not (${input.resultJson}->'personStop' ? 'pending')
-    and (
-      ${input.resultJson}#>>'{personStop,interrupt,state}' = 'acknowledged'
+  // Missing JSON fields yield SQL NULL, not false. An AND chain can still
+  // scan the run's events in that case. Only unresolved requests need them.
+  return sql<boolean>`case
+    when (${input.status} = 'succeeded'
+      and ${input.runtimeMode} = 'native'
+      and jsonb_typeof(${input.resultJson}->'personStop') = 'object'
+      and jsonb_typeof(${input.resultJson}#>'{personStop,requestedAt}') = 'string'
+      and ${input.resultJson}#>>'{personStop,requestedAt}' ~ '[^[:space:]]'
+      and not (${input.resultJson}->'personStop' ? 'pending')
+    ) is not true then false
+    when ${input.resultJson}#>>'{personStop,interrupt,state}' = 'acknowledged'
       or (
         jsonb_typeof(${input.resultJson}->'personStopAttempts') = 'array'
         and ${input.resultJson}->'personStopAttempts' @> '[{"state":"acknowledged"}]'::jsonb
-      )
-      or exists (
+      ) then true
+    else exists (
         select 1 from ${heartbeatRunEvents} stop_ev
         where stop_ev.company_id = ${input.companyId}
           and stop_ev.run_id = ${input.runId}
@@ -116,8 +119,8 @@ export function confirmedNativePersonStopSql(input: {
               and stop_ev.payload#>>'{prpEvent,payload,text}' = 'Stopped.'
             )
           )
-      )
-    ), false)`;
+    )
+  end`;
 }
 
 export async function isStoppedAcceptedConfirmationRun(
@@ -244,17 +247,9 @@ export function acceptedConfirmationConsumedSql(input: {
  */
 export function stoppedRunPostedCommentSql(input: {
   requestedUuid: SQLWrapper;
+  confirmedPersonStop: SQL<boolean>;
 }): SQL<boolean> {
-  return sql<boolean>`case when (
-      ${heartbeatRuns.status} = 'cancelled'
-      or ${confirmedNativePersonStopSql({
-        companyId: heartbeatRuns.companyId,
-        runId: heartbeatRuns.id,
-        status: heartbeatRuns.status,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        resultJson: heartbeatRuns.resultJson,
-      })}
-    )
+  return sql<boolean>`case when (${heartbeatRuns.status} = 'cancelled' or ${input.confirmedPersonStop})
     and ${input.requestedUuid} is not null
     and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}
     and ${heartbeatRuns.contextSnapshot}->>'interactionStatus' = 'accepted'
@@ -277,18 +272,9 @@ export function stoppedRunPostedCommentSql(input: {
  * (`semanticToolReceipts` or `apiToolReceipts`) before stopping. Used to name
  * what the run wrote in the review-first Retry notice without hiding Retry.
  */
-export function stoppedRunCommittedToolActionSql(): SQL<boolean> {
+export function stoppedRunCommittedToolActionSql(confirmedPersonStop: SQL<boolean>): SQL<boolean> {
   return sql<boolean>`coalesce(
-    (
-      ${heartbeatRuns.status} = 'cancelled'
-      or ${confirmedNativePersonStopSql({
-        companyId: heartbeatRuns.companyId,
-        runId: heartbeatRuns.id,
-        status: heartbeatRuns.status,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        resultJson: heartbeatRuns.resultJson,
-      })}
-    )
+    (${heartbeatRuns.status} = 'cancelled' or ${confirmedPersonStop})
     and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}
     and ${heartbeatRuns.contextSnapshot}->>'interactionStatus' = 'accepted'
     and (
@@ -314,17 +300,9 @@ export function strandedAcceptedConfirmationSql(input: {
   requestedUuid: SQLWrapper;
   requestedIssueId: SQLWrapper;
   issueStatus: SQLWrapper;
+  confirmedPersonStop: SQL<boolean>;
 }): SQL<boolean> {
-  return sql<boolean>`case when (
-      ${heartbeatRuns.status} = 'cancelled'
-      or ${confirmedNativePersonStopSql({
-        companyId: heartbeatRuns.companyId,
-        runId: heartbeatRuns.id,
-        status: heartbeatRuns.status,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        resultJson: heartbeatRuns.resultJson,
-      })}
-    )
+  return sql<boolean>`case when (${heartbeatRuns.status} = 'cancelled' or ${input.confirmedPersonStop})
     and ${input.requestedUuid} is not null
     and ${input.issueStatus} not in ('done', 'cancelled')
     and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}

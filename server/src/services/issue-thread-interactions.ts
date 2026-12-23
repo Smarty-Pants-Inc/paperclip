@@ -16,16 +16,19 @@ import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
+import { resultRevisionSql } from "./queued-interaction-response.js";
 import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
+import { answerStartsNoRun, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { connectionIntentDeliveries } from "@paperclipai/db";
 import { isDeepStrictEqual } from "node:util";
@@ -34,6 +37,7 @@ import {
   asc,
   desc,
   eq,
+  getTableColumns,
   gte,
   inArray,
   isNotNull,
@@ -49,6 +53,7 @@ import {
   channels,
   chatVoiceSessions,
   authUsers,
+  companyMemberships, // Fork: an addressee is a member here.
   companySecretProposals,
   companies,
   documents,
@@ -63,6 +68,7 @@ import {
   issues,
   toolActionRequests,
   toolOauthStates,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   trackInteractionResolved,
@@ -86,12 +92,15 @@ import type {
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
   RequestConfirmationTarget,
+  RequestDecisionViewInteraction,
+  RequestDecisionViewResult,
   RequestItemVerdictsInteraction,
   RequestItemVerdictsResult,
   RequestItemVerdictsResultItem,
   RejectIssueThreadInteraction,
   SkipIssueThreadInteraction,
   RespondIssueThreadInteraction,
+  SubmitIssueThreadInteractionDecision,
   SuggestRoutineInteraction,
   SuggestRoutinePayload,
   SuggestRoutineResult,
@@ -120,6 +129,7 @@ import {
   connectionIntentResultSchema,
   createIssueThreadInteractionSchema,
   legacyIssueThreadInteractionResolverPolicyAlias,
+  normalizeAskUserQuestionsPayloadForStorage,
   normalizeIssueThreadInteractionResolverPolicy,
   rejectIssueThreadInteractionSchema,
   requestCheckboxConfirmationPayloadSchema,
@@ -129,9 +139,12 @@ import {
   requestConfirmationIssueAttachmentTargetSchema,
   requestConfirmationIssueDocumentTargetSchema,
   requestConfirmationResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultSchema,
   skipIssueThreadInteractionSchema,
+  submitIssueThreadInteractionDecisionSchema,
   suggestRoutinePayloadSchema,
   suggestRoutineResultSchema,
   proposeResponsibilityBarPayloadSchema,
@@ -183,10 +196,12 @@ import {
   ensureAssignmentIssueAccessGrant,
   readAcceptedPlanConfirmationTarget,
   runWorkspaceIsFinalized,
+  TERMINAL_HEARTBEAT_RUN_STATUSES,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,
@@ -197,6 +212,7 @@ import {
   canonicalizeStoredResolverPolicy,
   issueThreadInteractionResolutionError,
   type IssueThreadInteractionResolverRestriction,
+  conversationInteractionResponderAllowed, // Fork: agents may name only a chat's owner.
 } from "./issue-thread-interaction-resolution.js";
 import {
   createPullRequestMergeStateResolver,
@@ -243,8 +259,12 @@ type CreateInteractionOptions = {
   supersedePendingSiblingInteractions?: boolean;
   /** Supersede only the pending sibling cards with these idempotency keys: the card replaces exactly those, and the agent's other cards stay actionable. */
   supersedePendingSiblingIdempotencyKeys?: readonly string[];
+  /** Allow internal server-owned bridges (e.g. provider-native question bridge, MCP elicitation) to create human_only ask_user_questions attributed to an agent. */
+  allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
+  /** Fork: the runner tool sets it; the agent's API route needs no flag. The person an agent names must belong to the task's company, or no page lets them answer. */
+  requireMemberAddressee?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
   afterInsertInTransaction?: (tx: Db, row: IssueThreadInteractionRow) => Promise<void>;
 };
@@ -442,7 +462,7 @@ type ResolvedInteractionResult = {
   continuationIssue?: IssueWakeTarget | null;
 };
 
-type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
+export type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
 type IssueTouchDb = Pick<Db, "update" | "transaction">;
 
 function isNativeCompletionReview(
@@ -473,6 +493,7 @@ export const DEFAULT_RESOLVER_POLICY_BY_KIND: Record<
   request_confirmation: "anyone",
   request_checkbox_confirmation: "anyone",
   request_item_verdicts: "anyone",
+  request_decision_view: "anyone",
   connection_intent: "human_only",
   suggest_routine: "human_only",
   propose_responsibility_bar: "human_only",
@@ -495,12 +516,16 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  /** An agent raised an ask_user_questions card on a task owned by a person. */
+  agentQuestionOnPersonTask?: boolean;
 }) {
   const kindGovernance = args.governance[args.kind];
   const requestedPolicyInput =
     args.requested ??
-    kindGovernance?.defaultPolicy ??
-    DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind];
+    (args.agentQuestionOnPersonTask
+      ? "human_only"
+      : kindGovernance?.defaultPolicy ??
+        DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind]);
   const requestedResolverPolicy =
     normalizeIssueThreadInteractionResolverPolicy(requestedPolicyInput);
   const resolverPolicyProvenance: IssueThreadInteractionResolverPolicyProvenance =
@@ -643,11 +668,14 @@ type RequestConfirmationLikeInteraction =
 const TARGET_BOUND_INTERACTION_KINDS = [
   ...REQUEST_CONFIRMATION_INTERACTION_KINDS,
   "request_item_verdicts",
+  "request_decision_view",
 ] as const;
 type TargetBoundInteractionKind =
   (typeof TARGET_BOUND_INTERACTION_KINDS)[number];
 type TargetBoundInteraction =
-  RequestConfirmationLikeInteraction | RequestItemVerdictsInteraction;
+  | RequestConfirmationLikeInteraction
+  | RequestItemVerdictsInteraction
+  | RequestDecisionViewInteraction;
 
 const USER_COMMENT_SUPERSEDABLE_INTERACTION_KINDS = [
   ...TARGET_BOUND_INTERACTION_KINDS,
@@ -688,10 +716,14 @@ function isEquivalentCreateRequest(
   input: CreateIssueThreadInteraction,
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
+  inheritedQuestionPolicy = false,
 ) {
   return (
     row.kind === input.kind &&
-    row.requestedResolverPolicy === input.resolverPolicy &&
+    // Fork: a question's default depends on who is on the task. The card keeps the one it was made with, so a
+    // request that names no policy still finds it after the person has left the task, or after an update.
+    (row.requestedResolverPolicy === input.resolverPolicy ||
+      (inheritedQuestionPolicy && row.resolverPolicyProvenance === "inherited")) &&
     (row.addresseeAgentId ?? null) === (input.addresseeAgentId ?? null) &&
     (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId) &&
     row.continuationPolicy === input.continuationPolicy &&
@@ -795,7 +827,7 @@ function hydrateInteractionForIssue(
   );
 }
 
-function hydrateInteraction(
+export function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
   const storedRequestedResolverPolicy =
@@ -900,6 +932,17 @@ function hydrateInteraction(
           row,
         ),
       } satisfies RequestItemVerdictsInteraction;
+    case "request_decision_view":
+      return {
+        ...base,
+        kind: "request_decision_view",
+        payload: requestDecisionViewPayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          requestDecisionViewResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies RequestDecisionViewInteraction;
     case "connection_intent":
       return {
         ...base,
@@ -1001,19 +1044,11 @@ export async function assertInteractionAddresseeUserAvailable(
 ) {
   const [user] = await db.select({ id: authUsers.id }).from(authUsers)
     .where(eq(authUsers.id, userId));
-  const cloudManaged = isCloudManagedInstance();
-  // No-login installs have an implicit board, which need not have an
-  // auth row. Never infer this authority in authenticated/Cloud mode.
-  const localImplicit = userId === "local-board"
-    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
+  const actor = interactionAddresseeActor(userId); // Fork: shared with the read check below.
   // Use the normal board mutation policy, including viewer restrictions,
   // local/instance-admin eligibility and Cloud's no-stale-admin rule.
-  const decision = user || localImplicit ? await authorizationService(db).decide({
-    actor: {
-      type: "board",
-      userId,
-      source: localImplicit ? "local_implicit" : cloudManaged ? "cloud_tenant" : "session",
-    },
+  const decision = user || actor.source === "local_implicit" ? await authorizationService(db).decide({ // Fork: shared actor.
+    actor,
     action: "issue:mutate",
     resource: { type: "issue", companyId: issue.companyId, issueId: issue.id, ...issueRow },
   }) : null;
@@ -1021,6 +1056,70 @@ export async function assertInteractionAddresseeUserAvailable(
     throw unprocessable("addresseeUserId must identify a user authorized to respond in this company", {
       code: "interaction_addressee_user_unavailable",
     });
+  }
+}
+
+/** Fork: the person a card names, as the authorization service sees them when they sign in themselves. */
+function interactionAddresseeActor(userId: string) {
+  const cloudManaged = isCloudManagedInstance();
+  // No-login installs have an implicit board, which need not have an
+  // auth row. Never infer this authority in authenticated/Cloud mode.
+  const localImplicit = userId === "local-board"
+    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
+  return {
+    type: "board" as const,
+    userId,
+    source: localImplicit ? "local_implicit" as const : cloudManaged ? "cloud_tenant" as const : "session" as const,
+  };
+}
+
+/**
+ * Fork: in a chat, a card an agent makes may name only the chat's owner, whatever its kind: no one else can answer it.
+ * The runner tool and the agent's API route call this before create; a chat's owner never changes.
+ */
+export function assertAgentChatAddressee(
+  issue: { conversationAgentId?: string | null; conversationUserId?: string | null },
+  userId: string | null | undefined,
+) {
+  if (!userId || conversationInteractionResponderAllowed(issue, userId)) return;
+  throw unprocessable("Only the person in this chat can answer its cards, so no card was made. Omit addresseeUserId.", {
+    code: "interaction_chat_addressee_mismatch",
+  });
+}
+
+/**
+ * Fork: naming a person on a card never shares the task with them. An agent may name only someone who can already read
+ * the task, by the same decision that person's own read gets. Call in the insert transaction, under the task lock, so a
+ * refusal leaves no card and no grant.
+ */
+async function assertAgentNamedAddresseeAllowed(
+  tx: Db,
+  issue: { id: string; companyId: string },
+  issueRow: Record<string, unknown>,
+  userId: string,
+  requireMember: boolean,
+) {
+  await assertInteractionAddresseeUserAvailable(tx, issue, issueRow, userId);
+  const actor = interactionAddresseeActor(userId);
+  // Every page and answer route lets a signed-in person into their own companies only, an instance admin too, while the
+  // decisions here allow an instance admin everywhere. Without a membership here they could never open or answer the card.
+  if (requireMember && actor.source !== "local_implicit") {
+    const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+    if (!member) {
+      throw unprocessable("The person in addresseeUserId is not an active member of this company, so they could never answer. No card was made.",
+        { code: "interaction_addressee_user_unavailable" });
+    }
+  }
+  const read = await authorizationService(tx).decide({
+    actor,
+    action: "issue:read",
+    resource: { type: "issue", companyId: issue.companyId, issueId: issue.id },
+  });
+  if (!read.allowed) {
+    throw unprocessable("The person in addresseeUserId may not read this private task. No card was made and nothing was shared. "
+      + "Ask your lead, or name someone who can already read the task.", { code: "interaction_addressee_task_private" });
   }
 }
 
@@ -1190,6 +1289,14 @@ function normalizeCreateInteractionInput(
         },
       };
     case "request_item_verdicts":
+      return {
+        ...input,
+        payload: {
+          ...input.payload,
+          supersedeOnUserComment: input.payload.supersedeOnUserComment ?? false,
+        },
+      };
+    case "request_decision_view":
       return {
         ...input,
         payload: {
@@ -1695,6 +1802,7 @@ function deriveTargetType(interaction: IssueThreadInteraction) {
     case "request_confirmation":
     case "request_checkbox_confirmation":
     case "request_item_verdicts":
+    case "request_decision_view":
       return interaction.payload.target?.type ?? "none";
     default:
       return "none";
@@ -1729,13 +1837,13 @@ function deriveResolutionReason(interaction: IssueThreadInteraction) {
       ) {
         return interaction.result?.outcome ?? "expired";
       }
-      if (interaction.kind === "request_item_verdicts") {
+      if (interaction.kind === "request_item_verdicts" || interaction.kind === "request_decision_view") {
         return interaction.result?.outcome ?? "expired";
       }
       return "expired";
     }
     case "answered": {
-      if (interaction.kind === "request_item_verdicts") {
+      if (interaction.kind === "request_item_verdicts" || interaction.kind === "request_decision_view") {
         return interaction.result?.outcome ?? "answered";
       }
       return "answered";
@@ -1814,6 +1922,14 @@ async function fetchCreatorAgentRoleById(
   return new Map(rows.map((row) => [row.id, row.role] as const));
 }
 
+const HUMAN_RESOLVED_INTERACTION_STATUSES = new Set([
+  "accepted",
+  "rejected",
+  "answered",
+  "responded",
+  "decided",
+]);
+
 async function emitInteractionResolvedTelemetry(
   db: Pick<Db, "select">,
   interaction: IssueThreadInteraction,
@@ -1822,6 +1938,23 @@ async function emitInteractionResolvedTelemetry(
     creatorRoleByAgentId?: ReadonlyMap<string, string | null>;
   },
 ) {
+  if (
+    interaction.resolvedByUserId &&
+    HUMAN_RESOLVED_INTERACTION_STATUSES.has(interaction.status) &&
+    typeof (db as Partial<Db>).transaction === "function"
+  ) {
+    void decisionPrioritizationService(db as Db)
+      .recordBehaviorForCard({
+        companyId: interaction.companyId,
+        userId: interaction.resolvedByUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: interaction.id,
+        action: "resolved",
+        fallbackTitle: interaction.title,
+      })
+      .catch(() => {});
+  }
+
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
 
@@ -2200,6 +2333,9 @@ function normalizeQuestionAnswers(args: {
     const otherText = args.textQuestionIds?.has(answer.questionId)
       ? answer.otherText ?? ""
       : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+    if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
+      throw unprocessable(`Question ${answer.questionId} only allows listed options`);
+    }
     answerByQuestionId.set(answer.questionId, {
       questionId: answer.questionId,
       optionIds: uniqueOptionIds,
@@ -2614,7 +2750,9 @@ export function issueThreadInteractionService(
   // source-run predicate as accept so another run cannot hold a ready card back.
   async function withAcceptanceReadiness(
     interactions: IssueThreadInteraction[],
-    issueWorkspace?: { companyId: string; executionWorkspaceId: string | null },
+    issueWorkspaceOrMap?:
+      | { companyId: string; executionWorkspaceId: string | null }
+      | ReadonlyMap<string, { companyId: string; executionWorkspaceId: string | null }>,
   ): Promise<IssueThreadInteraction[]> {
     interactions = await projectGitHubInteractionErrors(db, interactions);
     const guarded = interactions.filter((interaction) =>
@@ -2627,35 +2765,140 @@ export function issueThreadInteractionService(
           && !interaction.payload.toolAction && !interaction.payload.projectGitAuthorization)),
     );
     if (guarded.length === 0) return interactions;
-    const workspace = issueWorkspace ?? await db
-      .select({
-        companyId: issues.companyId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-      })
-      .from(issues)
-      .where(and(
-        eq(issues.id, guarded[0].issueId),
-        eq(issues.companyId, guarded[0].companyId),
-      ))
-      .then((rows) => rows[0]);
-    if (!workspace?.executionWorkspaceId) return interactions;
 
-    // Only pending confirmations need checks, once per source run even if that
-    // run produced several cards. Historical interactions need no workspace queries.
-    const { companyId, executionWorkspaceId } = workspace;
-    const sourceRunIds = [...new Set(guarded.map((interaction) => interaction.sourceRunId!))];
-    const pendingRunIds = new Set<string>();
-    await Promise.all(sourceRunIds.map(async (runId) => {
-      if (!await runWorkspaceIsFinalized(db, companyId, executionWorkspaceId, runId)) {
-        pendingRunIds.add(runId);
+    const workspaceByIssueId = new Map<string, { companyId: string; executionWorkspaceId: string | null }>();
+    if (issueWorkspaceOrMap && "companyId" in issueWorkspaceOrMap) {
+      for (const interaction of guarded) {
+        workspaceByIssueId.set(interaction.issueId, issueWorkspaceOrMap);
       }
-    }));
+    } else if (issueWorkspaceOrMap) {
+      for (const [id, ws] of issueWorkspaceOrMap.entries()) {
+        workspaceByIssueId.set(id, ws);
+      }
+    }
+
+    const missingIssueIds = [...new Set(
+      guarded
+        .map((interaction) => interaction.issueId)
+        .filter((issueId) => !workspaceByIssueId.has(issueId)),
+    )];
+    if (missingIssueIds.length > 0) {
+      const missingCompanies = [...new Set(guarded.map((interaction) => interaction.companyId))];
+      const fetchedWorkspaces = await db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          executionWorkspaceId: issues.executionWorkspaceId,
+        })
+        .from(issues)
+        .where(and(
+          inUuidArray(issues.id, missingIssueIds),
+          inUuidArray(issues.companyId, missingCompanies),
+        ));
+      for (const row of fetchedWorkspaces) {
+        workspaceByIssueId.set(row.id, {
+          companyId: row.companyId,
+          executionWorkspaceId: row.executionWorkspaceId,
+        });
+      }
+    }
+
+    // Batch workspace finalization checks across all guarded interactions in the
+    // page so N workspace-backed confirmation cards execute 1 workspace_operations
+    // query (+ at most 1 heartbeat_runs query when a finalize is still marked running)
+    // instead of N per-issue queries.
+    const pairsByCompany = new Map<string, Map<string, { executionWorkspaceId: string; runId: string }>>();
+    for (const interaction of guarded) {
+      const workspace = workspaceByIssueId.get(interaction.issueId);
+      if (!workspace?.executionWorkspaceId || workspace.companyId !== interaction.companyId) continue;
+      const runId = interaction.sourceRunId!;
+      let companyPairs = pairsByCompany.get(workspace.companyId);
+      if (!companyPairs) {
+        companyPairs = new Map();
+        pairsByCompany.set(workspace.companyId, companyPairs);
+      }
+      companyPairs.set(`${workspace.executionWorkspaceId}:${runId}`, {
+        executionWorkspaceId: workspace.executionWorkspaceId,
+        runId,
+      });
+    }
+    if (pairsByCompany.size === 0) return interactions;
+
+    const pendingTriples = new Set<string>();
+    for (const [companyId, companyPairs] of pairsByCompany.entries()) {
+      const pairs = [...companyPairs.values()];
+      const uniqueRunIds = [...new Set(pairs.map((pair) => pair.runId))];
+      const uniqueWorkspaceIds = [...new Set(pairs.map((pair) => pair.executionWorkspaceId))];
+      const opRows = await db
+        .select({
+          executionWorkspaceId: workspaceOperations.executionWorkspaceId,
+          heartbeatRunId: workspaceOperations.heartbeatRunId,
+          phase: workspaceOperations.phase,
+          status: workspaceOperations.status,
+        })
+        .from(workspaceOperations)
+        .where(and(
+          eq(workspaceOperations.companyId, companyId),
+          inUuidArray(workspaceOperations.heartbeatRunId, uniqueRunIds),
+          inUuidArray(workspaceOperations.executionWorkspaceId, uniqueWorkspaceIds),
+        ))
+        .orderBy(
+          asc(workspaceOperations.startedAt),
+          asc(workspaceOperations.createdAt),
+          asc(workspaceOperations.id),
+        );
+
+      const opsByPair = new Map<string, Array<{ phase: string; status: string }>>();
+      for (const row of opRows) {
+        if (!row.executionWorkspaceId || !row.heartbeatRunId) continue;
+        const key = `${row.executionWorkspaceId}:${row.heartbeatRunId}`;
+        const list = opsByPair.get(key);
+        if (list) list.push(row);
+        else opsByPair.set(key, [row]);
+      }
+
+      const runningFinalizePairs: Array<{ executionWorkspaceId: string; runId: string }> = [];
+      for (const pair of pairs) {
+        const pairOps = opsByPair.get(`${pair.executionWorkspaceId}:${pair.runId}`);
+        if (!pairOps || pairOps.length === 0) continue;
+        let latestFinalize: { status: string } | null = null;
+        for (const op of pairOps) {
+          if (op.phase === "workspace_finalize") latestFinalize = op;
+        }
+        if (!latestFinalize) {
+          pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
+        } else if (latestFinalize.status === "running") {
+          runningFinalizePairs.push(pair);
+        }
+      }
+
+      if (runningFinalizePairs.length > 0) {
+        const runningRunIds = [...new Set(runningFinalizePairs.map((pair) => pair.runId))];
+        const runRows = await db
+          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+          .from(heartbeatRuns)
+          .where(inUuidArray(heartbeatRuns.id, runningRunIds));
+        const runStatusById = new Map(runRows.map((row) => [row.id, row.status]));
+        for (const pair of runningFinalizePairs) {
+          const runStatus = runStatusById.get(pair.runId);
+          const isTerminalOrMissing = !runStatus || TERMINAL_HEARTBEAT_RUN_STATUSES.has(runStatus);
+          if (!isTerminalOrMissing) {
+            pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
+          }
+        }
+      }
+    }
+
+    if (pendingTriples.size === 0) return interactions;
     const guardedIds = new Set(guarded.map((interaction) => interaction.id));
-    return interactions.map((interaction) =>
-      guardedIds.has(interaction.id) && pendingRunIds.has(interaction.sourceRunId!)
+    return interactions.map((interaction) => {
+      if (!guardedIds.has(interaction.id)) return interaction;
+      const workspace = workspaceByIssueId.get(interaction.issueId);
+      if (!workspace?.executionWorkspaceId) return interaction;
+      return pendingTriples.has(`${workspace.companyId}:${workspace.executionWorkspaceId}:${interaction.sourceRunId!}`)
         ? { ...interaction, acceptanceBlocker: "workspace_sync_pending" }
-        : interaction,
-    );
+        : interaction;
+    });
   }
 
   async function getForIssue(
@@ -4901,16 +5144,26 @@ export function issueThreadInteractionService(
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
       /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
       options: { withholdHeldAnswers?: boolean } = {},
+      // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
+      resultRevisions?: Map<string, string>,
     ) => {
-      const [rows, issue] = await Promise.all([
-        db
-          .select()
+      const scope = known?.companyId
+        ? and(eq(issueThreadInteractions.companyId, known.companyId), eq(issueThreadInteractions.issueId, issueId))
+        : eq(issueThreadInteractions.issueId, issueId);
+      const order = [asc(issueThreadInteractions.createdAt), asc(issueThreadInteractions.id)] as const;
+      // Ours: only a caller that keeps the receipt digest reads it; every other read keeps the plain row query.
+      const interactionRows: PromiseLike<Array<typeof issueThreadInteractions.$inferSelect & { resultSha256?: string }>> = resultRevisions
+        ? db
+          .select({
+            ...getTableColumns(issueThreadInteractions),
+            resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`),
+          })
           .from(issueThreadInteractions)
-          .where(eq(issueThreadInteractions.issueId, issueId))
-          .orderBy(
-            asc(issueThreadInteractions.createdAt),
-            asc(issueThreadInteractions.id),
-          ),
+          .where(scope)
+          .orderBy(...order)
+        : db.select().from(issueThreadInteractions).where(scope).orderBy(...order);
+      const [rows, issue] = await Promise.all([
+        interactionRows,
         known ? { status: known.status, companyId: known.companyId, executionWorkspaceId: known.executionWorkspaceId } : db
           .select({
             status: issues.status,
@@ -4926,10 +5179,46 @@ export function issueThreadInteractionService(
         ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map((row) => hydrateInteractionForIssue(row, issue))
+        .map(({ resultSha256, ...row }) => {
+          // A withheld answer was not read: it gets no receipt.
+          if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
+          return hydrateInteractionForIssue(row, issue);
+        })
         .map((interaction) => withheld.has(interaction.id) ? { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
           result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as typeof interaction : interaction);
       return withAcceptanceReadiness(interactions, issue);
+    },
+
+    listForIssues: async (
+      companyId: string,
+      issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+    ) => {
+      const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
+      const uniqueIds = [...issueById.keys()];
+      const byIssue = new Map<string, IssueThreadInteraction[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.issueId, uniqueIds),
+        ))
+        .orderBy(
+          asc(issueThreadInteractions.createdAt),
+          asc(issueThreadInteractions.id),
+        );
+      const hydratedItems: IssueThreadInteraction[] = [];
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        hydratedItems.push(hydrateInteractionForIssue(row, issue));
+      }
+      const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
+      for (const item of readyItems) {
+        byIssue.get(item.issueId)?.push(item);
+      }
+      return byIssue;
     },
 
     getById: async (interactionId: string) => {
@@ -4942,7 +5231,15 @@ export function issueThreadInteractionService(
       return row ? (await withAcceptanceReadiness([hydrateInteraction(row)]))[0] : null;
     },
 
-    listByIds: async (companyId: string, interactionIds: readonly string[]) => {
+    listByIds: async (
+      companyId: string,
+      interactionIds: readonly string[],
+      options?: {
+        preloadedIssuesById?:
+          | ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>
+          | Promise<ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>>;
+      },
+    ) => {
       const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
       if (uniqueIds.length === 0) return new Map<string, IssueThreadInteraction>();
       const rows = await db
@@ -4950,41 +5247,54 @@ export function issueThreadInteractionService(
         .from(issueThreadInteractions)
         .where(and(
           eq(issueThreadInteractions.companyId, companyId),
-          inArray(issueThreadInteractions.id, uniqueIds),
+          inUuidArray(issueThreadInteractions.id, uniqueIds),
         ));
       if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
       const issueIds = [...new Set(rows.map((row) => row.issueId))];
-      const issueRows = await db
-        .select({
-          id: issues.id,
-          status: issues.status,
-          companyId: issues.companyId,
-          executionWorkspaceId: issues.executionWorkspaceId,
-        })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
-      const issueById = new Map(issueRows.map((row) => [row.id, row]));
-      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      const preloaded = options?.preloadedIssuesById ? await options.preloadedIssuesById : null;
+      const issueById = new Map<string, { id: string; status: string; companyId: string; executionWorkspaceId: string | null }>();
+      if (preloaded) {
+        for (const issueId of issueIds) {
+          const hit = preloaded.get(issueId);
+          if (hit && hit.companyId === companyId) {
+            issueById.set(issueId, {
+              id: issueId,
+              status: hit.status,
+              companyId: hit.companyId,
+              executionWorkspaceId: hit.executionWorkspaceId,
+            });
+          }
+        }
+      }
+      const missingIssueIds = issueIds.filter((id) => !issueById.has(id));
+      if (missingIssueIds.length > 0) {
+        const issueRows = await db
+          .select({
+            id: issues.id,
+            status: issues.status,
+            companyId: issues.companyId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+          })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, missingIssueIds)));
+        for (const row of issueRows) {
+          issueById.set(row.id, row);
+        }
+      }
+      const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
         try {
-          const item = hydrateInteractionForIssue(row, issue);
-          const group = hydratedByIssue.get(row.issueId);
-          if (group) group.push(item);
-          else hydratedByIssue.set(row.issueId, [item]);
+          hydratedItems.push(hydrateInteractionForIssue(row, issue));
         } catch (error) {
           if (!(error instanceof z.ZodError)) throw error;
           // Skip unparseable legacy rows rather than failing the whole batch;
           // callers fall back to per-issue reads when an inline interaction is absent.
         }
       }
-      const readyGroups = await Promise.all(
-        [...hydratedByIssue.entries()].map(([issueId, group]) =>
-          withAcceptanceReadiness(group, issueById.get(issueId)),
-        ),
-      );
-      return new Map(readyGroups.flat().map((item) => [item.id, item]));
+      const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
+      return new Map(readyItems.map((item) => [item.id, item]));
     },
 
     recordSecretProposalExecutionResult: async (
@@ -5296,6 +5606,9 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      // Fork: the person an agent chose, by the runner tool, the API or a plugin. A card a person or the server itself
+      // addresses, and a chat question's default owner, keep the ordinary path.
+      const agentNamedUserId = actor.agentId && !actor.systemId ? data.addresseeUserId ?? null : null;
       if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
         if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
           throw unprocessable("Project GitHub authorization requires its own human consent card");
@@ -5320,13 +5633,19 @@ export function issueThreadInteractionService(
       // Chat ownership is server-owned and immutable. Ordinary human questions
       // must not depend on a model copying an opaque user identity correctly.
       let defaultAddresseeUserId: string | null = null;
-      if (data.kind === "ask_user_questions" && !data.addresseeAgentId) {
-        const [conversation] = await db
-          .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
+      let agentQuestionOnPersonTask = false;
+      if (data.kind === "ask_user_questions") {
+        const [questionIssue] = await db
+          .select({
+            agentId: issues.conversationAgentId,
+            userId: issues.conversationUserId,
+            createdByUserId: issues.createdByUserId,
+            assigneeUserId: issues.assigneeUserId,
+          })
           .from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-        if (conversation?.agentId && conversation.userId) {
-          defaultAddresseeUserId = conversation.userId;
+        if (!data.addresseeAgentId && questionIssue?.agentId && questionIssue.userId) {
+          defaultAddresseeUserId = questionIssue.userId;
           if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
             throw unprocessable("Chat questions must address the conversation owner; omit addresseeUserId", {
               code: "interaction_chat_addressee_mismatch",
@@ -5334,6 +5653,12 @@ export function issueThreadInteractionService(
           }
           data.addresseeUserId = defaultAddresseeUserId;
         }
+        // Fork: an agent's question to nobody in particular, or to a person. One it puts to another agent stays that agent's.
+        agentQuestionOnPersonTask =
+          Boolean(actor.agentId) &&
+          !actor.userId &&
+          !data.addresseeAgentId &&
+          Boolean(questionIssue?.createdByUserId || questionIssue?.assigneeUserId);
       }
       const usedDeprecatedResolverPolicyAlias =
         data.resolverPolicy === "board_or_agents" ||
@@ -5356,7 +5681,9 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        agentQuestionOnPersonTask,
       });
+      const inheritedQuestionPolicy = data.kind === "ask_user_questions" && !data.resolverPolicy;
       const normalizedData = {
         ...data,
         resolverPolicy: policy.requestedResolverPolicy,
@@ -5428,7 +5755,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (existing) {
-          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
             if (!options.replayAcceptedInteractionIds?.includes(existing.id)) {
               throw conflict(
                 "Interaction idempotency key already exists for a different request",
@@ -5441,6 +5768,18 @@ export function issueThreadInteractionService(
             return interaction;
           }
         }
+      }
+
+      if (
+        data.kind === "ask_user_questions" &&
+        actor.agentId &&
+        !options.allowAgentHumanOnlyQuestion &&
+        (data.resolverPolicy === "human_only" || data.resolverPolicy === "board_only")
+      ) {
+        throw unprocessable(
+          'Agents cannot set resolverPolicy to "human_only" on ask_user_questions; omit resolverPolicy.',
+          { code: "interaction_agent_human_only_disallowed" },
+        );
       }
 
       if (data.sourceCommentId) {
@@ -5516,7 +5855,8 @@ export function issueThreadInteractionService(
       const requiresCurrentTarget =
         data.kind === "request_confirmation" ||
         data.kind === "request_checkbox_confirmation" ||
-        data.kind === "request_item_verdicts";
+        data.kind === "request_item_verdicts" ||
+        data.kind === "request_decision_view";
 
       let created: IssueThreadInteractionRow;
       let superseded: IssueThreadInteractionRow[] = [];
@@ -5563,7 +5903,7 @@ export function issueThreadInteractionService(
             if (existing) {
               const acceptedReplay = await isEquivalentAcceptedReplay(tx as unknown as Db, existing, normalizedData, actor,
                 options.replayAcceptedInteractionIds, defaultAddresseeUserId);
-              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) && !acceptedReplay) {
+              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) && !acceptedReplay) {
                 throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
               }
               if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
@@ -5577,7 +5917,11 @@ export function issueThreadInteractionService(
           if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
             throw conflict("Cannot create an interaction on a closed issue");
           }
-          if (data.addresseeUserId) {
+          if (agentNamedUserId) {
+            // Fork: an agent's card shares nothing. A request on the API route carries the agent's own sign-in; the runner tool asks by its option.
+            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId,
+              options.requireMemberAddressee === true || actor.authorizationActor?.type === "agent");
+          } else if (data.addresseeUserId) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
           }
           if (
@@ -5732,7 +6076,7 @@ export function issueThreadInteractionService(
             .returning();
 
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
-          if (row.addresseeAgentId || row.addresseeUserId) {
+          if (!agentNamedUserId && (row.addresseeAgentId || row.addresseeUserId)) { // Fork: a person an agent named already has access.
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
             await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
               assigneeAgentId: row.addresseeAgentId, assigneeUserId: row.addresseeUserId,
@@ -5864,7 +6208,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (!existing) throw error;
-        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
           throw conflict(
             "Interaction idempotency key already exists for a different request",
             {
@@ -6419,6 +6763,167 @@ export function issueThreadInteractionService(
         await emitInteractionResolvedTelemetry(db, submission.interaction);
       }
       return submission;
+    },
+
+    submitDecisionView: async (
+      issue: { id: string; companyId: string; status?: string },
+      interactionId: string,
+      input: SubmitIssueThreadInteractionDecision,
+      actor: InteractionActor,
+      mutationOptions: InteractionResolutionMutationOptions = {},
+    ) => {
+      const data = submitIssueThreadInteractionDecisionSchema.parse(input);
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      const postCommitBoardEvents: BoardEventView[] = [];
+      let shouldTouchIssueAfterCommit = false;
+      const submission = await db.transaction(async (tx) => {
+        await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [
+          JSON.stringify(data),
+        ]);
+        const [lockedIssue] = await tx
+          .select({
+            id: issues.id,
+            companyId: issues.companyId,
+            status: issues.status,
+            identifier: issues.identifier,
+            channelId: issues.channelId,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!lockedIssue) throw interactionNotFoundError();
+        assertIssueOpenForInteractionResolution(lockedIssue);
+
+        const current = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(eq(issueThreadInteractions.id, interactionId))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+
+        if (!current) throw interactionNotFoundError();
+        if (current.companyId !== issue.companyId || current.issueId !== issue.id) {
+          throw interactionNotFoundError();
+        }
+        if (current.kind !== "request_decision_view") {
+          throw unprocessable(
+            "Only request_decision_view interactions can receive a decision view submission",
+          );
+        }
+
+        assertInteractionResolutionAllowed(current, actor);
+        if (current.status !== "pending") {
+          throw interactionTerminalError(current);
+        }
+
+        const expired = await expireStaleRequestConfirmationTarget(tx, {
+          row: current,
+          actor,
+        });
+        if (expired) {
+          return {
+            interaction: expired,
+            terminalError: interactionTerminalError({
+              status: expired.status,
+              result: expired.result,
+            }),
+          };
+        }
+
+        const interaction = hydrateInteraction(current) as RequestDecisionViewInteraction;
+        await assertRequestConfirmationTargetIsCurrent(tx, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          target: interaction.payload.target,
+          lockForUpdate: true,
+        });
+
+        await notifyChatRunMilestones(tx, current);
+        await releaseDecisionHeldExecution(tx, current);
+        await notifyIssueReviewState(tx, { companyId: issue.companyId, issueId: issue.id });
+        await mutationOptions.beforeResolveInTransaction?.(tx);
+
+        const resolvedAt = new Date();
+        const result = {
+          version: 1,
+          outcome: "submitted",
+          value: data.value,
+          summary: data.summary,
+        } satisfies RequestDecisionViewResult;
+
+        const [updated] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "answered",
+            result,
+            resolvedByAgentId: actor.agentId ?? null,
+            resolvedByRunId: actor.runId ?? null,
+            resolvedByUserId: actor.userId ?? null,
+            resolvedAt,
+            updatedAt: resolvedAt,
+          })
+          .where(
+            and(
+              eq(issueThreadInteractions.id, interactionId),
+              eq(issueThreadInteractions.status, "pending"),
+            ),
+          )
+          .returning();
+
+        if (!updated) throw interactionAlreadyResolvedError();
+
+        const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
+          tx as unknown as Db,
+          {
+            issue: {
+              id: issue.id,
+              companyId: issue.companyId,
+              channelId: lockedIssue.channelId,
+              identifier: lockedIssue.identifier,
+            },
+            interaction: updated,
+            decision: "approve",
+            actor,
+            note: data.summary,
+          },
+        );
+        if (answeredBoardEvent) {
+          postCommitBoardEvents.push(answeredBoardEvent);
+        }
+        const eventsBeforeRequeue = postCommitBoardEvents.length;
+        await requeuePoolTaskOnResolve(tx as unknown as Db, {
+          issueId: issue.id,
+          companyId: issue.companyId,
+          interaction: current,
+          actor,
+          publications: postCommitActivityPublications,
+          boardEventsOut: postCommitBoardEvents,
+        });
+        shouldTouchIssueAfterCommit = postCommitBoardEvents.length === eventsBeforeRequeue;
+
+        const resolvedInteraction = hydrateInteraction(updated) as RequestDecisionViewInteraction;
+        await mutationOptions.afterResolveInTransaction?.(tx, resolvedInteraction);
+        await enqueueTerminalIssueInteractionChatPublications(
+          tx as unknown as Db,
+          resolvedInteraction,
+        );
+        return { interaction: resolvedInteraction };
+      });
+
+      if ("terminalError" in submission && submission.terminalError) {
+        throw submission.terminalError;
+      }
+      for (const publication of postCommitActivityPublications) {
+        publishActivity(publication);
+      }
+      for (const event of postCommitBoardEvents) {
+        publishCommittedBoardEvent(event);
+      }
+      if (shouldTouchIssueAfterCommit) {
+        await touchIssue(db, issue.id, issue.companyId);
+      }
+      await emitInteractionResolvedTelemetry(db, submission.interaction);
+      return submission.interaction;
     },
 
     rejectSuggestedTasks: async (
@@ -7219,7 +7724,10 @@ export function issueThreadInteractionService(
       ) as AskUserQuestionsInteraction;
       const welcome = interaction.idempotencyKey === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`
         && !current.createdByAgentId && !current.createdByUserId;
-      const payload = welcome ? onboardingWelcomeQuestionPayload() : interaction.payload;
+      const payload = pendingReviewQuestionPayload(
+        welcome ? onboardingWelcomeQuestionPayload() : interaction.payload,
+        interaction.idempotencyKey,
+      );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
@@ -7275,7 +7783,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            ...(welcome ? { payload } : {}),
+            payload: normalizeAskUserQuestionsPayloadForStorage(payload),
             status: "answered",
             result: {
               version: 1,
@@ -7302,10 +7810,14 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
-          await tx
-            .insert(issueQuestionResponseDeliveries)
-            .values(questionResponseDeliveryValues(answered));
+          // Ours: no delivery, so no run, for an answer nobody waits for; input its turn held on the card still needs that run.
+          if (!answerStartsNoRun(answered) || (answered.sourceRunId && await cardHoldsUnsettledInput(tx as unknown as Db,
+            { companyId: issue.companyId, cardId: row.id, runId: answered.sourceRunId }))) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+            await tx
+              .insert(issueQuestionResponseDeliveries)
+              .values(questionResponseDeliveryValues(answered));
+          }
           const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
             tx as unknown as Db,
             {
@@ -7369,7 +7881,8 @@ export function issueThreadInteractionService(
       issue: { id: string; companyId: string },
       interactionId: string,
       actor: InteractionActor,
-      afterDismissed?: (tx: Db) => Promise<void>,
+      /** Runs in the dismissal's transaction; a wake it makes for this chat is returned, and carries any input the turn held on the card. */
+      afterDismissed?: (tx: Db) => Promise<string | null | void>,
     ) => {
       if (!actor.userId || actor.agentId || actor.runId || actor.systemId) {
         throw forbidden("Only a human can dismiss a request");
@@ -7405,7 +7918,11 @@ export function issueThreadInteractionService(
         const [updated] = await tx.update(issueThreadInteractions)
           .set({ dismissedAt: now, dismissedByUserId: actor.userId, updatedAt: now })
           .where(eq(issueThreadInteractions.id, interactionId)).returning();
-        await afterDismissed?.(tx as unknown as Db);
+        const dismissalWakeId = await afterDismissed?.(tx as unknown as Db);
+        // A dismissed card stays pending, so this is its close: input a chat turn held on it comes back once (on the
+        // dismissal's own wake when it made one).
+        if (cardMayReturnHeldInput(updated!)) await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: issue.companyId, cardId: interactionId,
+          mergeIntoWakeId: typeof dismissalWakeId === "string" ? dismissalWakeId : null });
         return hydrateInteraction(updated!);
       });
     },
@@ -7525,9 +8042,9 @@ export function issueThreadInteractionService(
       ) {
         throw interactionNotFoundError();
       }
-      if (current.kind !== "ask_user_questions") {
+      if (current.kind !== "ask_user_questions" && current.kind !== "request_decision_view") {
         throw unprocessable(
-          "Only ask_user_questions interactions can be cancelled",
+          "Only ask_user_questions and request_decision_view interactions can be cancelled",
         );
       }
       if (current.status !== "pending") {
@@ -7539,17 +8056,24 @@ export function issueThreadInteractionService(
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
         await notifyChatRunMilestones(tx, current);
         const resolvedAt = new Date();
+        const cancelResult = current.kind === "request_decision_view"
+          ? {
+              version: 1 as const,
+              outcome: "cancelled" as const,
+              reason,
+            }
+          : {
+              version: 1 as const,
+              answers: [],
+              cancelled: true as const,
+              cancellationReason: reason,
+              summaryMarkdown: null,
+            };
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
             status: "cancelled",
-            result: {
-              version: 1,
-              answers: [],
-              cancelled: true,
-              cancellationReason: reason,
-              summaryMarkdown: null,
-            },
+            result: cancelResult,
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,

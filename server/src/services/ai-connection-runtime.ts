@@ -1,15 +1,17 @@
+import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { type Db, companySecrets, connectionGrants } from "@paperclipai/db";
+import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema, aiRoutingHarness,
@@ -23,6 +25,7 @@ import { secretService } from "./secrets.js";
 import { decideCodexAuthMerge, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
 import { decideGrokAuthMerge } from "@paperclipai/adapter-grok-local/server";
 import { NativeEnvironmentProbeCleanupError, sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.js";
@@ -30,6 +33,7 @@ import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
+import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -41,6 +45,8 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
+
+export { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 function projectAuthConflict(files: string[]) {
   return unprocessable(
@@ -65,6 +71,8 @@ export const AI_AUTH_ENV_KEYS = [
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
+  "BOUNDLESS_API_KEY",
+  "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
   "XAI_API_KEY",
   "GROK_API_KEY",
   "GROQ_API_KEY",
@@ -134,6 +142,7 @@ export async function assertManagedAiProjectAuth(
       : provider === "openai"
         ? [".codex/config.toml"]
         : [];
+  if (!files.length) return;
   const pattern =
     "apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider[[:space:]]*=|env_key[[:space:]]*=|experimental_bearer_token|cli_auth_credentials_store";
   if (target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && files.length) {
@@ -196,34 +205,48 @@ done`,
     if (result.exitCode === 42) throw projectAuthConflict(files);
     // The check fails closed, but an unfinished check is not a found conflict.
     if (result.exitCode !== 0)
-      throw new Error(
-        `Paperclip could not check the environment's project authentication settings (${result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`}). The run did not start; it can be retried.`,
+      throw new ManagedProjectAuthCheckUnavailableError(
+        result.timedOut ? "timed out" : `exit ${result.exitCode ?? result.signal ?? "unknown"}`,
       );
     return;
   }
+  const directories: string[] = [];
   let directory =
     typeof config.cwd === "string" ? path.resolve(config.cwd) : process.cwd();
   for (;;) {
-    for (const relative of files) {
-      try {
-        const content = await readFile(path.join(directory, relative), "utf8");
-        const inspected = relative === ".codex/config.toml"
-          ? content.split(/\r?\n/).filter(line => !/^\s*#/.test(line)).join("\n")
-          : content;
-        if (
-          /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
-            inspected,
-          )
-        ) {
-          throw projectAuthConflict([relative]);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
+    directories.push(directory);
     const parent = path.dirname(directory);
     if (parent === directory) break;
     directory = parent;
+  }
+  const checks = directories.flatMap((dir) =>
+    files.map((relative) => ({
+      relative,
+      promise: readFile(path.join(dir, relative), "utf8").then(
+        (content) => ({ status: "ok" as const, content }),
+        (error: NodeJS.ErrnoException) =>
+          error.code === "ENOENT"
+            ? { status: "missing" as const }
+            : { status: "error" as const, error },
+      ),
+    })),
+  );
+  const results = await Promise.all(checks.map((check) => check.promise));
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i]!;
+    if (result.status === "missing") continue;
+    if (result.status === "error") throw result.error;
+    const relative = checks[i]!.relative;
+    const inspected = relative === ".codex/config.toml"
+      ? result.content.split(/\r?\n/).filter((line) => !/^\s*#/.test(line)).join("\n")
+      : result.content;
+    if (
+      /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
+        inspected,
+      )
+    ) {
+      throw projectAuthConflict([relative]);
+    }
   }
 }
 
@@ -238,6 +261,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    pluginWorkerManager?: PluginWorkerManager;
     config: Record<string, unknown>;
   },
 ) {
@@ -262,53 +286,176 @@ export async function prepareManagedAiRuntime(
       );
   }
   const harness = aiRoutingHarness(input.adapterType, input.config.provider, input.config.acpxAgent);
-  await assertManagedAiProjectAuth(input.config, harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider);
   const service = aiConnectionService(db);
-  let selection = await service.select({
-    ...input,
-    userId: input.responsibleUserId,
-    model: input.config.model,
-    runnerProvider: input.config.provider,
-    acpxAgent: input.config.acpxAgent,
-  });
-  const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
-  void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
-  const subscriptionFile =
-    selection.attribution.method === "subscription" &&
-    input.binding.provider !== "anthropic";
-  let home: string | undefined;
-  let releaseCredentialHome: (() => void) | undefined;
-  try {
-    const selectedGrantId = selection.grant.id;
-    selection = await service.select({
+  const [projectAuthResult, selectionResult] = await Promise.allSettled([
+    assertManagedAiProjectAuth(
+      input.config,
+      harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider,
+    ),
+    service.select({
       ...input,
       userId: input.responsibleUserId,
       model: input.config.model,
       runnerProvider: input.config.provider,
       acpxAgent: input.config.acpxAgent,
-    });
-    if (selection.grant.id !== selectedGrantId)
-      throw unprocessable(
-        "The selected default changed. Retry this execution.",
-      );
+    }),
+  ]);
+  if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
+  if (selectionResult.status === "rejected") throw selectionResult.reason;
+  const selection = selectionResult.value;
+  const { routing } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+  const { agySignIn } = selection;
+  if (agySignIn) {
+    if (harness !== "antigravity_runtime" || selection.grant.kind !== "organization" || selection.grant.credentialSecretRefs.length) {
+      throw unprocessable("An agy-managed subscription cannot use stored credentials or another harness.");
+    }
+  }
+  const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
+  if (!agySignIn) void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
+  const subscriptionFile = !agySignIn &&
+    selection.attribution.method === "subscription" &&
+    input.binding.provider !== "anthropic";
+  let home: string | undefined;
+  let releaseCredentialHome: (() => void) | undefined;
+  let releasePluginAi: (() => Promise<void>) | undefined;
+  try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
-    const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
-    const noAuth = routing?.auth === "none";
-    if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    const isPluginManaged = routing?.kind === "plugin";
+    const noAuth = Boolean(agySignIn) || routing?.auth === "none";
+    if (!noAuth && !isPluginManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
-      const [currentGrant] = await db.select({ refs: connectionGrants.credentialSecretRefs, status: connectionGrants.status })
-        .from(connectionGrants).where(and(eq(connectionGrants.companyId, input.companyId), eq(connectionGrants.id, selection.grant.id)));
-      const currentRef = currentGrant?.refs.find(ref => ref.configPath === "ai.credential");
-      if (currentGrant?.status !== "active" || currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) return undefined;
       // The share lock waits behind a rotating writer, so the read after
       // resolution sees a concurrent rotation instead of the pre-rotation
       // version. A lock takes no new row version and aborts no admission.
-      return (await db.select({ epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
-        .from(companySecrets).where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, credentialRef.secretId))).for("share"))[0];
+      const fromQuery = db
+        .select({
+          refs: connectionGrants.credentialSecretRefs,
+          status: connectionGrants.status,
+          epoch: companySecrets.aiSessionEpoch,
+          version: companySecrets.latestVersion,
+          ...(checkResponsibleDefault ? { defaultGrantId: aiProviderDefaults.grantId } : {}),
+        })
+        .from(connectionGrants);
+      if (typeof (fromQuery as { innerJoin?: unknown }).innerJoin === "function") {
+        const joinedQuery = fromQuery.innerJoin(
+          companySecrets,
+          and(
+            eq(companySecrets.companyId, connectionGrants.companyId),
+            eq(companySecrets.id, credentialRef.secretId),
+          ),
+        );
+        const queryWithDefault = checkResponsibleDefault
+          ? joinedQuery.leftJoin(
+              aiProviderDefaults,
+              and(
+                eq(aiProviderDefaults.companyId, connectionGrants.companyId),
+                eq(aiProviderDefaults.userId, input.responsibleUserId!),
+                eq(aiProviderDefaults.provider, input.binding.provider),
+              ),
+            )
+          : joinedQuery;
+        const [row] = await queryWithDefault
+          .where(
+            and(
+              eq(connectionGrants.companyId, input.companyId),
+              eq(connectionGrants.id, selection.grant.id),
+            ),
+          )
+          .for("share", { of: companySecrets });
+        if (checkResponsibleDefault && row && row.defaultGrantId !== selection.grant.id) {
+          throw unprocessable("The selected default changed. Retry this execution.");
+        }
+        if (!row || row.status !== "active") return undefined;
+        const currentRef = row.refs.find((ref) => ref.configPath === "ai.credential");
+        if (currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
+          return undefined;
+        }
+        return { epoch: row.epoch, version: row.version };
+      }
+      const [currentGrant] = await db
+        .select({ refs: connectionGrants.credentialSecretRefs, status: connectionGrants.status })
+        .from(connectionGrants)
+        .where(and(eq(connectionGrants.companyId, input.companyId), eq(connectionGrants.id, selection.grant.id)));
+      const currentRef = currentGrant?.refs.find((ref) => ref.configPath === "ai.credential");
+      if (currentGrant?.status !== "active" || currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
+        return undefined;
+      }
+      return (
+        await db
+          .select({ epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
+          .from(companySecrets)
+          .where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, credentialRef.secretId)))
+          .for("share")
+      )[0];
     };
+    const preparedPluginAi = isPluginManaged
+      ? await (async () => {
+          if (!routing?.pluginKey || routing.protocol === "bedrock") {
+            throw unprocessable("This plugin AI connection is missing its provider configuration.");
+          }
+          const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
+          return aiProviderPluginService(db, input.pluginWorkerManager).prepareRuntime(routing.pluginKey, {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            grantId: selection.grant.id,
+            agentId: input.agentId,
+            ...(typeof input.config.model === "string" && input.config.model.trim() ? { model: input.config.model.trim() } : {}),
+            protocol: routing.protocol,
+            isProbe: Boolean(input.allowUninstalledPersonal || input.allowUninstalledShared),
+          });
+        })()
+      : undefined;
+    releasePluginAi = preparedPluginAi?.release;
+    if (preparedPluginAi) {
+      // Re-verify live connection/grant/install authorization after the async
+      // worker mint so a revocation completed during prepareAiProviderRuntime
+      // never loses to an in-flight credential mint.
+      let recheckedSelection: Awaited<ReturnType<typeof service.select>>;
+      try {
+        recheckedSelection = await service.select({
+          ...input,
+          userId: input.responsibleUserId,
+          model: input.config.model,
+          runnerProvider: input.config.provider,
+          acpxAgent: input.config.acpxAgent,
+        });
+      } catch (recheckError) {
+        await releasePluginAi?.();
+        throw recheckError;
+      }
+      if (
+        recheckedSelection.connection.id !== selection.connection.id
+        || recheckedSelection.grant.id !== selection.grant.id
+      ) {
+        await releasePluginAi?.();
+        throw unprocessable("The selected AI connection changed during preparation; retry this execution.");
+      }
+    }
     const { value, freshness } = await (async () => {
-      if (noAuth) return { value: "", freshness: undefined };
+      if (preparedPluginAi) {
+        return { value: preparedPluginAi.apiKey, freshness: undefined };
+      }
+      if (noAuth) {
+        if (checkResponsibleDefault) {
+          const [currentDefault] = await db
+            .select({ grantId: aiProviderDefaults.grantId })
+            .from(aiProviderDefaults)
+            .where(
+              and(
+                eq(aiProviderDefaults.companyId, input.companyId),
+                eq(aiProviderDefaults.userId, input.responsibleUserId!),
+                eq(aiProviderDefaults.provider, input.binding.provider),
+              ),
+            )
+            .limit(1);
+          if (currentDefault?.grantId !== selection.grant.id) {
+            throw unprocessable("The selected default changed. Retry this execution.");
+          }
+        }
+        return { value: "", freshness: undefined };
+      }
       // Recovering a rotated quota token can advance the secret version during
       // the first read. Re-read the saved credential, retaining the epoch guard
       // against a concurrent reconnect or explicit rotation.
@@ -323,7 +470,7 @@ export async function prepareManagedAiRuntime(
       }
       throw unprocessable("The AI credential changed during preparation; retry this execution");
     })();
-    const antigravitySubscription = harness === "antigravity_runtime" && selection.attribution.method === "subscription";
+    const antigravitySubscription = !agySignIn && harness === "antigravity_runtime" && selection.attribution.method === "subscription";
     const originalCredential = antigravitySubscription ? sanitizeAntigravityCredential(value) : value;
     home = await mkdtemp(
       path.join(
@@ -355,7 +502,7 @@ export async function prepareManagedAiRuntime(
         { mode: 0o600 },
       );
     if (!routing && subscriptionFile && !antigravitySubscription) await writeFile(authFile, value, { mode: 0o600 });
-    else if (!routing && !subscriptionFile) env[capability.envKey] = value;
+    else if (!routing && !subscriptionFile && !agySignIn) env[capability.envKey] = value;
     if (
       !routing && input.binding.provider === "openai" && harness === "codex_local" &&
       selection.attribution.method === "api_key"
@@ -386,20 +533,28 @@ export async function prepareManagedAiRuntime(
         security: { auth: { selectedType: "gemini-api-key" } },
       }), { mode: 0o600 });
     }
-    if (harness === "antigravity_runtime") {
+    if (harness === "antigravity_runtime" && !agySignIn) {
       // Native Antigravity reads this explicit auth selection beneath GEMINI_HOME.
       // The selected AI connection owns this disposable home, not a browser login.
       env.GEMINI_HOME = providerHome;
       const antigravityHome = path.join(providerHome, "antigravity-acp");
       await mkdir(antigravityHome, { mode: 0o700 });
+      const aiMetadata = selection.connection.config?.ai as { usePaidCredits?: boolean } | undefined;
+      const usePaidCredits = aiMetadata?.usePaidCredits !== false;
       await writeFile(path.join(antigravityHome, "settings.json"), JSON.stringify({
         auth: { type: antigravitySubscription ? "oauth-personal" : "gemini-api-key" },
+        ...(antigravitySubscription && !usePaidCredits ? { usePaidCredits: false } : {}),
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const projected = routing ? managedProviderRouting(routing, harness, value, typeof input.config.model === "string" ? input.config.model : "") : undefined;
+    const effectiveRouting = preparedPluginAi && routing
+      ? { ...routing, baseUrl: preparedPluginAi.baseUrl }
+      : routing;
+    const effectiveModel = preparedPluginAi?.model
+      ?? (typeof input.config.model === "string" ? input.config.model : "");
+    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
     if (projected) {
-      const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+      const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
       if (projected.env.ANTHROPIC_CUSTOM_HEADERS && customHeaders !== undefined) {
         // Preserve secret references until adapter resolution; the adapter merges
@@ -412,7 +567,7 @@ export async function prepareManagedAiRuntime(
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
-    if (attribution.method === "subscription") {
+    if (attribution.method === "subscription" && !agySignIn) {
       const subscription = {
         companyId: input.companyId, connectionId: selection.connection.id, grantId: selection.grant.id,
         provider: selection.attribution.provider, name: selection.connection.name,
@@ -423,16 +578,17 @@ export async function prepareManagedAiRuntime(
       void refreshSubscriptionConnection(db, subscription, attribution.subscriptionId);
     }
     const generation = createHash("sha256")
-      .update(originalCredential)
+      .update(agySignIn ? JSON.stringify(agySignIn) : originalCredential)
       .digest("hex")
       .slice(0, 16);
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
+      await releasePluginAi?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
       releaseCredentialHome?.();
@@ -599,7 +755,18 @@ export async function prepareManagedAiRuntime(
       }
     })().finally(() => { cleanupRunning = undefined; });
     return {
+      // A speculative acquisition can outlive authorization. Re-select for the
+      // consuming turn, including the current default, membership and install.
+      async isCurrentForHandoff(turn: Parameters<typeof service.select>[0]): Promise<boolean> {
+        const current = await service.select(turn);
+        if (!isDeepStrictEqual(current, selection)) return false;
+        // A rotation need not change the grant, reference or session epoch.
+        if (!freshness) return true; // Plugin-managed or no stored credential.
+        const live = await readFreshness();
+        return !!live && live.epoch === freshness.epoch && live.version === freshness.version;
+      },
       sessionIdentity,
+      ...(agySignIn ? { agySignIn } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
@@ -612,6 +779,7 @@ export async function prepareManagedAiRuntime(
       } : {}),
       config: {
         ...input.config,
+        ...(preparedPluginAi?.model ? { model: preparedPluginAi.model } : {}),
         ...projected?.config,
         ...(routing ? { managedAiRouting: routing } : {}),
         env,
@@ -620,17 +788,28 @@ export async function prepareManagedAiRuntime(
       attribution,
       accountName: selection.connection.name,
       accountOwnerUserId: selection.grant.subjectUserId,
+      // An organization grant: the company's own account. Its identity still names the responsible person, as on
+      // every surface; only the task-session decision may continue it for another person (managed-ai-session-personal-use.ts).
+      ...(selection.grant.kind === "organization" ? { sharedIdentity: true as const } : {}),
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
-      ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
+      ...((antigravitySubscription || agySignIn) && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
       home,
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();
     throw error;
   }
+}
+
+export const NATIVE_PROBE_CLEANUP_PENDING = "native_probe_cleanup_pending";
+
+/** A test without a managed AI connection reports the Runner's own error. */
+export function isNativeProbeCleanupPending(error: unknown): boolean {
+  return error instanceof NativeEnvironmentProbeCleanupError || error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === NATIVE_PROBE_CLEANUP_PENDING;
 }
 
 export async function withManagedAiProbe<T>(
@@ -651,7 +830,7 @@ export async function withManagedAiProbe<T>(
       const retryCleanup = (error as { retryCleanup?: () => Promise<void> }).retryCleanup;
       retainAiCredentialCleanup({ scope: runtime.retainedCleanupScope!, home: runtime.home && path.join(runtime.home, "provider"), cleanup: runtime.cleanup, retired: error.retired,
         ...(typeof retryCleanup === "function" ? { retryRetirement: () => retryCleanup.call(error) } : {}) });
-      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: "native_probe_cleanup_pending" });
+      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: NATIVE_PROBE_CLEANUP_PENDING });
     }
     throw error;
   } finally {

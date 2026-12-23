@@ -27,6 +27,9 @@ on:
     paths:
       - "**/package.json"
       - "**/pnpm-workspace.yaml"
+      # The same lock inputs the drift check below compares: a patch or .npmrc change alone also moves the lock.
+      - "patches/**"
+      - ".npmrc"
 
 concurrency:
   group: refresh-lockfile-fix-line-ongoing
@@ -43,6 +46,10 @@ env:
   LOCKFILES: pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml
   PROOF_FILES: tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
   SDK_PINS: tests/runner-e2e/source-sdk-public-inputs.json
+  # A dependency whose range changed gets the lowest version it allows, not the newest of that hour: the result is the
+  # same at any time, and a release of today can't fail the three-day age check (Dec 22: @vitejs/plugin-react 6.4.0,
+  # an hour old, would have stopped the refresh after an upstream merge). Versions already locked stay as they are.
+  npm_config_resolution_mode: lowest-direct
 
 jobs:
   refresh:

@@ -1,9 +1,13 @@
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { isDeepStrictEqual } from "node:util";
 import { writePluginJobChange } from "./plugin-job-work-notifications.js";
-import { asc, eq, isNull, ne, sql, and } from "drizzle-orm";
+import { asc, eq, inArray, isNull, ne, sql, and } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
+  companySkills,
+  pluginManagedResources,
   plugins,
   pluginConfig,
   pluginCompanySettings,
@@ -97,6 +101,7 @@ export function pluginRegistryService(db: Db) {
   async function writeWorkspaceProviderChange<T>(pluginId: string, reconsiderWorkspaces: boolean, write: (database: Db) => Promise<T>): Promise<T> {
     return db.transaction(async tx => {
       await notifyExternalObjectRefresh(tx);
+      await notifyPluginAvailability(tx);
       if (reconsiderWorkspaces) await notifyDeliveryWork(tx, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
       if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId);
       return write(tx as unknown as Db);
@@ -112,6 +117,24 @@ export function pluginRegistryService(db: Db) {
       await pluginJobStore(database).cancelUnstartedRuns(row.id, `Plugin is no longer ready (status: ${row.status})`);
     }
     return row;
+  }
+
+  // Only an explicit manifest change or uninstall withdraws a managed
+  // skill. Keep its version and binding for pinned runs and reinstalls.
+  async function reconcileSkillDeclarations(database: Pick<Db, "select" | "update">, pluginId: string, manifest?: PaperclipPluginManifestV1) {
+    const keys = manifest?.skills?.map(skill => skill.skillKey) ?? [];
+    const declared = keys.length ? inArray(pluginManagedResources.resourceKey, keys) : sql`false`;
+    await database.update(companySkills).set({
+      metadata: sql`case when ${declared} then ${companySkills.metadata} - 'skillSourceState'
+        else coalesce(${companySkills.metadata}, '{}'::jsonb) || '{"skillSourceState":"removed"}'::jsonb end`,
+      updatedAt: new Date(),
+    }).from(pluginManagedResources).where(and(
+      eq(pluginManagedResources.pluginId, pluginId),
+      eq(pluginManagedResources.companyId, companySkills.companyId),
+      eq(pluginManagedResources.resourceKind, "skill"),
+      eq(pluginManagedResources.resourceId, companySkills.id),
+      sql`(${declared}) = coalesce(${companySkills.metadata}->>'skillSourceState' = 'removed', false)`,
+    ));
   }
 
   async function nextInstallOrder(): Promise<number> {
@@ -181,22 +204,16 @@ export function pluginRegistryService(db: Db) {
 
         // Reinstall after soft-delete: reactivate the existing row so plugin-scoped
         // data and references remain stable across uninstall/reinstall cycles.
-        return db
-          .update(plugins)
-          .set({
+        return db.transaction(async tx => {
+          const [row] = await tx.update(plugins).set({
             packageName: input.packageName,
             packagePath: options.idempotent ? existing.packagePath : input.packagePath ?? null,
-            version: manifest.version,
-            apiVersion: manifest.apiVersion,
-            categories: manifest.categories,
-            manifestJson: manifest,
-            status: "installed" as PluginStatus,
-            lastError: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(plugins.id, existing.id))
-          .returning()
-          .then((rows) => rows[0] ?? null)
+            version: manifest.version, apiVersion: manifest.apiVersion, categories: manifest.categories,
+            manifestJson: manifest, status: "installed", lastError: null, updatedAt: new Date(),
+          }).where(eq(plugins.id, existing.id)).returning();
+          await reconcileSkillDeclarations(tx, existing.id, manifest);
+          return row ?? null;
+        })
           .finally(announcePluginManifestChange);
       }
 
@@ -269,13 +286,11 @@ export function pluginRegistryService(db: Db) {
 
       const workspaceProviderChanged = data.manifest !== undefined
         && !isDeepStrictEqual(plugin.manifestJson.workspaceProvider, data.manifest.workspaceProvider);
-      return writeWorkspaceProviderChange(id, workspaceProviderChanged, database => database
-        .update(plugins)
-        .set(setClause)
-        .where(eq(plugins.id, id))
-        .returning()
-        .then((rows) => data.status === undefined ? rows[0] ?? null : cancelUnstartedJobRuns(database, rows[0] ?? null)))
-        .finally(announcePluginManifestChange);
+      return writeWorkspaceProviderChange(id, workspaceProviderChanged, async database => {
+        const [row] = await database.update(plugins).set(setClause).where(eq(plugins.id, id)).returning();
+        if (data.manifest) await reconcileSkillDeclarations(database, id, data.manifest);
+        return data.status === undefined ? row ?? null : cancelUnstartedJobRuns(database, row ?? null);
+      }).finally(announcePluginManifestChange);
     },
 
     // ----- Status ---------------------------------------------------------
@@ -319,6 +334,22 @@ export function pluginRegistryService(db: Db) {
         .then((rows) => cancelUnstartedJobRuns(database, rows[0] ?? null)));
     },
 
+    wasOperatorDisabled: async (pluginId: string): Promise<boolean> => {
+      const [disabled] = await db
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.entityType, "plugin"),
+            eq(activityLog.entityId, pluginId),
+            eq(activityLog.action, "plugin.disabled"),
+            inArray(activityLog.actorType, ["user", "system"]),
+          ),
+        )
+        .limit(1);
+      return Boolean(disabled);
+    },
+
     // ----- Uninstall / Remove --------------------------------------------
 
     /**
@@ -335,6 +366,8 @@ export function pluginRegistryService(db: Db) {
       return writePluginJobChange(db, async db => {
         await notifyExternalObjectRefresh(db);
         if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(db, id);
+        await db.select({ id: plugins.id }).from(plugins).where(eq(plugins.id, id)).for("update");
+        await reconcileSkillDeclarations(db, id);
         if (removeData) {
           // Hard delete – plugin_config cascades via FK onDelete
           return db
@@ -399,6 +432,7 @@ export function pluginRegistryService(db: Db) {
         const db = tx as unknown as Db;
         if (crossProcessWorkEnabled()) await notifyPluginWorkerSync(tx, pluginId, companyId);
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");
@@ -442,6 +476,7 @@ export function pluginRegistryService(db: Db) {
       return db.transaction(async tx => {
         const db = tx as unknown as Db;
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");
@@ -525,6 +560,7 @@ export function pluginRegistryService(db: Db) {
       return db.transaction(async tx => {
         const db = tx as unknown as Db;
         await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(db);
         await notifyExternalObjectRefresh(db, companyId);
         const plugin = await getById(pluginId, db);
         if (!plugin) throw notFound("Plugin not found");
@@ -646,49 +682,31 @@ export function pluginRegistryService(db: Db) {
       pluginId: string,
       input: Omit<typeof pluginEntities.$inferInsert, "id" | "pluginId" | "createdAt" | "updatedAt">,
     ) => {
-      // Drizzle doesn't support pg-specific onConflictDoUpdate easily in the insert() call
-      // with complex where clauses, so we do it manually.
-      // Match the per-tenant uniqueness of `plugin_entities_external_idx`
+      // Atomic upsert against `plugin_entities_external_idx`
       // (companyId, pluginId, entityType, externalId) with NULLS NOT DISTINCT
-      // semantics: two companies (and instance-scope NULLs across each other)
-      // may share the same (pluginId, entityType, externalId) tuple, so the
-      // lookup MUST scope by companyId — `isNull` for instance-scope, `eq`
-      // otherwise — to avoid returning and overwriting another tenant's row.
-      const companyIdPredicate =
-        input.companyId == null
-          ? isNull(pluginEntities.companyId)
-          : eq(pluginEntities.companyId, input.companyId);
-      const existing = await db
-        .select()
-        .from(pluginEntities)
-        .where(
-          and(
-            companyIdPredicate,
-            eq(pluginEntities.pluginId, pluginId),
-            eq(pluginEntities.entityType, input.entityType),
-            eq(pluginEntities.externalId, input.externalId ?? ""),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-
-      if (existing) {
-        return db
-          .update(pluginEntities)
-          .set({
-            ...input,
-            updatedAt: new Date(),
-          })
-          .where(eq(pluginEntities.id, existing.id))
-          .returning()
-          .then((rows) => rows[0]);
-      }
-
+      // semantics. Two companies (and instance-scope NULLs) remain isolated by
+      // companyId, while concurrent upserts for the same key never race on
+      // SELECT-then-INSERT and fail with 23505.
+      const now = new Date();
       return db
         .insert(pluginEntities)
         .values({
           ...input,
           pluginId,
-        } as any)
+          updatedAt: now,
+        } as typeof pluginEntities.$inferInsert)
+        .onConflictDoUpdate({
+          target: [
+            pluginEntities.companyId,
+            pluginEntities.pluginId,
+            pluginEntities.entityType,
+            pluginEntities.externalId,
+          ],
+          set: {
+            ...input,
+            updatedAt: now,
+          },
+        })
         .returning()
         .then((rows) => rows[0]);
     },
@@ -750,27 +768,6 @@ export function pluginRegistryService(db: Db) {
       input: { schedule: string; status?: PluginJobStatus },
     ) => {
       return writePluginJobChange(db, async db => {
-        const existing = await db
-          .select()
-          .from(pluginJobs)
-          .where(and(eq(pluginJobs.pluginId, pluginId), eq(pluginJobs.jobKey, jobKey)))
-          .for("update")
-          .then((rows) => rows[0] ?? null);
-
-        if (existing) {
-          return db
-            .update(pluginJobs)
-            .set({
-              schedule: input.schedule,
-              nextRunAt: existing.schedule === input.schedule ? existing.nextRunAt : null,
-              status: input.status ?? existing.status,
-              updatedAt: new Date(),
-            })
-            .where(eq(pluginJobs.id, existing.id))
-            .returning()
-            .then((rows) => rows[0]);
-        }
-
         return db
           .insert(pluginJobs)
           .values({
@@ -778,6 +775,15 @@ export function pluginRegistryService(db: Db) {
             jobKey,
             schedule: input.schedule,
             status: input.status ?? "active",
+          })
+          .onConflictDoUpdate({
+            target: [pluginJobs.pluginId, pluginJobs.jobKey],
+            set: {
+              schedule: input.schedule,
+              nextRunAt: sql`case when ${pluginJobs.schedule} = ${input.schedule} then ${pluginJobs.nextRunAt} else null end`,
+              status: input.status ? input.status : sql`${pluginJobs.status}`,
+              updatedAt: new Date(),
+            },
           })
           .returning()
           .then((rows) => rows[0]);

@@ -17,9 +17,8 @@ describeEmbeddedPostgres("GitHub review response head", () => {
 
   async function automatic(expireOnWrite = false) {
     const f = await reviews.reviewProjectionFixture(false);
-    // The wake can post a queued acknowledgement before the tool runs. Start
-    // with its lookup rejected, and wait for the durable outcome so it cannot
-    // race the lookup, credential refresh, or terminal write under test.
+    // The wake can acknowledge before the tool runs: it posts nothing and leaves the comment to the result.
+    // Wait for that durable outcome so it cannot race the lookup, credential refresh, or terminal write under test.
     f.setSupplementalProviderFetch(async input =>
       new URL(String(input)).pathname.endsWith("/comments")
         ? Response.json({ message: "Not Found" }, { status: 404 })
@@ -27,7 +26,7 @@ describeEmbeddedPostgres("GitHub review response head", () => {
     const review = await f.admit();
     await expect.poll(async () => (await h.db.select().from(chatActions).where(and(
       eq(chatActions.deliveryId, review.deliveryId), eq(chatActions.kind, "github_response_comment"),
-    )))[0]?.result?.code, { timeout: 15_000 }).toBe("acknowledgement_unconfirmed");
+    )))[0]?.result?.code, { timeout: 15_000 }).toBe("deferred_until_result");
     const issueId = review.issueId!;
     const [run] = await h.db.insert(heartbeatRuns).values({
       companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
@@ -202,14 +201,14 @@ describeEmbeddedPostgres("GitHub review response head", () => {
 
   it("still posts progress and edits it with the final answer for a manual pull request", async () => {
     const f = await reviews.publicationRetryFixture();
-    // A manual request needs no pull read to publish a response.
-    expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+    // A manual request needs no pull read to publish a response, and its acknowledgement posts no comment.
+    expect(f.responseWrites).toHaveLength(0);
     f.setSupplementalProviderFetch(null);
     await f.service.execute(f.session, "update_comment", progress);
     await f.service.execute(f.session, "comment", answer);
-    const [queued, update, final] = f.responseWrites;
-    expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH", "PATCH"]);
-    expect(update).toMatchObject({ id: queued.id, body: expect.stringContaining(progress.body) });
-    expect(final).toMatchObject({ id: queued.id, body: expect.stringContaining(answer.body) });
+    const [update, final] = f.responseWrites;
+    expect(f.responseWrites.map(write => write.method)).toEqual(["POST", "PATCH"]);
+    expect(update).toMatchObject({ body: expect.stringContaining(progress.body) });
+    expect(final).toMatchObject({ id: update.id, body: expect.stringContaining(answer.body) });
   });
 });

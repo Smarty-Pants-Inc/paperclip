@@ -5,9 +5,19 @@ import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
 import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
+import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
 import { TaskChatReaderAwayProvider } from "./reader-position";
 
 const PIN_THRESHOLD_PX = 48;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
+const EARLIER_HISTORY_KEYS = new Set(["ArrowUp", "PageUp", "Home"]);
+const INTERACTIVE_TRANSCRIPT_TARGET = [
+  "a", "button", "input", "textarea", "select", "label", "summary", "iframe",
+  "audio[controls]", "video[controls]", "[tabindex]", "[contenteditable]:not([contenteditable='false'])",
+  "[role='button']", "[role='link']", "[role='radio']", "[role='checkbox']", "[role='switch']",
+  "[role='menuitem']", "[role='option']", "[role='tab']", "[role='textbox']", "[role='combobox']",
+  "[data-markdown-image]",
+].join(",");
 
 /** Visibility lifecycle of the scroll-to-latest pill. */
 type PillPhase = "hidden" | "in" | "out";
@@ -31,6 +41,8 @@ export interface ScrollingHistory {
 
 interface TaskMessageScrollerProps {
   scrollingHistory?: ScrollingHistory;
+  transcriptKind?: "task" | "agent";
+  entryFocusBlocked?: boolean;
   children: ReactNode;
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
@@ -55,15 +67,19 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, followKey, className, scrollingHistory }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, followKey, className, scrollingHistory, transcriptKind, entryFocusBlocked = false }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
+  const detailEntry = useTranscriptEntryFocus();
+  const keyboardTranscript = transcriptKind !== undefined;
   const initialPositionApplied = useRef(false);
   const appliedNavigation = useRef({ key: navigation.key, hash: navigation.hash });
   const pendingHashTarget = useRef(taskChatHashAnchor(navigation.hash ?? ""));
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
+  // The last scroll left a pinned reader short of the bottom, inside the pin threshold.
+  const pinnedGapRef = useRef(false);
   // The same fact for the rows below: a reader who is not following keeps the work they are reading drawn.
   const [readerAway, setReaderAway] = useState(false);
   const setPinned = useCallback((value: boolean) => {
@@ -191,7 +207,12 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
       const top = el.getBoundingClientRect().top;
       const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
-      if (delta) el.scrollTop += delta;
+      if (delta) {
+        el.scrollTop += delta;
+        // Our own width compensation is not a reader scroll: don't let its
+        // scroll event recapture the reading anchor from the new layout.
+        previousScrollTop.current = el.scrollTop;
+      }
       refreshThreadScrollAnchor(el, anchorRef.current, top);
       return true;
     }
@@ -232,8 +253,10 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       setPinned(true);
       hidePill();
     }
-    if (pinnedRef.current) scrollToBottom();
-    else {
+    if (pinnedRef.current) {
+      scrollToBottom();
+      pinnedGapRef.current = false;
+    } else {
       const top = el.getBoundingClientRect().top;
       const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
@@ -295,6 +318,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       return;
     }
     setPinned(pinned);
+    pinnedGapRef.current = pinned && ref.current.scrollHeight - top - ref.current.clientHeight > 0;
     if (pinned) upwardIntent.current = false;
     if (pinned && moved && !scrollingUp && readerGesture.current === null) endReaderInput();
     rememberAnchor(moved);
@@ -398,19 +422,24 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
-  // History status can insert or remove a row without changing contentKey.
-  // Reconcile that layout in this commit, before the browser paints it.
+  // The observer above reports every size change before paint, so a commit that
+  // changes no size reads no layout here for a reader who follows the bottom: only a
+  // position to open, a hash target to reach and the reader's own send do. A reader
+  // who holds a place reconciles on every content change, as before, because rows can
+  // move without the thread's size changing. So does a pinned reader whom the last scroll left
+  // short of the bottom (until the reconcile closes the gap), and any browser without an observer.
   useLayoutEffect(() => {
     if (!navigation.ready) return;
     const el = ref.current;
+    let reconcile = false;
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
       initialPositionApplied.current = false;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
+      reconcile = true;
     }
     const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
-    if (el && el.clientHeight > 0 && navigation.ready &&
-      (!initialPositionApplied.current || (target && el.contains(target)))) {
+    if (el && (!initialPositionApplied.current || (target && el.contains(target))) && el.clientHeight > 0) {
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
         el.scrollTop = top;
@@ -419,15 +448,27 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
         pendingHashTarget.current = null;
       }
       initialPositionApplied.current = true;
+      reconcile = true;
     }
     if (followKey && followedKey.current !== followKey) {
       followedKey.current = followKey;
       // Near latest (measured before it was added), the reader's own send is still followed.
       if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) setPinned(true);
+      reconcile = true;
     }
-    reconcileContent();
-  }, [contentKey, followKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
-    reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+    if (reconcile || !pinnedRef.current || pinnedGapRef.current || typeof ResizeObserver === "undefined") reconcileContent();
+  }, [contentKey, followKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+
+  // History status can insert or remove a row that the observer above does not watch.
+  useLayoutEffect(reconcileContent, [scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    // The viewport height is the observer's last report: no layout is read here.
+    if (keyboardTranscript && el && (clientHeightRef.current ?? 0) > 0 && navigation.ready && navigation.pathname) {
+      return detailEntry?.register(el, navigation.pathname, entryFocusBlocked);
+    }
+  }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);
 
   return (
     <TaskChatReaderAwayProvider value={readerAway}>
@@ -467,16 +508,30 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
           startReaderInput();
           settleReaderInputNextFrame();
         }}
-        tabIndex={scrollingHistory ? 0 : undefined}
-        role={scrollingHistory ? "region" : undefined}
-        aria-label={scrollingHistory ? "Conversation messages" : undefined}
+        tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
+        role={keyboardTranscript || scrollingHistory ? "region" : undefined}
+        aria-label={transcriptKind === "task" ? "Task conversation messages" : keyboardTranscript || scrollingHistory ? "Conversation messages" : undefined}
+        onClick={keyboardTranscript ? event => {
+          const { currentTarget, target } = event;
+          if (event.defaultPrevented || event.detail !== 1 || event.button !== 0 ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            !(target instanceof Element) || !currentTarget.contains(target)) return;
+          const control = target.closest(INTERACTIVE_TRANSCRIPT_TARGET);
+          if (control && control !== currentTarget) return;
+          const selection = currentTarget.ownerDocument.getSelection();
+          if (selection && !selection.isCollapsed) return;
+          if (currentTarget.ownerDocument.activeElement !== currentTarget) {
+            currentTarget.focus({ preventScroll: true });
+          }
+        } : undefined}
         onKeyDown={event => {
-          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+          if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
+          if (SCROLL_KEYS.has(event.key) || event.key === " ") {
             pendingHashTarget.current = null;
-            if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) startReaderInput();
+            if (EARLIER_HISTORY_KEYS.has(event.key) || (event.key === " " && event.shiftKey)) startReaderInput();
             else endReaderInput();
           }
-          if (["ArrowUp", "PageUp", "Home"].includes(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
+          if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
         onTouchStart={event => {
           pendingHashTarget.current = null;
@@ -518,7 +573,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
         // right gutter; matching padding preserves the message column while
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
-          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
+          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto outline-none focus-visible:outline-none",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",

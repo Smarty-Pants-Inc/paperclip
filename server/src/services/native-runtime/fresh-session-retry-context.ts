@@ -5,8 +5,8 @@ const CONSUMED_WAKE_INPUT_KEYS = [
   "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
   "commentIds", "latestCommentId", "resumeIntent", "followUpRequested",
   "paperclipWake", "paperclipWakeComment", "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact",
-  "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTurnContext",
-  "carriedQuestionCommentIds", "stopHeldAnswerIds", "firstTurnQueuedInput",
+  "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTaskBriefSha256", "paperclipTurnContext",
+  "carriedQuestionCommentIds", "preTurnRetrySession", "stopHeldAnswerIds", "firstTurnQueuedInput",
 ] as const;
 
 const DISPATCH_ATTESTATION_KEYS = ["paperclipHarnessCheckedOut", "paperclipExternalChatExecutionBound"] as const;

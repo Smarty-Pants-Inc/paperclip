@@ -204,7 +204,7 @@ Most remote workspace commands have a fixed 300-second budget. The `capture`
 command, and the extraction step of `restore`, read, hash and verify the whole
 tree, including every Git repository's object store, so their budget follows the
 tree's size like the archive transfer's: 60 seconds plus 1 second per MiB, never
-below 300 seconds, up to a ceiling. Restore uses the archive's size. Capture uses
+below 300 seconds, up to a ceiling. Restore uses the archive's expanded size. Capture uses
 an estimate that it takes while it installs the archive helper: the sizes of the
 files the archive will read, without reading them. Like the archive, the estimate
 skips dependency trees that Git does not track. If an entry cannot be read, or
@@ -502,21 +502,68 @@ object alternates are normalized into standalone Git storage. The versioned
 exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
+There are two archive formats. `execution_workspace_snapshots.format` names the
+one a save has. In `paperclip.remote-workspace-archive.v1` every file is stored
+as it is. In `paperclip.remote-workspace-archive.v2` each ordinary file is
+compressed on its own. Git packs, loose objects, and files whose first MiB does
+not shrink stay as they are. A larger file that shrinks only at its start can
+take about 0.03% more than its own size. `server/src/services/remote-workspace-archive-io.ts` describes
+the layout. Both formats hold the same list with the same `manifest_digest`: it
+covers each path, type, mode, link, and the size and hash of the expanded file.
+
+**This build reads the second format and does not write it.** The capture has an
+option for it, `compressFiles`, which nothing in the product passes and no
+setting turns on. Do not enable writes until every server, controller and
+cleanup worker runs both this reader and a cleanup check that verifies a
+compressed replacement by restoring it. After the first such save, do not go
+back to a build without this reader: it refuses the save with
+`remote_workspace_archive_invalid_header`.
+
+Before writing anything, a restore expands each compressed file up to its
+listed size and checks its hash. It expands the files again as it writes them.
+A compressed file that fails these checks gives
+`remote_workspace_archive_file_size_exceeded` or
+`remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
+archive of an unknown format is `remote_workspace_archive_invalid_header`. The
+limits of Files and the time budget of a restore count the expanded size. On the
+server's own disk, restore refuses a compressed archive if its expanded file
+contents would leave less than 256 MiB free (`remote_workspace_archive_no_room_to_expand`).
+
 The current snapshot and active run/restore/recovery/unfinished-operation
-references pin saved data. Unreferenced superseded versions receive a seven-day
-grace. Retention uses committed producer notifications and actual deadlines;
+references pin saved data, including Retry and retained recovery predecessors.
+Unreferenced superseded versions receive a seven-day grace.
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS` sets a shorter one,
+in whole hours from 24 to 168, only for a save that a newer save replaces. That
+deadline is written when the newer save commits, and an existing deadline is not
+rewritten. Versions the cleanup pass schedules itself, and unfinished uploads,
+keep seven days. The grace never replaces the checks below. Before cleanup a
+published save needs a readable committed descendant in the same workspace
+or an explicit owner retirement receipt. Deleting a workspace, losing its
+pointer or retiring an unfinished upload is not such a receipt.
+
+**Cleanup accepts only v1 for published saves.** It never deletes a published
+v2 (compressed) save, even after owner retirement, and never counts one as
+proof that an older save can be deleted. Publishing v2 can still mark a v1
+save as superseded. If v2 is its only replacement and the owner has not
+retired the v1 save, cleanup returns the v1 save to committed without a
+deadline when it comes due. In a v1 → v2 → v1 chain, the last v1 can still
+release the first. Cleanup verifies the stored replacement object, not each
+file, both at claim and again before deletion.
+
+Unproven legacy cleanup claims return to committed without a deadline.
+Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
-`on` (default), `dry-run` (log the company and snapshot IDs it would claim,
-without changing rows or touching storage), or `off` (no retention worker).
+`on`, `dry-run` (log due, unpinned candidates without verifying their format
+or storage, changing rows or deleting objects), or `off` (default, no retention worker).
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. Omit the variable for no exclusions. Blank or invalid values for
-either setting stop startup. If a UUID matches no company, the controller
+any of these settings stop startup. If a UUID matches no company, the controller
 logs `snapshot_retention_unknown_company` with `unknownCompanyCount` and
 starts without retention for any company. Check the mode, exclusions and
 `matchedCompanyCount` on every controller after restart. An old process
@@ -539,3 +586,80 @@ Database backups contain snapshot receipts, not S3 payloads or encryption keys.
 Disaster recovery requires the database, object store, and original master key.
 Unsaved live sandbox edits remain outside that saved-version guarantee. See
 [setup and explicit local import](workspace-storage.md#experimental-native-remote-workspace-storage).
+
+## Git commands of the server
+
+The server starts Git for task repositories only through `withServerGit`
+(`packages/adapter-utils/src/server-git.ts`) or `serverGit`
+(`server/src/services/server-git.ts`). `server-git-inventory.test.ts` fails when
+a new place starts Git in another way.
+
+Without `enableManagedSandboxOnly` the helper passes the arguments and the
+environment on unchanged. With it, the helper does three things:
+
+- **Settings.** It gives a fixed value to each repository setting that names a
+  program, a proxy, a certificate rule, or another address. It removes settings
+  that it does not know from the server's copy, and the run log names them. The
+  first version of the file stays in `saved-repository-settings` for 30 days.
+- **Lock.** Commands share one lock file for each repository, in
+  `locks/repositories`. A change of the settings file or a repair uses it alone.
+  After 20 seconds the caller gets `workspace_repository_busy`, and the run
+  starts again automatically. A full disk or a missing permission gives
+  `workspace_repository_not_writable` instead. Use `ifGitFails` for a fallback
+  value. It accepts only an answer from Git: Git ran and ended with an exit code,
+  or the folder does not exist. A repository in use, a file error, a timeout, a
+  stopped Git, or a Git that cannot start is an error. Use `ifGitGivesNoResult`
+  only where the value means "not known". A save has no fallback for the history.
+- **Company.** The company comes from the folder where the command starts. Each
+  repository that the command reaches from there must belong to the same company.
+  This also applies to submodules, worktrees, borrowed files, linked folders, and
+  files that a setting names. Otherwise the command stops before it changes
+  anything. Only a setting that names such a file is left out.
+  No link in a Git folder may lead outside the company, also when its target does
+  not exist. The server checks all folders, also the object folders, the folders
+  that a link leads to, and borrowed object folders. A temporary Git folder that
+  uses a repository belongs in `ownerFolderOf`.
+
+When Git cannot use a repository, the caller gets
+`workspace_repository_unreadable` with the reason, and the repository stays as it is.
+
+Before a run, `prepareTaskRepository` makes a new Git folder for a repository in
+that state (`server-git-replace.ts`). It copies branches, commits, stashes, the
+index, worktrees, and the known settings. It follows a link only inside the same
+Git folder. It leaves out all other links, unknown settings, and borrowed files
+from outside the company. Git then checks the copy. If something is missing, the
+server takes it from a new clone of the project. If it cannot read a branch, the
+branch starts from the last commit in its history. If something is still missing,
+or if a worktree has no `HEAD` that Git can read, the server changes nothing, and
+the run log says why. The new folder takes the
+place of the old one only after the check. Branches keep their names.
+
+The save of a task goes only into a repository that belongs to this task alone:
+`ownTaskRepository`, and no other worktree uses it. A repository that tasks share
+gets nothing from a save, because a save also has files that the task did not
+commit. The save does not change its branch either.
+
+If the server needs the save of a task and the save is damaged, the run ends with
+`git_cache_restoration_failed`, like in a normal restore, and the task says so.
+The old Git folder and the save stay. The server reads a save two times before it
+counts as damaged.
+
+The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
+server stops during a replacement, the next start of the server or of any run
+completes it. Code that makes a repository in a folder calls
+`finishServerReplacements` first. There is a limit
+for the size of one copy, for everything that the server keeps, and for the time
+of a replacement. The new Git folder keeps `core.worktree` if it names a working
+folder of this repository in the same company. If it names another folder, the
+server changes nothing.
+The server does not change a submodule that Git cannot use. The run log names it,
+and commands such as `status` stop, so that unsaved work in it is never hidden.
+The check of submodules has a time limit. After that, the task continues, and the
+run log says that not all submodules were checked.
+
+A fetch runs from a separate folder in `repository-fetches`. It holds the lock
+only while it writes the result.
+
+Commands start no clean-up of their own. After a restore, the server packs the
+files of a repository in the background. It removes no commits, and it stops when
+a repair needs the repository.

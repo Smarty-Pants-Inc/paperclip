@@ -3,10 +3,12 @@ import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import {
   LOW_TRUST_REVIEW_PRESET,
+  type SchemaBlock,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { readObject } from "../lib/objects.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 export const LOW_TRUST_QUARANTINED_BODY =
@@ -28,6 +30,55 @@ export type SourceTrustIssueContext = {
 
 export function isLowTrustQuarantined(sourceTrust: SourceTrustMetadata | null | undefined): boolean {
   return sourceTrust?.preset === LOW_TRUST_REVIEW_PRESET && sourceTrust.disposition === "quarantined";
+}
+
+export type MaterializableSchemaBlockCandidate = {
+  block: SchemaBlock;
+  sourceTrust?: SourceTrustMetadata | null;
+  authoredInCurrentRequest?: boolean;
+};
+
+/**
+ * Decides whether a schema block candidate may satisfy a completion gate (`readable`)
+ * and whether it may be materialized onto higher-trust `issues.schemaBlocks` (`materializable`).
+ */
+export function evaluateSchemaBlockCandidateTrust(input: {
+  sourceTrust?: SourceTrustMetadata | null;
+  authoredInCurrentRequest?: boolean;
+  actorSourceTrust?: SourceTrustMetadata | null;
+}): { readable: boolean; materializable: boolean } {
+  if (isLowTrustQuarantined(input.actorSourceTrust)) {
+    return { readable: true, materializable: false };
+  }
+  if (input.authoredInCurrentRequest) {
+    return { readable: true, materializable: true };
+  }
+  const candidateTrusted = !isLowTrustQuarantined(input.sourceTrust);
+  return { readable: candidateTrusted, materializable: candidateTrusted };
+}
+
+export function selectMaterializableResultBlock<
+  T extends {
+    sourceTrust?: SourceTrustMetadata | null;
+    authoredInCurrentRequest?: boolean;
+  },
+>(
+  candidates: readonly T[],
+  options: { actorSourceTrust?: SourceTrustMetadata | null },
+): { selected: T | null; materializable: T | null } {
+  for (const candidate of candidates) {
+    const trust = evaluateSchemaBlockCandidateTrust({
+      sourceTrust: candidate.sourceTrust,
+      authoredInCurrentRequest: candidate.authoredInCurrentRequest,
+      actorSourceTrust: options.actorSourceTrust,
+    });
+    if (!trust.readable) continue;
+    return {
+      selected: candidate,
+      materializable: trust.materializable ? candidate : null,
+    };
+  }
+  return { selected: null, materializable: null };
 }
 
 export function redactQuarantinedBodyForHigherTrust<T extends { body?: string | null; sourceTrust?: SourceTrustMetadata | null }>(
@@ -132,7 +183,7 @@ export async function resolveActorSourceTrustStateForIssue(input: {
           .select({
             companyId: heartbeatRuns.companyId,
             agentId: heartbeatRuns.agentId,
-            contextSnapshot: heartbeatRuns.contextSnapshot,
+            contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["executionPolicy"]),
           })
           .from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.id, input.actor.runId), eq(heartbeatRuns.companyId, input.issue.companyId)))

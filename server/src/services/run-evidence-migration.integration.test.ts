@@ -435,7 +435,7 @@ describe.skipIf(!endpoint || !databaseUrl)("run evidence migration (Postgres and
       expect(result.items.find((item) => item.id === run.runId)).toMatchObject({
         state: "blocked",
         reason: state.startsWith("wrong-")
-          ? "legacy_length_or_digest_mismatch"
+          ? "legacy_recorded_log_not_a_prefix"
           : "native_log_source_coverage_unproven",
       });
       const [row] = await db.$client.unsafe("select log_store from heartbeat_runs where id=$1", [

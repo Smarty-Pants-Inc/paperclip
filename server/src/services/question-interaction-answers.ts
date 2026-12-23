@@ -1,16 +1,70 @@
-import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, PaperclipQuestionSetPayload } from "@paperclipai/shared";
+// Fork: the stored-only closed stamp for switched-off custom answers.
+import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, type AskUserQuestionsAnswer, type AskUserQuestionsInteraction, type AskUserQuestionsPayload, type IssueThreadInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
+import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+// Historical dual forms may offer a written answer only in storage; that pending answer path stays usable (new creation rejects the mismatch).
+const takesWords = (stored?: AskUserQuestionsPayload["questions"][number]) => stored?.allowOther === true || Boolean(stored?.options.some((option) => option.freeText));
+
+// Ours: an acknowledgement (the form's only question: required, one option, no written answer in either form) has one answer, so it gets no implicit Other.
+const isAcknowledgement = ({ questionSet, questions }: AskUserQuestionsPayload, question: PaperclipQuestionSetPayload["questions"][number] | undefined) =>
+  questionSet?.questions.length === 1 && question?.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer
+    && !takesWords(questions.find((stored) => stored.id === question.id));
+
+// A live provider or app question: its payload is the asker's, and the asker waits for the answer.
+const isLiveQuestion = (payload: AskUserQuestionsPayload, idempotencyKey?: string | null) =>
+  Boolean(payload.runtimeRequestId) || isAppQuestionCardKey(idempotencyKey) || Boolean(idempotencyKey?.startsWith("paperclip-runner-question:"));
+
+// Ours: an acknowledgement asked with `none` has no one waiting for its answer: the answer is recorded and starts no run.
+export const answerStartsNoRun = ({ payload, idempotencyKey, continuationPolicy }: Pick<AskUserQuestionsInteraction, "payload" | "idempotencyKey" | "continuationPolicy">) =>
+  continuationPolicy === "none" && !isLiveQuestion(payload, idempotencyKey) && isAcknowledgement(payload, payload.questionSet?.questions[0]);
+
+export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
+  if (isLiveQuestion(payload, idempotencyKey)) return payload;
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The stamp never leaves the server.
+  const { disabledCustomAnswerStamp, ...basePayload } = payload;
+  const closedQuestionIds = new Set(
+    disabledCustomAnswerStamp?.stamp === DISABLED_CUSTOM_ANSWER_STORAGE_STAMP
+      ? disabledCustomAnswerStamp.questionIds
+      : [],
+  );
+  const canonical = new Map(basePayload.questionSet?.questions.map(question => [question.id, question]));
+  // Stored disabled custom answers drop customAnswer {enabled:false} for rollback
+  // safety. Only the exact normalizer stamp means closed; a missing key stays open.
+  const closedByStorageMarker = (question: PaperclipQuestionSetPayload["questions"][number]) =>
+    closedQuestionIds.has(question.id);
+  return {
+    ...basePayload,
+    questions: basePayload.questions.map(question => {
+      const source = canonical.get(question.id);
+      const allowOther = source
+        ? closedByStorageMarker(source) ? false : !isAcknowledgement(basePayload, source) && source.customAnswer?.enabled !== false
+        : question.allowOther !== false;
+      return { ...question, allowOther };
+    }),
+    // Fork: the review read is built from the payload without the stamp.
+    ...(basePayload.questionSet ? { questionSet: {
+      ...basePayload.questionSet,
+      questions: basePayload.questionSet.questions.map(question => {
+        if (question.answerMode === "text" || question.customAnswer) return question;
+        if (closedByStorageMarker(question)) return { ...question, customAnswer: { enabled: false } };
+        return isAcknowledgement(basePayload, question) ? question : { ...question, customAnswer: { enabled: true as const } };
+      }),
+    } } : {}),
+  };
+}
+
+export function presentReviewQuestion(interaction: IssueThreadInteraction): IssueThreadInteraction {
+  if (interaction.kind !== "ask_user_questions" || interaction.status !== "pending") return interaction;
+  return { ...interaction, payload: pendingReviewQuestionPayload(interaction.payload, interaction.idempotencyKey) };
+}
+
 function parserQuestionSets(questionSet: PaperclipQuestionSetPayload, storageQuestions: AskUserQuestionsPayload["questions"]) {
-  // Historical dual forms may offer a written answer only in storage. Keep
-  // that pending answer path usable; new creation rejects this mismatch.
   const answerableQuestionSet = {
     ...questionSet,
     questions: questionSet.questions.map((question) => {
-      const storage = storageQuestions.find((entry) => entry.id === question.id);
-      if (question.answerMode !== "text" && !question.customAnswer
-        && (storage?.allowOther === true || storage?.options.some((option) => option.freeText))) {
+      if (question.answerMode !== "text" && !question.customAnswer && takesWords(storageQuestions.find((entry) => entry.id === question.id))) {
         return { ...question, customAnswer: { enabled: true as const } };
       }
       return question;
@@ -81,15 +135,13 @@ export async function parseQuestionInteractionAnswers(
   return parsed;
 }
 
-/** The Codex provider's limit on one answer text, in bytes (the Runner's Codex question response refuses a longer one). OpenCode
- * answers are bound by the portable contract only (the parser below). */
+/** Codex limits one answer text in bytes. OpenCode and ACPX use the portable response contract instead. */
 export const CODEX_ANSWER_TEXT_MAX_BYTES = 4_000;
 
 /**
  * Whether a response, as it will be SENT (after masking, which can make a text longer), is still within the bound
  * provider's limits: the portable parser's checks without the person's patterns (they were checked on what the
- * person wrote), and, for every provider but OpenCode, the Codex byte limit on each text (the Runner applies it to
- * every question response that is not OpenCode's).
+ * person wrote), plus the Codex byte limit when required by the provider binding.
  */
 export function deliveredQuestionResponseFits(questionSet: PaperclipQuestionSetPayload, storageQuestions: AskUserQuestionsPayload["questions"],
   response: PaperclipQuestionResponse, options: { codexTextLimit: boolean }): boolean {

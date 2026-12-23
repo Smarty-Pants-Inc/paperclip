@@ -66,7 +66,7 @@ describe("Pi installation factory", () => {
     await writeFile(join(assets, "pi-distribution.json"), JSON.stringify({
       schema: "paperclip.pi-distribution.v1", runtimeRoot: "runtime", nativeClosureSha256: "0".repeat(64),
       target: { platform: process.platform, architecture: process.arch, nodeVersion: "24.21.0" },
-      pins: { nodeVersion: "24.21.0", wrapper: "0.0.33", runtime: "1.10.0-snapshot.3949068b1b48", sdk: "0.26.0", zod: "3.25.76" },
+      pins: { nodeVersion: "24.21.0", wrapper: "0.0.33", runtime: "1.10.0-snapshot.50c8fb1c0bd2", sdk: "0.26.0", zod: "3.25.76" },
     }));
     await expect(verifyPiInstallation(candidate())).rejects.toThrow("trusted target pin");
   }));

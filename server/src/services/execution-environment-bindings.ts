@@ -21,6 +21,8 @@ type RoutineExecutionEnvironment = {
 type RoutineExecutionEnvironmentSelection = {
   environment: RoutineExecutionEnvironment;
   pinnedRevision: boolean;
+  /** The routine row exists, so its live env is a consumed configuration source. */
+  routineRowFound: boolean;
 };
 
 async function readRoutineExecutionEnvironmentsWithSource<T extends RoutineExecutionOrigin>(
@@ -85,6 +87,7 @@ async function readRoutineExecutionEnvironmentsWithSource<T extends RoutineExecu
         responsibleUserId: matchingRun?.runResponsibleUserId ?? routine?.responsibleUserId ?? null,
       },
       pinnedRevision: snapshot?.version === 1 && Boolean(routine),
+      routineRowFound: Boolean(routine),
     });
   }
   const candidateIds = [...new Set([...retiredCandidates.values()].flatMap((entries) => entries.map(({ secretId }) => secretId)))];
@@ -127,7 +130,10 @@ export async function readRoutineExecutionEnvironmentsForLaunch<T extends Routin
   const selected = await readRoutineExecutionEnvironmentsWithSource(db, companyId, origins);
   return new Map([...selected].map(([origin, value]) => [origin, {
     ...value.environment,
-    liveRoutineId: value.pinnedRevision ? null : value.environment.routineId,
+    // Only a routine row that was read is a live source the dispatch fence can
+    // re-check. An origin whose routine row is absent consumed no routine env;
+    // naming it would make the fence report churn on every preparation.
+    liveRoutineId: value.pinnedRevision || !value.routineRowFound ? null : value.environment.routineId,
   }]));
 }
 

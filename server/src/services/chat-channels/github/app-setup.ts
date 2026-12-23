@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
+import { logger } from "../../../middleware/logger.js";
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../../cloud-support-session.js";
 import type { ChatEndpointSetupState } from "@paperclipai/shared";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import type { VerifiedProviderIdentity } from "../runtime-types.js";
 
 import { createSetupProbes } from "../setup-probes.js";
 
-import type { EndpointRow } from "../runtime-types.js";
+import type { DbTransaction, EndpointRow } from "../runtime-types.js";
 
 import { createChatResourceReconciliation } from "../resource-reconciliation.js";
 
@@ -23,12 +26,16 @@ import {
   eq,
   inArray,
   isNull,
+  like,
+  lte,
+  or,
   sql,
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 
 import {
+  chatEndpointLeases,
   chatEndpointResources,
   chatEndpoints,
 } from "@paperclipai/db";
@@ -53,11 +60,25 @@ import {
 } from "../../activity-log.js";
 
 import {
+  GitHubWebhookRecoveryError,
   listGitHubAppWebhookDeliveries,
   requestGitHubAppWebhookRedelivery,
 } from "../../chat-github-webhook-config.js";
 
 import type { EndpointRecord, PreparedProviderInventory } from "../runtime-types.js";
+
+const SETUP_PING_LEASE_KEY = "github-setup-ping";
+const SETUP_PING_STATUSES: EndpointRow["status"][] = ["draft", "attention", "verifying"];
+
+// Called under the endpoint lock in the archive transaction. Even an expired
+// lease prevents a removed endpoint from being treated as idle history.
+export async function clearGitHubSetupPing(tx: DbTransaction, bot: EndpointRow) {
+  await tx.delete(chatEndpointLeases).where(and(
+    eq(chatEndpointLeases.companyId, bot.companyId),
+    eq(chatEndpointLeases.endpointId, bot.id),
+    eq(chatEndpointLeases.leaseKey, SETUP_PING_LEASE_KEY),
+  ));
+}
 
 type GitHubAppSetupOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
@@ -68,7 +89,7 @@ type GitHubAppSetupOptions = {
   assertNativeBotIdentityAvailable: (endpoint: EndpointRow, identity: VerifiedProviderIdentity) => Promise<void>;
   isNativeBotIdentityUniqueViolation: (error: unknown) => boolean;
   nativeBotIdentityConflict: (provider: ChatProvider) => HttpError;
-  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId?: string | null) => Promise<ToolCredentialSecretRef[]>;
+  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId: string | null | undefined, requester: SupportSessionActor | null) => Promise<ToolCredentialSecretRef[]>;
   resolveCredentials: (endpoint: EndpointRow) => Promise<Record<string, string>>;
   fetchImpl: typeof fetch;
   get: (endpointId: string) => Promise<ChatEndpoint>;
@@ -91,6 +112,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
 
   async function storeGitHubApp(endpointId: string, userId: string, credentials: Record<string, string>, source: "manifest" | "existing_app" = "existing_app", managementContext?: ConnectionManagementContext) {
     await managementContext?.reauthorize();
+    assertSupportSessionMayMintCredentials(managementContext?.actor ?? null);
     if (managementContext?.actor.type === "agent") throw forbidden("GitHub signing credentials require a human setup handoff");
     const initial = await endpointRecord(endpointId);
     if (!initial || initial.endpoint.provider !== "github") throw notFound("GitHub bot not found");
@@ -124,7 +146,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         }
       }
       await managementContext?.reauthorize();
-      await persistCredentials(record.endpoint, normalized, credentialLease, userId);
+      await persistCredentials(record.endpoint, normalized, credentialLease, userId, managementContext?.actor ?? null);
       const slug = identity.botUsername?.replace(/\[bot\]$/, "");
       if (!slug || !/^[a-z0-9-]+$/.test(slug)) throw unprocessable("GitHub did not identify this App");
       await db.transaction(async tx => {
@@ -154,20 +176,79 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         await logActivity(tx as unknown as Db, { companyId: record.endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "chat_github.app_connected", entityType: "tool_connection", entityId: record.endpoint.connectionId, details: { endpointId, appId: identity.botExternalId } });
       });
     });
-    // Manifest registration can send its ping before the credential exchange
-    // returns. Request a provider-signed replay after vaulting the secret.
+    // GitHub can send the ping before the manifest exchange returns.
     const stored = await endpointRecord(endpointId);
-    const credentialsNow = await resolveCredentials(stored!.endpoint);
-    try {
-      const appToken = githubAppJwt(credentialsNow.appId, credentialsNow.privateKey);
-      const history = await listGitHubAppWebhookDeliveries({ fetch: fetchImpl, appToken });
-      const ping = history.deliveries.find(delivery => delivery.event === "ping");
-      if (ping) await requestGitHubAppWebhookRedelivery({ fetch: fetchImpl, appToken, deliveryId: ping.id });
-    } catch {
-      // Registration succeeded. The verify screen exposes signed-delivery
-      // recovery rather than reporting credentials as failed or exchanging again.
-    }
+    if (stored) await requestSetupPing(stored.endpoint, "save");
     return get(endpointId);
+  }
+
+  async function requestSetupPing(bot: EndpointRow, trigger: "save" | "poll") {
+    if (!bot.botExternalId || bot.setup.webhookVerifiedAt || !SETUP_PING_STATUSES.includes(bot.status)) return;
+    let operation = "list";
+    try {
+      // Registration and every open wizard share one cooldown, even across
+      // server processes. Don't hold a transaction during GitHub I/O.
+      const attemptId = randomUUID();
+      const token = `listing:${attemptId}`;
+      const expiresAt = sql`now() + interval '10 seconds'`;
+      // Cloud keeps its original one-shot registration replay; its wizard
+      // drains the signed event queue rather than asking GitHub again.
+      const cloud = bot.setup.github?.cloudRegistrationId;
+      const eligible = and(
+        eq(chatEndpoints.companyId, bot.companyId), eq(chatEndpoints.id, bot.id),
+        eq(chatEndpoints.botExternalId, bot.botExternalId), inArray(chatEndpoints.status, SETUP_PING_STATUSES),
+        sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
+        sql`${chatEndpoints.setup}#>>'{github,cloudRegistrationId}' is null`,
+      );
+      const [claim] = cloud ? [] : await db.transaction(async tx => {
+        // Lock endpoint before lease, as removal does. A stale advance must
+        // not recreate the cooldown after the archive transaction deletes it.
+        const [current] = await tx.select({ id: chatEndpoints.id }).from(chatEndpoints)
+          .where(eligible).for("no key update");
+        if (!current) return [];
+        return tx.insert(chatEndpointLeases).values({
+          companyId: bot.companyId, endpointId: bot.id, leaseKey: SETUP_PING_LEASE_KEY, token, expiresAt,
+        }).onConflictDoUpdate({
+          target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
+          set: { token, expiresAt, updatedAt: sql`now()` },
+          // Saving credentials may supersede a list, never a recent POST.
+          // Rotating the token fences the displaced caller below.
+          setWhere: and(eq(chatEndpointLeases.companyId, bot.companyId), or(
+            lte(chatEndpointLeases.expiresAt, sql`now()`),
+            trigger === "save" ? like(chatEndpointLeases.token, "listing:%") : undefined,
+          )),
+        }).returning({ id: chatEndpointLeases.id });
+      });
+      if (!cloud && !claim) return;
+
+      const credentials = await resolveCredentials(bot);
+      if (!credentials.webhookSecret || !credentials.privateKey || credentials.appId !== bot.botExternalId) return;
+      const appToken = githubAppJwt(credentials.appId, credentials.privateKey);
+      const history = await listGitHubAppWebhookDeliveries({ fetch: fetchImpl, appToken });
+      // A previous endpoint may have accepted an existing App's only ping.
+      // Replay it once on save; routine polls retry only unsuccessful pings.
+      const ping = history.deliveries.find(delivery => delivery.event === "ping" &&
+        (trigger === "save" || delivery.statusCode === null || delivery.statusCode < 200 || delivery.statusCode >= 300));
+      if (!ping) return;
+
+      // A slow list may outlive the claim or race a verified ping. Fence the
+      // POST and measure its cooldown from now, not from the start of the GET.
+      if (claim) {
+        const [ready] = await db.update(chatEndpointLeases)
+          .set({ token: `sent:${attemptId}`, expiresAt, updatedAt: sql`now()` })
+          .from(chatEndpoints).where(and(
+            eq(chatEndpointLeases.id, claim.id), eq(chatEndpointLeases.token, token),
+            eq(chatEndpointLeases.companyId, bot.companyId), eligible,
+          )).returning({ id: chatEndpointLeases.id });
+        if (!ready) return;
+      }
+      operation = "redelivery";
+      await requestGitHubAppWebhookRedelivery({ fetch: fetchImpl, appToken, deliveryId: ping.id });
+    } catch (error) {
+      // Registration succeeded. Never log provider responses or credential errors.
+      const code = error instanceof GitHubWebhookRecoveryError ? error.code : "github_setup_ping_failed";
+      logger.warn({ code }, `GitHub setup ping ${operation} failed`);
+    }
   }
 
   const githubRegistration = githubChatRegistrationService(db, {
@@ -185,7 +266,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
       const credentials = await resolveCredentials(record.endpoint);
       const prepared = await prepareProviderInventory(record.endpoint, credentials);
       await managementContext?.reauthorize();
-      if (prepared.credentials.installationId !== credentials.installationId) await persistCredentials(record.endpoint, prepared.credentials, lease, userId);
+      if (prepared.credentials.installationId !== credentials.installationId) await persistCredentials(record.endpoint, prepared.credentials, lease, userId, managementContext?.actor ?? null);
       if (prepared.inventory) await reconcileProviderResourceRows(record.endpoint, prepared.inventory, lease);
       await lease.assertOwned();
       await db.update(chatEndpoints).set({
@@ -199,16 +280,17 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
   const githubWizard = githubChatWizardService(db, {
     origin: () => getPublicBaseUrl() ?? options.githubWizardOrigin ?? null, fetch: fetchImpl, startDirect: githubRegistration.start, completeDirect: githubRegistration.complete, resumeDirect: githubRegistration.resumeRegistration,
     storeApp: (id, userId, credentials, managementContext) => storeGitHubApp(id, userId, credentials, "manifest", managementContext),
-    storeCredentials: async (id, userId, additional) => {
+    storeCredentials: async (id, userId, additional, requester) => {
       const record = await endpointRecord(id);
       if (!record || record.endpoint.provider !== "github") throw notFound("GitHub bot not found");
       await withCredentialMutationLease(record.endpoint, async lease => {
         const current = await endpointRecord(id);
         if (!current || ["archived", "revoked", "paused"].includes(current.endpoint.status)) throw conflict("GitHub App is unavailable");
         const credentials = await resolveCredentials(current.endpoint);
-        await persistCredentials(current.endpoint, { ...credentials, ...additional }, lease, userId);
+        await persistCredentials(current.endpoint, { ...credentials, ...additional }, lease, userId, requester);
       });
     },
+    requestSetupPing: bot => requestSetupPing(bot, "poll"),
     refreshRepositories: refreshGitHubRepositories, resources: listResources, replaceResources,
     configure: async (id, userId, context) => {
       await update(id, { allowGroupChats: true }, userId, context);

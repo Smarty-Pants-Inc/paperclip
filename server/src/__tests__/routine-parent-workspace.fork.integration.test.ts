@@ -85,7 +85,7 @@ describe.skipIf(!support.supported)("a routine's task and its parent's repositor
     const tickAt = new Date();
     for (const routine of [underParent, noParent, parentElsewhere]) {
       const { trigger } = await f.svc.createTrigger(routine.id,
-        { kind: "schedule", enabled: true, cronExpression: "* * * * *", timezone: "UTC" }, {});
+        { kind: "schedule", enabled: true, cronExpression: "* * * * *", timezone: "UTC" }, { requester: null });
       await db.update(routineTriggers).set({ nextRunAt: new Date(tickAt.getTime() - 1_000) })
         .where(eq(routineTriggers.id, trigger.id));
     }

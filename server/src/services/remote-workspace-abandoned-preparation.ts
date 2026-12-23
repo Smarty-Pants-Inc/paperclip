@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceRunReference } from "@paperclipai/shared";
+import { textAsUuid } from "../database-id-filter.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
 import { readUnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
@@ -35,13 +36,18 @@ export async function isAbandonedPreparedRemoteWorkspace(db: Db, run: Run): Prom
 }
 
 export function abandonedPreparedRemoteWorkspaceExists() {
+  // The epoch module can still be initializing when recovery loads this service.
+  const abandonedEpochSchemaLiteral = sql.raw(`'${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA.replaceAll("'", "''")}'`);
   const reference = sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`;
+  const workspaceId = textAsUuid(sql`(${reference}->>'workspaceId')`);
   return sql`(${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync' is null and ${reference}->>'state' = 'prepared'
     and exists (select 1 from execution_workspaces workspace
       cross join lateral jsonb_array_elements(case when jsonb_typeof(workspace.metadata->'remoteWorkspaceAbandonedEpochs') = 'array'
         then workspace.metadata->'remoteWorkspaceAbandonedEpochs' else '[]'::jsonb end) receipt
-      where workspace.company_id = ${heartbeatRuns.companyId} and workspace.id::text = ${reference}->>'workspaceId'
-        and receipt->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA} and receipt->>'runId' = ${heartbeatRuns.id}::text
+      where workspace.company_id = ${heartbeatRuns.companyId}
+        and workspace.id = ${workspaceId}
+        and workspace.metadata ? 'remoteWorkspaceAbandonedEpochs'
+        and receipt->>'schema' = ${abandonedEpochSchemaLiteral} and receipt->>'runId' = ${heartbeatRuns.id}::text
         and receipt->'epoch' = ${reference}->'epoch'))`;
 }
 

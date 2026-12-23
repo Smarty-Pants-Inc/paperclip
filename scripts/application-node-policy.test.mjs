@@ -16,7 +16,7 @@ test("the Node policy runs before dependencies are installed", () => {
   const directory = mkdtempSync(path.join(tmpdir(), "paperclip-node-policy-"));
   try {
     const checker = readFileSync(new URL("scripts/check-node-version-policy.mjs", root), "utf8");
-    const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0");
+    const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0");
     const files = new Set([
       ...tracked.filter(file => path.basename(file) === "package.json" || path.basename(file).startsWith("Dockerfile")
         || /^\.github\/workflows\/.+\.ya?ml$/.test(file)),
@@ -87,4 +87,19 @@ test("aliases, flow steps and ambiguous version fields cannot bypass the bootstr
     valid.replace("          node-version-file: .nvmrc", '          node-version-file: .nvmrc\n          "node-version": 24'),
     valid.replace("          node-version-file: .nvmrc", "          node-version-file: .nvmrc\n          node-version-file: other"),
   ]) assert.ok(applicationNodePolicy({ ...fixture(), workflows: { fixture: source } }).length > 0);
+});
+
+test("sandbox-provider Dependabot config keeps compatible @types/node ranges intact", () => {
+  const source = readFileSync(new URL("../.github/dependabot.yml", import.meta.url), "utf8");
+  const withoutComments = source.replace(/^\s*#.*$/gm, "");
+  const entries = withoutComments.split(/^(?=\s*-\s+package-ecosystem:)/m);
+  const sandboxEntry = entries.find((entry) =>
+    /^\s+directory:\s*["']?\/scripts\/typecheck-sandbox-providers["']?\s*$/m.test(entry),
+  );
+  assert.ok(sandboxEntry, "expected Dependabot entry for /scripts/typecheck-sandbox-providers");
+  assert.match(
+    sandboxEntry,
+    /^\s+versioning-strategy:\s*["']?increase-if-necessary["']?\s*$/m,
+    "expected /scripts/typecheck-sandbox-providers to set versioning-strategy: increase-if-necessary",
+  );
 });

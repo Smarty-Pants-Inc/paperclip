@@ -496,17 +496,19 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     return rows.map(asMetadata);
   }
 
-  async function finalize(runId: string, companyId: string, failureReason?: string | null) {
-    try { return await finalizeCapture(runId, companyId, failureReason); }
+  async function finalize(runId: string, companyId: string, failureReason?: string | null, options?: { sealOnly: true }) {
+    try { return await finalizeCapture(runId, companyId, failureReason, options?.sealOnly); }
     finally { await external?.stopRun(companyId, runId); }
   }
   async function finalizeCapture(
     runId: string,
     companyId: string,
     failureReason?: string | null,
+    sealOnly = false,
   ) {
-    const row = await getReadableByRun(runId, companyId);
-    if (!row) return null;
+    // A seal-only worker must never invoke the read path's expiry cleanup.
+    const row = sealOnly ? await getByRun(runId, companyId) : await getReadableByRun(runId, companyId);
+    if (!row || (sealOnly && (row.status !== "capturing" || row.deletedAt || row.expiresAt <= new Date()))) return null;
     let bytes: Buffer;
     try {
       if (objectProviderTraceRef(row.traceRef)) {
@@ -514,7 +516,9 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         if (!await objectStore().settled(row.traceRef)) throw new Error("trace_capture_unsettled");
       }
       bytes = await readBytes(row.traceRef, "background");
-    } catch {
+    } catch (error) {
+      // A peer without the live writer must not settle a capture without bytes.
+      if (sealOnly) throw error;
       const updatedAt = new Date();
       const finalized = await db
         .update(providerTraceRecords)
@@ -568,12 +572,13 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
       })
       .where(and(
         eq(providerTraceRecords.id, row.id),
+        sealOnly ? eq(providerTraceRecords.status, "capturing") : undefined,
         isNull(providerTraceRecords.deletedAt),
         gt(providerTraceRecords.expiresAt, updatedAt),
       ))
       .returning()
       .then((rows) => rows[0] ?? null);
-    if (!finalized) await getReadableByRun(runId, companyId);
+    if (!finalized && !sealOnly) await getReadableByRun(runId, companyId);
     return finalized;
   }
 

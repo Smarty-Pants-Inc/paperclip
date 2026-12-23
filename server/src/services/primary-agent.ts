@@ -1,10 +1,11 @@
-import { and, eq, ne } from "drizzle-orm";
-import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNotNull, ne, type SQL } from "drizzle-orm";
+import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
+import { endPrimaryAgentLinksFor } from "./primary-agent-links.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
   eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
@@ -24,6 +25,50 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
     companyId, actorType: "user", actorId: userId, action: "primary_agent.initialized",
     entityType: "user_preference", entityId: userId,
   });
+  // A half still bound to another agent ends; one bound to this agent is untouched.
+  if (row) await endPrimaryAgentLinksFor(db, companyId, userId, "primary_agent_replaced");
+}
+
+/** The implicit account of a local-trusted deployment (server/src/index.ts, board-claim.ts): never a person. */
+export const LOCAL_BOARD_USER_ID = "local-board";
+
+/**
+ * Each person's primary agent in a company. People only: the person must be an ACTIVE 'user' member with a user
+ * record (a former member's preference outlives their membership), and not the implicit local board account. A
+ * terminated agent is nobody's primary agent here.
+ */
+function primaryAgentRows(db: Db, companyId: string, ...conditions: Array<SQL | undefined>) {
+  return db.select({
+    userId: userCompanyPreferences.userId, userName: authUsers.name, userEmail: authUsers.email, agentId: agents.id,
+  }).from(userCompanyPreferences)
+    .innerJoin(agents, and(eq(agents.id, userCompanyPreferences.primaryAgentId), eq(agents.companyId, userCompanyPreferences.companyId)))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+      eq(companyMemberships.status, "active")))
+    .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+    .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
+      ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, LOCAL_BOARD_USER_ID), ...conditions));
+}
+
+/**
+ * The list of who is whose primary agent, for people and for primary agents alike. It is the one place a person's
+ * own choice to leave their primary agent off the list applies. Delivery to a person's primary agent never reads
+ * this list (primaryAgentOf). `only` is the instance operator's mark (experimental.principalAgentIds): when set, only
+ * those agents are listed.
+ */
+export function listPrimaryAgents(db: Db, companyId: string, exclude: { userId?: string | null; agentId?: string | null } = {},
+  only?: readonly string[] | null) {
+  return primaryAgentRows(db, companyId,
+    exclude.userId ? ne(userCompanyPreferences.userId, exclude.userId) : undefined,
+    exclude.agentId ? ne(agents.id, exclude.agentId) : undefined,
+    only ? inArray(agents.id, [...only]) : undefined)
+    .orderBy(agents.name, userCompanyPreferences.userId);
+}
+
+/** The person's current primary agent in the company, for delivery: the same people as the list, with no list filter. */
+export async function primaryAgentOf(db: Db, companyId: string, userId: string): Promise<string | null> {
+  const [row] = await primaryAgentRows(db, companyId, eq(userCompanyPreferences.userId, userId)).limit(1);
+  return row?.agentId ?? null;
 }
 
 /** True when an active member of the company has this agent as their primary. Used to keep its name fixed. */
@@ -37,10 +82,14 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
     eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
     userId ? eq(userCompanyPreferences.userId, userId) : undefined,
   )).returning();
-  for (const row of rows) await persistActivity(db, {
-    companyId, actorType: "system", actorId: "primary-agent-lifecycle", action: "primary_agent.cleared",
-    entityType: "user_preference", entityId: row.userId,
-  });
+  for (const row of rows) {
+    await persistActivity(db, {
+      companyId, actorType: "system", actorId: "primary-agent-lifecycle", action: "primary_agent.cleared",
+      entityType: "user_preference", entityId: row.userId,
+    });
+    // Every person who lost this agent as their primary: their links bound to it end.
+    await endPrimaryAgentLinksFor(db, companyId, row.userId, "primary_agent_replaced");
+  }
 }
 
 /**
@@ -48,7 +97,7 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
  * are left once the ownership check has passed). A person restored later has no binding, so no second owner appears. One activity
  * record per retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
  */
-async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
+export async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
   const retired = await tx.update(userCompanyPreferences).set({ primaryAgentId: null, updatedAt: new Date() }).where(and(
     eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
     ne(userCompanyPreferences.userId, newUserId))).returning();
@@ -59,6 +108,7 @@ async function retireOtherBindings(tx: Db, companyId: string, agentId: string, n
       entityType: "user_preference", entityId: row.userId, details: { newUserId },
     });
     publications.push(publication);
+    await endPrimaryAgentLinksFor(tx, companyId, row.userId, "primary_agent_replaced");
   }
   return publications;
 }
@@ -66,10 +116,38 @@ async function retireOtherBindings(tx: Db, companyId: string, agentId: string, n
 export function primaryAgentService(db: Db) {
   async function get(companyId: string, userId: string): Promise<PrimaryAgentPreference> {
     const row = await db.query.userCompanyPreferences.findFirst({ where: preferenceWhere(companyId, userId) });
-    return { companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false };
+    return {
+      companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false,
+      listed: row?.primaryAgentListed ?? true,
+    };
   }
   return {
     get,
+    /**
+     * The person's own choice to keep their primary agent on or off other people's SMARTIES list. The route lets only
+     * the signed-in person reach this, for their own row. It changes nothing else: the agent keeps its owner, its
+     * conversation and its messages. The choice stays with the person when their primary agent changes.
+     */
+    async setListed(companyId: string, userId: string, listed: boolean) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if ((locked?.primaryAgentListed ?? true) === listed) {
+          return { preference: await primaryAgentService(txDb).get(companyId, userId), publication: null };
+        }
+        await tx.update(userCompanyPreferences).set({ primaryAgentListed: listed, updatedAt: new Date() })
+          .where(preferenceWhere(companyId, userId));
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: userId, action: "primary_agent.listing_updated",
+          // Company-visible, like the other preference records: whose row and the new choice, never the agent.
+          entityType: "user_preference", entityId: userId, details: { listed },
+        });
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+      });
+      if (result.publication) publishActivity(result.publication);
+      return result.preference;
+    },
     /**
      * An instance admin sets ANOTHER named person's primary agent. Under the agent's row lock and then the person's
      * preference row lock (the order `set` takes): the person must be an active member, the agent live and not held
@@ -112,6 +190,8 @@ export function primaryAgentService(db: Db) {
           target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
+        // The person's links bound to their previous agent end; the same agent again changes nothing.
+        await endPrimaryAgentLinksFor(txDb, companyId, userId, "primary_agent_replaced");
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: adminUserId, action: "primary_agent.set_by_admin",
           entityType: "user_preference", entityId: userId,
@@ -156,6 +236,7 @@ export function primaryAgentService(db: Db) {
           target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
+        await endPrimaryAgentLinksFor(txDb, companyId, userId, "primary_agent_replaced");
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: userId, action: "primary_agent.updated",
           // Activity and its live events are company-visible. Audit the change

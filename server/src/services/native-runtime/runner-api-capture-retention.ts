@@ -7,6 +7,8 @@ import { RUNNER_API_RESPONSE_DEADLINE_MS } from "./runner-api-response-limits.js
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
+// Keep action results inside runner-api so the same access checks and company quota apply.
+export const RUNNER_API_KEEP_NAMESPACE = "runner-api/keep";
 export const CAPTURE_EVICTION_MIN_AGE_MS = 60 * 60_000;
 export const RUNNER_API_CAPTURE_EVICTION_PASSES = 2;
 export const RUNNER_API_CAPTURE_RETENTION_ACTOR = "api-response-retention";
@@ -62,11 +64,12 @@ export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, n
       sql`(${assets.objectKey} like ${`${companyId}/runner-api/%`}
         or exists (select 1 from runner_api_response_reservations capture
           where capture.asset_id = ${assets.id} and capture.company_id = ${companyId}))`,
+      // A reservation can also identify a capture under a legacy case prefix.
+      sql`${assets.objectKey} not like ${`%/${RUNNER_API_KEEP_NAMESPACE}/%`}`,
       sql`not exists (select 1 from runner_api_response_reservations capture
         join heartbeat_runs run on run.id = capture.run_id
         where capture.asset_id = ${assets.id} and run.status not in (${terminalRunStatusList()}))`,
       sql`not exists (select 1 from issue_attachments link where link.asset_id = ${assets.id})`,
-      sql`not exists (select 1 from case_attachments link where link.asset_id = ${assets.id})`,
       sql`not exists (select 1 from company_logos link where link.asset_id = ${assets.id})`,
     )).orderBy(asc(assets.createdAt), asc(assets.id)).limit(EVICTION_PAGE_SIZE);
     const chosen: typeof candidates = [];

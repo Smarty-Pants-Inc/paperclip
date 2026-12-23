@@ -1,9 +1,11 @@
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  type AiBillingPolicy,
   type InteractionResolverGovernance,
   type IssueThreadInteractionKind,
 } from "@paperclipai/shared";
@@ -11,6 +13,8 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -34,20 +38,29 @@ import {
   HintIcon,
   ToggleField,
 } from "../components/agent-config-primitives";
+import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
+import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
+import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
 export function CompanySettings() {
   const {
     companies,
     selectedCompany,
     selectedCompanyId,
-    setSelectedCompanyId
+    setSelectedCompanyId,
+    loading: companiesLoading = false,
   } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const toastActions = useOptionalToastActions();
   const cloud = useCloudInstance();
+  const lifecycleAccess = useCompanyLifecycleAccess();
+  const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
+  // The server lets the same people change "Smarties talk across orgs" as delete the organization: an active
+  // owner, an instance admin, or the local board. Everyone else sees the setting without a working switch.
+  const canSetCrossCompany = lifecycleAccess.accessFor(selectedCompanyId).canDelete;
   // Managed instances derive the task ID prefix from the company name, so a
   // rename here also renumbers the existing task IDs.
   const isCloudManaged = Boolean(cloud);
@@ -115,6 +128,44 @@ export function CompanySettings() {
     }
   });
 
+  const crossCompanyMutation = useMutation({
+    mutationFn: (enabled: boolean) => companiesApi.setPrimaryAgentsCrossCompany(selectedCompanyId!, enabled),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const aiBillingPolicyMutation = useMutation({
+    mutationFn: (aiBillingPolicy: AiBillingPolicy) =>
+      companiesApi.update(selectedCompanyId!, { aiBillingPolicy }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const stopStatusQuery = useQuery({
+    queryKey: ["companies", selectedCompanyId, "stop-status"],
+    queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+    staleTime: (query) =>
+      query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const emergencyStopMutation = useMutation({
+    mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
+  const emergencyResumeMutation = useMutation({
+    mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
+  });
+
   // Members populate the default decision owner and budget owner pickers.
   // Ownerless "Needs You" cards route to the default decision owner's "For
   // you" list; clearing it sends them to the claimable Unassigned pool
@@ -124,6 +175,8 @@ export function CompanySettings() {
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Each owner saves on change with only its own field, so neither belongs to
@@ -142,6 +195,12 @@ export function CompanySettings() {
   }
 
   const membersView = useQueryView(membersQuery);
+  const pageReady =
+    !companiesLoading &&
+    (!selectedCompanyId ||
+      !selectedCompany ||
+      (!membersQuery.isLoading && isQueryViewSettled(membersView.kind)));
+  usePageContentReady(pageReady);
   const memberOptions = (membersQuery.data?.members ?? [])
     .filter((member) => member.user?.id)
     .map((member) => (
@@ -291,7 +350,8 @@ export function CompanySettings() {
         <div className="space-y-3">
           <Field label="Organization name" hint="The display name for your organization.">
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              aria-label={uiRefresh ? "Organization name" : undefined}
+              className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
@@ -308,7 +368,8 @@ export function CompanySettings() {
             hint="Optional description shown in the organization profile."
           >
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              aria-label={uiRefresh ? "Description" : undefined}
+              className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={description}
               placeholder="Optional organization description"
@@ -342,7 +403,8 @@ export function CompanySettings() {
                     type="file"
                     accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
                     onChange={handleLogoFileChange}
-                    className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs"
+                    aria-label={uiRefresh ? "Logo" : undefined}
+                    className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs`}
                   />
                   {logoUrl && (
                     <div className="flex items-center gap-2">
@@ -437,6 +499,36 @@ export function CompanySettings() {
         </div>
       </div>
 
+      {/* Smarties */}
+      <div className="max-w-2xl space-y-4" data-testid="company-settings-smarties-section">
+        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+          Smarties
+        </div>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-muted-foreground">Smarties talk across orgs</span>
+              <HintIcon text="Lets each person's Smarty in this org message that person's Smarties in their other orgs. On by default." />
+            </div>
+            <ToggleSwitch
+              data-testid="company-settings-smarties-cross-org-toggle"
+              aria-label="Smarties talk across orgs"
+              checked={selectedCompany.primaryAgentsCrossCompanyEnabled !== false}
+              disabled={!canSetCrossCompany || crossCompanyMutation.isPending}
+              onCheckedChange={(enabled) => crossCompanyMutation.mutate(enabled)}
+            />
+          </div>
+          {!canSetCrossCompany ? (
+            <p className="text-xs text-muted-foreground" data-testid="company-settings-smarties-cross-org-owner-only">
+              Only an owner of this org or an instance admin can change this.
+            </p>
+          ) : null}
+          {crossCompanyMutation.error ? (
+            <p className="text-xs text-destructive">{describeError(crossCompanyMutation.error).body}</p>
+          ) : null}
+        </div>
+      </div>
+
       {/* Decisions */}
       <div className="max-w-2xl space-y-4" data-testid="company-settings-decisions-section">
         <div className="space-y-1">
@@ -490,6 +582,34 @@ export function CompanySettings() {
       </div>
       <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
 
+      <CompanyAiBillingPolicyCard
+        companyName={selectedCompany.name}
+        policy={selectedCompany.aiBillingPolicy ?? "allow_paid"}
+        onChangePolicy={(nextPolicy) => aiBillingPolicyMutation.mutate(nextPolicy)}
+        isSaving={aiBillingPolicyMutation.isPending}
+        error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
+      />
+
+      {stopStatusQuery.data && (
+        <CompanyEmergencyStopCard
+          companyName={selectedCompany.name}
+          status={stopStatusQuery.data}
+          onEmergencyStop={(reason) => emergencyStopMutation.mutate(reason)}
+          onResume={() => emergencyResumeMutation.mutate()}
+          onRefresh={() => stopStatusQuery.refetch()}
+          isStopping={emergencyStopMutation.isPending}
+          isResuming={emergencyResumeMutation.isPending}
+          isRefreshing={stopStatusQuery.isFetching}
+          error={
+            emergencyStopMutation.error
+              ? describeError(emergencyStopMutation.error).body
+              : emergencyResumeMutation.error
+                ? describeError(emergencyResumeMutation.error).body
+                : null
+          }
+        />
+      )}
+
       <InstanceGeneralSettings embedded />
 
       {/* Danger Zone */}
@@ -502,11 +622,17 @@ export function CompanySettings() {
             Archive this organization to hide it from the sidebar. This persists in
             the database.
           </p>
+          {lifecycleAccess.isKnown && !canArchive && (
+            <p className="text-sm text-muted-foreground">
+              Only an organization owner or admin can archive this organization.
+            </p>
+          )}
           <div className="flex items-center gap-2">
             <Button
               size="sm"
               variant="destructive"
               disabled={
+                !canArchive ||
                 archiveMutation.isPending ||
                 selectedCompany.status === "archived"
               }

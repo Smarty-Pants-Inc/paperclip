@@ -1,4 +1,5 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { withSaveWaitStage } from "./heartbeat/save-wait-stage.fork.js";
 import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
 import { executionProjectionsForRuns, executionProjectionForRun } from "./execution-projection.js";
@@ -12,6 +13,84 @@ import {
 import type { IssueLiveRunsReadTiming } from "./live-runs-timing.js";
 import { runModelColumn, runReasoningEffortColumn } from "./heartbeat/run-model.js";
 import type { heartbeatService } from "./heartbeat.js";
+import { preparedStatement } from "./prepared-statements.js";
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const liveRunsSingleIssueColumns = {
+  id: heartbeatRuns.id,
+  runtimeMode: heartbeatRuns.runtimeMode,
+  runModel: runModelColumn,
+  runReasoningEffort: runReasoningEffortColumn,
+  wakeupRequestId: heartbeatRuns.wakeupRequestId,
+  status: heartbeatRuns.status,
+  invocationSource: heartbeatRuns.invocationSource,
+  triggerDetail: heartbeatRuns.triggerDetail,
+  startedAt: heartbeatRuns.startedAt,
+  finishedAt: heartbeatRuns.finishedAt,
+  createdAt: heartbeatRuns.createdAt,
+  agentId: heartbeatRuns.agentId,
+  agentName: agentsTable.name,
+  agentAppearance: agentsTable.appearance,
+  adapterType: agentsTable.adapterType,
+  logBytes: heartbeatRuns.logBytes,
+  livenessState: heartbeatRuns.livenessState,
+  livenessReason: heartbeatRuns.livenessReason,
+  continuationAttempt: heartbeatRuns.continuationAttempt,
+  lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
+  nextAction: heartbeatRuns.nextAction,
+  lastOutputAt: heartbeatRuns.lastOutputAt,
+  lastOutputSeq: heartbeatRuns.lastOutputSeq,
+  lastOutputStream: heartbeatRuns.lastOutputStream,
+  lastOutputBytes: heartbeatRuns.lastOutputBytes,
+  processStartedAt: heartbeatRuns.processStartedAt,
+  ...executionProjectionExtraScalarColumns,
+  _ctx: singlePassLiveRunContextSnapshotSql({ includeQueuedCommentSourceWakeIds: true }).as("_ctx"),
+  _result: singlePassLiveRunResultJsonSql().as("_result"),
+};
+
+const liveRunsBatchIssuesColumns = {
+  ...liveRunsSingleIssueColumns,
+  issueId: heartbeatRuns.issueId,
+};
+
+// Keep status IN ('queued', 'running') as SQL literals so prepared statements
+// under force_generic_plan match the tiny partial index
+// `heartbeat_runs_company_active_status_created_idx` instead of scanning
+// historical terminal runs via `heartbeat_runs_company_issue_created_idx`.
+const liveRunsForIssueStatement = preparedStatement((db: Db) =>
+  db
+    .select(liveRunsSingleIssueColumns)
+    .from(heartbeatRuns)
+    .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.status} in ('queued', 'running')`,
+        eq(heartbeatRuns.issueId, sql.placeholder("issueId")),
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt))
+    .prepare("issue_run_presence_live_runs_for_issue"),
+);
+
+const liveRunsForIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .select(liveRunsBatchIssuesColumns)
+    .from(heartbeatRuns)
+    .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.status} in ('queued', 'running')`,
+        sql`${heartbeatRuns.issueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt))
+    .prepare("issue_run_presence_live_runs_for_issues"),
+);
 
 type HeartbeatReads = Pick<
   ReturnType<typeof heartbeatService>,
@@ -70,48 +149,25 @@ export function issueRunPresenceService(
     const time = <T>(phase: Parameters<IssueLiveRunsReadTiming["time"]>[0], work: () => Promise<T>) =>
       timing ? timing.time(phase, work) : work();
 
-    const rawRows = await time("query", () => db
-      .select({
-        id: heartbeatRuns.id,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        runModel: runModelColumn,
-        runReasoningEffort: runReasoningEffortColumn,
-        wakeupRequestId: heartbeatRuns.wakeupRequestId,
-        status: heartbeatRuns.status,
-        invocationSource: heartbeatRuns.invocationSource,
-        triggerDetail: heartbeatRuns.triggerDetail,
-        startedAt: heartbeatRuns.startedAt,
-        finishedAt: heartbeatRuns.finishedAt,
-        createdAt: heartbeatRuns.createdAt,
-        agentId: heartbeatRuns.agentId,
-        agentName: agentsTable.name,
-        agentAppearance: agentsTable.appearance,
-        adapterType: agentsTable.adapterType,
-        logBytes: heartbeatRuns.logBytes,
-        livenessState: heartbeatRuns.livenessState,
-        livenessReason: heartbeatRuns.livenessReason,
-        continuationAttempt: heartbeatRuns.continuationAttempt,
-        lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
-        nextAction: heartbeatRuns.nextAction,
-        lastOutputAt: heartbeatRuns.lastOutputAt,
-        lastOutputSeq: heartbeatRuns.lastOutputSeq,
-        lastOutputStream: heartbeatRuns.lastOutputStream,
-        lastOutputBytes: heartbeatRuns.lastOutputBytes,
-        processStartedAt: heartbeatRuns.processStartedAt,
-        ...executionProjectionExtraScalarColumns,
-        _ctx: singlePassLiveRunContextSnapshotSql({ includeQueuedCommentSourceWakeIds: true }).as("_ctx"),
-        _result: singlePassLiveRunResultJsonSql().as("_result"),
-      })
-      .from(heartbeatRuns)
-      .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, issue.companyId),
-          inArray(heartbeatRuns.status, ["queued", "running"]),
-          eq(heartbeatRuns.issueId, issue.id),
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.createdAt)));
+    const rawRows = await time("query", () =>
+      supportsPreparedStatements(db)
+        ? liveRunsForIssueStatement(db).execute({
+            companyId: issue.companyId,
+            issueId: issue.id,
+          })
+        : db
+            .select(liveRunsSingleIssueColumns)
+            .from(heartbeatRuns)
+            .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, issue.companyId),
+                sql`${heartbeatRuns.status} in ('queued', 'running')`,
+                eq(heartbeatRuns.issueId, issue.id),
+              ),
+            )
+            .orderBy(desc(heartbeatRuns.createdAt)),
+    );
 
     if (rawRows.length === 0) {
       return {
@@ -153,7 +209,7 @@ export function issueRunPresenceService(
         : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run)))),
     ]);
     return {
-      runs: rows.map((run, index) => {
+      runs: await withSaveWaitStage(db, issue.companyId, rows.map((run, index) => {
         const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
         return {
           ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
@@ -162,7 +218,7 @@ export function issueRunPresenceService(
           execution: projections.get(run.id) ?? null,
           outputSilence: silences[index]!,
         };
-      }),
+      })), // Fork: the wait for the save of the turn before
       projections,
     };
   }
@@ -193,7 +249,7 @@ export function issueRunPresenceService(
     ]);
     if (!agent) return null;
 
-    const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
+    const [decoratedRun] = await withSaveWaitStage(db, issue.companyId, [heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id })]);
     return {
       ...decoratedRun,
       execution,
@@ -245,5 +301,130 @@ export function issueRunPresenceService(
     };
   }
 
-  return { liveRuns, activeRun, presenceForIssue };
+  /**
+   * Read both liveRuns and activeRun for many issues in a single company using
+   * one batched live-runs query, one batched execution-projection query, and
+   * one batched output-silence query. Only issues that still require the legacy
+   * fallback fall back to `activeRun(issue)`.
+   */
+  async function presenceForIssues(companyId: string, issuesList: ReadonlyArray<IssueRunPresenceIssue>) {
+    const uniqueIssues = [...new Map(issuesList.map((issue) => [issue.id, issue])).values()];
+    type IssuePresence = Awaited<ReturnType<typeof presenceForIssue>>;
+    type LiveRunItem = IssuePresence["liveRuns"][number];
+    const byIssue = new Map<string, IssuePresence>();
+    if (uniqueIssues.length === 0) return byIssue;
+
+    const issueIds = uniqueIssues.map((issue) => issue.id);
+    const rawRows = supportsPreparedStatements(db)
+      ? await liveRunsForIssuesStatement(db).execute({
+          companyId,
+          issueIds,
+        })
+      : await db
+          .select(liveRunsBatchIssuesColumns)
+          .from(heartbeatRuns)
+          .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, companyId),
+              sql`${heartbeatRuns.status} in ('queued', 'running')`,
+              inArray(heartbeatRuns.issueId, issueIds),
+            ),
+          )
+          .orderBy(desc(heartbeatRuns.createdAt));
+
+    const runsByIssue = new Map<string, LiveRunItem[]>(issueIds.map((id) => [id, []]));
+    const projectionsByIssue = new Map<string, Map<string, ExecutionProjection>>(
+      issueIds.map((id) => [id, new Map()]),
+    );
+
+    if (rawRows.length > 0) {
+      const rows = rawRows.map((row) => {
+        const { issueId: rowIssueId, ...rest } = row;
+        const publicFields = stripLiveRunProjectionInternals(rest);
+        const ctx = row._ctx ?? {};
+        return {
+          rowIssueId,
+          run: {
+            ...publicFields,
+            queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
+            contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
+            contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+          },
+        };
+      });
+      const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);
+      const silenceInputs = rows.map(({ run }) => ({ ...run, companyId }));
+      const [projections, silences] = await Promise.all([
+        executionProjectionsForRuns(
+          db,
+          companyId,
+          rows.map(({ run }) => run.id),
+          new Date(),
+          { preloadedRuns },
+        ),
+        heartbeat.buildRunOutputSilences
+          ? heartbeat.buildRunOutputSilences(silenceInputs)
+          : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run))),
+      ]);
+      rows.forEach(({ rowIssueId, run }, index) => {
+        if (!rowIssueId) return;
+        const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
+        const projection = projections.get(run.id) ?? null;
+        if (projection) {
+          projectionsByIssue.get(rowIssueId)?.set(run.id, projection);
+        }
+        runsByIssue.get(rowIssueId)?.push({
+          ...heartbeat.decorateActiveRunStatus(run, { companyId, issueId: rowIssueId }),
+          agentAppearance: appearance,
+          avatarUrl: agentAvatarUrl(appearance, 512),
+          execution: projection,
+          outputSilence: silences[index]!,
+        });
+      });
+      // Fork: in one read for all of them.
+      const told = new Map((await withSaveWaitStage(db, companyId, [...runsByIssue.values()].flat())).map(run => [run.id, run]));
+      for (const [id, runs] of runsByIssue) runsByIssue.set(id, runs.map(run => told.get(run.id) ?? run));
+    }
+
+    await Promise.all(
+      uniqueIssues.map(async (issue) => {
+        const runs = runsByIssue.get(issue.id) ?? [];
+        const projections = projectionsByIssue.get(issue.id) ?? new Map<string, ExecutionProjection>();
+        const fromLive = (matched: LiveRunItem) => ({
+          ...matched,
+          issueId: issue.id,
+        });
+        if (issue.executionRunId) {
+          const matched = runs.find((run) => run.id === issue.executionRunId);
+          if (matched) {
+            byIssue.set(issue.id, { liveRuns: runs, activeRun: fromLive(matched), executionProjections: projections });
+            return;
+          }
+        }
+        if (!issue.executionRunId && shouldFallbackToAssigneeActiveRun(issue)) {
+          const runningForAssignee = runs.find(
+            (run) => run.agentId === issue.assigneeAgentId && run.status === "running",
+          );
+          if (runningForAssignee) {
+            byIssue.set(issue.id, { liveRuns: runs, activeRun: fromLive(runningForAssignee), executionProjections: projections });
+            return;
+          }
+        }
+        if (!issue.executionRunId && !shouldFallbackToAssigneeActiveRun(issue)) {
+          byIssue.set(issue.id, { liveRuns: runs, activeRun: null, executionProjections: projections });
+          return;
+        }
+        byIssue.set(issue.id, {
+          liveRuns: runs,
+          activeRun: await activeRun(issue),
+          executionProjections: projections,
+        });
+      }),
+    );
+
+    return byIssue;
+  }
+
+  return { liveRuns, activeRun, presenceForIssue, presenceForIssues };
 }

@@ -22,6 +22,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  BoldItalicUnderlineToggles,
+  ListsToggle,
+  toolbarPlugin,
   CodeMirrorEditor,
   MDXEditor,
   type CodeBlockEditorDescriptor,
@@ -81,7 +84,7 @@ export interface MentionOption {
 
 /* ---- Editor props ---- */
 
-interface MarkdownEditorProps {
+export interface MarkdownEditorProps {
   value: string;
   onChange: (value: string) => void;
   ariaLabel?: string;
@@ -90,11 +93,13 @@ interface MarkdownEditorProps {
   contentClassName?: string;
   onBlur?: () => void;
   imageUploadHandler?: (file: File) => Promise<string>;
+  imagePreviewHandler?: (src: string) => Promise<string>;
   /** Called when a non-image file is dropped onto the editor (e.g. .zip). */
   onDropFile?: (file: File) => Promise<void>;
   /** When set to `parent`, a wrapper owns drag/drop behavior and visuals. */
   fileDropTarget?: "editor" | "parent";
   bordered?: boolean;
+  formattingToolbar?: boolean;
   /** List of mentionable entities. Enables @-mention autocomplete. */
   mentions?: MentionOption[];
   /** Capability-aware action commands supplied by the owning composer. */
@@ -780,9 +785,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   contentClassName,
   onBlur,
   imageUploadHandler,
+  imagePreviewHandler,
   onDropFile,
   fileDropTarget = "editor",
   bordered = true,
+  formattingToolbar = false,
   mentions,
   actionCommands = [],
   onSubmit,
@@ -1149,16 +1156,28 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           },
           onPasteRefused: () => pasteRefusedRef.current(),
         }),
-        imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }),
+        imagePlugin({ imageUploadHandler: imageHandler, imagePreviewHandler, disableImageSettingsButton: true }),
       ];
     }
-    return markdownEditorPlugins({
+    // The shared rich-editor list (also used by the clipboard export) ends with its image plugin;
+    // this editor puts its optional toolbar before that and adds the image preview handler.
+    const all = markdownEditorPlugins({
       submitKeyRef,
       imageUploadHandler: imageHandler,
       codeBlockEditorDescriptors: [FALLBACK_CODE_BLOCK_DESCRIPTOR],
       codeBlockLanguages: CODE_BLOCK_LANGUAGES,
-    });
-  }, [hasImageUpload, plainText, setEditorContent, toStoredForm]);
+    }).slice(0, -1);
+    if (formattingToolbar) {
+      all.push(toolbarPlugin({
+        toolbarContents: () => <>
+          <BoldItalicUnderlineToggles options={["Bold", "Italic"]} />
+          <ListsToggle options={["bullet", "number"]} />
+        </>,
+      }));
+    }
+    all.push(imagePlugin({ imageUploadHandler: imageHandler, imagePreviewHandler, disableImageSettingsButton: true }));
+    return all;
+  }, [hasImageUpload, plainText, setEditorContent, toStoredForm, imagePreviewHandler, formattingToolbar]);
 
   useLayoutEffect(() => applyExternalValue(editorValue), [applyExternalValue, editorValue]);
 
@@ -1240,6 +1259,18 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     setMentionState(result);
   }, [mentions, slashCommands.length, taskPickerStatus]);
 
+  const hasMentionOptions = Boolean(mentions?.length);
+  const hadMentionOptions = useRef(hasMentionOptions);
+  useEffect(() => {
+    const becameAvailable = hasMentionOptions && !hadMentionOptions.current;
+    hadMentionOptions.current = hasMentionOptions;
+    // Input may have arrived before the directory loaded. The caret can
+    // stay still after that, so there may be no further selection event.
+    if (becameAvailable && containerRef.current?.contains(document.activeElement)) {
+      checkMention();
+    }
+  }, [checkMention, hasMentionOptions]);
+
   useEffect(() => {
     if ((!mentions || mentions.length === 0) && slashCommands.length === 0 && taskPickerStatus === null) return;
 
@@ -1259,7 +1290,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   useEffect(() => {
     if (!mentionActive) return;
 
-    const updatePosition = () => requestAnimationFrame(checkMention);
+    const updatePosition = () => requestAnimationFrame(() => {
+      if (mentionStateRef.current) checkMention();
+    });
     const viewport = window.visualViewport;
 
     viewport?.addEventListener("resize", updatePosition);

@@ -249,19 +249,14 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
       authorUserId: f.userId, body: `deploy with ${NEW_TO_RUN} today` }).returning();
     const context = await taskContext(f, comment!.id);
-    const { prepared } = context as unknown as { prepared: { safeWakeComments: Array<{ id?: string; body: string }>;
-      safeWakeCommentContext: { id: string; body: string } | null; paperclipWakePayload: unknown } };
+    const { prepared } = context;
     // The environment resolves after the task context is built (heartbeat.ts), and its values are registered.
     await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [NEW_TO_RUN]);
-    type Locals = typeof prepared;
     const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.runId };
-    // What the run's preparation hands the runtime selection after the environment resolved.
-    const afterEnvironment = providerInputRedaction.maskProviderInputAfterEnvironment as undefined |
-      ((db: unknown, scope: unknown, context: Record<string, unknown>, locals: Locals) => Promise<Locals>);
-    const locals = afterEnvironment
-      ? await afterEnvironment(ctx.db, scope, context, prepared)
-      : (await (providerInputRedaction.maskProviderContext as (db: unknown, scope: unknown, context: Record<string, unknown>) => Promise<void>)(
-        ctx.db, scope, context), prepared);
+    const { maskProviderInputAfterEnvironment } = await import("../services/provider-input-redaction.js");
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+    const locals = await maskProviderInputAfterEnvironment(ctx.db, scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
     // The completion contract's requirements are built from these (runtime-selection.ts -> completion-contracts.ts).
     const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments.length > 0 ? locals.safeWakeComments as never
       : locals.safeWakeCommentContext ? [locals.safeWakeCommentContext] as never : []);

@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
+import type { TaskChatRecordActivityItem } from "./record-activity-items";
+export type { TaskChatRecordActivityItem };
 import type {
   Issue,
   TaskBrowser,
@@ -131,7 +133,10 @@ export interface TaskChatMessageItem {
   nativeItemId?: string;
   /** A native saved answer whose native completion is not recorded yet: its footer shows no number. */
   nativeEndPending?: boolean;
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;
@@ -146,6 +151,8 @@ export interface TaskChatMessageItem {
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
+  /** "plain": a person's text from the plain chat composer, shown exactly as typed. Unset: Markdown. */
+  bodyFormat?: "plain";
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
@@ -283,6 +290,8 @@ export interface TaskChatToolItem {
    * next to the tool name — the v7 toolrow "target".
    */
   target?: string;
+  /** Ours: `target` lists the call's raw arguments, because none of them names its subject. */
+  targetIsArguments?: true;
   /**
    * What identifies the call for retry matching when its shown target does not: a Paperclip API call's raw
    * operation, whose plain-words target can be shared by different operations. Never rendered.
@@ -506,6 +515,9 @@ export interface TaskChatProviderActivityItem {
   startedAt?: string;
   /** Automatic approval review that let this tool execution run. */
   autoReview?: TaskChatAutoReview;
+  /** Ours: the app tool a wrapper call runs, and whether "Subject" lists its raw arguments (see TaskChatToolItem). */
+  appToolName?: string;
+  subjectIsArguments?: true;
   /** A failed tool execution the agent repeated on the same target and the repeat succeeded. */
   retried?: boolean;
 }
@@ -685,6 +697,8 @@ export type TaskChatTurnChildItem =
 export interface TaskChatTurnItem {
   id: string;
   kind: "turn";
+  /** Heartbeat run that produced this turn, when known. */
+  sourceRunId?: string;
   items: TaskChatTurnChildItem[];
   settled: boolean;
   /** Superseded execution status is omitted; activity remains inspectable. */
@@ -783,6 +797,7 @@ export type TaskChatItem =
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
+  | TaskChatRecordActivityItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

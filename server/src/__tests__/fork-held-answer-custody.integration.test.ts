@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import {
   agents, agentWakeupRequests as wakes, authUsers, budgetReservations, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
@@ -27,7 +27,7 @@ import { buildNativeSessionHandoff } from "../services/native-runtime/native-ses
 import { returnQueuedStopInput, returnWakeComments, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { answerCustody, questionResponseDeliveryService, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 import type { deliverNativeQuestionResponse } from "../services/native-runtime/native-question-bridge.js";
-import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
+import { recordInteractionResponseRead, resultRevisionSql } from "../services/queued-interaction-response.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -220,12 +220,12 @@ describe("Stop-held question answers", () => {
     await db.update(runs).set({ status: "failed", runtimeMode: "native", nativeIssueId: f.issueId }).where(eq(runs.id, first.id));
     const retry = await db.transaction(tx => materializeNativeProviderCapacityRetry({ ...f, tx: tx as unknown as Db, runId: first.id }));
     if (stop) {
-      const result = await heartbeatService(db).cancelRun(retry, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+      const result = await heartbeatService(db).cancelRun(retry!, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
       expect(result?.status).toBe("cancelled");
       expect((await f.delivery()).status).toBe("held");
       expect((await f.start((await f.send()).id))?.match(/SPARK/g)).toHaveLength(1);
     } else {
-      expect((await f.start(retry))?.match(/EMBER/g)).toHaveLength(1);
+      expect((await f.start(retry!))?.match(/EMBER/g)).toHaveLength(1);
       expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: retry });
     }
   });
@@ -531,7 +531,7 @@ describe("Stop-held question answers", () => {
     expect((await f.delivery()).status).toBe("held");
     await db.update(runs).set({ status: "failed" }).where(eq(runs.id, first.id));
     const retry = await db.transaction(tx => materializeNativeProviderCapacityRetry({ ...f, tx: tx as unknown as Db, runId: first.id }));
-    expect(await f.start(retry)).toBeNull();
+    expect(await f.start(retry!)).toBeNull();
     expect((await f.start((await f.send()).id))?.match(/HAZEL/g)).toHaveLength(1);
   });
 
@@ -843,12 +843,49 @@ describe("Stop-held question answers", () => {
     expect(await f.start((await f.send()).id)).toContain(text.trimEnd());
   });
 
+  it.each([
+    { word: "BRIARREPLY", shown: "a reply", delivered: true }, { word: "CLOVERUSE", shown: "its token use", delivered: true },
+    { word: "DOGWOODNONE", shown: "nothing", delivered: false }, { word: "GORSENOTICE", shown: "a system notice", delivered: false },
+    { word: "HEATHERFAIL", shown: "a reply, then it failed", delivered: false },
+  ])("a program outside the Runner that shows $shown: is the answer delivered? $delivered", async ({ word, shown, delivered }) => {
+    const { createRunDispatch } = await import("../modules/run-dispatch/index.js");
+    const f = await stopped(word);
+    async function turn(proves: boolean) {
+      const run = await f.send();
+      await db.update(issues).set({ executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+      await db.update(runs).set({ status: "running", runtimeMode: "legacy", startedAt: new Date() }).where(eq(runs.id, run.id));
+      const [reservation] = await db.insert(budgetReservations).values({ companyId: f.companyId, runId: run.id, agentId: f.agentId,
+        amountCents: "100", state: "held" }).returning();
+      let prompt = "";
+      const gate = await createRunDispatch(db).dispatchResolvedInteractionIfCurrent({ companyId: f.companyId, runId: run.id,
+        expectedStatus: "running", reservationId: reservation.id, now: new Date(), dispatch: async (_started, answers) => {
+          prompt = `# Question\n\n${answers ?? ""}`;
+          await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: run.id, eventType: "adapter.invoke",
+            stream: "system", level: "info", message: "adapter invocation", payload: { adapterType: "kimi_local", prompt } });
+        } });
+      if (gate.dispatched) await gate.resultPromise;
+      expect(gate.dispatched).toBe(true);
+      if (proves && shown !== "its token use" && shown !== "nothing") await db.insert(issueComments).values({ companyId: f.companyId,
+        issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: run.id, body: "Done as you said.",
+        ...(shown === "a system notice" ? { presentation: { kind: "system_notice", tone: "info", title: "Notice", density: "compact", detailsDefaultOpen: false } } : {}) });
+      const [ended] = await db.update(runs).set({ status: shown.endsWith("failed") ? "failed" : "succeeded", finishedAt: new Date(),
+        ...(proves && shown === "its token use" ? { usageJson: { inputTokens: 20 } } : {}) }).where(eq(runs.id, run.id)).returning();
+      await db.transaction(tx => answerCustody.release(tx, ended));
+      return prompt;
+    }
+    expect((await turn(true)).split(word)).toHaveLength(2);
+    expect((await f.delivery()).status).toBe(delivered ? "delivered" : "held");
+    // Without a proof the answer stays saved, and the person's next message brings it again.
+    expect((await turn(false)).split(word)).toHaveLength(delivered ? 1 : 2);
+  });
+
   it("a held answer that another run of the task already read and replied to is not sent again", async () => {
     const f = await stopped("PECAN");
     const readerId = id();
     await db.insert(runs).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, id: readerId, status: "running",
       startedAt: new Date(Date.now() - 1_000), contextSnapshot: { issueId: f.issueId } });
-    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    const [card] = await db.select({ ...getTableColumns(issueThreadInteractions), resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`) })
+      .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
     await recordInteractionResponseRead(db, { companyId: f.companyId, agentId: f.agentId, runId: readerId,
       issue: { id: f.issueId, companyId: f.companyId, assigneeAgentId: f.agentId }, interactions: [card] });
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId,

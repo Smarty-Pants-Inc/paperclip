@@ -1,3 +1,5 @@
+// This module runs `git describe` while it loads, so the 1Password token must have left the environment before it.
+import "./secrets/onepassword-token-startup.js";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
