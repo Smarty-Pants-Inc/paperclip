@@ -67,6 +67,15 @@ describe.skipIf(!support.supported)("the engine of a backup", () => {
     expect(result.said).not.toContain("a secret");
   }, 60_000);
 
+  it("logs the first words of a long error, not a piece of the rows after them", async () => {
+    // 200 KB of rows on one line after the error: of so much only the end is kept.
+    const result = await backup(`echo half; echo 'pg_dump: error: server closed the connection unexpectedly' >&2; for n in $(seq 1 4000); do printf 'a secret row %036d ' $n >&2; done; exit 1`);
+    expect(result).toMatchObject({ code: 0, tries: 2, made: 1 });
+    expect(result.said).toMatch(/server closed the connection unexpectedly; pg_dump is tried once more/);
+    expect(result.said).toMatch(/server closed the connection unexpectedly; the built-in engine makes this backup/);
+    expect(result.said).not.toContain("a secret");
+  }, 60_000);
+
   it("does not try again where a new connection cannot help", async () => {
     const result = await backup("echo 'pg_dump: error: aborting because of server version mismatch' >&2; exit 1");
     expect(result).toMatchObject({ code: 0, tries: 1, made: 1 });

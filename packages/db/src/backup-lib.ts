@@ -311,9 +311,17 @@ function appendCapturedStderr(previous: string, chunk: Buffer | string): string 
 
 async function waitForChildExit(child: ReturnType<typeof spawn>, label: string): Promise<void> {
   let stderr = "";
+  // Fork: only the end of a long output is kept, and that can begin in the middle of a row. So its first words are kept beside it.
+  let begin = "";
   child.stderr?.on("data", (chunk) => {
+    if (begin.length < 300) begin = `${begin}${String(chunk)}`.slice(0, 300);
     stderr = appendCapturedStderr(stderr, chunk);
   });
+  const said = () => {
+    const end = stderr.trim();
+    if (!end) return "";
+    return stderr.startsWith(begin) ? `: ${end}` : `: ${begin.trim().split("\n", 1)[0]}\n[...]\n${end}`;
+  };
 
   const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
     child.once("error", reject);
@@ -321,10 +329,10 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   });
 
   if (result.signal) {
-    throw new Error(`${label} exited via ${result.signal}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+    throw new Error(`${label} exited via ${result.signal}${said()}`);
   }
   if (result.code !== 0) {
-    throw new Error(`${label} failed with exit code ${result.code ?? "unknown"}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+    throw new Error(`${label} failed with exit code ${result.code ?? "unknown"}${said()}`);
   }
 }
 
