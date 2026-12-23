@@ -90,5 +90,6 @@
   "server/src/services/native-runtime/runner-port-taken.fork.integration.test.ts",
   "server/src/__tests__/saved-last-server-path.fork.integration.test.ts",
   "server/src/services/heartbeat/refused-start-of-a-waiting-run.fork.integration.test.ts",
-  "server/src/services/native-runtime/answered-chat-crash-card.fork.integration.test.ts"
+  "server/src/services/native-runtime/answered-chat-crash-card.fork.integration.test.ts",
+  "server/src/services/native-runtime/killed-while-uploading.fork.integration.test.ts"
 ]
