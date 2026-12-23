@@ -107,6 +107,7 @@ type FreshIssueRunInput = {
   reconciledRestoreRetryCount: number | null;
   initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
+  authorizeAdoption?(adopted: readonly DeferredCommentCandidate[]): Promise<boolean>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
@@ -193,12 +194,27 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
       .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
+    // Validate precisely the receipts that will be consumed, under the same
+    // issue lock and before saving the new run's primary receipt.
+    if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
-    const primary = promotedPrimary ?? await store.saveReceipt(savedId
-      ? { kind: "promote", wakeId: savedId, agentId, payload }
-      : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
+    const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);
+    const canOverlapMilestoneNotify = !promotedPrimary && !savedId && !durableReceipt && !needsLegacyCommentFilter;
+    const [primaryRes, milestoneRes, responsibleUserRes, sessionBeforeRes] = await Promise.allSettled([
+      promotedPrimary ? Promise.resolve(promotedPrimary) : store.saveReceipt(savedId
+        ? { kind: "promote", wakeId: savedId, agentId, payload }
+        : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt }),
+      canOverlapMilestoneNotify ? store.notifyRunMilestones(issue.id) : Promise.resolve(),
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
+    if (primaryRes.status === "rejected") throw primaryRes.reason;
+    const primary = primaryRes.value;
     if (!primary) return undefined;
+    if (milestoneRes.status === "rejected") throw milestoneRes.reason;
+    if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
+    if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
@@ -214,7 +230,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       }
     }
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
-    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
+    if (needsLegacyCommentFilter) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
@@ -234,11 +250,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
     }
 
-    await store.notifyRunMilestones(issue.id);
-    const [responsibleUserId, sessionIdBefore] = await Promise.all([
-      input.resolveResponsibleUserId(),
-      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
-    ]);
+    if (!canOverlapMilestoneNotify) await store.notifyRunMilestones(issue.id);
+    const responsibleUserId = responsibleUserRes.value;
+    const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),

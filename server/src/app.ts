@@ -83,6 +83,7 @@ import {
   derivePaperclipViteHmrPort,
   type DeploymentExposure,
   type DeploymentMode,
+  PRIMARY_AGENT_LINK_EXCHANGE_PATH,
 } from "@paperclipai/shared";
 import type { InspectDatabaseBackupHealthOptions } from "./services/database-backup-health.js";
 import type { StorageService } from "./storage/types.js";
@@ -199,7 +200,8 @@ import {
 } from "./routes/chat-channels.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
-import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
+import { agentChatMessageRoutes, agentPrimaryAgentLinkMessageRoutes } from "./routes/agent-chat-messages.js";
+import { startPrimaryAgentLinkMessageWork } from "./services/primary-agent-link-messages.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -214,7 +216,8 @@ import { recentTaskRoutes } from "./routes/recent-tasks.js";
 import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
-import { primaryAgentRoutes } from "./routes/primary-agent.js";
+import { primaryAgentLinkExchangeRoutes, primaryAgentLinkRoutes, primaryAgentRoutes } from "./routes/primary-agent.js";
+import { configurePrimaryAgentLinkOrigin, purgeExpiredLinkStatements } from "./services/primary-agent-link-trust.js";
 import { primaryAgentListingRoutes } from "./routes/primary-agent-listing.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
@@ -325,6 +328,7 @@ import {
 } from "./services/server-metrics.js";
 import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
 import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
+import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
 
 type UiMode = "none" | "static" | "vite-dev";
@@ -633,17 +637,22 @@ export async function createApp(
     req.method === "PUT" && /^\/api\/computer-transfers\/[^/]+\/content$/.test(req.path);
   app.use((req, res, next) =>
     (dotPrincipalHttp.matchesPost(req) ||
-      ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path) ||
+      ["/mcp/files/upload", "/mcp/runner/files/upload", PRIMARY_AGENT_LINK_EXCHANGE_PATH].includes(req.path) ||
       isRawComputerTransferPut(req))
       ? next()
       : jsonBodyParser(req, res, next),
   );
   app.use("/api", apiCompression());
   app.use(httpLogger);
-  // Paperclip Cloud only: link server analytics events to the browser session
-  // that caused them. Self-hosted servers never mount this, so posthog-js
+  // Link server analytics events to the acting user, company, and browser
+  // session when direct PostHog delivery is on OR a server telemetry plugin
+  // subscriber is active (including `PAPERCLIP_POSTHOG_DIRECT=0`). Self-hosted
+  // servers without telemetry plugins skip context capture so posthog-js
   // tracing headers are ignored there.
-  const postHogRequestContext = postHogRequestContextMiddlewareForEnv();
+  const postHogRequestContext =
+    typeof serverTelemetry.resolveTelemetryRequestContextMiddleware === "function"
+      ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
+      : postHogRequestContextMiddlewareForEnv();
   if (postHogRequestContext) app.use(postHogRequestContext);
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
@@ -740,6 +749,14 @@ export async function createApp(
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
   app.use(voiceWebhookRoutes(db, chatChannels.voice));
+  // Calls from the other half of a primary agent link carry only their signed statement, checked against the
+  // key set at the address an instance admin recorded. Mount before actorMiddleware so that header is never read
+  // as a credential, with its own raw body limit (the JSON parser above skips this path).
+  configurePrimaryAgentLinkOrigin(db, () => runtimeCanonicalOrigin() ?? opts.authPublicBaseUrl);
+  await purgeExpiredLinkStatements(db).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link statement sweep failed");
+  });
+  app.use("/api", primaryAgentLinkExchangeRoutes(db));
   if (opts.deploymentMode === "local_trusted") app.use("/api", localOperatorCredential().signInRoutes());
   // Internal OpenRouter trial inference proxy (authenticated strictly by
   // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
@@ -804,6 +821,7 @@ export async function createApp(
       return true;
     },
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
+    pluginWorkerManager: workerManager,
   });
   app.use(chatWebhookRoutes(chatChannels));
   // The instance validates single-use registration state and its trusted
@@ -883,6 +901,7 @@ export async function createApp(
   api.use(inboxAgentPolicyRoutes(db));
   api.use(agentCommentaryRoutes(db));
   api.use(agentChatMessageRoutes(db));
+  api.use(agentPrimaryAgentLinkMessageRoutes(db));
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
@@ -1057,6 +1076,7 @@ export async function createApp(
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db, primaryPolicy));
+  api.use(primaryAgentLinkRoutes(db));
   api.use(primaryAgentListingRoutes(db));
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
@@ -1127,7 +1147,7 @@ export async function createApp(
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
   api.use(toolTimingRoutes(db));
-  api.use(fastResponseRoutes(db));
+  api.use(fastResponseRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
   api.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
@@ -1492,6 +1512,11 @@ export async function createApp(
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
+  // Messages between a person's primary agents in two companies: the outbox and the wakes delivered messages owe.
+  const primaryAgentLinkHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+  startPrimaryAgentLinkMessageWork(db, deliveryWork, {
+    wakeup: (agentId, options) => primaryAgentLinkHeartbeat.wakeup(agentId, options as Parameters<typeof primaryAgentLinkHeartbeat.wakeup>[1]),
+  });
   // Upload sessions and cleanup deadlines live in the process that serves the upload.
   // API-only processes cannot hand this maintenance to a run controller. Like every
   // coordinator, it subscribes on the database work scope; it registers no

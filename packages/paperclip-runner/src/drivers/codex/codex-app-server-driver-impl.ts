@@ -1271,6 +1271,7 @@ export class CodexAppServerDriver implements HarnessDriver {
       runnerInstanceId: this.#options.runnerInstanceId ?? "runner-codex",
       driverKind: this.#options.driverIdentity?.kind ?? DRIVER_KIND,
       capabilities: this.#caps,
+      ...(this.#options.collaborationModes ? { collaborationModes: this.#options.collaborationModes } : {}),
       goalCapability: this.#goalCapability,
       dynamicTools: this.#providerDynamicTools(),
       skillInputs: this.#options.skillInputs,
