@@ -17,6 +17,7 @@ import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, veri
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
+import { noteRunWaitsForComputer } from "./run-startup-stage.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -346,7 +347,7 @@ export async function waitForOnlyCopy<Back extends object>(db: Db, input: Parame
   catch (error) {
     await oweStopAfterWake(db, input.lease);
     throw error;
-  }
+  } finally { noteRunWaitsForComputer(input.runId, false); }
 }
 
 /**
@@ -378,6 +379,7 @@ async function askForOnlyCopy<Back extends object>(db: Db, input: { lease: Envir
     eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))))[0];
   const tell = async (state: "not_responding" | "back") => {
     const run = await waits();
+    noteRunWaitsForComputer(runId, state === "not_responding");
     if (run) await appendHeartbeatRunEvent(db, { companyId: lease.companyId, agentId: run.agentId, runId, eventType: "native.runner_connection", stream: "system",
       level: state === "back" ? "info" : "warn", message: state === "back" ? "The agent’s computer is back. Your agent is continuing where it left off."
         : `The agent’s computer isn’t responding. Waiting up to ${onlyCopyWait.ms / 60_000} minutes for it to come back, then your agent continues on a new one.`,

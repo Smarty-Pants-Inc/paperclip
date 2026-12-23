@@ -7,7 +7,10 @@ import { afterAll, afterEach, expect, vi } from "vitest";
 import { agents, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import type { RunStartupStage } from "@paperclipai/shared";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
+import { withSaveWaitStage } from "../heartbeat/save-wait-stage.fork.js";
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { closeWarmNativeSessionsForEnvironment, warmRetirementSaveWait } from "./native-session-executor.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
@@ -310,7 +313,17 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       let asked = 0;
       t.provider.resume = () => ++asked <= 2 ? "expired" : undefined as never;
       t.provider.inspect = () => "active";
-      const last = await turn("Please go on.");
+      // What the page shows meanwhile: from the server that starts the run, and from another one, which reads the run's own events.
+      const live: (string | null)[] = [], elsewhere: (string | null)[] = [];
+      const unsubscribe = subscribeCompanyLiveEvents(t.companyId, event => { if (event.type === "heartbeat.run.startup_stage") live.push((event.payload as { stage: string | null }).stage); });
+      const page = async () => {
+        const [run] = await withSaveWaitStage(t.db, t.companyId, (await t.runs()).slice(2).map(({ id, status, runtimeMode }) => ({ id, status, runtimeMode, startupStage: null as RunStartupStage | null })));
+        if (run && elsewhere.at(-1) !== run.startupStage) elsewhere.push(run.startupStage);
+      };
+      const looking = setInterval(() => void page().catch(() => undefined), 500);
+      const last = await turn("Please go on.").finally(() => { clearInterval(looking); unsubscribe(); });
+      expect(live.filter((stage, n) => stage === "computer_not_responding" || live[n - 1] === "computer_not_responding"), "said while it waits, and no longer").toEqual(["computer_not_responding", "starting_environment"]);
+      expect(elsewhere.slice(elsewhere.indexOf("computer_not_responding")), "the same from another server").toEqual(["computer_not_responding", null]);
       expect(asked, "asked again").toBe(3);
       expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
       expect((await t.model()).at(-1)!.text).not.toContain(FORGOTTEN);
