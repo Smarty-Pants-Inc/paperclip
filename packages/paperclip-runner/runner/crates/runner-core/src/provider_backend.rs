@@ -2470,8 +2470,8 @@ pub struct CodexCommandExecutor {
     reasoning_owners: CodexReasoningOwners,
     /// The delta hold in ms (RUN_EVENT_COALESCE_ENV); 0 is off.
     delta_coalesce_hold_ms: u64,
-    /// Fork: the saved state this executor read or wrote last. Another one can write the file too.
-    owned_state: std::cell::Cell<Option<crate::atomic_replace::StateDigest>>,
+    /// Fork: the saved states this executor read or wrote last. Another one can write the file too.
+    owned_states: std::cell::RefCell<crate::atomic_replace::LastContents>,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2500,7 +2500,7 @@ impl CodexCommandExecutor {
             unsaved_trace_interpretations: Vec::new(),
             reasoning_owners: CodexReasoningOwners::default(),
             delta_coalesce_hold_ms: 0,
-            owned_state: std::cell::Cell::new(None),
+            owned_states: std::cell::RefCell::default(),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2531,8 +2531,9 @@ impl CodexCommandExecutor {
         {
             return Ok(());
         }
-        self.owned_state
-            .set(Some(crate::atomic_replace::state_digest(&input)));
+        self.owned_states
+            .borrow_mut()
+            .add(crate::atomic_replace::state_digest(&input));
         let Ok(mut state) = serde_json::from_slice::<Value>(&input) else {
             return Ok(());
         };
@@ -3247,8 +3248,9 @@ impl CodexCommandExecutor {
         file.read_to_end(&mut input).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to read Codex provider state: {error}"))
         })?;
-        self.owned_state
-            .set(Some(crate::atomic_replace::state_digest(&input)));
+        self.owned_states
+            .borrow_mut()
+            .add(crate::atomic_replace::state_digest(&input));
         let mut state: CodexProviderState = serde_json::from_slice(&input).map_err(|error| {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
@@ -3961,7 +3963,7 @@ impl CodexCommandExecutor {
     /// Fork: a disk that goes away and comes back does not end the Runner, see there.
     fn write_state_bytes(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
         let own = crate::atomic_replace::OwnContents {
-            before: self.owned_state.get(),
+            before: self.owned_states.borrow().clone(),
             saving: crate::atomic_replace::state_digest(bytes),
         };
         crate::atomic_replace::save_on_a_returning_disk(&self.state_path(), &own, |ask| {
@@ -3996,7 +3998,7 @@ impl CodexCommandExecutor {
             file.sync_all()?;
             drop(file);
             own.rename_replace(&temporary, &path, ask)?;
-            self.owned_state.set(Some(own.saving));
+            self.owned_states.borrow_mut().add(own.saving);
             #[cfg(unix)]
             File::open(&self.state_dir)?.sync_all()?;
             Ok(())

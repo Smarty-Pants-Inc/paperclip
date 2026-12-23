@@ -322,6 +322,40 @@ fn the_first_save_of_a_runner_that_started_again_waits_as_well() {
     runner.shutdown().unwrap();
 }
 
+#[test]
+fn a_disk_that_comes_back_with_an_older_save_of_this_runner_gets_the_new_one() {
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    let file = machine.disks[0].join("state/runner-state.json");
+    let older = fs::read(&file).unwrap();
+    for count in 1..4 {
+        state.reconnect_count = count;
+        store.save(&state).unwrap();
+    }
+    state.reconnect_count = 7;
+    fs::write(&file, &older).unwrap();
+    while_away(&machine, || store.save(&state)).unwrap();
+    assert_eq!(machine.at_home("runner-state.json")["reconnectCount"], 7);
+
+    // The conversation.
+    let machine = Machine::new();
+    let mut runner = machine.prepared();
+    let file = machine.disks[0].join("state/codex-provider-state.json");
+    let older = fs::read(&file).unwrap();
+    send(&mut runner, 2, "session.open", json!({})).unwrap();
+    fs::write(&file, &older).unwrap();
+    while_away(&machine, || {
+        send(&mut runner, 3, "turn.start", json!({"text": "Go on."}))
+    })
+    .unwrap();
+    assert_eq!(
+        machine.at_home("codex-provider-state.json")["activeProviderTurnId"],
+        "provider-turn-1"
+    );
+    runner.shutdown().unwrap();
+}
+
 /// Does `act` while the disk is away for a good second.
 fn while_away<T>(machine: &Machine, act: impl FnOnce() -> T) -> T {
     machine.show(&machine.root.join("nothing"));

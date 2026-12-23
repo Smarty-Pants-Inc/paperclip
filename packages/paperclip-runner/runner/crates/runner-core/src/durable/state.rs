@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::atomic_replace::{
-    read_on_its_disk, save_on_a_returning_disk, state_digest, OwnContents, StateDigest,
+    read_on_its_disk, save_on_a_returning_disk, state_digest, LastContents, OwnContents,
+    StateDigest,
 };
 use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
@@ -1173,6 +1174,8 @@ pub struct DurableStateStore {
     path: PathBuf,
     /// Content this process last read from or wrote to `path`.
     owned: Arc<Mutex<Option<StateDigest>>>,
+    /// Fork: that content and the ones before it, see there.
+    last: Arc<Mutex<LastContents>>,
     #[cfg(test)]
     saves: Arc<AtomicUsize>,
 }
@@ -1208,6 +1211,7 @@ impl DurableStateStore {
         Ok(Self {
             path: state_dir.join(STATE_FILE),
             owned: Arc::default(),
+            last: Arc::default(),
             #[cfg(test)]
             saves: Arc::default(),
         })
@@ -1269,7 +1273,7 @@ impl DurableStateStore {
         })?;
         let has_legacy_command_journal = state.has_legacy_command_journal();
         validate_binding(&state, config, has_legacy_command_journal)?;
-        *lock_digest(&self.owned) = Some(state_digest(&bytes));
+        self.owns(state_digest(&bytes));
         let mut changed = false;
         if has_legacy_command_journal {
             state.compact_legacy_command_journal();
@@ -1315,6 +1319,14 @@ impl DurableStateStore {
         let _ = self.replace(&state, Some(&owned));
     }
 
+    fn owns(&self, content: StateDigest) {
+        *lock_digest(&self.owned) = Some(content);
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(content);
+    }
+
     #[cfg(test)]
     pub(crate) fn save_over_owned(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
         let owned = (*lock_digest(&self.owned)).expect("the store read or wrote a state");
@@ -1333,7 +1345,11 @@ impl DurableStateStore {
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
         let bytes = Self::encode(state)?;
         let own = OwnContents {
-            before: *lock_digest(&self.owned),
+            before: self
+                .last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             saving: state_digest(&bytes),
         };
         // Fork: a disk that goes away and comes back does not end the Runner, see there.
@@ -1392,7 +1408,7 @@ impl DurableStateStore {
                     "failed to atomically replace durable state: {error}"
                 ))
             })?;
-            *lock_digest(&self.owned) = Some(state_digest(bytes));
+            self.owns(state_digest(bytes));
             #[cfg(unix)]
             if let Some(parent) = self.path.parent() {
                 File::open(parent)

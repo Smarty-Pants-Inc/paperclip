@@ -156,11 +156,24 @@ pub(crate) fn state_digest(bytes: &[u8]) -> StateDigest {
     Sha256::digest(bytes).into()
 }
 
+/// Fork: the contents this Runner read or wrote last, newest last. More than one, because a disk can come back with an older one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LastContents(std::collections::VecDeque<StateDigest>);
+
+impl LastContents {
+    pub(crate) fn add(&mut self, content: StateDigest) {
+        if self.0.len() == 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back(content);
+    }
+}
+
 /// Fork: the only contents that a repeated save may replace: what this Runner read or wrote last, and what it is saving now, which
 /// its first try can have left there. No lock keeps another Runner out of the directory, and while a save waits for its disk
 /// another one can take the session over and save what it has done.
 pub(crate) struct OwnContents {
-    pub(crate) before: Option<StateDigest>,
+    pub(crate) before: LastContents,
     pub(crate) saving: StateDigest,
 }
 
@@ -178,7 +191,7 @@ impl OwnContents {
 
     fn may_replace(&self, file: &Path) -> io::Result<()> {
         match self.found(file)? {
-            Some(found) if found != self.saving && Some(found) != self.before => {
+            Some(found) if found != self.saving && !self.before.0.contains(&found) => {
                 Err(io::Error::other(
                     "the saved state belongs to another writer now and was left as it is",
                 ))
@@ -404,7 +417,7 @@ mod tests {
             save_on_a_returning_disk(
                 &file,
                 &OwnContents {
-                    before: None,
+                    before: LastContents::default(),
                     saving: state_digest(bytes),
                 },
                 |_| {
