@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
 import { activityLog, companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
@@ -17,7 +17,10 @@ export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
-const MAX_RESTORES_PER_CHECK = 2;
+const MAX_PROOFS_PER_CHECK = 2;
+/** A replacement that fails this often is reported by name and not read again while the store shows the same object. */
+const MAX_PROOF_TRIES = 3;
+const OBJECT_MISSING = "snapshot_object_missing";
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReadDb = Pick<Db, "select" | "execute"> | Pick<Tx, "select" | "execute">;
@@ -103,7 +106,11 @@ function correlatedPinRow(source: PinSourceColumns): PinRow {
   };
 }
 
-const importPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
+/** Saves that a preview has listed: the real run would have deleted them, so they hold nothing any more. */
+type Released = ReadonlySet<string>;
+const stillHeld = (released?: Released) => released?.size ? notInArray(pinSource.id, [...released]) : undefined;
+
+const importPin = (row: PinRow, released?: Released) => and(stillHeld(released), sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
   sql`${pinSource.metadata} ? 'importedWorkspaceChildren'`,
   sql`${pinSource.metadata}->'importedWorkspaceChildren' @> ${row.importedChild}`);
 
@@ -121,7 +128,7 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
     or ${workspaceOperations.metadata}->>'snapshotId' = ${row.id}::text
     or ${workspaceOperations.metadata}->>'parentSnapshotId' = ${row.id}::text)`);
 
-const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`,
+const childPin = (row: PinRow, released?: Released) => and(stillHeld(released), sql`${pinSource.companyId} = ${row.companyId}`,
   sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`, sql`${pinSource.parentSnapshotId} = ${row.id}`,
   inArray(pinSource.status, ["pending", "uploaded"]));
 
@@ -138,16 +145,16 @@ const recoveryPin = (row: PinRow) => and(sql`${issueRecoveryActions.companyId} =
     or ${issueRecoveryActions.evidence}->>'workspaceId' = ${row.workspaceId}::text
     or ${issueRecoveryActions.evidence}->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)`);
 
-async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
+async function pinned(db: ReadDb, row: Snapshot, released?: Released): Promise<Pin | null> {
   const [workspace] = await db.select({ sourceIssueId: executionWorkspaces.sourceIssueId, metadata: executionWorkspaces.metadata })
     .from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, row.companyId), eq(executionWorkspaces.id, row.executionWorkspaceId)));
   if ((workspace?.metadata?.remoteWorkspace as { snapshotId?: unknown } | undefined)?.snapshotId === row.id) return { kind: "workspace" };
   const ref = literalPinRow(row, workspace?.sourceIssueId);
-  const [importedBy] = await db.select({ id: pinSource.id }).from(pinSource).where(importPin(ref)).limit(1);
+  const [importedBy] = await db.select({ id: pinSource.id }).from(pinSource).where(importPin(ref, released)).limit(1);
   if (importedBy) return { kind: "import", snapshotId: importedBy.id };
   const [operation] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(operationPin(ref)).limit(1);
   if (operation) return { kind: "operation", operationId: operation.id };
-  const [child] = await db.select({ id: pinSource.id }).from(pinSource).where(childPin(ref)).limit(1);
+  const [child] = await db.select({ id: pinSource.id }).from(pinSource).where(childPin(ref, released)).limit(1);
   if (child) return { kind: "child", snapshotId: child.id };
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runPin(ref)).limit(1);
   if (run) return { kind: "run", runId: run.id };
@@ -220,45 +227,95 @@ function unpublished(row: Snapshot) {
       && abandonment.runId === row.sourceRunId && abandonment.epoch === row.epoch);
 }
 
-async function explicitlyRetired(tx: Tx, row: Snapshot) {
+async function explicitlyRetired(tx: Tx, row: Snapshot, lock: boolean) {
   const id = row.metadata?.retirementActivityId;
   if (typeof id !== "string" || !new RegExp(UUID_PATTERN, "i").test(id)) return false;
-  const [receipt] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+  const receipts = tx.select({ id: activityLog.id }).from(activityLog).where(and(
     eq(activityLog.id, id), eq(activityLog.companyId, row.companyId),
     eq(activityLog.action, "workspace.snapshot_retired"), eq(activityLog.actorType, "user"),
     ne(activityLog.actorId, ""), isNotNull(activityLog.createdAt),
     eq(activityLog.entityType, "execution_workspace_snapshot"), eq(activityLog.entityId, row.id),
     sql`${activityLog.details}->>'workspaceId' = ${row.executionWorkspaceId}`,
     sql`${activityLog.details}->>'snapshotId' = ${row.id}`,
-  )).for("share");
+  ));
+  const [receipt] = await (lock ? receipts.for("share") : receipts);
   return !!receipt;
 }
 
-/** Leaves a transaction that has changed nothing yet: the replacement must restore before it counts. */
-class RestoreFirst extends Error {
-  constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
-}
-/** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
-const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
-
-async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
-  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
-  try {
-    await verifyRetentionSnapshot(storage, save, role, signal);
-    return true;
-  } catch (error) {
-    signal?.throwIfAborted();
-    logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
-    return false;
-  }
+/** Leaves a transaction that has changed nothing yet: the replacement must be read back before it counts. */
+class ProveFirst extends Error {
+  constructor(readonly save: Snapshot, readonly restores: boolean) { super("workspace_save_prove_first"); }
 }
 
-async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restored: Map<string, { passed: boolean }>, signal?: AbortSignal) {
-  if (unpublished(row)) return true;
-  const retired = await explicitlyRetired(tx, row);
+/** What reading one replacement in full has shown. It holds while the store shows the same object. */
+type Proof = { object: string; restores: boolean; passed: boolean; tries: number; retryAt: number };
+
+/** Reads replacements in full, outside every transaction, and remembers what that showed. */
+function replacementProofs(storage: StorageService) {
+  // The proof is about this company's save, these stored bytes and this list.
+  const key = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
+  const known = new Map<string, Proof>();
+  const named = new Set<string>();
+  const name = (save: Snapshot, code: string, detail: Record<string, unknown> = {}) => {
+    if (named.has(`${code}:${save.id}`)) return;
+    named.add(`${code}:${save.id}`);
+    logger.error({ code, companyId: save.companyId, workspaceId: save.executionWorkspaceId, snapshotId: save.id, ...detail },
+      "workspace save needs a look");
+  };
+  return {
+    name,
+    /** One good replacement is remembered for one pass. A failed one keeps its count, so that passes cannot read it for ever. */
+    forgetPassed() { for (const [id, proof] of known) if (proof.passed) known.delete(id); },
+    /** Call with the rows locked. It asks the store for the object's name only, never for its bytes. */
+    async holds(save: Snapshot, restores: boolean, at: Date, signal?: AbortSignal) {
+      const stored = await storedObject(storage, save, signal);
+      if (!stored) { name(save, "snapshot_replacement_missing"); return false; }
+      const unreadable = await recordFailure(save);
+      if (unreadable) { name(save, "snapshot_replacement_unverified", { errorCode: unreadable }); return false; }
+      const proof = known.get(key(save));
+      if (proof?.object !== stored || (proof.passed ? restores && !proof.restores
+        : proof.tries < MAX_PROOF_TRIES && proof.retryAt <= at.getTime())) throw new ProveFirst(save, restores);
+      return proof.passed;
+    },
+    async prove({ save, restores }: ProveFirst, at: Date, signal?: AbortSignal) {
+      const stored = await storedObject(storage, save, signal);
+      if (!stored) return;
+      const before = known.get(key(save));
+      const tries = before && !before.passed && before.object === stored ? before.tries + 1 : 1;
+      let passed = false;
+      try {
+        const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
+        await verifyRetentionSnapshot(storage, save, restores ? "restore" : "read", signal);
+        passed = true;
+      } catch (error) {
+        signal?.throwIfAborted();
+        const errorCode = cleanupErrorCode(error);
+        logger.warn({ snapshotId: save.id, restores, tries, errorCode }, "workspace save verification failed");
+        if (tries >= MAX_PROOF_TRIES) name(save, "snapshot_replacement_unverified", { tries, errorCode });
+      }
+      known.set(key(save), { object: stored, restores, passed, tries, retryAt: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
+    },
+  };
+}
+
+async function storedObject(storage: StorageService, save: Snapshot, signal?: AbortSignal) {
+  return (await import("./remote-workspace-snapshot-storage.js")).storedRetentionObject(storage, save, signal);
+}
+
+async function recordFailure(save: Snapshot) {
+  const { verifyRetentionRecord } = await import("./remote-workspace-snapshot-storage.js");
+  try { await verifyRetentionRecord(save); return null; } catch (error) { return cleanupErrorCode(error); }
+}
+
+/** Whether this save may go, and which object the store shows for it now. `shown` is null when it shows none, or
+ * another one than the claim named: then the save may be gone, and its row must not say that it is there. */
+async function releaseTest(tx: Tx, storage: StorageService, proofs: ReturnType<typeof replacementProofs>, row: Snapshot,
+  { at, lock, signal }: { at: Date; lock: boolean; signal?: AbortSignal }): Promise<{ release: boolean; shown: string | null }> {
+  if (unpublished(row)) return { release: true, shown: null };
+  const retired = await explicitlyRetired(tx, row, lock);
   // Older generations can already be tombstones. Walk the ledger, not just
   // live objects. Strictly increasing generations also rule out cycles.
-  const successors = retired ? [] : await tx.select().from(snapshot).where(and(
+  const descendants = tx.select().from(snapshot).where(and(
     eq(snapshot.companyId, row.companyId), eq(snapshot.executionWorkspaceId, row.executionWorkspaceId),
     eq(snapshot.status, "committed"), gt(snapshot.generation, row.generation),
     sql`${snapshot.id} in (
@@ -270,28 +327,62 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restor
           and s.generation > l.generation and s.status in ('committed', 'superseded', 'delete_requested', 'deleted')
       ) select id from lineage
     )`,
-  )).for("share");
-  if (!retired && !successors.length) return false;
+  )).orderBy(desc(snapshot.generation));
+  const successors = retired ? [] : await (lock ? descendants.for("share") : descendants);
+  // Nothing replaces it and it says so already. A last save is looked at in every pass, so it must not cost a request.
+  if (row.status === "committed" && !retired && !successors.length) return { release: false, shown: null };
+  const stored = await storedObject(storage, row, signal);
+  const claimed = row.status === "delete_requested" ? row.metadata?.claimedObject : undefined;
+  const shown = claimed === undefined || claimed === stored ? stored : null;
   // A missing HEAD can hide historical versions. Never interpret it as
-  // evidence that an all-versions delete is harmless.
-  if (!await passes(storage, row, "candidate", signal)) return false;
-  if (retired) return true;
-  for (const successor of successors) {
-    if (await explicitlyRetired(tx, successor)) continue;
-    if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
-      const proof = restored.get(restoreKey(successor));
-      if (!proof) throw new RestoreFirst(successor);
-      if (!proof.passed) continue;
-    }
-    if (await passes(storage, successor, "successor", signal)) return true;
+  // evidence that an all-versions delete is harmless. Only a claim goes on
+  // without it: its delete may have been done and its answer lost. The
+  // replacement below is the evidence then, as it was for the claim.
+  if (!shown && row.status !== "delete_requested") {
+    proofs.name(row, OBJECT_MISSING);
+    return { release: false, shown };
   }
-  return false;
+  const unreadable = shown ? await recordFailure(row) : null;
+  if (unreadable) {
+    proofs.name(row, "snapshot_unreadable", { errorCode: unreadable });
+    return { release: false, shown };
+  }
+  if (retired) return { release: true, shown };
+  for (const successor of successors) {
+    if (await explicitlyRetired(tx, successor, lock)) continue;
+    const restores = row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT;
+    if (await proofs.holds(successor, restores, at, signal)) return { release: true, shown };
+  }
+  if (!shown) proofs.name(row, OBJECT_MISSING);
+  return { release: false, shown };
 }
 
-async function restoreCommitted(tx: Tx, row: Snapshot) {
-  const { retentionPin, retentionDueAt, unpublishedClaim, ...metadata } = row.metadata ?? {};
-  if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim) return;
-  await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata })
+/** The save stays. It counts as committed again only if the store has just shown its object. */
+async function keep(tx: Tx, row: Snapshot, shown: string | null) {
+  const scope = and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id));
+  if (!shown && row.status !== "committed") {
+    if (row.lastError === OBJECT_MISSING && !row.deleteAfter) return;
+    await tx.update(snapshot).set({ deleteAfter: null, lastError: OBJECT_MISSING,
+      ...(row.status === "superseded" && row.deleteAfter
+        ? { metadata: { ...row.metadata, retentionDueAt: row.deleteAfter.toISOString() } } : {}) }).where(scope);
+    return;
+  }
+  const { retentionPin, retentionDueAt, unpublishedClaim, claimedObject, ...metadata } = row.metadata ?? {};
+  if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim
+    && !claimedObject) return;
+  await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata }).where(scope);
+}
+
+/** A reference holds the save. That gives up a claim, unless the claim's object may be gone already. */
+async function hold(tx: Tx, row: Snapshot, pin: Pin, shown: string | null) {
+  const { claimedObject, ...kept } = row.metadata ?? {};
+  const claimed = row.status === "delete_requested" && !unpublished(row), readable = claimed && shown !== null;
+  const metadata: Record<string, unknown> = { ...(readable ? kept : row.metadata), [RETENTION_PIN]: pin };
+  if ((row.status === "superseded" || row.status === "delete_requested") && row.deleteAfter) metadata.retentionDueAt = row.deleteAfter.toISOString();
+  if (row.status === "committed") delete metadata.retentionDueAt;
+  if (!row.deleteAfter && !readable && samePin(row.metadata?.[RETENTION_PIN], pin)) return;
+  await tx.update(snapshot).set({ deleteAfter: null, metadata, ...(readable ? { status: "superseded" as const } : {}),
+    ...(claimed && !readable ? { lastError: OBJECT_MISSING } : {}) })
     .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
 }
 
@@ -310,25 +401,29 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   storage: StorageService; now?: () => Date; batchSize?: number;
 }) {
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
-  const { mode = "off", excludedCompanyIds = [] } = options;
-  const allowed = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
+  const { mode = "off", excludedCompanyIds = [], excludedWorkspaceIds = [] } = options;
+  const allowed = and(excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined,
+    excludedWorkspaceIds.length ? notInArray(snapshot.executionWorkspaceId, excludedWorkspaceIds) : undefined);
   const dryRun = mode === "dry-run";
   let previewStartedAt: Date | null = null;
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
-  // A restore can take many seconds, and every save on the server can start a pass. So its answer, a refusal too,
-  // can serve other candidates. Expire answers at page entry; this cache does not schedule a retry.
-  const restored = new Map<string, { passed: boolean; until: number }>();
+  const proofs = replacementProofs(options.storage);
+  // One pass of a preview: what it has listed, and which of those held another save.
+  const listed = new Set<string>(), released = new Set<string>();
   async function tick(signal?: AbortSignal) {
     scanning = true;
     const failures = new Map<string, number>();
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
     if (mode === "off") return result;
-    for (const [key, proof] of restored) if (proof.until <= at.getTime()) restored.delete(key);
-    if (dryRun && after === null) previewStartedAt = at;
-    const wouldClaim: { companyId: string; snapshotId: string }[] = [];
+    if (after === null) {
+      // A preview deletes nothing, so the same saves are due in every pass. It keeps what it has read, or it would read it all again each time.
+      if (!dryRun) proofs.forgetPassed();
+      else { previewStartedAt = at; listed.clear(); released.clear(); }
+    }
+    const wouldClaim: { companyId: string; workspaceId: string; snapshotId: string; byteSize: number | null }[] = [];
     const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
     const pinColumns = {
       id: executionWorkspaceSnapshots.id,
@@ -392,22 +487,26 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .orderBy(asc(candidates.id))
       .limit(batch + 1);
     result.truncated = rows.length > batch;
-    // The restore runs between two transactions, so that the workspace's next save, which updates the row that
-    // canRelease locks, does not wait for it. Allow one change of replacement. A further
+    // The replacement is read between two transactions, so that the workspace's next save, which updates the row that
+    // releaseTest locks, does not wait for it. Allow one change of replacement. A further
     // miss defers this candidate, whether we're trying to claim it or rechecking a claim.
     const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
-      for (let restores = 0; ; restores++) {
+      for (let reads = 0; ; reads++) {
         try { return await db.transaction(work); }
         catch (error) {
-          if (!(error instanceof RestoreFirst)) throw error;
-          if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
-          restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
-            until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
+          if (!(error instanceof ProveFirst)) throw error;
+          if (reads >= MAX_PROOFS_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
+          await proofs.prove(error, at, signal);
         }
       }
     };
-    for (const candidate of rows.slice(0, batch)) {
-      signal?.throwIfAborted(); result.checked++; after = candidate.id;
+    const page = rows.slice(0, batch);
+    let unscanned = page.length;
+    for (const candidate of page) {
+      signal?.throwIfAborted();
+      if (unscanned-- > 0) after = candidate.id;
+      if (listed.has(candidate.id)) continue;
+      result.checked++;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
       const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
@@ -416,22 +515,18 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
-          const pin = await pinned(tx, row);
-          if (!dryRun && !(pin && row.status === "committed")
-            && !await canRelease(tx, options.storage, row, restored, signal)) {
-            await restoreCommitted(tx, row);
+          const pin = await pinned(tx, row, released);
+          // A held save stays whatever its replacement is like, so don't read that. Two do need the test: a claim, whose
+          // object may be gone, and a workspace's current save, which must count as committed again.
+          const { release, shown } = pin && (row.status === "committed" || row.status === "superseded" && pin.kind !== "workspace")
+            ? { release: true, shown: null } : await releaseTest(tx, options.storage, proofs, row, { at, lock: !dryRun, signal });
+          if (!release) {
+            if (!dryRun) await keep(tx, row, shown);
             return null;
           }
           if (pin) {
             result.pinned++;
-            if (dryRun) return null;
-            const metadata: Record<string, unknown> = { ...row.metadata, [RETENTION_PIN]: pin };
-            if ((row.status === "superseded" || row.status === "delete_requested") && row.deleteAfter) metadata.retentionDueAt = row.deleteAfter.toISOString();
-            if (row.status === "committed") delete metadata.retentionDueAt;
-            if (row.deleteAfter || !samePin(row.metadata?.[RETENTION_PIN], pin)) {
-              await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: null, metadata,
-                ...(row.status === "delete_requested" && !unpublished(row) ? { status: "superseded" as const } : {}) }).where(scope);
-            }
+            if (!dryRun) await hold(tx, row, pin, shown);
             return null;
           }
           const deadline = deletionDeadline(row, at);
@@ -443,12 +538,18 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             return null;
           }
           if (dryRun) {
-            wouldClaim.push({ companyId: row.companyId, snapshotId: row.id });
+            listed.add(row.id);
+            wouldClaim.push({ companyId: row.companyId, workspaceId: row.executionWorkspaceId, snapshotId: row.id, byteSize: row.byteSize });
+            // Once this save is gone it holds nothing, and the real run comes back for what it held. So look at that again.
+            const imported = Array.isArray(row.metadata?.importedWorkspaceChildren)
+              ? row.metadata.importedWorkspaceChildren as Array<{ snapshotId: string }> : [];
+            const held = [...imported.map(child => child.snapshotId), ...(unpublished(row) && row.parentSnapshotId ? [row.parentSnapshotId] : [])];
+            if (held.length) { released.add(row.id); page.push(...held.map(id => ({ id, companyId: row.companyId }))); }
             return null;
           }
           const { retentionPin: _pin, unpublishedClaim: _claim, ...metadata } = row.metadata ?? {};
           const [saved] = await tx.update(snapshot).set({ status: "delete_requested", deleteAfter: at, lastError: null,
-            metadata: unpublished(row) ? { ...metadata, unpublishedClaim: row.id } : metadata })
+            metadata: unpublished(row) ? { ...metadata, unpublishedClaim: row.id } : { ...metadata, ...(shown ? { claimedObject: shown } : {}) } })
             .where(scope).returning();
           return saved!;
         });
@@ -470,16 +571,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, restored, signal)) {
-            await restoreCommitted(tx, current);
+          const { release, shown } = await releaseTest(tx, options.storage, proofs, current, { at, lock: true, signal });
+          if (!release) {
+            await keep(tx, current, shown);
             return false;
           }
           const pin = await pinned(tx, current);
           if (pin) {
-            const published = !unpublished(current);
-            await tx.update(snapshot).set({ deleteAfter: null, ...(published ? { status: "superseded" as const } : {}),
-              metadata: { ...current.metadata, [RETENTION_PIN]: pin,
-                ...(published ? { retentionDueAt: at.toISOString() } : {}) } }).where(scope);
+            await hold(tx, current, pin, shown);
             result.pinned++;
             return false;
           }
@@ -553,16 +652,27 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
 
 /** Check the whole exclusion list before registering any work. A valid UUID
  * from the wrong instance must not silently enable cleanup everywhere. */
-export async function canRegisterSnapshotRetention(db: Pick<Db, "select">, settings: RemoteWorkspaceSnapshotRetentionConfig) {
-  const { excludedCompanyIds } = settings;
+export async function canRegisterSnapshotRetention(db: Pick<Db, "select" | "selectDistinct">, settings: RemoteWorkspaceSnapshotRetentionConfig) {
+  const { excludedCompanyIds, excludedWorkspaceIds } = settings;
   const matchedCompanyCount = excludedCompanyIds.length
     ? (await db.select({ id: companies.id }).from(companies).where(inArray(companies.id, excludedCompanyIds))).length
     : 0;
   const unknownCompanyCount = excludedCompanyIds.length - matchedCompanyCount;
-  logger.info({ ...settings, matchedCompanyCount }, "remote workspace snapshot retention configured");
+  // A deleted workspace can still have saves, so ask the ledger.
+  const matchedWorkspaceCount = excludedWorkspaceIds.length
+    ? (await db.selectDistinct({ id: snapshot.executionWorkspaceId }).from(snapshot)
+      .where(inArray(snapshot.executionWorkspaceId, excludedWorkspaceIds))).length
+    : 0;
+  const unknownWorkspaceCount = excludedWorkspaceIds.length - matchedWorkspaceCount;
+  logger.info({ ...settings, matchedCompanyCount, matchedWorkspaceCount }, "remote workspace snapshot retention configured");
   if (unknownCompanyCount) {
     logger.error({ code: "snapshot_retention_unknown_company", unknownCompanyCount },
       "remote workspace snapshot retention disabled: unknown company exclusions");
+    return false;
+  }
+  if (unknownWorkspaceCount) {
+    logger.error({ code: "snapshot_retention_unknown_workspace", unknownWorkspaceCount },
+      "remote workspace snapshot retention disabled: unknown workspace exclusions");
     return false;
   }
   return settings.mode !== "off";

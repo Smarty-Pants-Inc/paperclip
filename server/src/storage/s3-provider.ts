@@ -472,6 +472,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
+          ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;

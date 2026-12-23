@@ -134,20 +134,35 @@ export async function retireWorkspaceSnapshot(db: Db, input: {
   publishActivity(publication);
 }
 
+/** Names the object that the store shows for this save now: its version, tag, time and size. Null when it shows none, or
+ * one of another size. A stored object never changes under one name, so what a read proved about the object that was
+ * shown before it still holds while the store shows the same name.
+ * An error of the store is an error here too. It is never an answer about the save. */
+export async function storedRetentionObject(storage: StorageService, row: SnapshotRow, signal?: AbortSignal) {
+  let ref: WorkspaceSnapshotRef;
+  try { ref = reference(row); } catch { return null; }
+  const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
+  if (!head.exists || head.contentLength !== ref.byteSize) return null;
+  return JSON.stringify([head.versionId ?? null, head.etag ?? null, head.lastModified?.getTime() ?? null, head.contentLength]);
+}
+
+/** Whether the save's own record can still be opened. Reads nothing from the store. */
+export async function verifyRetentionRecord(row: SnapshotRow) {
+  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
+  const ref = reference(row);
+  return { ref, wrapped: await snapshotKey(ref) };
+}
+
 /** Never use a cached restore to prove that the replacement still exists.
  * The normal download verifies size, ciphertext digest, authentication and
  * the bound plaintext digest before its scratch files are discarded. That
  * proves the stored object; "restore" also proves that its files come back. */
 export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
-  role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
-  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
-  const ref = reference(row);
-  await verifyStoredSize(storage, ref, signal);
-  const wrapped = await snapshotKey(ref);
-  if (role === "candidate") return;
+  role: "read" | "restore", signal?: AbortSignal) {
+  const { ref, wrapped } = await verifyRetentionRecord(row);
   // Both restores stage under .workspace-restore-XXXXXX in the target's parent.
   // Give the proof at least as long a parent as a standard sandbox's <root>.restoring-XXXXXX.
-  // Leave six bytes for mkdtemp in a 255-byte component. Locked reads need no padding.
+  // Leave six bytes for mkdtemp in a 255-byte component. A plain read needs no padding.
   const prefix = "pc-retention-";
   const scratch = await mkdtemp(path.join(os.tmpdir(), role === "restore" ? prefix.padEnd(255 - 6, "-") : prefix));
   try {

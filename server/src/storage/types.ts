@@ -65,6 +65,8 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
+  /** The version that a read without a version would get now, when the store reports one. */
+  versionId?: string;
 }
 
 export interface PresignObjectInput {

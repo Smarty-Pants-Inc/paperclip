@@ -6,6 +6,7 @@ import { resolveDefaultStorageDir, resolveHomeAwarePath } from "../home-paths.js
 export interface RemoteWorkspaceSnapshotRetentionConfig {
   mode: "on" | "dry-run" | "off";
   excludedCompanyIds: string[];
+  excludedWorkspaceIds: string[];
   /** How long the save writer keeps a save that a newer save has just replaced. */
   supersededGraceMs: number;
 }
@@ -29,12 +30,15 @@ export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = pr
   if (mode !== "on" && mode !== "dry-run" && mode !== "off") {
     throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION must be on, dry-run, or off");
   }
-  const list = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES;
-  const excludedCompanyIds = list === undefined ? [] : [...new Set(list.split(",").map(id => id.trim().toLowerCase()))];
-  if (excludedCompanyIds.some(id => !z.guid().safeParse(id).success)) {
-    throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES must be comma-separated company UUIDs");
-  }
-  return { mode, excludedCompanyIds, supersededGraceMs: loadSupersededSnapshotGraceMs(env) };
+  const excluded = (name: string, kind: string) => {
+    const list = env[name];
+    const ids = list === undefined ? [] : [...new Set(list.split(",").map(id => id.trim().toLowerCase()))];
+    if (ids.some(id => !z.guid().safeParse(id).success)) throw new Error(`${name} must be comma-separated ${kind} UUIDs`);
+    return ids;
+  };
+  const excludedCompanyIds = excluded("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES", "company");
+  const excludedWorkspaceIds = excluded("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_WORKSPACES", "execution workspace");
+  return { mode, excludedCompanyIds, excludedWorkspaceIds, supersededGraceMs: loadSupersededSnapshotGraceMs(env) };
 }
 
 export interface StorageConfig {

@@ -92,11 +92,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   /** Alter an archive before the sandbox reports it, with a matching receipt. */
   let damaging: ((archive: Buffer) => Buffer) | null = null;
   const excludedCompanyIds: string[] = [];
-  let beforeGet: ((key: string) => Promise<void>) | undefined;
+  let beforeGet: ((key: string) => Promise<void>) | undefined, beforeHead: typeof beforeGet;
   let s3: ReturnType<typeof createMaintenanceS3Boundary>;
   aroundEach(async run => {
-    beforeGet = undefined;
-    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key) });
+    beforeGet = beforeHead = undefined;
+    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key), beforeHead: async key => beforeHead?.(key) });
     await withMaintenanceProvider(s3.server, async endpoint => {
       storage = createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint, forcePathStyle: true }));
       await run();
@@ -390,14 +390,14 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const compressed = await save();
     expect(ordinary.format).toBe(PLAIN);
     expect(compressed).toMatchObject({ format: COMPRESSED, parentSnapshotId: ordinary.id });
-    // Whether the workspace's next save could replace the compressed one at each moment that the cleanup reads it: yes
-    // while it is restored, no while its bytes are checked again. Two saves are due, this one and the workspace's first,
-    // empty one. Each is checked when it is claimed and when it is deleted, and one restore serves both.
+    // Whether the workspace's next save could replace the compressed one while the cleanup reads it: yes. Two saves are
+    // due, this one and the workspace's first, empty one. Each is checked when it is claimed and when it is deleted, and
+    // one restore serves all four checks.
     const replaceable: boolean[] = [];
     beforeGet = async key => { if (key === compressed.objectKey) replaceable.push(await canReplace(compressed.id)); };
     await cleanUpInOwnFolder(() => cleanUpWhenDue(ordinary.id));
     beforeGet = undefined;
-    expect(replaceable).toEqual([true, false, false, false, false]);
+    expect(replaceable).toEqual([true]);
     expect([await state(ordinary), await state(compressed)]).toEqual([["deleted", false], ["committed", true]]);
     expect((await download("notes.txt")).toString()).toBe("second\n".repeat(2000));
 
@@ -516,9 +516,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
         deleteAfter: standing === "due" ? new Date(due.getTime() + 15 * 60_000) : null });
       await expectFirstNote(workspaceId, older.id);
     }
-    expect(reads).toEqual(publications === 1
-      ? [[0, true], [1, true], [1, false], [1, false]]
-      : [[0, true], [1, true]]);
+    expect(reads).toEqual([[0, true], [1, true]]);
     for (const save of chain.slice(0, -1)) expect(await state(save)).toEqual(["superseded", true]);
     expect(await state(chain.at(-1)!)).toEqual(["committed", true]);
     expect((await download("notes.txt")).toString()).toBe(`new ${publications}\n`.repeat(2000));
@@ -535,18 +533,19 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(await state(older)).toEqual(["deleted", false]);
   }, 120_000);
 
-  it.each(["superseded", "delete_requested"])("keeps the %s save if the replacement disappears on the locked read after restore", async status => {
+  it.each(["superseded", "delete_requested"])("keeps the %s save if the replacement disappears on the locked look after restore", async status => {
     const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
     await cleanUpWhenDue(older.parentSnapshotId!);
     const { saved: replacement } = await saveNext(workspaceId, "second\n", true);
-    const replaceable: boolean[] = [];
-    beforeGet = async key => {
-      if (key !== replacement.objectKey) return;
-      replaceable.push(await canReplace(replacement.id));
-      if (!replaceable.at(-1) && (await snapshot(older.id)).status === status) await storage.deleteObject(ids.company, key);
+    let restores = 0;
+    beforeGet = async key => { if (key === replacement.objectKey) restores++; };
+    beforeHead = async key => {
+      if (key !== replacement.objectKey || !restores || await canReplace(replacement.id)) return;
+      if ((await snapshot(older.id)).status === status) await storage.deleteObject(ids.company, key);
     };
     await cleanUpInOwnFolder(() => cleanUpWhenDue(older.id));
-    expect(replaceable).toEqual(status === "superseded" ? [true, false] : [true, false, false]);
+    beforeGet = beforeHead = undefined;
+    expect(restores).toBe(1);
     expect(await isStored(replacement)).toBe(false);
     await expectKept(older.id);
     await expectFirstNote(workspaceId, older.id);
