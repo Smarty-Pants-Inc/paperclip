@@ -411,6 +411,92 @@ fn a_home_that_comes_back_after_many_saves_on_the_disk_below_is_still_its_own() 
     runner.shutdown().unwrap();
 }
 
+/// The same, and the home comes back as another mount: with its files, under a number that was never seen before. Twice.
+#[test]
+fn a_home_that_comes_back_under_another_number_is_still_its_own() {
+    let machine = Machine::new();
+    let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+    let seen = machine.disks.each_ref().map(|disk| device(disk));
+    let run = format!("/run/user/{}", fs::metadata(&machine.root).unwrap().uid());
+    let Some(third) = [
+        "/dev/shm",
+        "/tmp",
+        "/var/tmp",
+        env!("CARGO_MANIFEST_DIR"),
+        &run,
+    ]
+    .map(PathBuf::from)
+    .into_iter()
+    .find(|path| {
+        let probe = path.join(format!(".runner-disk-probe-{}", uuid::Uuid::new_v4()));
+        let writable = fs::write(&probe, b"").is_ok();
+        let _ = fs::remove_file(&probe);
+        writable && !seen.contains(&device(path))
+    }) else {
+        // The unit case next to the code needs one disk only.
+        eprintln!("skipped: this test needs three disks");
+        return;
+    };
+    let mounts = Machine {
+        root: machine.root.join("mounts"),
+        disks: [
+            third.join(format!(".runner-disk-again-{}", uuid::Uuid::new_v4())),
+            machine.root.join("mounts-second"),
+        ],
+    };
+    // The home's files on the next mount.
+    let mount = |from: &Path, to: &Path| {
+        let (from, to) = (from.join("state"), to.join("state"));
+        fs::create_dir_all(&to).unwrap();
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).unwrap();
+        for file in ["runner-state.json", "codex-provider-state.json"] {
+            if from.join(file).exists() {
+                fs::copy(from.join(file), to.join(file)).unwrap();
+            }
+        }
+    };
+    let saved = |disk: &Path| -> Value {
+        serde_json::from_slice(&fs::read(disk.join("state/runner-state.json")).unwrap()).unwrap()
+    };
+
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    let mut save = |count: u64| {
+        state.reconnect_count = count;
+        store.save(&state)
+    };
+    save(1).unwrap();
+    // The first time the home comes back with a new number, the second time with its old one and what the new one held.
+    let mut home = &machine.disks[0];
+    for (time, next) in [(1, &mounts.disks[0]), (2, &machine.disks[0])] {
+        machine.show(&machine.disks[1]);
+        for count in 0..200 {
+            save(time * 1_000 + count).unwrap();
+        }
+        mount(home, next);
+        machine.show(next);
+        save(time * 1_000 + 500).unwrap();
+        assert_eq!(saved(next)["reconnectCount"], time * 1_000 + 500);
+        home = next;
+    }
+    // What somebody else saved there is left alone all the same.
+    machine.show(&machine.disks[1]);
+    for count in 0..200 {
+        save(3_000 + count).unwrap();
+    }
+    mount(home, &mounts.disks[0]);
+    let mut foreign = saved(&mounts.disks[0]);
+    foreign["reconnectCount"] = json!(77);
+    fs::write(
+        mounts.disks[0].join("state/runner-state.json"),
+        serde_json::to_vec(&foreign).unwrap(),
+    )
+    .unwrap();
+    machine.show(&mounts.disks[0]);
+    save(3_500).unwrap_err();
+    assert_eq!(saved(&mounts.disks[0])["reconnectCount"], 77);
+}
+
 /// Does `act` while the disk is away for a good second.
 fn while_away<T>(machine: &Machine, act: impl FnOnce() -> T) -> T {
     machine.show(&machine.root.join("nothing"));

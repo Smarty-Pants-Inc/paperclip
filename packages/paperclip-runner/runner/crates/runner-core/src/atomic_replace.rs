@@ -164,7 +164,8 @@ pub(crate) struct LastContents {
     /// refused one, such as the end of a turn, would go over that state otherwise.
     met_another: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The last one on each disk. While a path shows the disk below, any number of saves can go there; the home then comes back
-    /// with what this Runner had saved on it before.
+    /// with what this Runner had saved on it before. It may come back under another number, so what is found is compared with
+    /// all of them.
     on_disk: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, StateDigest>>>,
 }
 
@@ -210,26 +211,23 @@ pub(crate) struct OwnContents {
 }
 
 impl OwnContents {
-    fn found(&self, file: &Path) -> io::Result<Option<(StateDigest, Option<u64>)>> {
+    fn found(&self, file: &Path) -> io::Result<Option<StateDigest>> {
         let mut bytes = Vec::new();
-        let disk = match open_private_regular_file(file) {
-            Ok(mut file) => {
-                file.read_to_end(&mut bytes)?;
-                disk_of(&file.metadata()?)
-            }
+        match open_private_regular_file(file) {
+            Ok(mut file) => file.read_to_end(&mut bytes)?,
             // A disk that took the place of the other one for good has no file yet; that is nobody's.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        Ok(Some((state_digest(&bytes), disk)))
+        Ok(Some(state_digest(&bytes)))
     }
 
     fn may_replace(&self, file: &Path) -> io::Result<()> {
         match self.found(file)? {
-            Some((found, disk))
+            Some(found)
                 if found != self.saving
                     && !self.before.contents.contains(&found)
-                    && disk.is_none_or(|disk| self.before.disks().get(&disk) != Some(&found)) =>
+                    && !self.before.disks().values().any(|own| *own == found) =>
             {
                 self.before.met_another.store(true, Ordering::Relaxed);
                 Err(io::Error::other(
@@ -242,7 +240,7 @@ impl OwnContents {
 
     fn is_saved(&self, file: &Path) -> bool {
         self.found(file)
-            .is_ok_and(|found| found.is_some_and(|(found, _)| found == self.saving))
+            .is_ok_and(|found| found == Some(self.saving))
     }
 
     /// Like [`rename_replace_retrying_exdev`]. With `ask`, and before every further try, the file must still be this Runner's own.
@@ -481,6 +479,38 @@ mod tests {
             outcome.is_err(),
             "the Runner goes on as if this state were saved"
         );
+    }
+
+    /// Fork: a disk that is mounted anew can have another number. What this Runner saved last on it is its own all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_comes_back_under_another_number_still_holds_this_runners_own_save() {
+        let fixture = Fixture::new();
+        let mut before = LastContents::default();
+        before.disks().insert(u64::MAX, state_digest(b"old bytes"));
+        // More saves on the disk below than the list of the last ones holds.
+        for save in 0..100_u32 {
+            before.add(state_digest(&save.to_le_bytes()));
+        }
+        let own = OwnContents {
+            before,
+            saving: state_digest(b"replacement bytes"),
+        };
+        let private = |file: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let other = fixture.directory.join("other");
+        fs::write(&other, b"another writer's").unwrap();
+        private(&other);
+        let refused = own.may_replace(&other).unwrap_err();
+        assert!(refused.to_string().contains("another writer"), "{refused}");
+        fs::remove_file(&other).unwrap();
+        private(&fixture.target);
+        own.rename_replace(&fixture.temporary, &fixture.target, true)
+            .unwrap();
+        assert_eq!(fs::read(&fixture.target).unwrap(), b"replacement bytes");
+        fixture.assert_no_temporary();
     }
 
     // Injected EXDEV and a fake clock exercise real temporary files and rename
