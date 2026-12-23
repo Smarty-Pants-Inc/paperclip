@@ -49,6 +49,7 @@ import {
   isAcknowledgedLegacyUserStop,
   readRunCancellation,
   requestedRunCancellation,
+  recordedUserStop,
   userStopBoundaryAt,
 } from "../run-cancellation.js";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
@@ -1375,14 +1376,21 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (!comment?.body.trim()) continue;
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." }, waitNamed = false;
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
           queuedCommentRequestId: wake.id,
-          onBlocked: (reason, message) => { wait = { reason, message }; },
+          onBlocked: (reason, message) => { wait = { reason, message }; waitNamed = true; },
         });
-        if (!admitted) {
+        // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
+        // and nothing would look at the message again: ordinary admission decides, on an open task this agent still has. A Stop still needs a
+        // message written after it.
+        const settledBefore = !admitted && !waitNamed && run.status !== "cancelled" && !recordedUserStop(run)
+          && !(await getExecutionBlocker(db, run.companyId, issueId))
+          && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
+            eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
+        if (!admitted && !settledBefore) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
           // R53: a person's message saved while recovery ran asks for the Retry that
           // clears a Git-state save rest once it reaches that wait, as a new message does.
