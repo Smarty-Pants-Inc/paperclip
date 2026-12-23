@@ -30,7 +30,7 @@ describeEmbeddedPostgres("the check of the folder at the end of a turn", () => {
     return row!.workspace;
   };
 
-  boxIt.each([["first turn", 0], ["turn after it, in the same Runner", 1], ["third one, in the same Runner", 2]])(
+  boxIt.each([["second turn, in the same Runner", 1], ["third one, in the same Runner", 2]])(
     "tells the agent in the %s what the save would refuse, and the agent mends it", async (_, earlier) => {
     const before = [];
     for (let n = 0; n < earlier; n++) before.push(await turn(`Check ${n}.`));
