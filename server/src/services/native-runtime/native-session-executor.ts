@@ -1488,6 +1488,12 @@ type WarmNativeSession = {
   idleTimer: ReturnType<typeof setTimeout> | null;
   /** The idle timer armed by a hand-over request; a repeated request does not postpone it. */
   handoverTimer?: ReturnType<typeof setTimeout>;
+  /** Fork: the closes tried again after a failed one because another server's run asked for the session. */
+  askedCloses?: { count: number; at: number; reading?: boolean };
+  /** Fork: how often the sandbox was asked about one failure that every later close gives back. */
+  sandboxLooks?: { failure: unknown; count: number };
+  /** Fork: why its last close failed. */
+  lastCloseFailure?: unknown;
   lastActivityAt: string;
 };
 
@@ -1642,6 +1648,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
       }
       if (!retiredWithoutCheckpoint) {
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
+        entry.lastCloseFailure = error;
         void recordWarmCloseFailure(entry, error, reason, entry.failedCloses, origin === "idle_timer");
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
         catch (receiptError) { throw new AggregateError([error, receiptError], "Warm instruction retirement and receipt both failed"); }
@@ -2315,6 +2322,29 @@ registerIdleLocalWorkProbe(readNativeSessionIdleWork);
 
 export const WARM_HANDOFF_CLOSE_DELAY_MS = 1_000;
 
+/** Fork: how often a session whose close failed is closed again because a run on another server asks for it. That run asks every
+ * few seconds, and each close can move the whole saved conversation. */
+export const warmAskedCloseRetry = { everyMs: 60_000, max: 3 };
+
+/** Fork: a close of this session failed, and the quick retries of an idle close are over or never began: a close by a sweep or by
+ * the next run's start leaves no timer at all. */
+const failedCloseRests = (entry: WarmNativeSession) => (entry.failedCloses ?? 0) > 0 && !entry.released
+  && (entry.idleCloseRetries === undefined || entry.idleCloseRetries > WARM_IDLE_CLOSE_MAX_RETRIES);
+
+/** Fork: closes such a session once more in the ordinary way: it is handed over only when that close saves it, or when its Runner is
+ * proven gone. Returns whether a try is due. */
+function closeAgainWhenAsked(sessionId: string, entry: WarmNativeSession): boolean {
+  const asked = entry.askedCloses ??= { count: 0, at: 0 };
+  if (asked.count >= warmAskedCloseRetry.max || Date.now() - asked.at < warmAskedCloseRetry.everyMs) return false;
+  asked.count++;
+  asked.at = Date.now();
+  if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+  logger.info({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null,
+    askedClose: asked.count, failedCloses: entry.failedCloses }, "closing a warm native session again: another server's run asked for it");
+  armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "asked_again");
+  return true;
+}
+
 function warmIdleCloseDelay(idleTimeoutMs: number): number {
   return isLeavingRunStartsToReplacement() ? Math.min(idleTimeoutMs, WARM_HANDOFF_CLOSE_DELAY_MS) : idleTimeoutMs;
 }
@@ -2340,7 +2370,13 @@ function handOverIdleWarmNativeSessions(scope: object, owners: readonly { compan
   let handedOver = 0;
   for (const [sessionId, entry] of warmNativeSessions) {
     if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope
-      || !targets.has(`${entry.companyId}:${entry.runId}`) || entry.busy || entry.idleTimer === null) continue;
+      || !targets.has(`${entry.companyId}:${entry.runId}`) || entry.busy) continue;
+    if (failedCloseRests(entry)) {
+      if (closeAgainWhenAsked(sessionId, entry)) handedOver++;
+      else void letGoWhenProvenGone(sessionId, entry);
+      continue;
+    }
+    if (entry.idleTimer === null) continue;
     if (entry.idleTimer !== entry.handoverTimer) {
       clearTimeout(entry.idleTimer);
       armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
@@ -2349,6 +2385,22 @@ function handOverIdleWarmNativeSessions(scope: object, owners: readonly { compan
     handedOver++;
   }
   return handedOver;
+}
+
+/** Fork: between two tries only the database is asked: it knows when the sandbox was stopped or deleted meanwhile. */
+async function letGoWhenProvenGone(sessionId: string, entry: WarmNativeSession): Promise<void> {
+  if (!entry.askedCloses || entry.askedCloses.reading) return;
+  entry.askedCloses.reading = true;
+  try {
+    if (!await warmCloseFailureProvesOwnerGone(entry, entry.lastCloseFailure, undefined, false, false)
+      || warmNativeSessions.get(sessionId) !== entry || entry.busy) return;
+    if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+    logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
+      "warm native session's Runner or sandbox is gone; released its owner");
+    forgetWarmNativeSession(sessionId, entry);
+    rememberProvenWarmOwnerClose(entry);
+    await recordProvenWarmOwnerClose(entry);
+  } finally { if (entry.askedCloses) entry.askedCloses.reading = false; }
 }
 
 /** The owner runs of this process's warm sessions that a waiting run names, read from the wait rows. Used when a
@@ -2680,10 +2732,12 @@ async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: 
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
   const logEvidence = Boolean(entry.sandboxRunner) && !entry.closeFailureEvidenceLogged
     && (diagnostic !== null || error instanceof NativeSessionCloseUnrecoverableError);
-  // Fork: every later close gives this same failure back, so nothing but the sandbox can end it: it is asked at each of these
-  // tries, not only for the one log line.
+  // Fork: every later close gives this same failure back, so nothing but the sandbox can end it: it is asked at each of the first
+  // tries, not only for the one log line. A sweep closes a kept session again and again, so it is counted like a retry.
   const closeStaysFailed = error instanceof NativeSessionCloseUnrecoverableError && !laterCloseMaySave(error.settlement);
-  const inspection = asksSandbox && entry.sandboxRunner && (runnerIdMissing || closeStaysFailed || logEvidence)
+  if (closeStaysFailed && entry.sandboxLooks?.failure !== error) entry.sandboxLooks = { failure: error, count: 0 };
+  const looks = closeStaysFailed && asksSandbox && entry.sandboxLooks!.count++ <= WARM_IDLE_CLOSE_MAX_RETRIES;
+  const inspection = asksSandbox && entry.sandboxRunner && (runnerIdMissing || looks || logEvidence)
     ? await inspectSandboxSessionRunner({ runner: entry.sandboxRunner.runner,
       stateDirectory: remoteRunnerStateDirectory(entry.sandboxRunner.remoteCwd, entry.normalizedSessionId) }) : null;
   if (logEvidence) {
@@ -12577,7 +12631,7 @@ function armWarmNativeSessionIdleTimer(
   sessionId: string,
   entry: WarmNativeSession,
   idleTimeoutMs: number,
-  armOrigin: "turn_release" | "plugin_finish_release" | "handover" | "close_retry" | "scope_reserved" | "agent_directory_busy",
+  armOrigin: "turn_release" | "plugin_finish_release" | "handover" | "asked_again" | "close_retry" | "scope_reserved" | "agent_directory_busy",
 ): void {
   entry.idleTimer = setTimeout(() => {
     const current = warmNativeSessions.get(sessionId);
@@ -12607,6 +12661,8 @@ function armWarmNativeSessionIdleTimer(
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
         if (released) return;
+        if (armOrigin === "asked_again") logger.info({ runId: current.runId, issueId: current.issueId, askedClose: current.askedCloses?.count },
+          "warm native session closed and saved; the other server's run can have it");
         runAfterIdleClose(current);
         await recordProvenWarmOwnerClose(current);
       })
@@ -12618,7 +12674,8 @@ function armWarmNativeSessionIdleTimer(
         }
         logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
           providerLeaseId: current.providerLeaseId ?? null, ...warmCloseFailureFields(error),
-          closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
+          closeAttempt: (current.idleCloseRetries ?? 0) + 1,
+          ...(armOrigin === "asked_again" ? { askedClose: current.askedCloses?.count } : {}) },
         released ? "idle warm native session detach failed" : "idle warm native session close failed");
         if (released) return;
         // A close that cannot be attempted again (its transport keeps the first failure) returns the very same rejection.
@@ -12662,7 +12719,9 @@ function armWarmNativeSessionIdleTimer(
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
         // A timer that fires while cleanup still holds busy would drop the retry.
-        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current, repeatedLate ? warmIdleCloseRetryTiming.backoffMaxMs : undefined);
+        // Fork: a close that was asked for starts no quick retries. The next one is due when the session is asked for again.
+        if (retry === "close_retry" && armOrigin === "asked_again" && current.idleCloseRetries === undefined) return;
+        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current, repeatedLate || armOrigin === "asked_again" ? warmIdleCloseRetryTiming.backoffMaxMs : undefined);
         else if (retry === "agent_directory_busy" && warmNativeSessions.get(sessionId) === current) {
           armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), retry);
         }
@@ -18882,6 +18941,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.session = session;
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
+                  existing.askedCloses = undefined;
                   existing.runId = input.execution.binding.runId;
                   existing.controllerGeneration = controllerGeneration;
                   existing.inRunAttempt = inRunAttempt;

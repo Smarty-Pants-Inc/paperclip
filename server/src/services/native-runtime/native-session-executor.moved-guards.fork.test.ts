@@ -2836,6 +2836,18 @@ describe("native warm session supervision", () => {
     expect(readNativeSessionIdleWork()).toBe("none");
   });
 
+  it("asks a sandbox that does not answer only at the first closes, however often the session is closed", async () => {
+    const failure = suspendedInFailedClose();
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure; });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-asked-a-few-times", close, { lifecycle: "suspended", answers: false });
+    sandbox.alive = false;
+    for (let sweep = 0; sweep < 7; sweep++) expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(close).toHaveBeenCalledTimes(7);
+    expect(sandbox.labels.filter(label => label === "paperclip-runner-session-inspect")).toHaveLength(WARM_IDLE_CLOSE_MAX_RETRIES + 1);
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
+  });
+
   it.each([
     ["its state still holds unsent work", { settled: false }],
     ["its state is another run's", { stateRunId: "another-run" }],
