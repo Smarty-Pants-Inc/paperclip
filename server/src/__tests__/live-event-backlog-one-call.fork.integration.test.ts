@@ -10,6 +10,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { encodeLiveEvent, packLiveEventBatch } from "../realtime/live-event-batch.js";
 import { CROSS_PROCESS_LIVE_EVENT_TOPIC, registerCrossProcessLiveEvents } from "../realtime/cross-process-live-events.js";
 import { sendCrossProcessWorkBatch, startCrossProcessWork } from "../services/cross-process-work.js";
+import { publishLiveEvent } from "../services/live-events.js";
 
 const PAGES = 3;
 const OVER_THE_LIMIT = 200;
@@ -47,7 +48,7 @@ const support = await getEmbeddedPostgresTestSupport();
     /** One batch of several packets. */
     const batch = (parts: number) => { sequence += 1; return packLiveEventBatch(publisher, sequence, Array.from({ length: parts }, (_, seq) => encodeLiveEvent(["f",
       { id: sequence * 100 + seq, companyId, type: "heartbeat.run.log", createdAt: new Date().toISOString(), payload: { seq, chunk: "x".repeat(6_000) } }])!)).packets; };
-    return { db, other, calls, received, packet, send, text, batch, arrives };
+    return { db, other, companyId, calls, received, packet, send, text, batch, arrives };
   }
 
   it(`asks each page once, whether it dropped one packet or ${OVER_THE_LIMIT}`, async () => {
@@ -89,6 +90,26 @@ const support = await getEmbeddedPostgresTestSupport();
     for (const part of page.batch(12)) await page.send([part]);
     await page.arrives();
     expect(page.received.filter(event => event.type === "heartbeat.run.log")).toHaveLength(12);
+    expect(page.calls).toEqual(Array(PAGES).fill(1));
+  }, 60_000);
+
+  it("asks each page once when this process's own send queue overflows ten times in a second", async () => {
+    const page = await server();
+    await page.arrives();
+    const seen = () => page.received.filter(event => event.type === "heartbeat.run.log").length;
+    for (let round = 1; round <= 10; round += 1) {
+      const before = seen();
+      // A state change is lost with the output around it, so the pages must be asked. What is left of the round still goes out.
+      publishLiveEvent({ companyId: page.companyId, type: "activity.logged", payload: { action: "issue.comment_added", round } });
+      for (let seq = 0; seq < 135; seq += 1) publishLiveEvent({ companyId: page.companyId, type: "heartbeat.run.log", payload: { round, seq, chunk: "x".repeat(8_192) } });
+      await vi.waitFor(() => expect(seen()).toBeGreaterThan(before), { timeout: 5_000, interval: 10 });
+    }
+    await vi.waitFor(() => expect(Math.min(...page.calls)).toBeGreaterThan(0), { timeout: 5_000 });
+    await page.arrives();
+    expect(page.calls).toEqual(Array(PAGES).fill(1));
+    // The queue keeps up again: a change after that reaches the pages by itself.
+    publishLiveEvent({ companyId: page.companyId, type: "activity.logged", payload: { action: "issue.comment_added", round: 11 } });
+    await vi.waitFor(() => expect(page.received.some(event => event.payload.round === 11)).toBe(true), { timeout: 5_000 });
     expect(page.calls).toEqual(Array(PAGES).fill(1));
   }, 60_000);
 });

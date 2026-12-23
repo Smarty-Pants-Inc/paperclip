@@ -28,11 +28,12 @@ export function getIssueRecentCommentsQueryOptions(queryClient: QueryClient, iss
       // saved cursor instead of dropping messages between two invalidations.
       let cursor = previous.latestCommentId;
       const incoming: IssueComment[] = [];
-      // Fork: withdrawn messages are gone, and with them the saved cursor and any number of rows before it. Any known
-      // row that the fresh window still holds joins the two: every later message is in that window. Reading from the start
-      // instead put a long chat's whole history on every open page.
+      // Fork: withdrawn messages are gone, and with them the saved cursor and any number of rows before it. In a chat, any
+      // known row that the fresh window still holds joins the two: every later message is in that window. Reading from the
+      // start instead put a long chat's whole history on every open page. Only a chat's window is one unbroken stretch, and
+      // it names its oldest row. A task's holds a person's last message too, however old, and says nothing of what lies between.
       const fresh = new Set(snapshot.comments.map((comment) => comment.id));
-      if (cursor && !fresh.has(cursor) && previous.comments.some((comment) => fresh.has(comment.id))) {
+      if (cursor && snapshot.oldestCommentId !== undefined && !fresh.has(cursor) && previous.comments.some((comment) => fresh.has(comment.id))) {
         cursor = snapshot.latestCommentId;
       }
       // Canceling queued input deletes its comment, including a saved cursor.

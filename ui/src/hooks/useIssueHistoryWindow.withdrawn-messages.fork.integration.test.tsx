@@ -77,3 +77,37 @@ it("reads every message of a long burst that follows withdrawn ones", async () =
   expect(burst.filter(row => !shown().includes(row.id))).toEqual([]);
   expect(shown()).not.toContain("message-1");
 });
+
+// An open task's window is its newest entries and a person's last message, however old: not one stretch, and it names no oldest row.
+it.each([[4, 0], [5, 0], [7, 0], [30, 0], [80, 0], [7, 2], [80, 2]])("misses none of %i entries that a task gets at once (withdrawn before: %i)", async (count, withdrawn) => {
+  const entry = (n: number, person = false) => ({ ...message(n), authorType: person ? "user" : "agent" }) as IssueComment;
+  let rows = [entry(1, true), entry(2)];
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input, "http://page.test");
+    const answer = () => {
+      if (!url.pathname.endsWith("/recent-comments")) {
+        const after = url.searchParams.get("after"), from = after ? rows.findIndex(row => row.id === after) + 1 : 0;
+        return after && !from ? [] : rows.slice(from, from + Number(url.searchParams.get("limit")));
+      }
+      const comments = [...new Set([rows.findLast(row => row.authorType === "user")!, ...rows.slice(-4)])];
+      return { comments, latestCommentId: rows.at(-1)!.id, hasMore: rows.length > comments.length };
+    };
+    return new Response(JSON.stringify(answer()), { headers: { "Content-Type": "application/json" } });
+  });
+  let task!: ReturnType<typeof useIssueHistoryWindow>;
+  function Task() { task = useIssueHistoryWindow("task", false); return null; }
+  await act(async () => root.render(<QueryClientProvider client={client}><Task /></QueryClientProvider>));
+  await vi.waitFor(() => expect(task.recent.data?.comments).toHaveLength(2));
+  const read = () => act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.comments("task") }); });
+  if (withdrawn) {
+    rows.push(...Array.from({ length: withdrawn }, (_, n) => entry(3 + n, true)));
+    await read();
+    await vi.waitFor(() => expect(task.recent.data?.latestCommentId).toBe(`message-${2 + withdrawn}`));
+    rows = rows.slice(0, 2);
+  }
+  rows.push(...Array.from({ length: count }, (_, n) => entry(10 + n)));
+  await read();
+  await vi.waitFor(() => expect(task.recent.data?.latestCommentId).toBe(rows.at(-1)!.id));
+  const shown = new Set(task.recent.data!.comments.map(row => row.id));
+  expect(rows.map(row => row.id).filter(id => !shown.has(id)), "missing on the open page").toEqual([]);
+});

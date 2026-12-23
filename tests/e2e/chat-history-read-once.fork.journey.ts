@@ -130,13 +130,13 @@ test("losing the live line again and again reads the running reply again, and no
     await expect.poll(() => new Set(ofFinished().map(read => read.run)).size, { timeout: 20_000 }).toBe(FINISHED);
     await expect.poll(line.ready, { message: "the live line is ready", timeout: 20_000 }).toBeGreaterThan(0);
     await page.waitForTimeout(Math.max(0, OLD - age(ofFinished()[0]!)));
-    // Twice while the histories are being read, and once when they are on the page.
+    // Once while the histories are being read, and twice when they are on the page.
     for (let loss = 1; loss <= 3; loss += 1) {
       const ready = line.ready(), before = ofRunning().length;
       await line.lose();
       await expect.poll(line.ready, { message: "the live line is ready again", timeout: 20_000 }).toBeGreaterThan(ready);
       if (loss === 1) await expect.poll(() => ofRunning().length, { message: "reads of the running reply after the line is lost", timeout: 5_000 }).toBeGreaterThan(before);
-      if (loss === 2) {
+      if (loss === 1) {
         expect(age(ofFinished()[0]!), "the histories were still being read").toBeLessThan(14_500);
         answer();
         await page.waitForTimeout(1_000);

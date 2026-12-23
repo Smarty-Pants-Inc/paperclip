@@ -42,13 +42,18 @@ async function seedRuns(companyId: string, agentId: string, issueId: string, gen
 }
 
 function requestsOf(page: Page) {
-  const histories = new Set<string>(), fromTheStart: string[] = [];
+  const histories = new Set<string>(), fromTheStart: string[] = [], read = new Set<string>();
   page.on("request", request => {
     const url = new URL(request.url()), run = /\/heartbeat-runs\/([^/]+)\/events$/.exec(url.pathname)?.[1];
     if (run) histories.add(run);
     if (/\/issues\/[^/]+\/comments$/.test(url.pathname) && request.method() === "GET" && url.searchParams.get("order") === "asc" && !url.searchParams.get("after")) fromTheStart.push(url.search);
   });
-  return { histories, fromTheStart };
+  // The messages the page has read: what it knows of the chat, not only what stands on it.
+  page.on("response", response => {
+    if (response.request().method() !== "GET" || !/\/issues\/[^/]+\/(recent-)?comments$/.test(new URL(response.url()).pathname)) return;
+    void response.json().then((body: { id: string }[] | { comments: { id: string }[] }) => { for (const { id } of Array.isArray(body) ? body : body.comments) read.add(id); }, () => {});
+  });
+  return { histories, fromTheStart, read };
 }
 
 test("withdrawing two waiting messages leaves a long chat on every page as it was", async ({ page, context, request }) => {
@@ -66,6 +71,7 @@ test("withdrawing two waiting messages leaves a long chat on every page as it wa
     for (const text of ["First waiting message", "Second waiting message"]) {
       waiting.push((await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: text, clientRequestId: randomUUID() } }))).id);
       for (const shown of pages) await expect(bin(shown, waiting.at(-1)!)).toBeAttached({ timeout: 20_000 });
+      for (const { read } of asked) await expect.poll(() => read.has(waiting.at(-1)!), { message: "the page has read the message", timeout: 20_000 }).toBe(true);
     }
     const before = await Promise.all(pages.map(answers)), histories = asked.map(({ histories }) => histories.size);
     expect(Math.max(...before), "a long chat opens with its newest replies only").toBeLessThan(FINISHED / 2);
@@ -76,6 +82,7 @@ test("withdrawing two waiting messages leaves a long chat on every page as it wa
     // A message that comes after them is on both pages: each has read on from where it was.
     await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: "A later message", clientRequestId: randomUUID() } }));
     for (const shown of pages) await expect(shown.getByText("A later message", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(6_000); // The message shows before the pages have read the chat again: whatever they load for it is out by now.
     const after = await Promise.all(pages.map(answers));
     console.log("chat-withdrawn-messages-keep-window", JSON.stringify({ utc: new Date().toISOString(), before, after, histories, historiesAfter: asked.map(({ histories }) => histories.size), fromTheStart: asked.map(({ fromTheStart }) => fromTheStart.length) }));
     expect(asked.map(({ fromTheStart }) => fromTheStart), "reads of the chat from its first message").toEqual([[], []]);

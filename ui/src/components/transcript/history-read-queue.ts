@@ -6,10 +6,11 @@ export const MAX_HISTORY_READS = 6;
 const FIRST_RETRY_MS = 2_000;
 const LONGEST_RETRY_MS = 60_000;
 
-interface Turn { newest: number; order: number; begin: () => void }
+interface Turn { newest: number; order: number; byPerson: boolean; begin: () => void }
 
 const waiting: Turn[] = [];
 let reading = 0;
+let readingForPerson = 0;
 let asked = 0;
 let closedUntil = 0;
 let reopen: ReturnType<typeof setTimeout> | undefined;
@@ -25,8 +26,13 @@ export function pageInBackground(): boolean {
 }
 
 function grant() {
+  // What a person asked for by hand does not wait behind the page's own reads.
+  for (const turn of waiting.filter(turn => turn.byPerson).slice(0, MAX_HISTORY_READS - readingForPerson)) {
+    waiting.splice(waiting.indexOf(turn), 1);
+    turn.begin();
+  }
   if (!waiting.length || pageInBackground()) return;
-  const closedMs = closedUntil - Date.now();
+  const closedMs = closedUntil - performance.now();
   if (closedMs > 0) {
     clearTimeout(reopen);
     reopen = setTimeout(grant, closedMs);
@@ -48,7 +54,7 @@ if (typeof document !== "undefined") {
 }
 
 /** Resolves with the turn's release when this read may start, or with null when it was given up before that. */
-export function historyReadTurn(newest: number, signal: AbortSignal): Promise<(() => void) | null> {
+export function historyReadTurn(newest: number, signal: AbortSignal, byPerson = false): Promise<(() => void) | null> {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(null); return; }
     const giveUp = () => {
@@ -56,14 +62,16 @@ export function historyReadTurn(newest: number, signal: AbortSignal): Promise<((
       if (index >= 0) waiting.splice(index, 1);
       resolve(null);
     };
-    const turn: Turn = { newest, order: asked += 1, begin: () => {
+    const turn: Turn = { newest, order: asked += 1, byPerson, begin: () => {
       signal.removeEventListener("abort", giveUp);
-      reading += 1;
+      if (byPerson) readingForPerson += 1;
+      else reading += 1;
       let released = false;
       resolve(() => {
         if (released) return;
         released = true;
-        reading -= 1;
+        if (byPerson) readingForPerson -= 1;
+        else reading -= 1;
         grant();
       });
     } };
@@ -75,7 +83,7 @@ export function historyReadTurn(newest: number, signal: AbortSignal): Promise<((
 
 /** The server named a time before which it wants no more of these reads. */
 export function holdHistoryReads(ms: number) {
-  closedUntil = Math.max(closedUntil, Date.now() + ms * (1 + Math.random() / 4));
+  closedUntil = Math.max(closedUntil, performance.now() + ms * (1 + Math.random() / 4));
 }
 
 /** A person asked: do not wait for that time. */

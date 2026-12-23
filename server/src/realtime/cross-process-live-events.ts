@@ -26,6 +26,7 @@ const MAX_QUEUE_BYTES = 1024 * 1024;
 // Behind until most of the backlog is gone: one delivery that hangs must not keep every page without news.
 const CAUGHT_UP_BYTES = MAX_QUEUE_BYTES / 4;
 const BEHIND_RESYNC_MS = 15_000;
+const OVERFLOW_QUIET_MS = 1_000;
 const MAX_QUEUED_EVENTS = 4000;
 const MAX_PUBLISHERS = 1024;
 const eventTypes = new Set<string>(LIVE_EVENT_TYPES);
@@ -137,6 +138,8 @@ export function registerCrossProcessLiveEvents(db: Db) {
   const peers = new Map<string, number>();
   const queue: QueuedEvent[] = [];
   let queuedBytes = 0;
+  // Fork: what overflows of this queue have dropped since the pages were last told.
+  let lost: { companies: Set<string>; unknown: boolean; quietAt: number; tellBy: number } | undefined;
   let sequence = 0;
   let nextFlushAt: number | null = null;
   let retry: string[] | undefined;
@@ -216,7 +219,22 @@ export function registerCrossProcessLiveEvents(db: Db) {
   presence.unref?.();
   const announced = announce();
 
+  // Fork: a queue that overflows again and again tells the pages once, when it has kept up for a moment and is empty, not
+  // for each overflow: every page then reads anew, and that is work for the same database. A queue that never keeps up tells
+  // them now and then.
+  function tellLost() {
+    if (!lost) return;
+    const now = Date.now(), overdue = stopped || now >= lost.tellBy;
+    if (!overdue && (now < lost.quietAt || packLiveEventBatch(publisher, sequence + 1, queue).length < queue.length)) return;
+    const marker = gap(lost.unknown ? undefined : [...lost.companies]);
+    lost = undefined;
+    if (overdue) queue.unshift(marker);
+    else queue.push(marker);
+    queuedBytes += marker.bytes;
+  }
+
   async function flush() {
+    if (!retry) tellLost();
     if (!retry && queue.length) {
       const batch = packLiveEventBatch(publisher, ++sequence, queue);
       queue.splice(0, batch.length);
@@ -241,7 +259,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     async run() {
       if (nextFlushAt === null || Date.now() < nextFlushAt) return;
       try { await flush(); }
-      finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : null; }
+      finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : lost ? Math.max(Date.now() + TICK_MS, lost.quietAt) : null; }
     },
     hasPending: async () => false,
     nextRunAt: () => nextFlushAt,
@@ -269,17 +287,19 @@ export function registerCrossProcessLiveEvents(db: Db) {
     queue.length = 0;
     queuedBytes = 0;
     if (!unknown && !affected.size) return;
-    const marker = gap(unknown ? undefined : [...affected]);
-    queue.push(marker);
-    queuedBytes = marker.bytes;
-    if (nonStreaming) warnGap("publisher backlog", marker.companies?.length ?? null, bytes, streaming, nonStreaming);
+    const now = Date.now();
+    lost ??= { companies: new Set(), unknown: false, quietAt: now, tellBy: now + BEHIND_RESYNC_MS };
+    for (const id of affected) lost.companies.add(id);
+    lost.unknown ||= unknown;
+    lost.quietAt = now + OVERFLOW_QUIET_MS;
+    if (nonStreaming) warnGap("publisher backlog", unknown ? null : affected.size, bytes, streaming, nonStreaming);
   }
 
   function append(event: QueuedEvent) {
     if (queue.length >= MAX_QUEUED_EVENTS || queuedBytes + event.bytes > MAX_QUEUE_BYTES) dropBacklog();
     queuedBytes += event.bytes;
     queue.push(event);
-    if (nextFlushAt === null) nextFlushAt = Date.now() + TICK_MS;
+    if (nextFlushAt === null || nextFlushAt > Date.now() + TICK_MS) nextFlushAt = Date.now() + TICK_MS;
     // Fork: the flush's timer, and every retry it schedules, belongs to no call. Waking it inside a fenced run API call
     // made the flush run under that call's fence: 5 statements, a lock on its lease row, and no delivery once it was lost.
     outsideDatabaseRequestFence(() => sender.wake());
@@ -422,7 +442,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     });
     try {
       await Promise.race([coordinator.stop(), expired]);
-      while (retry || queue.length) await Promise.race([flush(), expired]);
+      while (retry || queue.length || lost) await Promise.race([flush(), expired]);
       await Promise.race([announcing, expired]);
       await Promise.race([publishPresence(`-${publisher}`), expired]);
     } catch (error) {

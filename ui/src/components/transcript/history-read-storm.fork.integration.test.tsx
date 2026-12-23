@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils, type CompanyLiveEventHandler } from "@/context/LiveUpdatesProvider";
 import { LiveTranscriptInterests } from "@/lib/live-transcript-interests";
+import { createLiveQueryRecovery } from "@/lib/live-query-recovery";
 import { isLiveReconciledQuery } from "@/lib/live-reconcile";
 import { allowHistoryReads, MAX_HISTORY_READS } from "./history-read-queue";
 import { useNativeRunReasoning } from "./useNativeRunReasoning";
@@ -44,11 +46,12 @@ function Page({ runs, children }: { runs: NativeRunTranscriptSource[]; children?
   latest = useNativeRunTranscripts(runs, { companyId: "company" });
   return children;
 }
-async function show(runs: NativeRunTranscriptSource[], children?: React.ReactNode) {
+function page(runs: NativeRunTranscriptSource[], children?: React.ReactNode) {
   const subscription = { companyId: "company", transcripts: store, subscribe: (handler: CompanyLiveEventHandler) => { listeners.add(handler); return () => { listeners.delete(handler); }; } };
-  await act(async () => root.render(<QueryClientProvider client={client}><LiveEventSubscriptionContext.Provider value={subscription}>
-    <Page runs={runs}>{children}</Page></LiveEventSubscriptionContext.Provider></QueryClientProvider>));
+  root.render(<QueryClientProvider client={client}><LiveEventSubscriptionContext.Provider value={subscription}>
+    <Page runs={runs}>{children}</Page></LiveEventSubscriptionContext.Provider></QueryClientProvider>);
 }
+const show = (runs: NativeRunTranscriptSource[], children?: React.ReactNode) => act(async () => page(runs, children));
 /** The live line opens, and the server acknowledges what the page asks of it. */
 const connect = () => act(async () => {
   store.open({ send: text => queueMicrotask(() => {
@@ -153,6 +156,37 @@ it("stops asking for the time a refusal names, for all finished runs, and then r
   expect(requests.length).toBeLessThanOrEqual(80 + MAX_HISTORY_READS);
 });
 
+it("reads a run again that left the page in the moment its turn came", async () => {
+  const [run] = finishedRuns(1);
+  await see("hidden");
+  await show([run!]);
+  expect(requests).toHaveLength(0);
+  await act(async () => {
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    // Its turn has come. Before it can ask, the page shows another chat.
+    flushSync(() => root.render(null));
+  });
+  expect(requests).toHaveLength(0);
+  await show([run!]);
+  await pass(1_000);
+  expect(latest.terminalHydratedRunIds.size).toBe(1);
+});
+
+it("lets a run that left and came back in the moment its turn came be read", async () => {
+  const [run, other] = finishedRuns(2);
+  await see("hidden");
+  await show([run!, other!]);
+  await act(async () => {
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync(() => page([other!]));
+  });
+  await show([run!, other!]);
+  await pass(1_000);
+  expect(latest.terminalHydratedRunIds.size).toBe(2);
+});
+
 it("asks at once when a person presses Retry", async () => {
   answer = (_request, nth) => nth === 1 ? { ms: 10, status: 503, retryAfter: 120 } : { ms: 50, rows: [1] };
   await show(finishedRuns(1));
@@ -162,6 +196,33 @@ it("asks at once when a person presses Retry", async () => {
   expect(of("run-0")).toHaveLength(2);
   await pass(100);
   expect(latest.errorsByRun.size).toBe(0);
+});
+
+it("does not let a person's Retry wait behind reads that hang", async () => {
+  const runs = finishedRuns(MAX_HISTORY_READS + 1), oldest = runs[0]!;
+  function Reasoning({ runId }: { runId: string }) { useNativeRunReasoning({ companyId: "company", viewerId: "person", runId, read: true, startedAt: Date.now() }); return null; }
+  answer = () => ({ ms: 10, status: 500 });
+  await show([oldest]);
+  await pass(100);
+  expect(latest.errorsByRun.size).toBe(1);
+  answer = request => request.view === "reasoning" ? "never" : { ms: 50, rows: [1] };
+  await show([oldest], runs.slice(1).map(run => <Reasoning key={run.id} runId={run.id} />));
+  const before = of(oldest.id).length;
+  await act(async () => latest.retry());
+  expect(of(oldest.id).length).toBe(before + 1);
+  await pass(100);
+  expect(latest.errorsByRun.size).toBe(0);
+});
+
+it("keeps to the time a refusal names when the computer's clock is set back", async () => {
+  let refuse = true;
+  answer = () => refuse ? { ms: 10, status: 429, retryAfter: 10 } : { ms: 50, rows: [1] };
+  await show(finishedRuns(20));
+  await pass(1_000);
+  vi.setSystemTime(Date.now() - 3_600_000);
+  refuse = false;
+  await pass(20_000);
+  expect(latest.terminalHydratedRunIds.size).toBe(20);
 });
 
 it("reads the last rows of a run that finished while the live line was down, once", async () => {
@@ -205,20 +266,19 @@ it("reads the newest answer's reasoning before the older answers", async () => {
   expect(requests.findIndex(request => request.run === newest.id && request.view === "reasoning"), "its place among the page's reads").toBeLessThan(MAX_HISTORY_READS);
 });
 
-it("reads a finished run's reasoning once, however often the line opens, and shares the page's turns", async () => {
+it("reads the reasoning of 80 finished runs once each, though the server asks the page ten times to read anew", async () => {
   let failing = "run-3";
-  answer = request => request.run === failing ? { ms: 50, status: 500 } : { ms: 400, rows: [] };
+  answer = request => request.run === failing ? { ms: 50, status: 500 } : { ms: 100, rows: [] };
   function Reasoning({ runId }: { runId: string }) { useNativeRunReasoning({ companyId: "company", viewerId: "person", runId, read: true }); return null; }
-  await show([], finishedRuns(20).map(run => <Reasoning key={run.id} runId={run.id} />));
+  await show([], finishedRuns(80).map(run => <Reasoning key={run.id} runId={run.id} />));
   await pass(5_000);
-  expect(mostOpen).toBe(MAX_HISTORY_READS);
-  expect(requests).toHaveLength(20);
+  expect(requests).toHaveLength(80);
   failing = "";
-  // What the page does when its socket opens, and every 15 s without one.
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => { void client.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false }); });
-    await pass(5_000);
-  }
-  expect(requests.length - 20, "only the read that had failed").toBe(1);
-  expect(of("run-3")).toHaveLength(2);
+  // What the page does at each such call, and when its socket opens.
+  const readAnew = createLiveQueryRecovery(client, () => true, { predicate: isLiveReconciledQuery });
+  for (let call = 0; call < 10; call += 1) { await act(async () => readAnew()); await pass(3_000); }
+  const reads = finishedRuns(80).map(run => of(run.id).length);
+  expect(reads.filter((_, index) => index !== 3), "reads of each run's reasoning").toEqual(Array(79).fill(1));
+  expect(reads[3], "the one read that had failed is made again, once").toBe(2);
+  expect(mostOpen, "reads at once").toBe(MAX_HISTORY_READS);
 });

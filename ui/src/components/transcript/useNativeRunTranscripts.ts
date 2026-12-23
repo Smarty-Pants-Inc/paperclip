@@ -99,7 +99,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const failuresRef = useRef(new Map<string, number>());
   // Finished runs that wait to be read again after a failure.
   const waitingToRetryRef = useRef(new Set<string>());
-  const hurriedAtRef = useRef(0);
+  const hurriedAtRef = useRef(-Infinity);
+  // Failed runs that a person asked for again by hand.
+  const askedByHandRef = useRef(new Set<string>());
   const retry = useCallback(() => {
     failuresRef.current.clear();
     allowHistoryReads();
@@ -221,6 +223,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     if (streamChanged) for (const run of nativeRuns) if (isLive(run.status)) readThroughRef.current.add(run.id);
     const refreshExisting = changed.slice(2).some(Boolean);
     refreshContextRef.current = context;
+    if (changed[2] && retryGeneration) askedByHandRef.current = new Set(errorsByRun.keys());
     const runsById = new Map(nativeRuns.map(run => [run.id, run]));
     // Started again from the first row, a read under way would only fetch the same history twice.
     const readingNow = (id: string) => {
@@ -293,8 +296,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     setCatchingUpRunIds(previous => previous.size === gapPendingRef.current.size ? previous : new Set(gapPendingRef.current));
 
     // The line is back, so the server may be too. Not at every return: a line that comes and goes must not start them all.
-    if (changed[0] && stream.healthy && Date.now() - hurriedAtRef.current > HURRY_INTERVAL_MS) {
-      hurriedAtRef.current = Date.now();
+    if (changed[0] && stream.healthy && performance.now() - hurriedAtRef.current > HURRY_INTERVAL_MS) {
+      hurriedAtRef.current = performance.now();
       for (const id of [...waitingToRetryRef.current]) refreshByRunRef.current.get(id)?.();
     }
     for (const run of [...nativeRuns].sort((a, b) => startedAt(b) - startedAt(a))) {
@@ -317,9 +320,11 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         let release: (() => void) | null = null;
         if (!isLive(run.status)) {
           queued = true;
-          release = await historyReadTurn(startedAt(run), controller.signal);
+          release = await historyReadTurn(startedAt(run), controller.signal, askedByHandRef.current.delete(run.id));
           queued = false;
           if (!release) return;
+          // Ended in the moment its turn came: it must not stand as a read under way, or the run's next reader waits for it.
+          if (cancelled) { release(); return; }
         }
         pendingRefresh = false;
         historyReadsRef.current.set(run.id, controller.signal);
