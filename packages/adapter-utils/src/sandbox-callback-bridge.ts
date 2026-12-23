@@ -932,6 +932,21 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
   };
 }
 
+/**
+ * Fork: what the log says of a failed command: the error's class, and its code if it has one. Its message can hold whatever
+ * the command printed or the sandbox's provider answered, so it is never logged.
+ */
+function loggedErrorKind(error: unknown): string {
+  if (!error || typeof error !== "object") return typeof error;
+  const { constructor, code } = error as { constructor?: { name?: unknown }; code?: unknown };
+  return [constructor?.name, code].filter((word) => typeof word === "string" && /^[A-Za-z0-9_$]{1,64}$/.test(word)).join(" ") || "error";
+}
+
+/** Fork: the gateway names a request file by a random id. Any other name was given in the sandbox and can carry words. */
+function loggedRequestName(fileName: string): string {
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/i.test(fileName) ? fileName : "a request with a name of its own";
+}
+
 async function writeBridgeResponse(
   client: SandboxCallbackBridgeQueueClient,
   requestPath: string,
@@ -1070,7 +1085,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         body: JSON.stringify({ error: late ? "The bridge was paused. Retry." : "The run that sent this request has ended." }),
         completedAt: new Date().toISOString(),
       }).then(() => input.client.remove(requestPath)), iterationTimeoutMs, `Sandbox callback bridge refuse ${fileName}`)
-        .catch((error) => console.warn(`[paperclip] sandbox callback bridge could not refuse ${fileName}: ${error instanceof Error ? error.message : String(error)}`));
+        .catch((error) => console.warn(`[paperclip] sandbox callback bridge could not refuse ${loggedRequestName(fileName)}: ${loggedErrorKind(error)}`));
     }
   };
   const idleWait = (ms: number) => new Promise<boolean>((resolve) => {

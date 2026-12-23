@@ -327,6 +327,44 @@ describe("what a request on the file bridge costs in commands", () => {
     expect(await until(() => getBridgeBodyReservedBytesForTest() === held)).toBe(true);
   }, 60_000);
 
+  // The sandbox refuses the write, and says why in its own words; or the call to the provider fails, with a code.
+  class ProviderCallError extends Error { constructor(message: string, readonly code: string) { super(message); } }
+  it.each([
+    ["the command in the sandbox", "Error", (text: string) => ({ exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: text, pid: null, startedAt: "" })],
+    ["the provider's call", "ProviderCallError call_refused", (text: string) => { throw new ProviderCallError(text, "call_refused"); }],
+  ])("a refusal after a pause that could not be written is logged without a word of the failure: %s", async (_what, kind, fail) => {
+    const { createCommandManagedSandboxCallbackBridgeQueueClient, startSandboxCallbackBridgeWorker } = await import("./sandbox-callback-bridge.js");
+    const { writeFile } = await import("node:fs/promises");
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-refusal-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const queue = path.join(root, "queue"), served: string[] = [], logged: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((...words) => { logged.push(words.join(" ")); });
+    cleanups.push(async () => warn.mockRestore());
+    let underWay = 0;
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh", runner: { execute: async (input) => {
+      underWay += 1;
+      try {
+        if (purpose(input.args?.at(-1) ?? "", "") === "write") return fail("token MARKER-IN-THE-FAILURE is not valid");
+        return await run(input.command, input.args ?? [], input);
+      } finally { underWay -= 1; }
+    } } });
+    const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: queue, authorizeRequest: () => null,
+      handleRequest: async (request) => { served.push(request.path); return { status: 200 }; } });
+    cleanups.push(() => worker.stop({ drain: false, drainTimeoutMs: 100 }));
+    worker.pause!();
+    expect(await until(() => underWay === 0)).toBe(true);
+    // The gateway names each request by a random id. Whatever runs in the sandbox can put a file there too, under any name.
+    const id = "0b8f7c1e-6a55-4c53-9c5e-0d3f3a1b2c4d";
+    for (const name of [id, "MARKER IN THE NAME"]) await writeFile(path.join(queue, "requests", `${name}.json`),
+      JSON.stringify({ id, method: "GET", path: `/api/issues/${name}`, query: "", headers: {}, body: "", createdAt: new Date().toISOString() }));
+    await worker.resume!({ refuseQueued: true });
+    expect(logged).toHaveLength(2);
+    for (const line of logged) expect(line).toContain(kind);
+    expect(logged.filter((line) => line.includes(id))).toHaveLength(1);
+    expect(logged.join("\n")).not.toContain("MARKER");
+    expect(served).toEqual([]);
+  }, 60_000);
+
   // The real script prints the queue, and then its shell ends with an error, or never ends and is stopped at the time limit.
   it.each([["failed with exit code 3", "exit 3"], ["timed out", "exec tail -f /dev/null"]])(
     "a poll that %s after it had printed a request says so without the request", async (words, end) => {

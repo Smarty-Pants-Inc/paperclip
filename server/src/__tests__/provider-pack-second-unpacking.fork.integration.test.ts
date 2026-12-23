@@ -83,26 +83,33 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(box.verifyUploaded).not.toHaveBeenCalled();
   });
 
-  // The command that deletes the target fails once, after the first unpacking has failed.
-  const secondDelete = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number) => {
+  // The command that deletes the target fails after the first unpacking has failed: the second one, or those named.
+  const failingDeletes = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number, failing = [2]) => {
     const real = box.execute.getMockImplementation()!; let deletes = 0;
-    box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && ++deletes === 2
+    box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && failing.includes(++deletes)
       ? { exitCode, signal: null, pid: null, startedAt: null, timedOut: false, stdout: "", stderr: "rm: cannot remove 'provider-pack': Directory not empty" }
       : real(input));
     return () => deletes;
   };
 
   it("a delete that rm itself reports as failed after such a try counts as a failed try too, and the third one puts the pack in", async () => {
-    const box = await sandbox("v1", 1), deletes = secondDelete(box, 1);
+    const box = await sandbox("v1", 1), deletes = failingDeletes(box, 1);
     await box.upload();
     expect((await fs.readdir(box.targetPath)).sort()).toEqual(["bin", "provider-pack.json"]);
     expect([deletes(), await box.tars(), waited]).toEqual([3, 2, [...PROVIDER_PACK_EXTRACTION_PAUSES_MS]]);
   });
 
   it.each([137, 143, 255])("a delete that was killed after such a try (%i) is not followed by another", async exitCode => {
-    const box = await sandbox("v1", 1), deletes = secondDelete(box, exitCode);
-    await expect(box.upload()).rejects.toThrow("stale provider pack could not be replaced");
+    const box = await sandbox("v1", 1), deletes = failingDeletes(box, exitCode);
+    // The failure that goes out is tar's: the server takes a failed delete as final, and no later run would start by itself.
+    await expect(box.upload()).rejects.toThrow(new Error(FAILED));
     expect([deletes(), await box.tars(), waited]).toEqual([2, 1, [PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]]);
+  });
+
+  it("two deletes that rm reports as failed after such a try end the run with tar's failure", async () => {
+    const box = await sandbox("v1", 1), deletes = failingDeletes(box, 1, [2, 3]);
+    await expect(box.upload()).rejects.toThrow(new Error(FAILED));
+    expect([deletes(), await box.tars(), waited]).toEqual([3, 1, [...PROVIDER_PACK_EXTRACTION_PAUSES_MS]]);
   });
 
   it("logs numbers and tar's one known sentence, never the sandbox's own words", async () => {
