@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
+import { createReadStream } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { join, posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -18,7 +20,27 @@ const fields = ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSe
 const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdentity) =>
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
-type Run = { db: Db; execution: NativeExecutionInput };
+/** A conversation file as the current save has it, named as in the Runner's state directory. */
+type SavedFile = { path: string; bytes: number; sha256: string };
+type Run = { db: Db; execution: NativeExecutionInput; savedHistories?: () => Promise<SavedFile[]> };
+
+/** Fork: the conversation files in this session's save, or none when the save is not of this session. */
+export async function savedConversationFiles(backup: string, sessionId: string | undefined): Promise<SavedFile[]> {
+  const missing = (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; };
+  const manifest = await readFile(join(backup, "manifest.json"), "utf8").catch(missing);
+  if (manifest === null || JSON.parse(manifest).normalizedSessionId !== sessionId) return [];
+  const names = await readdir(join(backup, "runner", "pi-sessions")).catch(missing) ?? [];
+  const files: SavedFile[] = [];
+  for (const name of names) {
+    const path = posix.join("pi-sessions", name, "session.jsonl"), saved = join(backup, "runner", path);
+    if (!(await stat(saved).catch(missing))?.isFile()) continue;
+    const hash = createHash("sha256");
+    let bytes = 0;
+    for await (const chunk of createReadStream(saved) as AsyncIterable<Buffer>) { hash.update(chunk); bytes += chunk.length; }
+    files.push({ path, bytes, sha256: hash.digest("hex") });
+  }
+  return files;
+}
 /** Every state a Runner writes for itself. */
 const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
 
@@ -194,6 +216,30 @@ if (fs.lstatSync(live, { throwIfNoEntry: false })) move();
 else { check(read(note).toString() === start); verify(archived, archiveHash); verify(destination, liveHash); done(); }
 `;
 
+/** The conversation in the box is not, or not yet, all that was saved, or the save can't be fetched. Nothing was moved: a
+ * later start asks again. */
+export class SavedHistoryOutOfSightError extends Error {
+  constructor(cause?: unknown) { super("runner_saved_history_out_of_sight", { cause }); }
+}
+
+// A box that was just woken can show an older version of a file. The conversation in it must begin with all that the
+// current save holds, or the next save would put the older one in the place of the newer.
+const beginsWithSave = `
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+for (const saved of JSON.parse(process.argv[2])) {
+  const file = fs.openSync(path.join(process.argv[1], saved.path), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const stat = fs.fstatSync(file), hash = crypto.createHash('sha256'), part = Buffer.alloc(1048576);
+  if (!stat.isFile() || stat.size < saved.bytes) process.exit(1);
+  for (let at = 0; at < saved.bytes;) {
+    const read = fs.readSync(file, part, 0, Math.min(part.length, saved.bytes - at), at);
+    if (!read) process.exit(1);
+    hash.update(part.subarray(0, read)); at += read;
+  }
+  if (hash.digest('hex') !== saved.sha256) process.exit(1);
+}
+process.stdout.write('whole');
+`;
+
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
   archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
@@ -228,6 +274,17 @@ export async function resolveRunnerAuthorityCollision(input: {
     ? await stoppedSignInIdentity(input.current, prior, live.state) ?? await neverListenedIdentity(input.current, prior, live.state, gone)
     : await failedAttachIdentity(input.current, prior, live.state, gone);
   if (!failed) return null;
+  // A save that can't be fetched now says as little about the box as one that isn't all there.
+  const histories = await input.current.savedHistories?.().catch(cause => { throw new SavedHistoryOutOfSightError(cause); }) ?? [];
+  const whole = async () => {
+    const seen = await runner.execute({ command: "node", args: ["-e", beginsWithSave, posix.dirname(sourcePath), JSON.stringify(histories)],
+      bypassSession: true, timeoutMs: 60_000 });
+    return seen.exitCode === 0 && !seen.timedOut && seen.stdout === "whole";
+  };
+  for (const deadline = Date.now() + 10_000; histories.length && !await whole();) {
+    if (Date.now() >= deadline) throw new SavedHistoryOutOfSightError();
+    await new Promise(done => setTimeout(done, 500));
+  }
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination, input.current.execution.binding.runId);
   return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
