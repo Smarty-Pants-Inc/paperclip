@@ -295,10 +295,12 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(grown.body.length).toBeGreaterThan(grown.size);
     expect(grown.body.length).toBeLessThan(grown.size * 1.001);
 
-    // Once the retention worker has seen it, an idle workspace with this save lets the server sleep.
-    await cleanUp();
-    expect(await db.execute(sql.raw(`SELECT (${passiveRemoteWorkspace("w")}) AS passive FROM execution_workspaces w WHERE w.id = '${first.workspaceId}'`)))
-      .toEqual([{ passive: true }]);
+    // An idle workspace with this save lets the server sleep, with the cleanup off and after a pass of it.
+    for (const pass of [async () => undefined, cleanUp]) {
+      await pass();
+      expect(await db.execute(sql.raw(`SELECT (${passiveRemoteWorkspace("w")}) AS passive FROM execution_workspaces w WHERE w.id = '${first.workspaceId}'`)))
+        .toEqual([{ passive: true }]);
+    }
     const fromCompressed = await answers();
 
     // The next run gets the folder in a new sandbox, and saves it in today's format with the very same list.
