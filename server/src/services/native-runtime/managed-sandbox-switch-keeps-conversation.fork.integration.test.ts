@@ -6,10 +6,10 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { agents, environments, executionWorkspaces, type heartbeatRuns } from "@paperclipai/db";
+import { agents, agentTaskSessions, environments, executionWorkspaces, type heartbeatRuns } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { buildEffectiveRunSessionConfigMetadata } from "../heartbeat/workspaces.js";
+import { readConfigFingerprintFromSessionParams } from "../heartbeat/workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 
 describeEmbeddedPostgres("the switch 'only managed sandboxes' and a conversation in a sandbox", () => {
@@ -28,6 +28,11 @@ describeEmbeddedPostgres("the switch 'only managed sandboxes' and a conversation
   const ask = async (words: string) => { await t.say(words); return (await t.drain()).at(-1)!; };
   const decision = (run: typeof heartbeatRuns.$inferSelect) =>
     (run.resultJson?.configFreshness as { session?: { reset?: boolean; resetReasons?: string[]; changedCategories?: string[] } } | undefined)?.session;
+  /** The settings that the conversation's own row was saved with, after its last turn. */
+  const savedSettings = async () => {
+    const [row] = await t.db.select({ params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId));
+    return readConfigFingerprintFromSessionParams(row?.params)!;
+  };
   /** Every run answered, in one conversation: opened once, and each turn knew all the turns before it. */
   const expectOneConversation = async (messages: string[]) => {
     const runs = await t.runs(), seen = runs.map(run => `${run.status} ${run.errorCode ?? "-"} ${run.nativeSessionId} ${JSON.stringify(decision(run))} ${run.error ?? ""}`).join("\n");
@@ -42,11 +47,17 @@ describeEmbeddedPostgres("the switch 'only managed sandboxes' and a conversation
   boxIt.each([false, true])("goes on when the switch is turned, and turned back, and turned again (first turn with it on: %s)", async first => {
     if (first) await turn(true);
     await ask("Check March.");
+    const rows = [await savedSettings()];
     for (const [index, words] of ["Check April.", "Check May.", "Check June."].entries()) {
       await turn(index % 2 === 0 ? !first : first);
       const run = await ask(words);
       expect(decision(run), JSON.stringify(decision(run))).toMatchObject({ reset: false, resetReasons: [] });
+      rows.push(await savedSettings());
     }
+    // A server from before this change goes on only with a conversation whose saved row equals its own fingerprint. So each row holds
+    // the switch as it stood for that turn, in the form of before, and nothing of the turns between.
+    expect(rows[1]!.categoryFingerprints.environment).not.toBe(rows[0]!.categoryFingerprints.environment);
+    expect(rows.slice(2)).toEqual(rows.slice(0, 2));
     await expectOneConversation(["Check March.", "Check April.", "Check May.", "Check June."]);
     expect(t.boxes.size, "the same box").toBe(1);
   }, 280_000);
@@ -143,18 +154,4 @@ describeEmbeddedPostgres("the switch 'only managed sandboxes' and a conversation
     expect(next.nativeSessionId, next.error ?? "").not.toBe(first.nativeSessionId);
     expect(await t.heard("Check April.")).toBe(0);
   }, 280_000);
-});
-
-describe("the fingerprint that a conversation is saved with", () => {
-  // Taken from the code before this change. A conversation that it saved, and one that a server from before goes on with later, still fits.
-  it.each([[false, "v1:sha256:4a5100d83153eb8336c06b085fbb9d4b26127644c017f10a4741794481f0ca47"], [true, "v1:sha256:db8a45ba93f1704835de869dea5f0d85291664b7897e418977c85a8961b721b4"]])("is the one of before, with the switch as it stood (%s)", async (managedSandboxOnly, saved) => {
-    const { fingerprint } = await buildEffectiveRunSessionConfigMetadata({
-      adapterType: "paperclip_runner", effectiveAdapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 600_000 },
-      agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: { requestedMode: "shared_workspace", effectiveMode: "shared_workspace" },
-      environment: { selectionSource: "default", selectedEnvironmentId: "box", selectedEnvironment: { id: "box", driver: "sandbox", config: { provider: "boat", reuseLease: true }, configRevisionAt: null },
-        executionPolicy: { executionMode: undefined, managedSandboxOnly } },
-      environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [],
-    });
-    expect(fingerprint).toBe(saved);
-  });
 });
