@@ -554,6 +554,7 @@ export type {
   ToolAppMetadataPreflightResult,
   FinishToolAppResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolTrustRuleArgumentFilters,
   ToolTrustRuleBatchApprovalConfig,
