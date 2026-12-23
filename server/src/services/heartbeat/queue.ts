@@ -1,3 +1,4 @@
+import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -2104,6 +2105,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const batch1Ms = Date.now() - batch1StartMs;
     const batch2StartMs = Date.now();
+    // Fork: a server asks its own memory below whether it is still putting the task's last run away. Here it asks for every other server.
+    const settlingElsewhere = issueId ? await predecessorSettlingElsewhere(db, run, issueId) : null;
+    if (settlingElsewhere) {
+      logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
+        reason: "predecessor_settling_on_another_server", predecessorRunId: settlingElsewhere.id },
+      "claimQueuedRun: queued run declined at the issue execution claim");
+      return null;
+    }
     const reusePrefetchedIssueReads = Boolean(issueId && issueId === initialIssueId);
     const prefetchedIssueGatesClear = Boolean(
       reusePrefetchedIssueReads &&
