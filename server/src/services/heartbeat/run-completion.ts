@@ -89,7 +89,7 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { conversationTurnPresentsAnswer, runCommittedOnCancelledTask } from "../native-runtime/native-governance.js";
 import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
@@ -1109,6 +1109,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
+          taskCancelled: Boolean(issueId) && persistedResultJson?.finalizationReasonCode === "terminal_status_preserved" &&
+            await measureRunPhase("response.resolve", () => runCommittedOnCancelledTask({
+              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id })),
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(

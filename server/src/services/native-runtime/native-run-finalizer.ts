@@ -24,7 +24,7 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { committedOnCancelledTask, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -1305,12 +1305,14 @@ async function recoverCommittedNativeChatResponseInScope(
       // which a post-result failure such as copy-back can skip.
       const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
       const externalChatTaskReply = !conversation && externalChatContext;
+      // Nothing waits on a cancelled task, so its yielded answer is saved like a finished one, as on the live path.
+      const taskCancelled = !conversation && !externalChatContext && committedOnCancelledTask(decision);
       const ordinaryTaskReply = (!conversation || (currentConversation && !externalChatContext)) &&
         ((result.reportedWorkDisposition === "done" && terminal.reportedWorkDisposition === "done") ||
           (!conversation && result.reportedWorkDisposition === "needs_review" && terminal.reportedWorkDisposition === "needs_review") ||
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
-          (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
+          ((currentConversation || taskCancelled) && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
       if (input.steeredRepliesOnly && (!currentConversation || externalChatContext)) return false;
       const taskReplyEligible = run.status === "succeeded" &&
         record(run.contextSnapshot).skipIssueComment !== true &&
@@ -1370,6 +1372,7 @@ async function recoverCommittedNativeChatResponseInScope(
           nativeConversationFinalResponse: conversation,
           chatProseBesideCard: conversation && chatProseBesideCardEnabled(),
           nativeFinalAnswer: true,
+          taskCancelled,
           runComments: comments,
           // The same answered rule as live run completion.
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({

@@ -3591,6 +3591,8 @@ describe("agent issue mutation checkout ownership", () => {
           errorCode: "issue_cancelled",
           eventMessage: "run cancelled because the issue was set to cancelled",
           eventPayload: { issueId },
+          keepAcceptedAnswer: true,
+          cancelledByAgentId: peerAgentId,
         },
       );
     });

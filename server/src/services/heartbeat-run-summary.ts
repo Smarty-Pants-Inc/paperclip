@@ -375,14 +375,14 @@ export function readCompletedAssistantMessageCandidate(input: {
   };
 }
 
-function readAcceptedSemanticSummary(resultJson: Record<string, unknown>) {
+function readAcceptedSemanticSummary(resultJson: Record<string, unknown>, taskCancelled = false) {
   const candidates = semanticResultCandidates(resultJson);
   for (const candidate of candidates) {
     if (candidate.schema !== "paperclip.run_result.v1") continue;
     // A yielded result is a control-plane liveness fact, not a final assistant
     // response. Its summary belongs in diagnostics/system state while the
     // durable interaction card remains the user-facing surface.
-    if (candidate.reportedWorkDisposition === "yielded") continue;
+    if (candidate.reportedWorkDisposition === "yielded" && !taskCancelled) continue;
     const summary = readCommentText(candidate.summary);
     if (summary) return summary;
   }
@@ -563,6 +563,9 @@ function chooseHeartbeatRunResponse(input: {
   chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
+  /** The task was cancelled before this native run's result was committed. Nothing waits on that task any more, so a
+   * yielded answer is saved like a finished one. */
+  taskCancelled?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
   runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
@@ -658,7 +661,7 @@ function chooseHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const semanticSummary = readAcceptedSemanticSummary(resultJson);
+    const semanticSummary = readAcceptedSemanticSummary(resultJson, input.taskCancelled);
     if (semanticSummary) {
       return {
         text: semanticSummary,
@@ -780,12 +783,13 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("none", { commentAction: "none", reasonCodes: ["native_conversation_final_response_unavailable"] }),
     };
   }
+  const waitOwnsAnswer = hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished && !input.taskCancelled;
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
   const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
     !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
-    !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
+    !waitOwnsAnswer;
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
     .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
@@ -821,7 +825,7 @@ function chooseHeartbeatRunResponse(input: {
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
   // interaction own the visible waiting state.
-  if (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished) {
+  if (waitOwnsAnswer) {
     return {
       text: null,
       decision: decision("none", {

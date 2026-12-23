@@ -1762,8 +1762,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
             eq(heartbeatRuns.companyId, run!.companyId))).for("update");
           if (current && await providerFinished(tx, current)) return null;
-          if (current?.resultJson?.cancelledByActorType) keepRecordedStop = true;
-          else if (current?.runtimeMode === "native" && options.cancelledByAgentId) {
+          // The first Stop stays. A budget Stop and an agent pause record theirs without a canceller's name.
+          if (current && (current.resultJson?.cancelledByActorType || current.resultJson?.startupCancellation)) {
+            keepRecordedStop = true;
+            // A Stop with a request id records who asked, not yet a cancellation: it is written here in their name.
+            const recordedReason = readNonEmptyString(parseObject(parseObject(current.resultJson.executionCancellation).request).reason);
+            cancellation = readRunCancellation(current.resultJson) ?? requestedRunCancellation(current.resultJson, recordedReason ?? reason);
+          } else if (current?.runtimeMode === "native" && options.cancelledByAgentId) {
             agentAttribution = { cancelledByActorType: "agent", cancelledByAgentId: options.cancelledByAgentId };
             cancellation = requestedRunCancellation(agentAttribution, reason);
           }
