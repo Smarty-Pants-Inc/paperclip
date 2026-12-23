@@ -708,6 +708,16 @@ type NativeSessionStartup = {
 };
 const nativeSessionStartups = new Map<string, NativeSessionStartup>();
 
+/** Fork: 'bootstrap_incomplete' is the restart that proved that no provider worked in this run yet. After every other one it
+ * may have: a Stop then goes through its session. */
+const providerWorkMayPrecede = (provider: string, restart: { kind: string } | null | undefined) =>
+  Boolean(restart) && !(provider === "pi_rpc" && restart?.kind === "bootstrap_incomplete");
+
+/** Fork: Pi's start waits for a sandbox's disk that is still coming back, but only where a person's Stop reaches that start. */
+export const piStartWaitsForDisk = (target: AdapterExecutionTarget | null | undefined, restart: { kind: string } | null | undefined) =>
+  target?.kind === "remote" && target.transport === "sandbox" && target.sandboxLeaseAcquisition?.diskRestoring === true
+    && !providerWorkMayPrecede("pi_rpc", restart);
+
 /** Fork: the signal with which a person's Stop ends this run's provider start, taken when the start goes to the driver. */
 function handStartToDriver(runId: string): AbortSignal | undefined {
   const startup = nativeSessionStartups.get(runId);
@@ -14863,9 +14873,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     bootstrapDiscoveryAbort: new AbortController(),
     startStop: input.execution.provider.kind === "pi_rpc" ? new AbortController() : undefined,
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
-    // Fork: 'bootstrap_incomplete' is the restart that proved that no provider worked in this run yet; Pi's start then hears a Stop.
-    providerWorkMayPrecede: Boolean(input.restartRecovery)
-      && !(input.execution.provider.kind === "pi_rpc" && input.restartRecovery?.kind === "bootstrap_incomplete"),
+    providerWorkMayPrecede: providerWorkMayPrecede(input.execution.provider.kind, input.restartRecovery),
     settled: new Promise<void>(resolve => { settle = resolve; }),
     settle: () => settle(),
     promise: new Promise<ActiveNativeSession | null>(resolve => { resolveStartup = resolve; }),
@@ -28261,7 +28269,7 @@ async function createRunnerdBackendWithinSessionClaim(
           piProxyPath: posix.join(activeRemoteProviderPackRoot, "dist/cli/pi-rpc-command.sh"),
           // Fork (pi_rpc): a conversation that moved to a successor pack starts that pack's driver, when this runnerd can.
           runnerTakesPiDriverCommand: () => remoteNativeArtifacts?.takesPiDriverCommand() === true,
-          sandboxDiskRestoring: () => remoteTarget?.transport === "sandbox" && remoteTarget.sandboxLeaseAcquisition?.diskRestoring === true,
+          sandboxDiskRestoring: () => piStartWaitsForDisk(remoteTarget, input.restartRecovery),
           piResourcesDirectory: posix.join(activeRemoteProviderPackRoot, expectedProviderPackManifest.payload.pi_rpc.resources.path),
         } : {}),
         ...(openCodeLaunchArtifacts ? {
