@@ -237,7 +237,7 @@ async function findQueuedCommentWake(
 }
 
 type AutomaticSteeringRun = Pick<IssueQueueRun, "id" | "agentId" | "status" | "runtimeMode" | "contextSnapshot" | "runnerProfileJson" | "resultJson"
-  | "runnerInstanceId" | "nativeSessionId" | "createdAt">;
+  | "runnerInstanceId" | "nativeSessionId" | "createdAt" | "responsibleUserId">;
 type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgentId" | "executionRunId" | "status"> &
   Partial<Pick<IssueRow, "conversationAgentId">>;
 
@@ -563,6 +563,8 @@ export async function findAutomaticSteeringHead(
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;
+      // Fork: on a task, a failed start's saved message waits for a turn that works for its author, as the opening's take does.
+      if (parked && mode === "automatic" && !issue.conversationAgentId && comment.authorUserId !== activeRun.responsibleUserId) continue;
       const intent = comment.chatDeliveryIntent;
       if (intent?.mode === "interrupt") continue;
       if (intent?.mode === "queue" && comment.id !== target &&
