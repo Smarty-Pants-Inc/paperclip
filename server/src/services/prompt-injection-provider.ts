@@ -1,4 +1,4 @@
-import { subscribe } from "node:diagnostics_channel";
+import { channel } from "node:diagnostics_channel";
 import { generateText } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { AiConnectionMetadata } from "@paperclipai/shared";
@@ -78,12 +78,7 @@ function classifierGateway(metadata: AiConnectionMetadata): AiConnectionMetadata
     ? { ...metadata, routing: { ...routing, baseUrl: gatewayApiRoot(routing.baseUrl) } } : metadata;
 }
 const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" ? v as Record<string, unknown> : {};
-/**
- * Why a connection never opened: refused, unknown host, failed TLS handshake. fetch writes a request only to an open
- * connection, and fails the waiting one with this same error, so an error in this set proves that nothing was sent.
- */
-const connectionFailures = new WeakSet<object>();
-subscribe("undici:client:connectError", message => { connectionFailures.add(object(object(message).error)); });
+
 export async function runPromptInjectionProvider(input: {
   credential: string; model: string; prompt: string; signal?: AbortSignal;
   /** A gateway connection's saved address and protocol. Without one the request goes to OpenRouter. */
@@ -96,7 +91,13 @@ export async function runPromptInjectionProvider(input: {
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new DOMException("Classifier deadline expired", "TimeoutError")), options.deadlineMs ?? PROMPT_INJECTION_DEADLINE_MS);
   const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
+  // The channel is process-wide. Only a connection error passed back by fetch as this request's
+  // cause proves it never left (connection refused, unknown host or failed TLS handshake).
+  const connectErrors = channel("undici:client:connectError");
+  const connectionFailures = new WeakSet<object>();
+  const onConnectError = (message: unknown) => { connectionFailures.add(object(object(message).error)); };
   try {
+    connectErrors.subscribe(onConnectError);
     const guardedFetch: typeof fetch = async (url, init) => {
       if (typeof init?.body === "string" && Buffer.byteLength(init.body, "utf8") > PROMPT_INJECTION_MAX_REQUEST_BYTES) {
         requestTooLarge = true;
@@ -153,5 +154,8 @@ export async function runPromptInjectionProvider(input: {
     return { receipt, noProviderWork, ...(noAnswer ? { noAnswer } : {}), ...(retryAt ? { retryAt } : {}), errorCode: requestTooLarge ? "input_too_large" : signal.aborted ? "timeout" : status === 401 || status === 403 ? "provider_auth_failed"
       : status === 429 ? "provider_rate_limited" : status === 413 || (status === 400 && /context.length|context_length|too many tokens/i.test(String(failure.responseBody)))
         ? "input_too_large" : "provider_failed" };
-  } finally { clearTimeout(timer); }
+  } finally {
+    connectErrors.unsubscribe(onConnectError);
+    clearTimeout(timer);
+  }
 }
