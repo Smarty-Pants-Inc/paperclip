@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import {
   acceptPlan, expectRefused, freePort, hold, installWriter, signUp, startServerProcess, STARTUP_DEADLINE_MS, untilDatabase, waitForBlocker,
   type ServerProcess,
 } from "./helpers/private-work-switch.js";
+import { removeTestHome } from "./remove-test-home.js";
 
 // With `tasks.privacy` in PAPERCLIP_HIDDEN_SETTINGS, an archived private project is closed: it takes no new task, no
 // sub-task and no task moved into it, whoever asks and by whatever way. The work in it can still be read, changed, closed
@@ -148,7 +149,7 @@ describe("an archived private project, on the running server", () => {
     await server?.stop();
     await new Promise<void>((resolve) => { outside.close(() => resolve()); outside.closeAllConnections(); });
     await database?.cleanup();
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) removeTestHome(home); // Skill folders in it are sealed read-only.
   }, 60_000);
 
   /** A new task, a sub-task and a move into the project, as they work today: the visibility each ends with. */
