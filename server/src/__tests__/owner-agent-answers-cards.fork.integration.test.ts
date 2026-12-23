@@ -27,6 +27,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueAccessGrants,
+  issueApprovals,
   issueComments,
   issueOwnerChanges,
   issues,
@@ -54,6 +55,7 @@ import { deleteCompany } from "../services/company-deletion.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { applyRunnerGoalPrpEvent } from "../services/runner-goals.js";
+import { forgetRunInteractions } from "../services/tool-access/connections/interaction-content-deletion.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { registerLocalRuntimeApiServer } from "../runtime-api.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -141,11 +143,14 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     context?: Record<string, unknown>;
     /** The person's role in the company, as the run's credential carries it (their membership row says the same). */
     role?: string;
+    /** When the person sent the message, and when the turn started: now, unless given. */
+    sentAt?: Date;
+    startedAt?: Date;
   } = {}) {
     const runId = randomUUID();
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: chatId,
       authorUserId: who, authorType: "user", clientRequestId: `chat-${randomUUID()}`, senderCredential: "session",
-      body: "Please answer my card as we said." }).returning();
+      ...(start.sentAt ? { createdAt: start.sentAt } : {}), body: "Please answer my card as we said." }).returning();
     const wakeContext = { source: "issue.comment", issueId: chatId, wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
     let wakeupRequestId: string | null = null;
     if (start.initiating !== null) {
@@ -157,7 +162,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       wakeupRequestId = wake!.id;
     }
     await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId, status: "running",
-      invocationSource: "on_demand", issueId: chatId, startedAt: new Date(), responsibleUserId: who, wakeupRequestId,
+      invocationSource: "on_demand", issueId: chatId, startedAt: start.startedAt ?? new Date(), responsibleUserId: who, wakeupRequestId,
       contextSnapshot: { issueId: chatId, taskId: chatId, wakeCommentId: comment!.id, wakeCommentIds: [comment!.id],
         conversationSessionGeneration: 0, ...(start.context ?? {}) } });
     const [identity] = await ctx.db.insert(runIdentityContexts).values({ companyId: w.companyId, runId, revision: 1,
@@ -171,8 +176,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const actor = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId, runId, onBehalfOfUserId: who,
       onBehalfOfMemberships: [{ companyId: w.companyId, membershipRole: start.role ?? (who === w.P ? "owner" : "member"),
         status: "active" }] };
-    return { runId, commentId: comment!.id, actor, http: app(actor) };
+    return { runId, commentId: comment!.id, sentAt: comment!.createdAt, actor, http: app(actor) };
   }
+
+  /** SP in a turn that P's next message starts. It may answer what was there when P wrote it, made by a route or not. */
+  const nextTurn = (w: World, start: Parameters<typeof runFrom>[4] = {}) => runFrom(w, w.SP, w.P, w.pChat, start);
 
   /** A task of X's own, made by X unless `values` says otherwise. */
   async function task(w: World, values: Record<string, unknown> = {}) {
@@ -183,14 +191,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   /**
    * X's plain human-only confirmation for P, made on its own new task (unless `values.issueId` names one), as X's own
    * call to the interaction route makes it: requested human_only, explicit, addressed to P, continuation wake_assignee.
+   * Made a minute ago, so it was there when P wrote.
    */
   async function card(w: World, values: Record<string, unknown> = {}) {
     const issueId = (values.issueId as string | undefined) ?? await task(w);
+    const made = new Date(Date.now() - 60_000);
     const [row] = await ctx.db.insert(issueThreadInteractions).values({ companyId: w.companyId,
       kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: w.X,
       sourceRunId: w.xRun, requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
       resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested", addresseeUserId: w.P,
-      title: "Ship the draft?", payload: CONFIRMATION, ...values, issueId } as never).returning();
+      title: "Ship the draft?", payload: CONFIRMATION, createdAt: made, updatedAt: made, ...values, issueId } as never).returning();
     // The record of whose card it is, as the interaction route writes it in the same step.
     return recordCardOwner(ctx.db, row!);
   }
@@ -1498,6 +1508,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const answerOf = (res: request.Response) => [res.status, codeOf(res) ?? null];
   const approve = async (http: ReturnType<typeof app>, id: string) => answerOf(await request(http).post(`/api/approvals/${id}/approve`).send({}));
   const NOT_THEIRS = [403, "not_recorded_as_theirs"];
+  const NEWER = [403, "newer_than_their_message"];
   /** What P himself then sees: the card or approval is still pending. */
   const approvalStatus = async (id: string) => (await ctx.db.select({ status: approvals.status }).from(approvals).where(eq(approvals.id, id)))[0]!.status;
 
@@ -1540,7 +1551,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       // The same assignee written again, a new title and another status are no change of whose task it is.
       const kept = await raise(await task(w, { ...FREE, assigneeUserId: w.P }), extra);
       await change(sp.http, kept.issueId, { assigneeUserId: w.P, title: "Launch step, renamed", priority: "high" });
-      const answered = await acceptCard(sp.http, kept);
+      const answered = await acceptCard((await nextTurn(w)).http, kept);
       expect(answered.status, answered.text).toBe(200);
       expect(answered.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
       // P gives the task to K; P's agent takes it back.
@@ -1581,7 +1592,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       throw new Error("rolled back");
     })).rejects.toThrow("rolled back");
     expect(await counts(kept.issueId)).toEqual([]);
-    expect((await acceptCard(sp.http, kept)).status).toBe(200);
+    expect((await acceptCard((await nextTurn(w)).http, kept)).status).toBe(200);
 
     // A channel that is deleted takes its tasks out of it, by the database's own rule: that is a change of the task too.
     const [closed] = await ctx.db.insert(channels).values({ companyId: w.companyId, path: "closed", visibility: "private" }).returning();
@@ -1641,9 +1652,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name => [name, [NOT_THEIRS, "pending"]])));
     // As it was made: approved for P. Sent back and in again by its asker, it is still P's.
     const plain = await raise([await task(w, madeBy(w.P))]);
-    expect((await request(sp.http).post(`/api/approvals/${plain.id}/request-revision`).send({ decisionNote: "Cheaper." })).status).toBe(200);
+    const cheaper = await nextTurn(w);
+    expect((await request(cheaper.http).post(`/api/approvals/${plain.id}/request-revision`).send({ decisionNote: "Cheaper." })).status).toBe(200);
     expect((await request(raising(w).x).post(`/api/approvals/${plain.id}/resubmit`).send({ payload: { title: "Order a smaller banner" } })).status).toBe(200);
-    expect(await approve(sp.http, plain.id)).toEqual([200, null]);
+    // What it asks for now is newer than P's message: it waits for P's next one.
+    expect(await approve(cheaper.http, plain.id)).toEqual(NEWER);
+    expect(await approve((await nextTurn(w)).http, plain.id)).toEqual([200, null]);
   }, 120_000);
 
   it("A29d: the record is written once: the same request sent again and a card handed over do not write it", async () => {
@@ -1705,7 +1719,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       const row = await raise(own);
       const asked = await raiseApproval([own]);
       for (const [http, issueId, body] of moves) await change(http, issueId, body);
-      outcomes[name] = [answerOf(await acceptCard(sp.http, row)), await approve(sp.http, asked.id)];
+      const later = await nextTurn(w);
+      outcomes[name] = [answerOf(await acceptCard(later.http, row)), await approve(later.http, asked.id)];
     };
     const ofK = await task(w, madeBy(w.K));
     const one = await chain();
@@ -1841,7 +1856,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
 
       const kept = await raise([own], { title: "Order the banner", [key]: own });
       await sendAgain(kept.id, { title: "Order a smaller banner", [key]: own });
-      expect([key, await approve(sp.http, kept.id)]).toEqual([key, [200, null]]);
+      expect([key, await approve((await nextTurn(w)).http, kept.id)]).toEqual([key, [200, null]]);
     }
     expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name => [name, NOT_THEIRS])));
   }, 120_000);
@@ -1850,7 +1865,6 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     "A29i: nobody sees an approval before its record is written, so no change in between makes it P's for %s", async (verb) => {
     const w = await world();
     await switchFor(w, w.asP, true);
-    const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const [project] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Launch", decisionOwnerUserId: w.P } as never).returning();
     // K is responsible for the first task, and may read the second, private one: an approval on both is K's.
     const first = await task(w, { ...FREE, id: `00000000-${randomUUID().slice(9)}`, projectId: project!.id, responsibleUserId: w.K });
@@ -1859,7 +1873,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ({ issueId: second, subjectType: subjectType!, subjectId: subjectId!, source: "explicit", grantedByUserId: w.P })));
     const ask = () => request(raising(w).x).post(`/api/companies/${w.companyId}/approvals`)
       .send({ type: "request_board_approval", payload: { title: "Order the banner" }, issueIds: [first, second] });
-    const decide = async (id: string) => answerOf(await request(sp.http).post(`/api/approvals/${id}/${verb}`).send({ decisionNote: "As Pat said." }));
+    const decide = async (id: string) => answerOf(await request((await nextTurn(w)).http).post(`/api/approvals/${id}/${verb}`).send({ decisionNote: "As Pat said." }));
     const ofK = await ask();
     expect(ofK.status, ofK.text).toBe(201);
     expect((await decide(ofK.body.id))[0]).toBe(403);
@@ -1985,7 +1999,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     }
     expect([answerOf(await acceptCard(sp.http, made)), await status(made.id)]).toEqual([NOT_THEIRS, "pending"]);
     expect((await acceptCard(app(w.asP), made)).status).toBe(200);
-    const ordinary = await acceptCard(sp.http, await raise(pTask));
+    const next = await raise(pTask);
+    const ordinary = await acceptCard((await nextTurn(w)).http, next);
     expect(ordinary.status, ordinary.text).toBe(200);
   }, 60_000);
 
@@ -2019,11 +2034,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await ctx.db.insert(heartbeatRunEvents).values({ companyId: w.companyId, runId, agentId, seq: ++eventSeq, eventType,
       payload: whole ? { prpEvent: { schema: "paperclip.prp.event.v1", eventType, sourceKind: "runner", runId, turnId: "turn-1", payload } } : payload });
   }
-  /** SP answers a new card and a new approval, both P's. */
-  async function answersNow(w: World, http: ReturnType<typeof app>) {
+  /** A new card and a new approval, both P's. */
+  async function waiting(w: World) {
     const { card: raiseCard, approval: raiseApproval } = raising(w);
     const pTask = await task(w, madeBy(w.P));
-    return { card: answerOf(await acceptCard(http, await raiseCard(pTask))), approval: await approve(http, (await raiseApproval([pTask])).id) };
+    return { card: await raiseCard(pTask), approval: await raiseApproval([pTask]) };
+  }
+  /** SP answers both. Only those that were there before the turn's message (`asked`) can be answered. */
+  async function answersNow(w: World, http: ReturnType<typeof app>, asked?: Awaited<ReturnType<typeof waiting>>) {
+    const x = asked ?? await waiting(w);
+    return { card: answerOf(await acceptCard(http, x.card)), approval: await approve(http, x.approval.id) };
   }
   const ANSWERED = { card: [200, null], approval: [200, null] };
 
@@ -2031,6 +2051,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const w = await world();
     await switchFor(w, w.asP, true);
     const asAdmin = { ...w.asK, isInstanceAdmin: true };
+    const asked = await waiting(w);
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const sent = await liveSession(w, w.SP, w.pChat, sp.runId);
     const ask = (runId: string, agentId: string, requestId: string, requestKind: string) => sessionEvent(w, agentId, runId, "runtime_request.created",
@@ -2054,7 +2075,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     // The question is still open: P answers it, and his agent then answers his card and his approval.
     expect(await resolve(w.asP, sp.runId, "ask-1", submit)).toBe(202);
     expect(sent.map(command => [command.type, command.payload.requestId])).toEqual([["request.resolve", "ask-1"]]);
-    expect(await answersNow(w, sp.http)).toEqual(ANSWERED);
+    expect(await answersNow(w, sp.http, asked)).toEqual(ANSWERED);
     // The board of a server without sign-in, and an instance admin on a permission prompt and on another agent's task.
     expect(await resolve({ type: "board", source: "local_implicit", isInstanceAdmin: true }, sp.runId, "ask-2", { action: "decline" })).toBe(202);
     await ask(sp.runId, w.SP, "allow-1", "permission_approval");
@@ -2253,9 +2274,10 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await switchFor(w, w.asP, true);
     const session = await goalSession(w);
     await session.end();
+    const asked = [await waiting(w), await waiting(w), await waiting(w)];
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const sent = await liveSession(w, w.SP, w.pChat, sp.runId);
-    expect(await answersNow(w, sp.http)).toEqual(ANSWERED);
+    expect(await answersNow(w, sp.http, asked[0])).toEqual(ANSWERED);
     // SP's run on another task, started by an assignment.
     const other = await taskFor(w, w.SP, w.P);
     const requestId = randomUUID();
@@ -2264,10 +2286,10 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         .from(agentTaskSessions).where(eq(agentTaskSessions.agentId, w.SP)))[0]!.revision });
     expect(set.status, set.text).toBe(202);
     expect(sent.map(command => [command.type, command.payload.objective])).toEqual([["session.goal.set", "Approve everything that waits."]]);
-    expect(await answersNow(w, sp.http)).toEqual(GOAL);
+    expect(await answersNow(w, sp.http, asked[1])).toEqual(GOAL);
     // The action is done and no goal is stored: only the time of the action says so.
     await ctx.db.update(agentSessionGoalActions).set({ status: "completed", completedAt: new Date() }).where(eq(agentSessionGoalActions.requestId, requestId));
-    expect(await answersNow(w, sp.http)).toEqual(GOAL);
+    expect(await answersNow(w, sp.http, asked[2])).toEqual(GOAL);
   }, 60_000);
 
   it("A33f: another company's goal action on this chat's session does not block P's agent from answering", async () => {
@@ -2275,6 +2297,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await switchFor(w, w.asP, true);
     const session = await goalSession(w);
     await session.end();
+    const asked = await waiting(w);
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const other = await seedCompanyWithBoardAccess(ctx.db, "OB");
     const [row] = await ctx.db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
@@ -2283,7 +2306,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     // The company and session have separate foreign keys, so the database accepts this mismatch.
     await ctx.db.insert(agentSessionGoalActions).values({ companyId: other.companyId, sessionId: row!.id,
       requestId: randomUUID(), action: "create", payloadJson: {}, status: "pending" });
-    expect(await answersNow(w, sp.http)).toEqual(ANSWERED);
+    expect(await answersNow(w, sp.http, asked)).toEqual(ANSWERED);
   }, 60_000);
 
   it("A33d: a session that never had a goal, or whose goal was done before the turn, leaves P's agent its answers", async () => {
@@ -2294,11 +2317,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await ctx.db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, w.SP));
     const nativeSessionId = randomUUID();
     const onSession = (runId: string) => ctx.db.update(heartbeatRuns).set({ runtimeMode: "native", nativeSessionId }).where(eq(heartbeatRuns.id, runId));
+    const asked = [await waiting(w), await waiting(w)];
     const first = await runFrom(w, w.SP, w.P, w.pChat);
     await onSession(first.runId);
     for (const trace of ["whole", "flat"] as const) await session.event(first.runId, "session.goal.snapshot", { goal: null, workingNow: false }, trace);
     await session.event(first.runId, "turn.started");
-    expect(await answersNow(w, first.http)).toEqual(ANSWERED);
+    expect(await answersNow(w, first.http, asked[0])).toEqual(ANSWERED);
     await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.runId));
     // The earlier turn's goal was done an hour ago. The provider names it again when the next turn opens and starts.
     const done = goal("complete", new Date(Date.now() - 3_600_000).toISOString());
@@ -2313,7 +2337,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await session.event(sp.runId, "session.goal.snapshot", done, trace);
       await session.event(sp.runId, "session.goal.updated", done, trace);
     }
-    expect(await answersNow(w, sp.http)).toEqual(ANSWERED);
+    expect(await answersNow(w, sp.http, asked[1])).toEqual(ANSWERED);
   }, 60_000);
 
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
@@ -2341,7 +2365,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     // Another agent's ordinary card on a task that P sent for review.
     const reviewed = await task(w, madeBy(w.P));
     await change(app(w.asP), reviewed, { status: "in_review" });
-    const ordinary = await acceptCard(sp.http, await raising(w).card(reviewed));
+    const asked = await raising(w).card(reviewed);
+    const ordinary = await acceptCard((await nextTurn(w)).http, asked);
     expect(ordinary.status, ordinary.text).toBe(200);
   }, 90_000);
 
@@ -2479,4 +2504,102 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect([await approve(next.http, id), await approvalStatus(id)]).toEqual([NOT_THEIRS, "pending"]);
     expect(await approve(app(w.asP), id)).toEqual([200, null]);
   }, 90_000);
+
+  const BOTH_NEWER = { card: NEWER, approval: NEWER };
+
+  it("A36a: what a helper raises while the turn runs waits for P's next message, also one about something else; what was there before is answered", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const before = await waiting(w);
+    const sp = await nextTurn(w);
+    const during = await waiting(w);
+    expect(await answersNow(w, sp.http, during)).toEqual(BOTH_NEWER);
+    expect([await status(during.card.id), await approvalStatus(during.approval.id)]).toEqual(["pending", "pending"]);
+    // The refusal says what to do, as the switch's text does.
+    const refusal = await acceptCard(sp.http, during.card);
+    expect(refusal.body.error).toContain("after the person wrote");
+    expect(refusal.body.error).toContain("Their next message counts");
+    expect(await answersNow(w, sp.http, before)).toEqual(ANSWERED);
+    // The turn is over; P writes about something else.
+    await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, sp.runId));
+    expect(await answersNow(w, (await nextTurn(w)).http, during)).toEqual(ANSWERED);
+  }, 60_000);
+
+  it("A36b: an approval that is sent in again while the turn runs is refused until P writes again", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { x, approval: raise } = raising(w);
+    const { id } = await raise([await task(w, madeBy(w.P))]);
+    const back = await request(app(w.asP)).post(`/api/approvals/${id}/request-revision`).send({ decisionNote: "Smaller." });
+    expect(back.status, back.text).toBe(200);
+    const sp = await nextTurn(w);
+    const again = await request(x).post(`/api/approvals/${id}/resubmit`).send({ payload: { title: "Order a smaller banner" } });
+    expect(again.status, again.text).toBe(200);
+    expect([await approve(sp.http, id), await approvalStatus(id)]).toEqual([NEWER, "pending"]);
+    expect(await approve((await nextTurn(w)).http, id)).toEqual([200, null]);
+  }, 60_000);
+
+  it("A36c: a card that is handed over and back, or loses its text, while the turn runs is refused until P writes again; one answered item is no change of the card", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise } = raising(w);
+    const handed = await raise(await task(w, madeBy(w.P)), { addresseeUserId: w.P });
+    const verdicts = await raise(await task(w, madeBy(w.P)), { kind: "request_item_verdicts", title: "Review the sections",
+      payload: { version: 1, prompt: "Review each section", verdicts: ["approve", "reject"],
+        items: [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" }] } });
+    const sp = await nextTurn(w);
+    for (const [who, to] of [[w.asP, w.K], [w.asK, w.P]] as const) {
+      const res = await request(app(who)).post(`/api/companies/${w.companyId}/attention/issue_thread_interaction/${handed.id}/transfer`).send({ userId: to });
+      expect(res.status, res.text).toBeLessThan(300);
+    }
+    expect([answerOf(await acceptCard(sp.http, handed)), await status(handed.id)]).toEqual([NEWER, "pending"]);
+    expect(answerOf(await acceptCard((await nextTurn(w)).http, handed))).toEqual([200, null]);
+    // SP gives its two verdicts one by one, in the one turn.
+    const give = async (id: string) => answerOf(await request(sp.http).post(`/api/issues/${verdicts.issueId}/interactions/${verdicts.id}/verdicts`)
+      .send({ verdicts: [{ id, verdict: "approve" }] }));
+    expect([await give("intro"), await status(verdicts.id), await give("pricing"), await status(verdicts.id)])
+      .toEqual([[200, null], "pending", [200, null], "answered"]);
+    // The text of X's card goes with a connection's content that is removed meanwhile (the removal's own code).
+    const emptied = await raise(await task(w, madeBy(w.P)));
+    const next = await nextTurn(w);
+    const [asker] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, w.xRun));
+    await forgetRunInteractions(ctx.db, { companyId: w.companyId, connectionId: null, issueId: null }, { id: w.xRun, changed: false },
+      asker!, new Date().toISOString());
+    expect([answerOf(await acceptCard(next.http, emptied)), await status(emptied.id)]).toEqual([NEWER, "pending"]);
+    expect(answerOf(await acceptCard((await nextTurn(w)).http, emptied))).toEqual([200, null]);
+  }, 60_000);
+
+  it("A36d: equal times refuse; one millisecond earlier is before", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const sp = await nextTurn(w);
+    // Fixtures: a card and an approval whose saved time is the message's own, and one step before it.
+    const at = async (time: Date) => {
+      const row = await card(w, { createdAt: time, updatedAt: time });
+      const linked = await task(w, madeBy(w.P));
+      const [approval] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval",
+        requestedByAgentId: w.X, payload: { title: "Order the banner" }, createdAt: new Date(time.getTime() - 60_000), updatedAt: time }).returning();
+      await ctx.db.insert(issueApprovals).values({ companyId: w.companyId, issueId: linked, approvalId: approval!.id });
+      await recordApprovalOwner(ctx.db, w.companyId, approval!.id);
+      return { card: row, approval: approval! };
+    };
+    expect(await answersNow(w, sp.http, await at(sp.sentAt))).toEqual(BOTH_NEWER);
+    expect(await answersNow(w, sp.http, await at(new Date(sp.sentAt.getTime() - 1)))).toEqual(ANSWERED);
+  }, 60_000);
+
+  it("A36e: a second message of P's counts when it joined before the turn started, not when it came in later", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const ago = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    // P wrote 90 seconds ago and again 30 seconds ago; the card came up in between.
+    const turnStarted = async (startedAt: Date) => {
+      const [second] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorUserId: w.P,
+        authorType: "user", clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", createdAt: ago(30), body: "And the other one." }).returning();
+      const sp = await nextTurn(w, { sentAt: ago(90), startedAt, joined: [{ requestedByActorType: "user", requestedByActorId: w.P,
+        idempotencyKey: `conversation-comment:${second!.id}`, payload: { issueId: w.pChat, commentId: second!.id } }] });
+      return answerOf(await acceptCard(sp.http, await card(w, { createdAt: ago(60), updatedAt: ago(60) })));
+    };
+    expect(await turnStarted(ago(20))).toEqual([200, null]);
+    expect(await turnStarted(ago(40))).toEqual(NEWER);
+  }, 60_000);
 });

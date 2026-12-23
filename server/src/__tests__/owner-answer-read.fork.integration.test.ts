@@ -71,12 +71,18 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     return { companyId, userId, agentId, runId, requesterId, taskId, person, agent: routes(delegate) };
   }
 
+  /** The dates of a card or an approval that was there when the person wrote. */
+  const madeBefore = () => {
+    const at = new Date(Date.now() - 60_000);
+    return { createdAt: at, updatedAt: at };
+  };
+
   async function approval(visibility: "private" | "open", via: "link" | "issueId" | "sourceIssueId" | "nothing" = "link",
     type = "request_board_approval") {
     const w = await setup(visibility);
     const { companyId, requesterId, taskId, userId, agentId } = w;
     const id = randomUUID();
-    await ctx.db.insert(approvals).values({ id, companyId, type, requestedByAgentId: requesterId,
+    await ctx.db.insert(approvals).values({ id, companyId, type, requestedByAgentId: requesterId, ...madeBefore(),
       payload: { title: "Review the draft", ...(via === "link" || via === "nothing" ? {} : { [via]: taskId }) } });
     if (via === "link") {
       await ctx.db.insert(issueApprovals).values({ companyId, issueId: taskId, approvalId: id });
@@ -195,7 +201,7 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     const [card] = await ctx.db.insert(issueThreadInteractions).values({ id, companyId, issueId: taskId, sourceRunId,
       kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: requesterId,
       requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit",
-      effectiveResolverPolicySource: "requested", addresseeUserId: userId, title: "Publish the draft?",
+      effectiveResolverPolicySource: "requested", addresseeUserId: userId, title: "Publish the draft?", ...madeBefore(),
       payload: { version: 1, prompt: "Publish the draft?", acceptLabel: "Publish", rejectLabel: "Hold" } }).returning();
     await recordCardOwner(ctx.db, card!);
     const path = `/api/issues/${taskId}`;

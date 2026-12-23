@@ -70,7 +70,10 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
     const agent = routes({ type: "agent", source: "agent_jwt", companyId, agentId, runId,
       onBehalfOfUserId: userId, onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] });
 
-    /** A card for the person on its own open task: one agent's confirmations on one task replace each other. */
+    /**
+     * A card for the person on its own open task: one agent's confirmations on one task replace each other. It was made a
+     * minute ago, so it was there when the person wrote.
+     */
     async function card(kind: string, payload: Record<string, unknown>) {
       const issueId = randomUUID();
       await db.insert(issues).values({ id: issueId, companyId, title: "Draft", status: "in_progress",
@@ -79,11 +82,13 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: askerId, status: "running",
         invocationSource: "assignment", issueId, startedAt: new Date() });
       const id = randomUUID();
-      const [made] = await db.insert(issueThreadInteractions).values({ id, companyId, issueId, sourceRunId, kind, status: "pending",
+      const made = new Date(Date.now() - 60_000);
+      const [saved] = await db.insert(issueThreadInteractions).values({ id, companyId, issueId, sourceRunId, kind, status: "pending",
         continuationPolicy: "wake_assignee", createdByAgentId: askerId, requestedResolverPolicy: "human_only",
         effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested",
+        createdAt: made, updatedAt: made,
         addresseeUserId: userId, title: "For the person", payload: { version: 1, ...payload } } as typeof issueThreadInteractions.$inferInsert).returning();
-      await recordCardOwner(db, made!);
+      await recordCardOwner(db, saved!);
       const answer = (app: typeof person, verb: string, body: Record<string, unknown> = {}) =>
         request(app).post(`/api/issues/${issueId}/interactions/${id}/${verb}`).send(body);
       const read = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!;

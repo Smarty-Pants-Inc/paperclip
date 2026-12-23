@@ -69,8 +69,10 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
       onBehalfOfUserId: userId, onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] };
     const app = routes(delegate);
     const id = randomUUID();
+    // Made a minute ago, so it was there when the person wrote.
+    const made = new Date(Date.now() - 60_000);
     await db.insert(approvals).values({ id, companyId, type: "request_board_approval", status: "pending",
-      requestedByAgentId: requesterId, payload: { title: "Review the plan" } });
+      requestedByAgentId: requesterId, payload: { title: "Review the plan" }, createdAt: made, updatedAt: made });
     const path = `/api/approvals/${id}`;
     const decide = (verb: string) => request(app).post(`${path}/${verb}`).send({ decisionNote });
     const read = async () => (await request(person).get(path).expect(200)).body;

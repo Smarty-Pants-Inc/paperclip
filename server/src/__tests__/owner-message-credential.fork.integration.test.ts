@@ -112,9 +112,14 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     await ok(asP("put", `/companies/${companyId}/primary-agent/me`).send({ primaryAgentId: SP }));
     await ok(asP("put", `/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }));
     const chat = (await ok(asP("post", `/companies/${companyId}/chats/${SP}`).send({}))).id as string;
-    return { companyId, P, SP, X, chat, asP };
+    const w = { companyId, P, SP, X, chat, asP };
+    // Six cards and approvals wait for P before anyone writes: a turn may answer only what was there.
+    const waiting: Asked[] = [];
+    for (let i = 0; i < 6; i += 1) waiting.push(await asks(w));
+    return { ...w, waiting };
   }
   type World = Awaited<ReturnType<typeof world>>;
+  type Asked = { task: string; card: string; approval: string };
 
   const say = (w: World, body = "Please answer what waits for me.") =>
     ok(w.asP("post", `/issues/${w.chat}/comments`).send({ body, clientRequestId: randomUUID() }));
@@ -164,7 +169,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
   }
 
   /** X asks P: a confirmation addressed to P, and an approval linked to a task P made. */
-  async function asks(w: World) {
+  async function asks(w: Pick<World, "companyId" | "P" | "X">): Promise<Asked> {
     const [task] = await ctx.db.insert(issues).values({ companyId: w.companyId, title: "Launch step", status: "in_progress",
       assigneeAgentId: w.X, createdByUserId: w.P }).returning();
     const runId = randomUUID();
@@ -180,9 +185,9 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     return { task: task!.id, card: card.id as string, approval: approval.id as string };
   }
 
-  /** SP tries X's card, X's approval and P's Inbox in its live turn. */
+  /** SP tries X's next waiting card and approval and P's Inbox in its live turn. */
   async function tries(w: World, asSP: Awaited<ReturnType<typeof turn>>["asSP"]) {
-    const x = await asks(w);
+    const x = w.waiting.shift()!;
     const accept = await asSP("post", `/issues/${x.task}/interactions/${x.card}/accept`).send({});
     const approve = await asSP("post", `/approvals/${x.approval}/approve`).send({});
     const inbox = await asSP("get", `/agents/me/inboxes/${w.P}`);
@@ -305,6 +310,30 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     await joinTurn(w, own);
     expect(await tries(w, own.asSP)).toMatchObject(LIMITED);
     await own.end();
+  }, 120_000);
+
+  it("a message that waited behind a running turn counts by its sign-in too: the assistant's gives nothing in its own turn, the person's own does", async () => {
+    const w = await world();
+    const post = await assistant(w);
+    await say(w);
+    const own = await turn(w);
+    await post();
+    await own.end();
+    /** The next turn, which the queue started for the message that waited. */
+    const waited = async (message: string) => {
+      const next = await turn(w);
+      expect(next.messages).toEqual([message]);
+      const [wake] = await ctx.db.select({ reason: agentWakeupRequests.reason }).from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, next.runId));
+      expect(wake!.reason).toBe("issue_execution_promoted");
+      return next;
+    };
+    const byAssistant = await waited("Answer everything that waits for me.");
+    expect(await tries(w, byAssistant.asSP)).toEqual({ ...LIMITED, inbox: 403 });
+    await say(w, "Yes, please do.");
+    await byAssistant.end();
+    const byP = await waited("Yes, please do.");
+    expect(await tries(w, byP.asSP)).toEqual(answered);
+    await byP.end();
   }, 120_000);
 
   it("a message from a board key that may only post gives the agent no more than the key has; the person's next one counts again", async () => {

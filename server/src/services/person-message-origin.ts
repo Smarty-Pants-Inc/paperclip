@@ -55,7 +55,14 @@ export type PersonMessageOriginCode =
   | "origin_unproven";
 
 export type PersonMessageOriginResult =
-  | { ok: true; issueId: string; originCommentId: string; verifiedCommentIds: string[] }
+  | {
+      ok: true;
+      issueId: string;
+      originCommentId: string;
+      /** The message that started the run and those its own wake carried from their wait: the turn began with them. */
+      openingCommentIds: string[];
+      verifiedCommentIds: string[];
+    }
   | { ok: false; code: PersonMessageOriginCode; message: string };
 
 const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
@@ -436,7 +443,8 @@ export async function evaluatePersonMessageOrigin(
   ].filter((id): id is string => Boolean(id));
   if (contextCommentIds.some((id) => !verified.has(id))) return refuse("origin_mixed");
 
-  return { ok: true, issueId, originCommentId, verifiedCommentIds: [...verified] };
+  return { ok: true, issueId, originCommentId,
+    openingCommentIds: [originCommentId, ...initiatingMessage.queuedCommentIds], verifiedCommentIds: [...verified] };
 }
 
 const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
