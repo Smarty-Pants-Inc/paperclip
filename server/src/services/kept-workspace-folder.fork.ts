@@ -78,10 +78,12 @@ export async function conversationFolderForStart(db: Db, input: { companyId: str
   // Under the same name this start would insist on it and end; in a new folder it begins a new conversation and answers.
   const [before] = await db.select({ model: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,model}'` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, saved.id)));
+  // Such a start stays in its sandbox: in another one it would insist on the old conversation all the same.
   if (before?.model && input.model && before.model !== input.model) return none("other_model");
   // Without a save that another sandbox may open, the same name would turn this start's new conversation into a refused start.
   const { savedConversationOpensElsewhere } = await import("./native-runtime/native-retired-backup-source.js");
-  if (!await savedConversationOpensElsewhere(db, { companyId, issueId, writerRunId: saved.id, sessionId })) return none("not_openable_elsewhere");
+  const opensElsewhere = await savedConversationOpensElsewhere(db, { companyId, issueId, writerRunId: saved.id, sessionId });
+  // Also when it opens nowhere else and a new one begins: a sandbox whose files were given up may be one that gives none out any more.
   if (holding.length) await db.transaction(async tx => {
     // A lease that is being released is locked by that release, which may wait for this workspace: never wait for it here.
     const leases = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
@@ -95,5 +97,5 @@ export async function conversationFolderForStart(db: Db, input: { companyId: str
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
     }).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.id, leases.map(lease => lease.id))));
   });
-  return { sessionId, directory, reason: "given_up" };
+  return opensElsewhere ? { sessionId, directory, reason: "given_up" } : none("not_openable_elsewhere");
 }
