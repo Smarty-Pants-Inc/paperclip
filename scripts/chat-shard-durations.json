@@ -52,6 +52,10 @@
     "server/src/__tests__/chat-channels/telegram-first-seen-controls.integration.test.ts": 27400,
     "server/src/__tests__/chat-channels/telegram-ingress-and-callbacks.integration.test.ts": 43737,
     "server/src/__tests__/chat-channels/telegram-media-and-recovery.integration.test.ts": 52158,
-    "server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts": 45000
+    "server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts": 45000,
+    "server/src/__tests__/chat-channels/github-review-head-writes.fork.integration.test.ts": 3437,
+    "server/src/__tests__/chat-channels/github-review-opening.fork.integration.test.ts": 25000,
+    "server/src/__tests__/chat-channels/github-review-publications.fork-saved-instructions.integration.test.ts": 10000,
+    "server/src/__tests__/chat-channels/github-review-response-head-writes.fork.integration.test.ts": 17384
   }
 }
