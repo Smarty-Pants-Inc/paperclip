@@ -484,9 +484,21 @@ describe("a save that leaves out what the workspace's last whole save has", () =
       const end = new Date(Date.now() + 60 * DAY);
       await onlyOf(work); await cleanUp(end); await cleanUp(new Date(end.getTime() + 30 * DAY));
       expect((await save(snapshotId)).status).toBe("deleted");
-      expect(await save(left)).toMatchObject({ status: row.status, baseSnapshotId: work.base });
+      expect(await save(left)).toEqual(row);
       for (const key of [upload, (await save(work.base)).objectKey]) if (key) expect((await boxes.storage.headObject(work.companyId, key)).exists).toBe(true);
     }, 240_000);
+
+    it.each(["sent", "uploaded"] as const)("stays when it was a checkpoint, and the run's final save has retired its operation (%s)", async at => {
+      const work = await changed(await wholeSaved()), left = await work.run.saveAgainstBase({ leave: { at, boundary: "repository:one:abc" } }), row = await save(left);
+      const { snapshotId } = await work.run.save();
+      expect((await operationOf(left)).metadata).toMatchObject({ retiredSave: { snapshotId } });
+      await reconcile(); await onlyOf(work);
+      const end = new Date(Date.now() + 60 * DAY);
+      await cleanUp(end); await cleanUp(new Date(end.getTime() + 30 * DAY));
+      expect(await save(left)).toEqual(row);
+      const { objectKey } = (row.metadata!.uploads as Array<{ objectKey: string }>)[0]!;
+      for (const key of [objectKey, (await save(work.base)).objectKey!]) expect((await boxes.storage.headObject(work.companyId, key)).exists).toBe(true);
+    }, 180_000);
 
     it("is finished whole when that build let the base go first, and not from the upload that needs it", async () => {
       const work = await changed(await wholeSaved()), left = await work.run.saveAgainstBase({ leave: { at: "uploaded" } }), { objectKey: upload } = await save(left);

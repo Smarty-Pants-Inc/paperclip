@@ -87,8 +87,8 @@ export async function saveAgainstBase(input: {
   /** Changes the archive before the server gets it. */
   change?: (archivePath: string) => Promise<void>;
   /** Stop before the end: with the save only reserved, with its upload in the store before the row says so ("sent"), or after
-   * that. The operation has failed, or still runs under an owner that is given here. */
-  leave?: { at: "reserved" | "sent" | "uploaded"; owner?: ControllerProcess };
+   * that. The operation has failed, or still runs under an owner that is given here. It is the run's final save, or a checkpoint. */
+  leave?: { at: "reserved" | "sent" | "uploaded"; owner?: ControllerProcess; boundary?: string };
 }): Promise<string> {
   const { db, storage, companyId, workspaceId, runId, leave } = input;
   const row = async (id: string) => (await db.select().from(snapshots).where(eq(snapshots.id, id)))[0]!;
@@ -98,7 +98,7 @@ export async function saveAgainstBase(input: {
   const [last] = await db.select({ generation: max(snapshots.generation) }).from(snapshots).where(eq(snapshots.executionWorkspaceId, workspaceId));
   const generation = last!.generation! + 1, invocationId = randomUUID(), at = new Date();
   const [operation] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId,
-    issueId: workspace!.sourceIssueId, phase: "remote_workspace_snapshot", status: "running", metadata: { boundary: "final", epoch: authority.epoch,
+    issueId: workspace!.sourceIssueId, phase: "remote_workspace_snapshot", status: "running", metadata: { boundary: leave?.boundary ?? "final", epoch: authority.epoch,
       parentSnapshotId: parent.id, generation, exportCleanup: { ...authority.location, state: "pending" },
       saveWork: { schema: "paperclip.remote-workspace-save-work.v1", activeIds: [invocationId], unknown: false, quiescedAt: null,
         owners: { [invocationId]: leave?.owner ?? currentControllerProcessStamp() } } } }).returning();
