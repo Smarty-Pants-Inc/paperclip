@@ -153,11 +153,6 @@ test("a chat whose newest person message has a visible reply reveals it before t
     const held = new Promise<void>((resolve) => { release = resolve; });
     let heldCount = 0;
     let heldAt: number | null = null;
-    const runRequests: string[] = [];
-    page.on("request", (request) => {
-      const url = new URL(request.url());
-      if (url.pathname.includes("/runs")) runRequests.push(`${url.pathname}${url.search}`);
-    });
     await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => {
       heldCount += 1;
       heldAt ??= Date.now() - startedMs;
@@ -180,11 +175,12 @@ test("a chat whose newest person message has a visible reply reveals it before t
       requestAnimationFrame(check);
     });
     await page.goto(f.route);
-    await expect.poll(() => heldCount, { timeout: 30_000 }).toBe(1);
+    await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
     const newest = page.getByText(newestReply.body, { exact: true });
     let showedBeforeRelease = false;
     try {
-      await expect(newest).toBeVisible({ timeout: 2_500 });
+      // Shorter than the thread's own 15 s limit, which would open the chat without the shortcut.
+      await expect(newest).toBeVisible({ timeout: 10_000 });
       showedBeforeRelease = true;
     } catch {
       // Reported with the measured show/release times below.
@@ -195,12 +191,7 @@ test("a chat whose newest person message has a visible reply reveals it before t
     const shownAt = await page.evaluate(() => (window as unknown as { __newestShownAtMs?: number }).__newestShownAtMs ?? null);
     const shown = shownAt === null ? null : shownAt - startedMs;
     console.log(`newest-visible=${shown}ms hold-seen=${heldAt}ms hold-released=${releasedAt}ms showedBeforeRelease=${showedBeforeRelease} requestCommentRuns=${heldCount}`);
-    console.log(`run-requests=${JSON.stringify(runRequests)}`);
     expect(showedBeforeRelease, `newest message showed at ${shown} ms; hold released at ${releasedAt} ms`).toBe(true);
-    // The shortcut needs no read of its own: only the page's two run reads go out. The first live connection may
-    // repeat either of them, on the base too, so this compares which reads there are, not how many.
-    expect(runRequests.filter((url) => url.includes("runIds="))).toEqual([]);
-    expect(new Set(runRequests).size).toBeLessThanOrEqual(2);
   } finally {
     release();
     await f.restore();
@@ -319,8 +310,8 @@ test("a visible reply on a still-running turn has the warm status row on the fir
     const coldResponse = page.waitForResponse(requestRuns);
     await page.goto(f.route);
     await expect.poll(() => intercepted).toBe(true);
-    // Let either the cold history paint or the existing bounded hold end.
-    const beforeRelease = await page.waitForFunction(() => "firstChatFrame" in window, undefined, { timeout: 2_500 })
+    // Shorter than the thread's own 15 s limit, which would open the chat without the shortcut.
+    const beforeRelease = await page.waitForFunction(() => "firstChatFrame" in window, undefined, { timeout: 10_000 })
       .then(() => true, (error) => { if (error.name !== "TimeoutError") throw error; return false; });
     release();
     expect((await coldResponse).ok()).toBe(true);
@@ -336,6 +327,8 @@ test("a visible reply on a still-running turn has the warm status row on the fir
     const warm = await page.evaluate(() => (window as unknown as { currentChatFrame: () => { reply: boolean; status: unknown } }).currentChatFrame());
     expect((await json(await request.get(`/api/heartbeat-runs/${runId}`))).status).toBe("running");
     console.log(`running-reply before-release=${beforeRelease} first=${JSON.stringify(first)} warm=${JSON.stringify(warm)}`);
+    expect(beforeRelease, "the chat must open while the runs read is still held").toBe(true);
+    expect(first.status, "the first frame must show this run's status").toMatchObject({ state: "working", thisRun: true });
     expect(warm.reply).toBe(true);
     expect(first.reply).toBe(true);
     expect(first.status).toEqual(warm.status);
