@@ -291,7 +291,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // is compared by its own id, driver and settings, so a turned switch alone ends no conversation: when the saved environment
   // is this one with the switch as it stood before, everything below is compared with that. What is saved keeps its form, so a
   // server from before this change and this one read each other's sessions.
-  const environmentSaved = storedConfig?.version === sessionConfigMetadata.version ? storedConfig.categoryFingerprints.environment : undefined;
+  const environmentSaved = storedConfig && storedConfig.version === sessionConfigMetadata.version ? storedConfig.categoryFingerprints.environment : undefined;
   let comparedMetadata = sessionConfigMetadata;
   if (environmentSaved && environmentSaved !== sessionConfigMetadata.categoryFingerprints.environment) {
     const before = switchBefore(sessionConfigMetadataInput), poolKeys = { retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION };
