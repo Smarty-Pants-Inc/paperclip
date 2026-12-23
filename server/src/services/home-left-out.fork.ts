@@ -1,0 +1,106 @@
+// Fork: a save can leave folders of the agent's home out (native-home-limit.fork.ts). Then the sandbox it was made from has them, and
+// its lease says so, for that session: until its time is over a cleanup stops this sandbox and never destroys it. The session's agent
+// reads the list, once for each change of it. A person reads one line when folders that no tool can fetch again are gone from the
+// agent's sandbox.
+import { and, desc, eq, gt, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { boundedErrorFields } from "../lib/bounded-log.js";
+import { logger } from "../middleware/logger.js";
+import { insertIssueComment } from "./issue-comment-writes.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
+import { ABANDONED_WORKSPACE_FILES_RETENTION_MS } from "./remote-workspace-epoch-abandonment.js";
+import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareOwedWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import type { HomeLeftOut } from "./native-runtime/native-home-limit.fork.js";
+
+export const HOME_LEFT_OUT_KEY = "nativeHomeLeftOut";
+/** `since`: when this very list came about. `until`: the sandbox is kept for it. */
+type Mark = { session: string; paths: HomeLeftOut; savedAt: string; since: string; until?: string };
+type Box = { companyId: string; providerLeaseId: string | null };
+type Save = { sourceProviderLeaseId: string; normalizedSessionId: string; completedAt: string; homeLeftOut?: HomeLeftOut };
+
+const field = (name: keyof Mark) => sql`${environmentLeases.metadata}->${HOME_LEFT_OUT_KEY}->>${name}`;
+const onBox = (box: Box, session?: string) => and(eq(environmentLeases.companyId, box.companyId), eq(environmentLeases.providerLeaseId, box.providerLeaseId ?? ""),
+  sql`${environmentLeases.metadata} ? ${HOME_LEFT_OUT_KEY}`, session === undefined ? undefined : sql`${field("session")} = ${session}`);
+
+/** Whether the lease's sandbox still has folders that a save left out, of any session, on whichever of its rows that is written. */
+export const homeLeftOutHeldSql = (now?: Date) => sql`(exists (select 1 from environment_leases home_row where home_row.company_id = ${environmentLeases.companyId}
+    and home_row.provider_lease_id = ${environmentLeases.providerLeaseId} and (home_row.metadata->${HOME_LEFT_OUT_KEY}->>'until')::timestamptz > ${now ? sql`${now.toISOString()}::timestamptz` : sql`now()`})
+  and not exists (select 1 from environment_leases gone_row where gone_row.company_id = ${environmentLeases.companyId}
+    and gone_row.provider_lease_id = ${environmentLeases.providerLeaseId} and gone_row.metadata#>>'{remoteExecutionTermination,state}' = 'destroyed'))`;
+
+export async function homeLeftOutHeld(db: Pick<Db, "select">, lease: { id: string }, now?: Date): Promise<boolean> {
+  return (await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), homeLeftOutHeldSql(now)))).length > 0;
+}
+
+/** What the stamp of a save adds to its lease. A save that was brought from another sandbox says nothing about this one. */
+export async function homeLeftOutMark(db: Pick<Db, "select">, box: Box, save: Save): Promise<{ [HOME_LEFT_OUT_KEY]?: Mark }> {
+  const { normalizedSessionId: session, completedAt: savedAt, homeLeftOut: paths } = save;
+  if (!paths || save.sourceProviderLeaseId !== box.providerLeaseId) return {};
+  const [before] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(onBox(box, session)).orderBy(desc(field("savedAt"))).limit(1);
+  const last = before?.metadata?.[HOME_LEFT_OUT_KEY] as Mark | undefined, names = (list: HomeLeftOut) => JSON.stringify(list.map(({ path }) => path));
+  return { [HOME_LEFT_OUT_KEY]: { session, paths, savedAt, since: last && names(last.paths) === names(paths) ? last.since : savedAt,
+    until: new Date(Date.parse(savedAt) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() } };
+}
+
+/** After the stamp of a whole save from this sandbox: nothing of this session is only in it any more. Another session's folders are. */
+export async function homeSavedWhole(db: Pick<Db, "update">, box: Box, save: Save): Promise<void> {
+  if (save.homeLeftOut || save.sourceProviderLeaseId !== box.providerLeaseId) return;
+  await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - ${HOME_LEFT_OUT_KEY}::text` }).where(onBox(box, save.normalizedSessionId));
+}
+
+/** An operator discards the sandbox, or its provider sees it destroyed: it is not kept for its folders. What was left out stays named. */
+export async function letHomeLeftOutGo(db: Pick<Db, "update">, box: Box): Promise<void> {
+  await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} #- ${`{${HOME_LEFT_OUT_KEY},until}`}::text[]` }).where(onBox(box));
+}
+
+/** Asked before every destroy. True: this sandbox is stopped instead, and destroyed as a retained orphan when its time is over. */
+export async function keepSandboxForHomeLeftOut(db: Db, lease: { id: string }, claimAttemptId?: unknown): Promise<boolean> {
+  if (!await homeLeftOutHeld(db, lease)) return false;
+  const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+  if (row) await prepareOwedWarmSandboxStop(db, row, { claimAttemptId });
+  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [ORPHANED_SANDBOX_RECOVERY_KEY]: {
+    homeLeftOut: true, runId: row?.heartbeatRunId, recoveredAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
+  return true;
+}
+
+export function homeLeftOutAgentNotice(paths: HomeLeftOut, here: boolean, until: string | null): string {
+  const list = paths.map(({ path, again }) => `- \`~/${path}\` (${again ? "can be fetched again" : "only copy"})`).join("\n");
+  return `## Your home directory\n\nIt is larger than what can be saved with this conversation. ${here
+    ? "These are only in this sandbox. Put what you need later into the files of your task or a repository:"
+    : `You are in a new sandbox, and these did not come along. ${until ? `The old sandbox is kept, stopped, until ${until}:` : "The old sandbox is gone:"}`}\n\n${list}`;
+}
+
+export function homeLeftOutPersonNotice(count: number, until: string | null): string {
+  return `The agent continues in a new sandbox. Its home directory was too large to be saved as a whole, so ${count === 1 ? "one part of it" : `${count} parts of it`} did not come along. ${
+    until ? `The old sandbox is kept until ${until}.` : "The old sandbox is gone."} Ask the agent what is missing. Your conversation and the task's files are complete.`;
+}
+
+/**
+ * The notice for this turn, or null when nothing of this session's home was left out or its agent already read the list. The person is
+ * told by one comment in the session's own task, without the names. Whether it is there is asked every time, so one that could not be
+ * written comes with a later turn.
+ */
+export async function homeLeftOutTurnNotice(db: Db, turn: { companyId: string; issueId: string; session: string; providerLeaseId: string }): Promise<string | null> {
+  const { companyId, issueId, session } = turn;
+  const [row] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata, held: sql<boolean>`${homeLeftOutHeldSql()}` })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId),
+      sql`${environmentLeases.metadata} ? ${HOME_LEFT_OUT_KEY}`, sql`${field("session")} = ${session}`)).orderBy(desc(field("savedAt"))).limit(1);
+  if (!row) return null;
+  const mark = row.metadata![HOME_LEFT_OUT_KEY] as Mark, here = row.providerLeaseId === turn.providerLeaseId, only = mark.paths.filter(({ again }) => !again).length;
+  const until = row.held && mark.until ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).format(new Date(mark.until)) : null;
+  if (!here && only) await tellPerson(db, { companyId, issueId, clientRequestId: `home-left-out:${row.providerLeaseId}:${session}` }, homeLeftOutPersonNotice(only, until))
+    .catch(error => { logger.warn({ ...boundedErrorFields(error), issueId }, "could not say in the task what of the agent's home did not come along; the next turn tries again"); });
+  // A turn that didn't succeed may never have reached the agent.
+  const [read] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(environmentLeases, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, session), eq(heartbeatRuns.status, "succeeded"),
+      gt(heartbeatRuns.startedAt, new Date(mark.since)), sql`(${environmentLeases.providerLeaseId} = ${row.providerLeaseId}) = ${here}`)).limit(1);
+  return read ? null : homeLeftOutAgentNotice(mark.paths, here, until);
+}
+
+/** A deleted comment stays deleted. */
+async function tellPerson(db: Db, key: { companyId: string; issueId: string; clientRequestId: string }, body: string): Promise<void> {
+  const [told] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, key.companyId),
+    eq(issueComments.issueId, key.issueId), eq(issueComments.clientRequestId, key.clientRequestId))).limit(1);
+  if (!told) await insertIssueComment(db, { ...key, body, authorType: "system", noSync: true,
+    presentation: systemNoticePresentation({ tone: "info", title: "Part of the agent's home was not moved" }) });
+}
