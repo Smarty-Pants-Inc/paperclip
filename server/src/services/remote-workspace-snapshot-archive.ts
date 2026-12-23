@@ -1378,7 +1378,7 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
   } finally { await archive.close(); }
 }
 
-export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number }) {
+export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number; countGitObjects?: boolean }) {
   return runArchiveWorker({ ...input, kind: "restore" });
 }
 

@@ -1119,9 +1119,27 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/** A base takes no new save from this age on, */
+const DELTA_BASE_MAX_AGE_MS = 7 * 86_400_000;
+/** nor once the saves on it have together carried this many times its own bytes, */
+const DELTA_BASE_MAX_CARRIED = 1;
+/** nor after a save that was larger than this share of it. */
+const DELTA_SAVE_MAX_SHARE = 0.5;
+
+/** What all saves on a base have carried, every stored attempt and the deleted saves counted too: their rows stay. */
+async function carriedOnBase(tx: Pick<Db, "select">, base: { companyId: string; workspaceId: string; id: string }) {
+  const saves = await tx.select({ byteSize: executionWorkspaceSnapshots.byteSize,
+    uploads: sql<number[]>`jsonb_path_query_array(coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb), '$.uploads[*].byteSize')` })
+    .from(executionWorkspaceSnapshots).where(and(eq(executionWorkspaceSnapshots.companyId, base.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, base.workspaceId), eq(executionWorkspaceSnapshots.baseSnapshotId, base.id)));
+  return saves.reduce((sum, save) => sum + Math.max(save.byteSize ?? 0, save.uploads.reduce((total, bytes) => total + bytes, 0)), 0);
+}
+
 /**
  * Names the base of a reserved save: the workspace's own last whole save. The store is asked first. Then the workspace's
  * row is locked, then the save, then the base. With no usable base the box only keeps its list, for a later save.
+ * Past one of the three limits above the save is whole, and is the next base. So new saves of a workspace can hold one
+ * base at most, and what is stored on it has an end.
  */
 async function reserveDeltaBase(db: Db, storage: StorageService, save: { companyId: string; workspaceId: string; snapshotId: string }): Promise<WorkspaceDeltaCapture> {
   const whole = { saveId: save.snapshotId, base: null };
@@ -1141,9 +1159,16 @@ async function reserveDeltaBase(db: Db, storage: StorageService, save: { company
     if (row?.status !== "pending" || row.metadata?.savesWhole === true || hasWholeAttempt(row)
       || row.parentSnapshotId !== parent.id || (row.baseSnapshotId ?? base.id) !== base.id) return whole;
     // This waits for a cleanup that is claiming the base. If the cleanup won, the save is whole.
-    const [kept] = await tx.select({ status: executionWorkspaceSnapshots.status }).from(executionWorkspaceSnapshots).where(ledger(base.id)).for("share");
+    const [kept] = await tx.select({ status: executionWorkspaceSnapshots.status, createdAt: executionWorkspaceSnapshots.createdAt })
+      .from(executionWorkspaceSnapshots).where(ledger(base.id)).for("share");
     if (!kept || !["committed", "superseded"].includes(kept.status)) return whole;
-    if (!row.baseSnapshotId) await reserveWorkspaceSnapshotBase(tx as unknown as Db, { ...save, baseSnapshotId: base.id });
+    if (!row.baseSnapshotId) {
+      // The workspace's row is locked, so no other save of it is being reserved on this base.
+      if (Date.now() - kept.createdAt.getTime() >= DELTA_BASE_MAX_AGE_MS
+        || parent.id !== base.id && parent.byteSize > DELTA_SAVE_MAX_SHARE * base.byteSize
+        || await carriedOnBase(tx, base) >= DELTA_BASE_MAX_CARRIED * base.byteSize) return whole;
+      await reserveWorkspaceSnapshotBase(tx as unknown as Db, { ...save, baseSnapshotId: base.id });
+    }
     return { saveId: save.snapshotId, base: { snapshotId: base.id, manifestDigest: base.manifestDigest } };
   });
 }
@@ -1609,6 +1634,10 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       }
       if (error instanceof Error && ["remote_workspace_archive_entry_limit", "remote_workspace_archive_manifest_too_large"].includes(error.message)) {
         throw unprocessable("Saved workspace manifest exceeds Files extraction limits", { code: "too_large" });
+      }
+      // The same answer as above, from the check that knows the expanded size.
+      if (error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand") {
+        throw unprocessable("Insufficient temporary disk space for saved workspace Files", { code: "workspace_unavailable" });
       }
       throw error;
     }

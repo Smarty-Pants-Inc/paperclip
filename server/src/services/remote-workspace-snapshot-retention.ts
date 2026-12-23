@@ -124,11 +124,12 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
     or ${workspaceOperations.metadata}->>'snapshotId' = ${row.id}::text
     or ${workspaceOperations.metadata}->>'parentSnapshotId' = ${row.id}::text)`);
 
+// A parent is only needed until its child is committed. A base is needed until the save that names it is deleted.
+const namesBase = (row: PinRow) => and(sql`${pinSource.baseSnapshotId} = ${row.id}`, ne(pinSource.status, "deleted"));
+
 const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`,
   sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`,
-  or(and(sql`${pinSource.parentSnapshotId} = ${row.id}`, inArray(pinSource.status, ["pending", "uploaded"])),
-    // A parent is only needed until its child is committed. A base is needed until the save that names it is deleted.
-    and(sql`${pinSource.baseSnapshotId} = ${row.id}`, ne(pinSource.status, "deleted"))));
+  or(and(sql`${pinSource.parentSnapshotId} = ${row.id}`, inArray(pinSource.status, ["pending", "uploaded"])), namesBase(row)));
 
 const runReference = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`,
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' = ${row.workspaceId}::text`,
@@ -142,6 +143,14 @@ const recoveryPin = (row: PinRow) => and(sql`${issueRecoveryActions.companyId} =
     or ${issueRecoveryActions.evidence}->>'snapshotId' = ${row.id}::text
     or ${issueRecoveryActions.evidence}->>'workspaceId' = ${row.workspaceId}::text
     or ${issueRecoveryActions.evidence}->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)`);
+
+/** A save that can't be read without this one. While there is one, the database refuses to delete this save. */
+async function neededAsBase(db: ReadDb, row: Snapshot): Promise<Pin | null> {
+  const ref = literalPinRow(row, null);
+  const [save] = await db.select({ id: pinSource.id }).from(pinSource).where(and(sql`${pinSource.companyId} = ${ref.companyId}`,
+    sql`${pinSource.executionWorkspaceId} = ${ref.workspaceId}`, namesBase(ref))).limit(1);
+  return save ? { kind: "child", snapshotId: save.id } : null;
+}
 
 async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
   const [workspace] = await db.select({ sourceIssueId: executionWorkspaces.sourceIssueId, metadata: executionWorkspaces.metadata })
@@ -239,17 +248,21 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
   return !!receipt;
 }
 
+/** A replacement, with the row of the base that it can't be read without. Null for a whole save, and if that row is gone. */
+type Replacement = { save: Snapshot; base: Snapshot | null };
 /** Leaves a transaction that has changed nothing yet: the replacement must restore before it counts. */
 class RestoreFirst extends Error {
-  constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
+  constructor(readonly replacement: Replacement) { super("workspace_save_restore_first"); }
 }
-/** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
-const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
+/** The proof is about this company's save, these stored bytes and this list, restored with this base and its stored
+ * bytes. Every later check reads the bytes again. */
+const restoreKey = ({ save, base }: Replacement) =>
+  [save.companyId, save.id, save.sha256, save.manifestDigest, ...(base ? [base.id, base.sha256] : [])].join(":");
 
-async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
+async function passes(storage: StorageService, { save, base }: Replacement, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
   try {
-    await verifyRetentionSnapshot(storage, save, role, signal);
+    await verifyRetentionSnapshot(storage, save, base, role, signal);
     return true;
   } catch (error) {
     signal?.throwIfAborted();
@@ -278,17 +291,23 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restor
   )).for("share");
   if (!retired && !successors.length) return false;
   // A missing HEAD can hide historical versions. Never interpret it as
-  // evidence that an all-versions delete is harmless.
-  if (!await passes(storage, row, "candidate", signal)) return false;
+  // evidence that an all-versions delete is harmless. A save that needs a base
+  // is deleted on its own, so only its own object counts here.
+  if (!await passes(storage, { save: row, base: null }, "candidate", signal)) return false;
   if (retired) return true;
   for (const successor of successors) {
     if (await explicitlyRetired(tx, successor)) continue;
+    // The base is locked behind the save that names it. A cleanup that holds the base's row waits for no
+    // other save, because it leaves a base that is still needed alone.
+    const [base = null] = successor.baseSnapshotId ? await tx.select().from(snapshot).where(and(eq(snapshot.companyId, row.companyId),
+      eq(snapshot.executionWorkspaceId, row.executionWorkspaceId), eq(snapshot.id, successor.baseSnapshotId))).for("share") : [];
+    const replacement: Replacement = { save: successor, base };
     if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
-      const proof = restored.get(restoreKey(successor));
-      if (!proof) throw new RestoreFirst(successor);
+      const proof = restored.get(restoreKey(replacement));
+      if (!proof) throw new RestoreFirst(replacement);
       if (!proof.passed) continue;
     }
-    if (await passes(storage, successor, "successor", signal)) return true;
+    if (await passes(storage, replacement, "successor", signal)) return true;
   }
   return false;
 }
@@ -406,7 +425,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         catch (error) {
           if (!(error instanceof RestoreFirst)) throw error;
           if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
-          restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
+          restored.set(restoreKey(error.replacement), { passed: await passes(options.storage, error.replacement, "restore", signal),
             until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
         }
       }
@@ -421,8 +440,10 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
-          const pin = await pinned(tx, row);
-          if (!dryRun && !(pin && row.status === "committed")
+          // A base that a save still names is not up for deletion, so nothing has to replace it: it keeps its status and
+          // its first deadline. By that deadline it goes once the last such save is deleted.
+          const needed = await neededAsBase(tx, row), pin = needed ?? await pinned(tx, row);
+          if (!dryRun && !needed && !(pin && row.status === "committed")
             && !await canRelease(tx, options.storage, row, restored, signal)) {
             await restoreCommitted(tx, row);
             return null;

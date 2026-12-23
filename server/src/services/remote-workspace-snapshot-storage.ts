@@ -70,16 +70,21 @@ async function withBase(db: Pick<Db, "select">, ref: WorkspaceSnapshotRef): Prom
   const same = { companyId: ref.companyId, workspaceId: ref.workspaceId };
   const [row] = await db.select({ baseSnapshotId: executionWorkspaceSnapshots.baseSnapshotId }).from(executionWorkspaceSnapshots).where(scope({ ...same, snapshotId: ref.id }));
   const [base] = row?.baseSnapshotId ? await db.select().from(executionWorkspaceSnapshots).where(scope({ ...same, snapshotId: row.baseSnapshotId })) : [];
-  if (!usableBase(base)) return ref;
   // A missing or incomplete base must not prevent opening the delta's own files.
   // A full restore will refuse it by name before writing anything.
-  try { return { ...ref, base: reference(base) }; }
+  const from = baseReference(base);
+  return from ? { ...ref, base: from } : ref;
+}
+/** The reference of a save's base, or undefined if that row can't be one, or not any more. */
+function baseReference(row: SnapshotRow | null | undefined): WorkspaceSnapshotRef | undefined {
+  if (!usableBase(row)) return undefined;
+  try { return reference(row); }
   catch (error) {
-    if (error instanceof Error && /^remote_workspace_snapshot_(not_uploaded|reference_invalid)$/.test(error.message)) return ref;
+    if (error instanceof Error && /^remote_workspace_snapshot_(not_uploaded|reference_invalid)$/.test(error.message)) return undefined;
     throw error;
   }
 }
-const usableBase = (row: SnapshotRow | undefined): row is SnapshotRow => row !== undefined && ["committed", "superseded"].includes(row.status)
+const usableBase = (row: SnapshotRow | null | undefined): row is SnapshotRow => row != null && ["committed", "superseded"].includes(row.status)
   && !row.baseSnapshotId && (row.format === WORKSPACE_ARCHIVE_FORMAT || row.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT);
 function validateReference(ref: WorkspaceSnapshotRef) {
   if (ref.schema !== SCHEMA || !Number.isSafeInteger(ref.generation) || ref.generation < 1
@@ -206,24 +211,44 @@ export async function retireWorkspaceSnapshot(db: Db, input: {
 /** Never use a cached restore to prove that the replacement still exists.
  * The normal download verifies size, ciphertext digest, authentication and
  * the bound plaintext digest before its scratch files are discarded. That
- * proves the stored object; "restore" also proves that its files come back. */
-export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
+ * proves the stored object; "restore" also proves that its files come back.
+ * A save that needs a base is read with it, both objects each time. To delete
+ * such a save, only its own object counts. */
+export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow, base: SnapshotRow | null,
   role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
-  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
+  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, DELTA_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
   const ref = reference(row);
   await verifyStoredSize(storage, ref, signal);
   const wrapped = await snapshotKey(ref);
   if (role === "candidate") return;
+  const needsBase = row.format === DELTA_WORKSPACE_ARCHIVE_FORMAT;
+  const from = needsBase && base?.id === row.baseSnapshotId ? baseReference(base) : undefined;
+  if (needsBase && !from) throw new Error(BASE_INVALID);
   // Both restores stage under .workspace-restore-XXXXXX in the target's parent.
   // Give the proof at least as long a parent as a standard sandbox's <root>.restoring-XXXXXX.
   // Leave six bytes for mkdtemp in a 255-byte component. Locked reads need no padding.
   const prefix = "pc-retention-";
   const scratch = await mkdtemp(path.join(os.tmpdir(), role === "restore" ? prefix.padEnd(255 - 6, "-") : prefix));
   try {
-    const archivePath = path.join(scratch, "archive");
+    let archivePath = path.join(scratch, "archive");
+    const basePath = path.join(scratch, "base");
+    // One read each: a refused restore is tried again later, so an answer that only looks damaged needs no second one now.
+    if (from) await unlessDamaged(BASE_INVALID, from, async () => {
+      await verifyStoredSize(storage, from, signal);
+      await downloadDecryptAndVerifyToFile({ storage, ref: from, wrapped: await snapshotKey(from), outputPath: basePath, signal });
+    }, 1);
     await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
-    if (role === "restore") await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(scratch, "files"),
-      expectedManifestDigest: ref.manifestDigest, signal });
+    if (role !== "restore") return;
+    if (from) {
+      const outputPath = path.join(scratch, "rebuilt");
+      await rebuildArchive({ delta: ref, base: from, archivePath, basePath, outputPath, signal });
+      // The expanded files may need the room.
+      await rm(archivePath); await rm(basePath);
+      archivePath = outputPath;
+    }
+    // A start counts the Git objects of a save that needs a base, so the proof has to. A whole save has no such count.
+    await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(scratch, "files"),
+      expectedManifestDigest: ref.manifestDigest, countGitObjects: true, signal });
   } finally {
     // A restored folder can be read-only, which a plain removal cannot empty.
     await removeTaskDirectoryTree(scratch);
@@ -955,7 +980,7 @@ async function assertDeltaComplete(input: WorkspaceSnapshotUpload, row: Snapshot
  * Names a stored object that is missing, damaged, or whose key doesn't open. An answer that only looks damaged is asked for once more, because a
  * download that a store cut short looks the same. Everything else, such as an outage or a cancel, keeps its own error.
  */
-export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapshotRef, read: () => Promise<T>): Promise<T> {
+export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapshotRef, read: () => Promise<T>, attempts = 2): Promise<T> {
   await snapshotKey(reference, name);
   for (let attempt = 1; ; attempt++) {
     try { return await read(); } catch (error) {
@@ -965,10 +990,22 @@ export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapsho
         /^remote_workspace_snapshot_(?:object_size_mismatch|object_hash_mismatch|ciphertext_header_invalid|plaintext_hash_mismatch|range_invalid|range_truncated|key_invalid)$/.test(error.message)
         || /^remote_workspace_archive_(?:manifest_mismatch|manifest_too_large|size_mismatch|truncated|invalid_header|invalid_entry|invalid_parent|invalid_file|invalid_type)$/.test(error.message)
       );
-      if (missing || damaged && attempt > 1) throw new Error(name, { cause: error });
+      if (missing || damaged && attempt >= attempts) throw new Error(name, { cause: error });
       if (!damaged) throw error;
     }
   }
+}
+
+/** Writes the full archive of a save and its base, within this server's limits. */
+async function rebuildArchive(input: { delta: WorkspaceSnapshotRef; base: WorkspaceSnapshotRef; archivePath: string; basePath: string; outputPath: string; signal?: AbortSignal }) {
+  const limit = AbortSignal.timeout(REBUILD_TIME_MS);
+  await rebuildRemoteWorkspaceArchive({ archivePath: input.archivePath, basePath: input.basePath, outputPath: input.outputPath,
+    expectedManifestDigest: input.delta.manifestDigest, baseSnapshotId: input.base.id, maxExpandedBytes: DELTA_SAVE_MAX_EXPANDED_BYTES,
+    signal: input.signal ? AbortSignal.any([input.signal, limit]) : limit }).catch((error: unknown) => {
+    // Too little room on this server is a full disk, not a damaged save.
+    throw error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand"
+      ? Object.assign(new Error(error.message, { cause: error }), { code: "ENOSPC" }) : error;
+  });
 }
 
 /** Puts a save that needs a base together with it, as the full archive that every reader takes. */
@@ -986,14 +1023,7 @@ async function loadRebuiltWorkspaceArchive(input: Parameters<typeof loadWorkspac
     if (basePart.status === "rejected") throw basePart.reason;
     if (deltaPart.status === "rejected") throw deltaPart.reason;
     await timedStep(input.timing, "rebuildMs", "storage.snapshot.rebuild", async () => {
-      const limit = AbortSignal.timeout(REBUILD_TIME_MS);
-      await rebuildRemoteWorkspaceArchive({ archivePath: deltaPart.value, basePath: basePart.value, outputPath: rebuilt,
-        expectedManifestDigest: delta.manifestDigest, baseSnapshotId: base.id, maxExpandedBytes: DELTA_SAVE_MAX_EXPANDED_BYTES,
-        signal: input.signal ? AbortSignal.any([input.signal, limit]) : limit }).catch((error: unknown) => {
-        // Too little room on this server is a full disk, not a damaged save.
-        throw error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand"
-          ? Object.assign(new Error(error.message, { cause: error }), { code: "ENOSPC" }) : error;
-      });
+      await rebuildArchive({ delta, base, archivePath: deltaPart.value, basePath: basePart.value, outputPath: rebuilt, signal: input.signal });
       input.signal?.throwIfAborted();
       await link(rebuilt, input.targetPath);
     });

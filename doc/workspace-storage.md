@@ -515,7 +515,7 @@ covers each path, type, mode, link, and the size and hash of the expanded file.
 option for it, `compressFiles`, which nothing in the product passes and no
 setting turns on. Do not enable writes until every server, controller and
 cleanup worker runs both this reader and the cleanup that restores the
-replacement when either save is compressed (below). After the first such save,
+replacement when either save is not v1 (below). After the first such save,
 do not go back to a build without this reader: it refuses the save with
 `remote_workspace_archive_invalid_header`.
 
@@ -530,6 +530,8 @@ server's own disk, restore checks free space once before expanding a compressed
 archive. If the listed file sizes would leave less than 256 MiB free, it refuses
 the restore (`remote_workspace_archive_no_room_to_expand`). It does not reserve
 space: other writers, directories and block rounding can use that margin.
+Files then answers `changed_unavailable` for its changed-file listing, which
+extracts the archive. The other listing still opens.
 
 A save can also need another one, its base (`paperclip.remote-workspace-archive.v3`).
 Nothing in the product writes such a save yet, and no setting does. It has the
@@ -539,7 +541,17 @@ only marked, and everything else is in the save itself. The base is the last who
 save of the same workspace. `base_snapshot_id` names it while the save is reserved,
 and never another one after that. Migration 0606 refuses a base from another
 workspace, a base that needs a base itself, and the deletion of a base that a save
-which isn't deleted still names. The base keeps its first deadline.
+which isn't deleted still names.
+
+**A base takes new saves only within three limits** (`reserveDeltaBase`). The save
+is whole, and becomes the next base, when:
+
+- the base is 7 days old;
+- the saves on it have together carried as many bytes as it has, the deleted ones
+  counted too;
+- the save before was more than half as large as the base.
+
+So new saves of a workspace can hold one base at most.
 
 - **When it is received,** the server checks that each file is in the save, whole,
   or is in the base's list and was still taken from the base by the save before it.
@@ -552,7 +564,8 @@ which isn't deleted still names. The base keeps its first deadline.
   disk stays free. No Git runs on the server for this.
 - **Before the restored folder is put in place,** the sandbox counts the Git objects
   of each repository again, unreachable ones included. The save recorded the number
-  and one digest of all names.
+  and one digest of all names. Cleanup makes the same count on the server when it
+  proves such a save (below).
 - **Files** reads one file from the save or the base, and only one that the chosen
   save's own list names. If the base is lost, the save's own files can still be
   opened. The Changed view needs the complete folder. It reports
@@ -580,11 +593,22 @@ pointer or retiring an unfinished upload is not such a receipt.
 **Before a replaced save is deleted, cleanup reads its replacement from the
 store and verifies it,** both at claim and again before deletion, with both rows
 locked. When both saves are v1 this proves the stored object, not each file.
-**If either save is compressed (v2), the replacement must also restore.** Cleanup
+**If either save is not v1, the replacement must also restore.** Cleanup
 uses the normal restore under a long temporary path so extraction has no more
 room for file names than at a standard cold start. The scratch folder holds the
 decrypted archive and expanded files together. Cleanup removes it on exit from
 the check, but a crash can leave it behind.
+
+**A save that needs a base (v3) counts as a replacement only together with it.**
+Cleanup restores the two as one folder and counts the Git objects, as a start does.
+Under the lock it reads the bytes of both objects again, with both rows locked. If
+either is missing or damaged, the save proves nothing and the older save stays. To
+delete such a save, cleanup looks at its own object only, and at its replacement.
+
+**A base that a save still names is not up for deletion.** Whatever else is true of
+it, it keeps its status and its first deadline, which `retentionDueAt` holds in the
+meantime. When the last such save is deleted, the next page takes the base by that
+deadline. It gets no new one.
 
 The restore runs without a row lock so a new save can publish while it runs.
 The locked checks must then find the same replacement and the same bytes. If
