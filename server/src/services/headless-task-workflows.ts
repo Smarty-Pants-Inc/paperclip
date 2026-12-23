@@ -18,7 +18,7 @@ import {
   type HeadlessIssueView,
   type IssueStatus,
 } from "@paperclipai/shared";
-import { HttpError, badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
@@ -739,6 +739,10 @@ export async function cancelTask(
       issue,
       actor,
     );
+
+    if (issue.conversationAgentId !== null) {
+      throw unprocessable("Stop the active reply instead of cancelling the persistent conversation");
+    }
 
     const hadActiveLease = issue.claimTokenHash !== null;
     const hadActiveRun = issue.checkoutRunId !== null || issue.executionRunId !== null;
