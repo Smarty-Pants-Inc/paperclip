@@ -22,8 +22,10 @@ Code:
 The Runner tool `read_previous_session` is not an export. The server selects
 the previous conversation for the calling agent on this task, within the
 current conversation generation. Before naming any run, the handoff checks
-that the history belongs to the same person, is in scope, has standard trust
-and has not been deleted. This includes earlier turns without a native session.
+that the history belongs to the same person alone, is in scope and has standard
+trust, that the server has not deleted the content of its runs, and that the
+calling run may read those runs. A run with low trust may not. This includes
+earlier turns without a native session.
 If a check fails, the handoff says only that no previous session is available
 to this run. It names no runs and offers no reader. The reason for a new
 conversation is given only when the earlier session may be named. Access is

@@ -445,8 +445,12 @@ describe("previous session on a fresh native turn", () => {
     return { reached, async remove() { await rm(path); await (await reached).close(); } };
   }
 
-  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false, warm = false) {
+  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false, warm = false, sharedAccount = false) {
     const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
+    // The company's own AI account, for every person's runs. Nothing calls its address: the provider is the program above.
+    const account = sharedAccount ? await api<{ connectionId: string; grantId: string }>("POST", "/companies/" + companyId + "/ai-connections", {
+      provider: "openai", method: "api_key", ownership: "shared", name: "Company account", apiKey: "fixture-key", allAgents: true,
+      routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } }) : undefined;
     const invite = await api<{ inviteUrl: string }>("POST", "/companies/" + companyId + "/invites", { allowedJoinTypes: "human", humanRole: "operator" });
     await accept(invite.inviteUrl, secondUser);
     const environment = await api("POST", "/companies/" + companyId + "/environments", { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
@@ -467,7 +471,8 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       const id = randomUUID();
       await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "active",
         ...(provider === "legacy" ? { adapterType: "kimi_local", adapterConfig: { command, cwd: root, engine: "cli" } } : native(provider)),
-        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, permissions: {} });
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, ...(account ? { aiConnection: { provider: "openai", method: "api_key", mode: "shared",
+          connectionId: account.connectionId, grantId: account.grantId } } : {}) }, permissions: {} });
       return id;
     };
     const agentId = await agent("Worker");
@@ -536,7 +541,9 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
   }
 
   const refusal = "No previous session is available to this run. Continue from the task's current state.";
-  /** What a run gets of a conversation that it may not see: one sentence. No ID, time or text of it, no reader, no offer and no audit row. */
+  /** What a run gets of a conversation that it may not see: one sentence. Its first input has no run ID, session ID or start time of the
+   * earlier runs, and none of the text that only the earlier conversation holds. There is no reader, no offer and no audit row. The
+   * task's own messages and summary stay. */
   async function verifyRefused(c: Company, next: Run, earlier: Run[]) {
     const { inputs, opens } = await records(next.id);
     expect(inputs).toHaveLength(1);
@@ -821,7 +828,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(input.includes(during.lost!) || JSON.stringify(follow.reads).includes(during.lost!)).toBe(false);
   }, CASE_MS);
 
-  it("another person's first input after a lost Runner", async () => {
+  it("another person's handoff after a lost Runner", async () => {
     const c = await company(), a = server!, turn = await gate("turn");
     await c.comment("HOLD-TURN at the first span.");
     await turn.reached;
@@ -847,8 +854,8 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     console.info("another person after a lost Runner", { lost: lost.id, next: next.id, reader: opens[0]!.offered, inHandoff: handoff.split(lost.id).length - 1 });
   }, CASE_MS);
 
-  it("checks the whole conversation after a second person joined it", async () => {
-    const c = await company();
+  it.each([["checks the whole conversation after a second person joined it", false], ["checks the whole conversation for the person who joined it", true]] as const)("%s", async (_, joined) => {
+    const c = await company(), person = joined ? secondUser : firstUser;
     await c.comment("CHOOSE-MARKERS for the first span.");
     const first = await c.ended(c.issueId, 1);
     await c.comment("Here is the inspection sheet.", secondUser);
@@ -856,9 +863,9 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(mixed.responsibleUserId).toBe(secondUser.id);
     expect(mixed.nativeSessionId).toBe(first.nativeSessionId);
     await c.reset();
-    await c.comment("Look at the sheet.");
+    await c.comment("Look at the sheet.", person);
     const current = await c.ended(c.issueId, 3);
-    expect(current.responsibleUserId).toBe(firstUser.id);
+    expect(current.responsibleUserId).toBe(person.id);
     await verifyRefused(c, current, [first, mixed]);
   }, CASE_MS);
 
@@ -879,6 +886,22 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(inputs[0]!.raw!.includes(other.id)).toBe(false);
     await verifyPages(c, own.id, next.id);
   }, CASE_MS);
+
+  it.each([["goes on in a conversation that read nothing", false], ["starts a new conversation after the earlier session was read", true]] as const)(
+    "on a shared AI account another person's message %s", async (_, reads) => {
+      const c = await company("pi_rpc", false, false, true), first = reads ? await c.firstTurn() : undefined;
+      await c.comment(reads ? "Check the second span." : "CHOOSE-MARKERS for the first span.");
+      const before = await c.ended(c.issueId, reads ? 2 : 1);
+      if (first) await verifyPages(c, first.id, before.id);
+      await c.comment("What did you find?", secondUser);
+      const next = await c.ended(c.issueId, reads ? 3 : 2), { opens } = await records(next.id);
+      console.info("another person on a shared AI account", { reads, before: before.id, next: next.id, sameConversation: next.nativeSessionId === before.nativeSessionId,
+        opens: opens.map(open => [open.method, open.offered]) });
+      expect([before, next].map(run => run.responsibleUserId)).toEqual([firstUser.id, secondUser.id]);
+      expect(next.nativeSessionId === before.nativeSessionId).toBe(!reads);
+      if (first) await verifyRefused(c, next, [first, before]);
+      else expect(opens.map(open => [open.method, open.offered])).toEqual([["thread/resume", false]]);
+    }, CASE_MS);
 
   it("rechecks the person if a second person's comment joins before the first read", async () => {
     const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0");
