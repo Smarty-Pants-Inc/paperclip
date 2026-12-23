@@ -496,8 +496,9 @@ export function shouldRefreshOnboardingFirstTask(
   queryClient: QueryClient,
   companyId: string,
   action: string | null,
+  entityId?: string | null,
 ): boolean {
-  const cached = queryClient.getQueryData<Array<{ originKind?: string | null; status?: string | null }>>(
+  const cached = queryClient.getQueryData<Array<{ id: string; originKind?: string | null; status?: string | null }>>(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
@@ -506,6 +507,7 @@ export function shouldRefreshOnboardingFirstTask(
   }
   const hasUnfinished = cached.some(
     (issue) =>
+      (!entityId || issue.id === entityId) &&
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
       issue.status !== "done" &&
       issue.status !== "cancelled",
@@ -922,9 +924,6 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
     startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
     startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
-    // Fresh request-comment run batches are keyed by the exact cold-open id
-    // set; a new message produces a new batch key and still reads.
-    (queryKey[0] === "issues" && queryKey[1] === "runs" && queryKey[3] === "request-window") ||
     startsWithQueryKey(queryKey, ["issues", "decision-receipts"]) ||
     startsWithQueryKey(queryKey, ["issues", "chat-handoffs"]) ||
     startsWithQueryKey(queryKey, ["issues", "pending-questions"]) ||
