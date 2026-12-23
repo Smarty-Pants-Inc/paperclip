@@ -2859,7 +2859,13 @@ export function createPluginWorkerHandle(
         sendBoundedRequest("duplexChannelStop", { hostRouteId: route.hostRouteId, workerSessionId: sid });
       },
       async close(): Promise<void> {
-        await terminalizeDuplexChannelRoute(route);
+        const closed = terminalizeDuplexChannelRoute(route);
+        // The caller is done with the line. Drop the output it never read, so a
+        // worker that closes many lines does not keep it until the worker ends.
+        route.buffered = [];
+        route.bufferedChars = 0;
+        terminalDuplexRoutes.delete(route);
+        await closed;
       },
     };
   }

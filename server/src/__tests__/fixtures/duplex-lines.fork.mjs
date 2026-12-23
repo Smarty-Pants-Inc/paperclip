@@ -7,15 +7,21 @@ import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 //   {"frames": [r, s, text]} send one data frame and one exit frame for host route
 //                            `r` and session `s`, then "sent" on this line
 //   {"exit": true}           end this worker process
+// A line opened with the command ["print", text] sends `text` and then its exit
+// before the open reply, so the host holds both when the open call returns.
 let context;
 const sessions = new Map(); // host route id -> session id, also after the close
 const bytes = (text) => new TextEncoder().encode(text);
 
 runWorker(definePlugin({
   async setup(ctx) { context = ctx; },
-  async onDuplexChannelOpen({ hostRouteId }) {
+  async onDuplexChannelOpen({ hostRouteId, command }) {
     const workerSessionId = `session-of-${hostRouteId}`;
     sessions.set(hostRouteId, workerSessionId);
+    if (command[0] === "print") {
+      context.duplexChannel.data(hostRouteId, workerSessionId, bytes(command[1]));
+      context.duplexChannel.exit(hostRouteId, workerSessionId, 0);
+    }
     return { hostRouteId, workerSessionId };
   },
   async onDuplexChannelWrite({ hostRouteId, workerSessionId, data }) {

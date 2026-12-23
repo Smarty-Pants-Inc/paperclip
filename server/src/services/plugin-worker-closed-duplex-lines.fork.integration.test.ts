@@ -32,12 +32,13 @@ beforeEach(async () => {
 });
 afterEach(async () => { await manager.stopAll(); });
 
+const lineInput = (command: string[]) => ({
+  driverKey: "lines", companyId: "company", environmentId: "environment", providerLeaseId: "lease", command,
+});
+
 /** Open one line. `ask` sends an order and resolves with the next text the line receives. */
 async function openLine(on: PluginWorkerHandle) {
-  const session = await on.openDuplexChannel({
-    driverKey: "lines", companyId: "company", environmentId: "environment",
-    providerLeaseId: "lease", command: ["bridge"],
-  });
+  const session = await on.openDuplexChannel(lineInput(["bridge"]));
   const received: string[] = [];
   let heard: ((text: string) => void) | undefined;
   session.onData((chunk) => {
@@ -128,4 +129,22 @@ it("a new worker process does not know the lines of the one before it", async ()
   steady.tell({ frames: [before.route, before.workerSession, "from before"] });
   await expect(steady.ended).resolves.toEqual({ exitCode: null });
   expect(before.received).toEqual([before.route]);
+}, HANG_GUARD_MS);
+
+it("a line closed before anyone read it keeps none of its output", async () => {
+  const listen = (session: Awaited<ReturnType<PluginWorkerHandle["openDuplexChannel"]>>) => {
+    const received: string[] = [];
+    session.onData((chunk) => received.push(new TextDecoder().decode(chunk)));
+    return received;
+  };
+  // The exit follows the output, so after the wait the host holds the output.
+  const read = await worker.openDuplexChannel(lineInput(["print", "output"]));
+  await expect(read.wait()).resolves.toEqual({ exitCode: 0 });
+  expect(listen(read)).toEqual(["output"]);
+  await read.close();
+
+  const unread = await worker.openDuplexChannel(lineInput(["print", "output"]));
+  await expect(unread.wait()).resolves.toEqual({ exitCode: 0 });
+  await unread.close();
+  expect(listen(unread)).toEqual([]);
 }, HANG_GUARD_MS);
