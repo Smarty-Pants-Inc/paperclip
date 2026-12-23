@@ -162,10 +162,25 @@ export async function checkBeforeFolderStop(db: Db, runtime: EnvironmentRuntimeS
   if (!owed || !lease.environmentId || owed.companyId !== lease.companyId || owed.location?.leaseId !== lease.id
     || owed.location.providerLeaseId !== lease.providerLeaseId || owed.location.environmentId !== lease.environmentId
     || owed.runId !== lease.heartbeatRunId || owed.location.remoteCwd !== lease.metadata?.remoteCwd) return;
-  const [workspace] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, lease.companyId),
-    eq(executionWorkspaces.id, owed.workspaceId)));
+  // A start can end after it claimed the folder and before it had a box. It
+  // wrote nothing, but it is still named as the writer, one epoch further on.
+  // Take it out as the next start would, or no save is let through here. Name
+  // no run of our own: a writer that is still at work keeps the look away.
+  const workspace = await db.transaction(async tx => {
+    const [row] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, lease.companyId),
+      eq(executionWorkspaces.id, owed.workspaceId))).for("update");
+    const current = readRemoteWorkspaceAuthority(row?.metadata);
+    if (!row || !current || current.dirty || owed.epoch > current.epoch) return null;
+    if (!current.writerRunId) return row;
+    const { readRemoteWorkspaceWriterHold } = await import("./remote-workspace-writer-hold.js");
+    const hold = await readRemoteWorkspaceWriterHold(tx as unknown as Db, { companyId: lease.companyId, authority: current });
+    if (hold.kind !== "free") return null;
+    const [freed] = await tx.update(executionWorkspaces).set({ metadata: { ...row.metadata, remoteWorkspace: { ...current, writerRunId: null } } })
+      .where(eq(executionWorkspaces.id, row.id)).returning();
+    return freed ?? null;
+  });
   const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
-  if (!workspace || !authority || authority.dirty || authority.writerRunId || authority.epoch !== owed.epoch) return;
+  if (!workspace || !authority) return;
   assertPendingFolderCheck(workspace, authority, owed);
   await captureRetainedFolder({ db, runtime, workspace, runId: owed.runId, owed, beforeStop: !reopen, source: async () => {
     const environment = await environmentService(db).getById(lease.environmentId!);

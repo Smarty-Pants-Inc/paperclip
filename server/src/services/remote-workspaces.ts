@@ -1522,7 +1522,9 @@ export async function saveRemoteWorkspace(input: {
           ? { ...folderBinding(workspace, { ...current, writerRunId: input.runId, snapshotId: saved.id }), stamp: captured.treeStamp } : undefined,
         ...(input.handoff ? { remoteWorkspaceFolderCheck: undefined } : {}),
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories,
-          ...(boundary !== RECOVERED_REPOSITORIES && setupPendingAtPublication(workspace, current)
+          // A look at a retained folder names no writer. It must not finish a set-up that a start left undone.
+          ...((boundary !== RECOVERED_REPOSITORIES && setupPendingAtPublication(workspace, current))
+            || (beforeStop && receipt.snapshotId === current.snapshotId && receipt.pendingSetupRunId)
             ? { pendingSetupRunId: input.runId } : {}) },
         ...firstPublication(workspace, current, saved.id, at, boundary === "initial"),
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),

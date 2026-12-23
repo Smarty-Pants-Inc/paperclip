@@ -518,7 +518,10 @@ capture the folder before stopping it. If the old disk is asleep, the server
 arms stop-only cleanup before requesting a resume of that exact folder, then
 stops it again. After ordinary cleanup, each server checks at most once an
 hour for one still-current stopped source at least ten days old. A shared
-lease claim limits each such source to one attempt per day.
+lease claim limits each such source to one attempt per day. A later start
+that ended before it had a disk is still named as the writer. The check takes
+it out under the workspace lock, by the rule that the next start uses. A
+writer that is still at work keeps the check away.
 
 A cross-allocation check has a 120-second budget. If the old folder cannot
 be read, the provider reports missing files, or the disk appears incomplete

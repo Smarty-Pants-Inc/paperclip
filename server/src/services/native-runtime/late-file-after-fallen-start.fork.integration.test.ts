@@ -10,13 +10,14 @@ import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { agentRoutes } from "../../routes/agents.js";
-import { agents, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, workspaceOperations } from "@paperclipai/db";
+import { agents, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { checkOldRetainedFolders } from "../remote-workspace-folder-recovery.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-workspace-finalization-state.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
@@ -24,7 +25,7 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 
 type Call = (plugin: string, method: string, params: any, ...rest: unknown[]) => Promise<any>;
 
-type Change = "new file" | "file gone" | "nothing" | "still loading" | "ten days" | "two servers" | "another box" | "a Stop" | "replaced box" | "a Stop, replaced box" | "crashed box" | "provider says files missing";
+type Change = "new file" | "file gone" | "nothing" | "still loading" | "ten days" | "ten days, a failed start" | "two servers" | "another box" | "a Stop" | "replaced box" | "a Stop, replaced box" | "crashed box" | "provider says files missing";
 /** What a wake does to a folder: every file is another one with the same content, and its time is in whole seconds until it is read. */
 async function wake(folder: string) {
   for (const entry of await readdir(folder, { withFileTypes: true, recursive: true })) {
@@ -54,6 +55,7 @@ describeEmbeddedPostgres("a folder changed after the last save by a program the 
     ["a woken folder where nothing changed keeps the saved files", "nothing", true, false],
     ["a file that a loading disk does not show yet is not taken for deleted", "still loading", true, false],
     ["a box that owes a look is woken for it after ten days, though nobody asked", "ten days", true, false],
+    ["a box that owes a look is woken for it after ten days, though a later start failed before it had a box", "ten days, a failed start", true, false],
     ["a failed look keeps the conversation and tells the person once", "new file", true, true],
   ] as const)("%s", async (_label, change: Change, saved, lookFails) => {
     const t = await refusingSandboxTask(fixture, { agentFiles: true });
@@ -79,7 +81,7 @@ describeEmbeddedPostgres("a folder changed after the last save by a program the 
       const save = (await metadata()).remoteWorkspace.snapshotId as string;
       // The program is a real process of the box. It writes when it is told to, which is after the save.
       await call("", "environmentExecute", { providerLeaseId: box, command: "sh", args: ["-c",
-        `mkfifo /box/now; (read go </box/now; ${["new file", "ten days", "two servers", "another box", "a Stop", "replaced box", "a Stop, replaced box"].includes(change) ? `echo late > '${late}'` : change === "file gone" ? `rm '${early}'` : change === "crashed box" ? `rm '${folder}'/ledger-?.txt '${folder}'/ledger-1?.txt` : crashed ? `rm '${folder}'/ledger-1.txt` : "true"}; touch /box/done) >/dev/null 2>&1 &`] });
+        `mkfifo /box/now; (read go </box/now; ${["new file", "ten days", "ten days, a failed start", "two servers", "another box", "a Stop", "replaced box", "a Stop, replaced box"].includes(change) ? `echo late > '${late}'` : change === "file gone" ? `rm '${early}'` : change === "crashed box" ? `rm '${folder}'/ledger-?.txt '${folder}'/ledger-1?.txt` : crashed ? `rm '${folder}'/ledger-1.txt` : "true"}; touch /box/done) >/dev/null 2>&1 &`] });
       // The warm session closes when its time is over. The box, and the program in it, run on.
       await closeWarmNativeSessionsForEnvironment({ environmentId: t.environmentId, reason: "warm native session idle timeout" } as never);
       await call("", "environmentExecute", { providerLeaseId: box, command: "sh", args: ["-c", "echo go >/box/now"] });
@@ -153,7 +155,7 @@ describeEmbeddedPostgres("a folder changed after the last save by a program the 
         };
       }
       // The look fails when the box is stopped. Then nobody asks for ten days.
-      if (change === "ten days") {
+      if (change === "ten days" || change === "ten days, a failed start") {
         const termination = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box!)))
           .map(row => (row.metadata as { remoteExecutionTermination?: { state?: string } }).remoteExecutionTermination?.state);
         const asked: string[] = [];
@@ -169,8 +171,37 @@ describeEmbeddedPostgres("a folder changed after the last save by a program the 
           if (["environmentResumeLease", "environmentStopLease"].includes(method) || method === "environmentExecute" && (params.args ?? []).join(" ").includes("waitedMs")) asked.push(method);
           return call(plugin, method, params, ...rest);
         };
+        // The hourly limit is kept for each database client. A client of its own scans at once, like another server.
+        const anotherClientsScan = () => checkOldRetainedFolders(createDb(fixture.current.temporary.connectionString), environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }));
         const age = (days: number) => t.db.execute(sql`update environment_leases set metadata = jsonb_set(metadata, '{remoteFolderCheck,since}',
           to_jsonb(${new Date(Date.now() - days * 86_400_000).toISOString()}::text)) where provider_lease_id = ${box!} and metadata ? 'remoteFolderCheck'`);
+        if (change === "ten days, a failed start") {
+          // The provider gives no box, so this start claims the folder and ends without one. While it runs, a look stays away.
+          let refuse!: () => void;
+          const refused = new Promise<void>(resolve => { refuse = resolve; }), plain = manager.call;
+          manager.call = async (plugin, method, params, ...rest) => {
+            if (!["environmentAcquireLease", "environmentResumeLease"].includes(method)) return plain(plugin, method, params, ...rest);
+            await refused;
+            throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat start refused." });
+          };
+          await t.db.update(agents).set({ status: "idle" }).where(eq(agents.id, t.agentId));
+          await t.say("Only May, please.");
+          const start = t.drain();
+          await expect.poll(async () => (await metadata()).remoteWorkspace.writerRunId, { timeout: 30_000 }).toEqual(expect.any(String));
+          const claimed = (await metadata()).remoteWorkspace;
+          await age(10);
+          await anotherClientsScan();
+          expect((await metadata()).remoteWorkspace, "a look leaves a start alone that is still at work").toEqual(claimed);
+          refuse(); await start;
+          expect((await t.runs()).at(-1)).toMatchObject({ id: claimed.writerRunId, status: "failed" });
+          await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+          expect((await metadata()).remoteWorkspace, "the ended start is still named as the writer").toEqual(claimed);
+          // The next day. A repository that an earlier start could not add is noted on the workspace. The look must not take that note away.
+          await t.db.execute(sql`update environment_leases set metadata = metadata #- '{remoteFolderCheck,lastAttempt}' where provider_lease_id = ${box!}`);
+          await t.db.execute(sql`update execution_workspaces set metadata = jsonb_set(metadata, '{remoteWorkspaceSnapshotRepositories}',
+            ${JSON.stringify({ snapshotId: save, repositories: [], pendingSetupRunId: claimed.writerRunId })}::jsonb) where metadata#>>'{remoteWorkspace,writerRunId}' = ${claimed.writerRunId}`);
+          manager.call = plain; asked.length = 0;
+        }
         await age(9); await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
         expect(asked, "nine days: not yet").toEqual([]);
         await age(10); await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
@@ -178,15 +209,24 @@ describeEmbeddedPostgres("a folder changed after the last save by a program the 
         expect(await savedId()).toBe(save);
         // A new server gets its first pass without waiting out the first
         // server's hourly throttle. The per-lease daily claim is shared.
-        const other = await t.otherServer();
-        await other.sweep();
+        if (change === "ten days") await (await t.otherServer()).sweep();
+        else await anotherClientsScan();
         await expect(call("", "environmentExecute", { providerLeaseId: box, command: "true", args: [] }))
           .rejects.toThrow("the box is stopped");
         expect(await termination()).toContain("stopped");
         expect(await savedId()).not.toBe(save);
+        if (change === "ten days, a failed start") {
+          const after = await metadata();
+          expect(after.remoteWorkspace).toMatchObject({ dirty: false, writerRunId: null });
+          expect(after.remoteWorkspaceFolderCheck, "nothing is owed any more").toBeUndefined();
+          expect(after.remoteWorkspaceSnapshotRepositories, "the unfinished set-up is still noted").toMatchObject({ snapshotId: await savedId(), pendingSetupRunId: expect.any(String) });
+          // This task has no such repository, so the next start could not follow the note.
+          await t.db.execute(sql`update execution_workspaces set metadata = metadata #- '{remoteWorkspaceSnapshotRepositories,pendingSetupRunId}'
+            where metadata#>>'{remoteWorkspace,snapshotId}' = ${await savedId()}`);
+        }
         manager.call = call; t.provider.resume = () => "expired";
         await t.db.update(agents).set({ status: "idle" }).where(eq(agents.id, t.agentId));
-        await t.say("Only May, please.");
+        await t.say(change === "ten days" ? "Only May, please." : "And June?");
       }
       // The old box is out of reuse. It refuses the look at its stop and answers again later, so only the next start, in another box, asks it.
       if (change === "another box" || change === "replaced box" || crashed) {
@@ -272,7 +312,7 @@ describeEmbeddedPostgres("a folder changed after the last save by a program the 
       expect.soft(folderOf(last), "the same folder").toBe(folder);
       expect.soft((await t.turns()).map(turn => turn.before), "each turn knew every turn before it").toEqual([0, 1, 2]);
       expect.soft(has(early), "the file of the earlier turn").toBe(change !== "file gone");
-      expect.soft(has(late), "the file written after the last save").toBe(["new file", "ten days", "two servers", "another box", "a Stop", "replaced box", "a Stop, replaced box"].includes(change) && !lookFails);
+      expect.soft(has(late), "the file written after the last save").toBe(["new file", "ten days", "ten days, a failed start", "two servers", "another box", "a Stop", "replaced box", "a Stop, replaced box"].includes(change) && !lookFails);
       const told = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(row => row.body.includes("may be missing")).map(row => row.body);
       expect(await told()).toHaveLength(lookFails ? 1 : 0);
       if (stops) {
