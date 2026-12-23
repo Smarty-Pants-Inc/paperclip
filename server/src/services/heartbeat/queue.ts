@@ -3921,7 +3921,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: a message whose wait names no hold has no admission that compares it with a Stop during the end of the run. One from before that
     // Stop is not sent by itself, and doesn't keep back what the person wrote after it.
     const pressedAt = source ? personStopPressedAt(source) : null;
-    const beforePress = (receipt: (typeof saved)[number]) => pressedAt !== null && !(receipt.requestedAt.getTime() > pressedAt)
+    // What was said before the Stop counts, not when its request was saved: the newest message that is still owed.
+    const saidAt = new Map(pressedAt === null || !undelivered.size ? [] : (await db.select({ id: issueComments.id, at: issueComments.createdAt }).from(issueComments)
+      .where(and(eq(issueComments.companyId, hinted.companyId), inArray(issueComments.id, [...undelivered])))).map(comment => [comment.id, comment.at.getTime()]));
+    const askedAt = (receipt: (typeof saved)[number]) => {
+      const times = queuedCommentIdsFromWakePayload(receipt.payload).flatMap(id => saidAt.get(id) ?? []);
+      return times.length ? Math.max(...times) : receipt.requestedAt.getTime();
+    };
+    const beforePress = (receipt: (typeof saved)[number]) => pressedAt !== null && !(askedAt(receipt) > pressedAt)
       && !receipt.idempotencyKey?.startsWith("chat-inbound:") && receipt.payload?.queuedCommentInterrupt == null
       && typeof parseObject(receipt.payload?.executionWait).recoveryActionId !== "string";
     const wake = owed.find(receipt => !beforePress(receipt));
