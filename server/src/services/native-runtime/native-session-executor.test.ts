@@ -17037,8 +17037,8 @@ describe("native warm session supervision", () => {
         firstMode: "managed", secondMode: "managed", managedGitHub: true,
       }))),
       // Fork: the sandbox does not confirm that it forgot the sign-in held for the first run; the second must not get it.
-      { firstBroker: true, secondBroker: true, projectless: false, local: false, forgets: false,
-        firstMode: "managed", secondMode: "managed", managedGitHub: true },
+      ...[false, true].map(instructionFiles => ({ firstBroker: true, secondBroker: true, projectless: false, local: false, forgets: false,
+        firstMode: "managed", secondMode: "managed", managedGitHub: true, instructionFiles })),
       ...[
         { firstBroker: false, secondBroker: false },
         { firstBroker: false, secondBroker: true },

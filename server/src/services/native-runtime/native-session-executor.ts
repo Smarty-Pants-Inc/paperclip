@@ -2466,7 +2466,10 @@ export async function claimWarmNativeInstructionCopy(input: {
     } finally { entry.busy = false; }
   };
   try {
-    const preparationChanged = input.forceRetirement === true || isDifferentSandboxTarget(entry, input.target) || entry.observabilityCompatibilityKey !== input.observabilityCompatibilityKey || entry.githubAccess?.ready === false || entry.instructionWorkingCopy.preparationKey !== input.preparationKey;
+    // Fork: a sandbox that does not confirm that it forgot the held GitHub sign-in is not taken up again. Asked here too: once this run has
+    // taken the instruction copy over, a replacement ends the run.
+    const signInForgotten = await (entry.githubAccess?.forgetSignIns?.() ?? Promise.resolve()).then(() => true, () => false);
+    const preparationChanged = !signInForgotten || input.forceRetirement === true || isDifferentSandboxTarget(entry, input.target) || entry.observabilityCompatibilityKey !== input.observabilityCompatibilityKey || entry.githubAccess?.ready === false || entry.instructionWorkingCopy.preparationKey !== input.preparationKey;
     // The prior capability may close over an expired remote lease. Rebind
     // collection authority first; adoption itself grants no reuse permission.
     const adopted = await input.adopt(entry.instructionWorkingCopy.runId);
@@ -18881,7 +18884,8 @@ async function executePaperclipNativeSessionAttempt(
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
                   claim: { leaseOwner, generation: controllerGeneration },
                   forgetGitHubSignIns: async () => { await githubAccess?.forgetSignIns().catch(() => {
-                    throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The sandbox did not confirm that it forgot the GitHub sign-in.");
+                    throw Object.assign(new NativeSessionSteeringError("steering_temporarily_unavailable", "The sandbox did not confirm that it forgot the GitHub sign-in."),
+                      { endsSteeringPass: true });
                   }); } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
