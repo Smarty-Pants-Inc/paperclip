@@ -100,6 +100,27 @@ export async function newestAnswerIsOnlyInSandbox(db: Db, lease: Pick<Environmen
   return newest !== undefined && newest.save === null && !(await copiesOfThisServer(record(newest.profile))).includes(newest.id);
 }
 
+/**
+ * Whether a run begins a new conversation because somebody asked for one: a new session, or /new in a chat since the newest answer.
+ * Not when only the turn before did not end: such a start can take that back (crashedTurn), as a Retry does that names its own save.
+ */
+export async function beginsNewConversation(db: Db, input: { companyId: string; issueId: string | null; agentId: string | null; heartbeatRunId: string | null }): Promise<boolean> {
+  if (!input.heartbeatRunId || !input.issueId || !input.agentId) return false;
+  const [run] = await db.select({ context: heartbeatRuns.contextSnapshot, retry: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'personRetryCheckpoint'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.heartbeatRunId)));
+  const context = record(run?.context);
+  if (context.forceFreshSession === true) return !run?.retry && !onlyAfterUnfinishedRun(context);
+  const generation = context.conversationSessionGeneration;
+  if (typeof generation !== "number") return false;
+  const [answered] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      ne(heartbeatRuns.id, input.heartbeatRunId), sql`${nativeRunFinalizations.resultId} is not null`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  const before = record(answered?.context).conversationSessionGeneration;
+  return typeof before === "number" && before !== generation;
+}
+
 type Inspect = ReturnType<typeof environmentRuntimeService>["inspectRunLeaseAllocation"];
 
 /** The provider sees the sandbox of this lease destroyed. This server's own receipt of a destroy is no proof: a provider can answer that by stopping it. */

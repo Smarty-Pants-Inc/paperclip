@@ -67,6 +67,25 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
     } finally { await t.close(); }
   }, 300_000);
 
+  // Nothing is lost for a person who has asked for a new conversation.
+  boxIt.each([["answers its wake with expired", "expired"], ["does not start", "refused"], ["no longer fits its settings", undefined]] as const)("begins a new conversation at once when the person asks for one and the sandbox %s", async (_how, wake) => {
+    const t = await neverSaved(), usual = { ...onlyCopyWait };
+    try {
+      const [box] = [...t.boxes.keys()];
+      Object.assign(onlyCopyWait, { ms: 60_000, everyMs: 5_000 });
+      if (wake) { t.provider.resume = () => wake; t.provider.inspect = () => "active"; }
+      else await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+      await t.say(WORDS, { forceFreshSession: true });
+      const { runs, notices, opens, seen } = await answered(t);
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(runs, seen).toHaveLength(2);
+      expect(opens, seen).toEqual(["start", "start"]);
+      expect(await connection(t), "nobody waits").toEqual([]);
+      expect(notices, "and nothing couldn't be opened").toEqual(["New session · Earlier messages are still available."]);
+      expect(await cleanUp(t, box!)).toEqual({ there: true, runs: false, others: 1 });
+    } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
+  }, 300_000);
+
   // The sandbox can be there, with the only copy of the turn: "expired" and a failed check don't say that it is gone.
   boxIt.each([["answers its wake with expired", "expired"], ["fails its check", "mismatch"], ["does not start", "refused"]] as const)("asks a sandbox that %s again, and answers in a new conversation when the wait is over", async (_how, wake) => {
     const t = await neverSaved(), usual = { ...onlyCopyWait };

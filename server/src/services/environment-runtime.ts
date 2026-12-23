@@ -2515,7 +2515,11 @@ function createSandboxEnvironmentDriver(
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
-        let savedConversationLost = outgrownLease !== null && !await anySaveOpens(db, input);
+        // Fork: a run that begins a new conversation needs nothing of the one that the person has left: it doesn't wait for it, and loses nothing.
+        let leaves: Promise<boolean> | undefined;
+        const leavesConversation = () => leaves ??= import("./native-runtime/last-saved-turn.fork.js").then(({ beginsNewConversation }) => beginsNewConversation(db, input));
+        const noSaveOpens = async () => !await leavesConversation() && !await anySaveOpens(db, input);
+        let savedConversationLost = outgrownLease !== null && await noSaveOpens();
         // Fork: no save of the conversation opens, and that sandbox is not proven gone. It is stopped and keeps its disk.
         let mayHoldOnlyCopy = false;
         let replacementReason:
@@ -2702,7 +2706,7 @@ function createSandboxEnvironmentDriver(
           // Fork: a sandbox that is not proven gone is asked again, for ten minutes at most, while only it holds something of the conversation.
           let waitIsOver = false;
           const waitForSandbox = async (isStillNeeded?: () => Promise<boolean>) => {
-            if (!input.heartbeatRunId || waitIsOver) return;
+            if (!input.heartbeatRunId || waitIsOver || reusableLease.issueId === input.issueId && await leavesConversation()) return;
             const waited = await waitForOnlyCopy(db, { lease: reusableLease, runId: input.heartbeatRunId, askedSince, isStillNeeded,
               isDestroyed: () => (destroyed = undefined, seenDestroyed()),
               ask: async () => {
@@ -2731,7 +2735,7 @@ function createSandboxEnvironmentDriver(
             retiredFirst = true;
           };
           if (noSaveForReplacement && !providerLease) {
-            savedConversationLost = !await anySaveOpens(db, input);
+            savedConversationLost = await noSaveOpens();
             mayHoldOnlyCopy = !await seenDestroyed();
             if (mayHoldOnlyCopy) await giveUp();
           }
@@ -2771,7 +2775,7 @@ function createSandboxEnvironmentDriver(
                   replacingUnretiredOwner = backup === "unsaved_owner";
                 }
               }
-              savedConversationLost = !providerLease && !await anySaveOpens(db, input);
+              savedConversationLost = !providerLease && await noSaveOpens();
             }
             // A verified lease-bound backup or exact private warm source
             // authorizes replacement, not lease-end proof or promotion.

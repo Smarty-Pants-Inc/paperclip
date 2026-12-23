@@ -464,6 +464,28 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
     } finally { await t.close(); }
   }, 240_000);
 
+  // That sandbox has only the conversation that the person has left.
+  boxIt.each(["/new in a chat", "a new session in a task"])("doesn't wait for its sandbox after %s", async how => {
+    const chat = how.startsWith("/new"), { t, box, waits, told } = await twoTurns({}, { chat });
+    try {
+      Object.assign(onlyCopyWait, { ms: 60_000, everyMs: 5_000 });
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      if (chat) {
+        await t.say("/new");
+        await t.drain();
+      }
+      await t.say("Something else.", chat ? {} : { forceFreshSession: true });
+      const last = (await t.drain()).at(-1)!;
+      expect(last.status, last.error ?? "the new conversation").toBe("succeeded");
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 0 });
+      expect(await t.heard("Something else.")).toBe(1);
+      expect(await waits(), "nobody waits").toEqual([]);
+      expect(await told()).toEqual([]);
+      expect(t.boxes.has(box), "its last answer is there").toBe(true);
+    } finally { await t.close(); }
+  }, 240_000);
+
   boxIt("does not wait when the newest answer is saved", async () => {
     const { t, saves, turn, waits, told } = await twoTurns();
     try {
