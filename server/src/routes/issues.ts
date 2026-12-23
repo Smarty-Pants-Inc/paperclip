@@ -78,7 +78,7 @@ import { markIssueReadSchema } from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
-import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
+import { monitorPoliciesEqual, policiesDifferBesidesMonitor, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -5160,7 +5160,10 @@ export function issueRoutes(
     // Fork: the system resumes a crashed conversation by itself. A message, a document or a work product decides nothing
     // about the task, so it does not end that plan: without the hold every automatic start is refused.
     // Clients often send every field, so a repeated blocker list or policy is no decision either: only a changed one is.
-    const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds || input.changes?.executionPolicy
+    // The task's timer is stored in its policy. It says when to look again, so a change of the timer alone is no decision.
+    const policy = input.changes?.executionPolicy;
+    const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
+      || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
     if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
 
