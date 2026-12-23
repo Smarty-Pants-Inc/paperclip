@@ -7,7 +7,7 @@ import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { ABANDONED_WORKSPACE_FILES_RETENTION_MS } from "./remote-workspace-epoch-abandonment.js";
-import { homeSaveStepOf, type HomeLeftOut, type HomeSaveStep } from "./native-runtime/native-home-limit.fork.js";
+import { homeSaveStepOf, type HomeLeftOut, type HomeNotSaved, type HomeSaveStep } from "./native-runtime/native-home-limit.fork.js";
 
 export const HOME_LEFT_OUT_KEY = "nativeHomeLeftOut";
 export const HOME_LEFT_OUT_RELEASED_REASON = "home_left_out_released";
@@ -53,13 +53,14 @@ export async function homeSaveStepOfSandbox(db: Pick<Db, "select">, box: Box): P
 
 /** What the stamp of a save adds to its lease. Only the sandbox that the save was made from still has the folders. */
 export async function homeLeftOutStamp(db: Pick<Db, "select">, box: Box & { agentId: string },
-  manifest: { sourceProviderLeaseId: string; completedAt: string; homeLeftOut?: HomeLeftOut }): Promise<Record<string, Mark>> {
-  if (!manifest.homeLeftOut || manifest.sourceProviderLeaseId !== box.providerLeaseId) return {};
+  manifest: { sourceProviderLeaseId: string; completedAt: string; homeNotSaved?: HomeNotSaved }): Promise<Record<string, Mark>> {
+  const leftOut = manifest.homeNotSaved?.leftOut;
+  if (!leftOut || manifest.sourceProviderLeaseId !== box.providerLeaseId) return {};
   const [before] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
     .where(and(eq(environmentLeases.companyId, box.companyId), eq(environmentLeases.providerLeaseId, box.providerLeaseId), marked()))
     .orderBy(desc(field("savedAt"))).limit(1);
   const told = readMark(before?.metadata)?.told;
-  return { [HOME_LEFT_OUT_KEY]: { ...manifest.homeLeftOut, agentId: box.agentId, savedAt: manifest.completedAt,
+  return { [HOME_LEFT_OUT_KEY]: { ...leftOut, agentId: box.agentId, savedAt: manifest.completedAt,
     retainUntil: new Date(Date.parse(manifest.completedAt) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString(), ...(told ? { told } : {}) } };
 }
 

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
-import { homeFoldersLeftOut, homeLeftOutEntries, homePackageBrokeOff, homeSaveStepOf, measureHomeLeftOut, nativeHomeLimit, slowSandboxes, type HomeSaveStep, type HomeUnit } from "./native-home-limit.fork.js";
+import { homeFoldersLeftOut, homeEntriesNotSaved, homePackageBrokeOff, homeSaveStepOf, measureHome, nativeHomeLimit, slowSandboxes, type HomeSaveStep, type HomeUnit } from "./native-home-limit.fork.js";
 import { syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
 
 const run = promisify(execFile), roots: string[] = [], real = { ...nativeHomeLimit }, home = "pi-sessions/one/pi-home";
@@ -30,8 +30,9 @@ async function box(files: Record<string, number>) {
   }
   return root;
 }
-const measure = (root: string, runner = { execute: execute() }, excludeEntries: string[] = [], step: HomeSaveStep = 0) =>
-  measureHomeLeftOut({ runner, stateDirectory: root, home, excludeEntries, step });
+const all = (root: string, runner = { execute: execute() }, excludeEntries: string[] = [], step: HomeSaveStep = 0) =>
+  measureHome({ runner, stateDirectory: root, home, excludeEntries, step });
+const measure = async (...input: Parameters<typeof all>) => (await all(...input))?.leftOut;
 const inHome = (files: Record<string, number>) => Object.fromEntries(Object.entries(files).map(([path, bytes]) => [`${home}/${path}`, bytes]));
 const unit = (path: string, bytes: number, files = 1, copy = false): HomeUnit => ({ path, bytes, files, copy });
 
@@ -83,7 +84,7 @@ describe("a home measured in its sandbox", () => {
     } } as unknown as CommandManagedRuntimeRunner;
     const saved = await mkdtemp(join(tmpdir(), "home-saved-")); roots.push(saved);
     const out = async (excludeEntries: string[]) => { await syncRemoteRunnerDirectoryOut({ runner, sourcePath: root, targetPath: join(saved, "all/runner"), mode: 0o700, excludeEntries }); };
-    await out(homeLeftOutEntries(home, await measure(root)));
+    await out(homeEntriesNotSaved(home, await all(root)));
     await captureNativeHarnessArchive(join(saved, "all"), join(saved, "archive"));
     expect((await stat(join(saved, "all/runner", home, "data/one-large-file"))).size).toBe(300 * 1024 * 1024);
     expect((await stat(join(saved, "archive"))).size).toBeGreaterThan(300 * 1024 * 1024);
@@ -140,12 +141,24 @@ describe("a home measured in its sandbox", () => {
       expect([homeSaveStepOf(undefined), homeSaveStepOf({ ...first!, reason: "too_large" }), homeSaveStepOf(first), homeSaveStepOf(second)]).toEqual([0, 0, 1, 2]);
     } finally { slowSandboxes.delete("box"); }
   });
-  // Seen on a real conversation: 3,980 MB in 89,967 files, one checkout with its packages. It fits, and only trying shows whether in time.
-  it("goes along whole with 3,980 MB in 90,000 files", async () => {
-    const root = await box(inHome({ "scratch/notes.md": 5 }));
-    await run("sh", ["-c", 'mkdir -p "$1/.git" "$1/node_modules" && cd "$1/node_modules" && seq 89950 | xargs touch && truncate -s 3980M big', "fill", join(root, home, "scratch/app")]);
-    expect(await measure(root)).toBeUndefined();
-  }, 60_000);
+  // Seen on a real conversation: one checkout with 3.1 GB of packages, 3,980 MB in 89,967 files in all.
+  it("goes along without the packages of a checkout, and with the checkout itself", async () => {
+    const root = await box(inHome({ "scratch/app/package.json": 2, "scratch/app/src/a.ts": 5, "scratch/app/packages/ui/package.json": 2, "scratch/app/packages/ui/node_modules/b/index.js": 1,
+      // Not of a checkout, or not only packages: they stay.
+      ".bun/install/global/package.json": 2, ".bun/install/global/node_modules/tool/cli.js": 3, "package.json": 2, "node_modules/own/cli.js": 3,
+      "scratch/kept/package.json": 2, "scratch/kept/node_modules/patched/index.js": 4, "scratch/none/node_modules/c/index.js": 1 }));
+    const git = (at: string, ...args: string[]) => run("git", ["-C", join(root, home, at), "-c", "user.name=a", "-c", "user.email=a@b", ...args]);
+    await run("sh", ["-c", 'mkdir -p "$1/node_modules" && cd "$1/node_modules" && seq 100001 | xargs touch && truncate -s 3100M big', "fill", join(root, home, "scratch/app")]);
+    for (const at of ["scratch/app", "scratch/kept", "scratch/none"]) await git(at, "init", "-q");
+    await git("scratch/kept", "add", "-f", "."); await git("scratch/kept", "commit", "-qm", "one");
+    const notSaved = await all(root);
+    expect(notSaved).toEqual({ packages: ["scratch/app/node_modules", "scratch/app/packages/ui/node_modules"] });
+    const saved = await mkdtemp(join(tmpdir(), "home-saved-")); roots.push(saved);
+    const { stdout } = await run("tar", [...homeEntriesNotSaved(home, notSaved).map(entry => `--exclude=./${entry}`), "-cf", join(saved, "a.tar"), "-C", root, "."]).then(() => run("tar", ["-tf", join(saved, "a.tar")]));
+    for (const path of ["scratch/app/src/a.ts", "scratch/app/.git/HEAD", "scratch/app/packages/ui/package.json", "scratch/kept/node_modules/patched/index.js", "scratch/none/node_modules/c/index.js", "node_modules/own/cli.js",
+      ".bun/install/global/node_modules/tool/cli.js"]) expect(stdout).toContain(`./${home}/${path}\n`);
+    expect(stdout).not.toContain("scratch/app/node_modules");
+  }, 90_000);
   // Seen on a real conversation of 0.6 MB: two checkouts with their packages, 262,044 files and 11.6 GB.
   it("lists 262,044 files in well under a minute and names the two checkouts", async () => {
     const root = await box(inHome({ "scratch/notes.md": 5 }));
@@ -156,7 +169,7 @@ describe("a home measured in its sandbox", () => {
     const started = Date.now(), leftOut = await measure(root), took = Date.now() - started;
     process.stdout.write(`LISTED 262,000 files in ${took} ms\n`);
     expect(leftOut).toEqual({ reason: "too_large", paths: ["scratch/pc", "scratch/up"], missed: [] });
-    expect(homeLeftOutEntries(home, leftOut)).toEqual([`${home}/scratch/pc`, `${home}/scratch/up`]);
+    expect(homeEntriesNotSaved(home, { leftOut, packages: [] })).toEqual([`${home}/scratch/pc`, `${home}/scratch/up`]);
     expect(took).toBeLessThan(30_000);
   }, 180_000);
 });

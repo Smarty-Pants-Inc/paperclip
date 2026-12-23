@@ -56,7 +56,7 @@ describeEmbeddedPostgres("a conversation whose agent's home is too large for a s
   function save() {
     const manifest = execFileSync("find", [t.controller, "-path", "*/failover-backups/current/manifest.json"], { encoding: "utf8" }).trim();
     const home = execFileSync("find", [join(dirname(manifest), "runner"), "-name", "pi-home"], { encoding: "utf8" }).trim();
-    return { leftOut: JSON.parse(readFileSync(manifest, "utf8")).homeLeftOut as { reason: string; paths: string[] } | undefined,
+    return { leftOut: JSON.parse(readFileSync(manifest, "utf8")).homeNotSaved?.leftOut as { reason: string; paths: string[] } | undefined,
       holds: (path: string) => existsSync(join(home, path)), size: (path: string) => statSync(join(home, path)).size };
   }
   /** What an unfinished save would leave: its copy in a box, on this server's disk, or its archive. */

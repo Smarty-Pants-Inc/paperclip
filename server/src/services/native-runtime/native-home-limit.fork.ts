@@ -21,13 +21,15 @@ export const HOME_ALWAYS_SAVED: readonly string[] = ["agent", "config", ".config
 const STATE = ".local/state";
 /** Folders a tool fills again by itself. A person is not told about them. */
 const REFILLED = new Set(["node_modules", ".cache", "cache", ".npm", ".bun", ".cargo", ".rustup", ".local"]);
-const LISTED = 400;
+const LISTED = 400, CHECKOUTS = 200;
 
 /** What a save doesn't hold of the home. `missed`: those a person might miss. */
 export type HomeLeftOut = { reason: "too_large" | "not_measured" | "too_slow"; paths: string[]; missed: string[] };
 /** An entry of the home, or an entry of a folder in it, with everything below it. `copy`: it is a work copy of a repository.
  * `own`: it holds session files of a program. */
 export type HomeUnit = { bytes: number; files: number; copy: boolean; own?: boolean; path: string };
+/** What of the home a save doesn't hold. `packages`: those of a checkout, which its package manager fetches again (measureHome). */
+export type HomeNotSaved = { leftOut?: HomeLeftOut; packages: string[] };
 /** What the last packages from one sandbox say about the next: all that fits, the conversation with the program's own folder and
  * settings, or the conversation's file alone. */
 export type HomeSaveStep = 0 | 1 | 2;
@@ -43,7 +45,8 @@ export const piHomeDirectory = (normalizedSessionId: string) =>
   `pi-sessions/${createHash("sha256").update(normalizedSessionId).digest("hex")}/pi-home`;
 
 /** Those folders as a checkpoint leaves them out. */
-export const homeLeftOutEntries = (home: string, leftOut: HomeLeftOut | undefined) => leftOut?.paths.map(path => posix.join(home, path)) ?? [];
+export const homeEntriesNotSaved = (home: string, notSaved: HomeNotSaved | undefined) =>
+  [...notSaved?.packages ?? [], ...notSaved?.leftOut?.paths ?? []].map(path => posix.join(home, path));
 
 /** The conversation alone: all of the home stays out, but for what is always saved and the folders with session files (`own`; `beside`
  * is what lies next to them). The last step leaves that out as well; the program's driver makes its folder and settings anew at every launch. */
@@ -107,9 +110,13 @@ export const homeSaveStepOf = (leftOut: HomeLeftOut | null | undefined): HomeSav
  * Measures the Runner's directory in the sandbox, by names and sizes only, and says what of the home has to stay out of its save.
  * One command, and it writes nothing. A listing that fails or takes too long leaves the home out, never the conversation. After a
  * package that broke off (`step`) it doesn't measure again.
+ *
+ * The packages of a checkout never go along: node_modules beside a package.json, as in a work folder's own save
+ * (EXCLUDED_DEPENDENCY_MARKERS), only inside a repository in the home and only when Git tracks nothing in it. A tool's global
+ * folder can look the same but is in no repository: the programs an agent installed for itself stay.
  */
-export async function measureHomeLeftOut(input: { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string; home: string;
-  excludeEntries: readonly string[]; step?: HomeSaveStep; onSize?: (size: { bytes: number; files: number }) => void }): Promise<HomeLeftOut | undefined> {
+export async function measureHome(input: { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string; home: string;
+  excludeEntries: readonly string[]; step?: HomeSaveStep; onSize?: (size: { bytes: number; files: number }) => void }): Promise<HomeNotSaved | undefined> {
   const skipped = input.excludeEntries.map(entry => `-path ${quoted(`./${entry}`)}`).join(" -o ");
   const enter = `export LC_ALL=C; cd ${quoted(input.stateDirectory)} || exit 1; test -d ${quoted(`./${input.home}`)} || exit 0; `
     + `ls -A ${quoted(`./${input.home}`)} | sed 's/^/name /'; (cd ${quoted(`./${input.home}`)} && test -d ${STATE} || exit 0; ls -A .local | sed 's|^|beside .local/|'; `
@@ -121,13 +128,21 @@ export async function measureHomeLeftOut(input: { runner: Pick<CommandManagedRun
     + `-v maxbytes=${nativeHomeLimit.maxBytes} -v maxfiles=${nativeHomeLimit.maxFiles} '`
     + `$1 == "end" { late = $2 == 124; ended = 1; next } `
     + `{ size = $1 == "f" ? $2 : 0; path = $0; sub(/^[^ ]* [^ ]* /, "", path); bytes += size; files++; if (index(path, home) != 1) next; `
-    + `n = split(substr(path, length(home) + 1), p, "/"); s[p[1]] += size; c[p[1]]++; `
+    + `rel = substr(path, length(home) + 1); at = index("/" rel "/", "/node_modules/"); `
+    + `if (at) { dir = substr(rel, 1, at - 2); if (at > 2) { mod = dir "/node_modules"; ms[mod] += size; mc[mod]++; if (rel == mod && $1 != "d") delete mc[mod] } } `
+    + `else if (rel ~ /\\/\\.git$/) repo[substr(rel, 1, length(rel) - 5)] = 1; else if ($1 == "f" && rel ~ /\\/package\\.json$/) pkg[substr(rel, 1, length(rel) - 13)] = 1; `
+    + `n = split(rel, p, "/"); s[p[1]] += size; c[p[1]]++; `
     + `if (n > 1) { u = p[1] "/" p[2]; s[u] += size; c[u]++; if (p[2] == ".git") copy[p[1]] = 1; else if (n > 2 && p[3] == ".git") copy[u] = 1; `
     + `if (n > 2 && u == "${STATE}") { u = u "/" p[3]; s[u] += size; c[u]++; if (path ~ /\\.jsonl$/ || path ~ /\\/sessions?\\//) own[u] = 1 } } } `
-    + `END { if (!ended || late) { print "late"; exit } printf "total %.0f %d\\n", bytes, files; `
+    + `END { if (!ended || late) { print "late"; exit } `
+    + `for (mod in mc) { dir = substr(mod, 1, length(mod) - 13); if (!(dir in pkg)) continue; for (up = dir; up != "" && !(up in repo);) if (!sub(/\\/[^\\/]*$/, "", up)) up = ""; `
+    + `if (up != "") printf "packages %.0f %d %s\\n", ms[mod], mc[mod], mod } printf "total %.0f %d\\n", bytes, files; `
     // Only a home that is too large has to be looked at more closely.
     + `if (bytes > maxbytes || files > maxfiles) for (u in s) printf "%s %.0f %d %d %s\\n", (u in own) ? "own" : "unit", s[u], c[u], (u in copy), u }' | `
-    + `{ units=$(cat); printf '%s\\n' "$units" | grep -v '^unit'; for by in 2 3; do `
+    + `{ units=$(cat); printf '%s\\n' "$units" | grep -v '^unit\\|^packages'; `
+    + `printf '%s\\n' "$units" | grep '^packages' | sort -k2,2rn | head -n ${CHECKOUTS} | while read -r word size count path; do `
+    + `if out=$(cd ${quoted(`./${input.home}`)} && cd "./\${path%/node_modules}" && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 `
+    + `git -c core.fsmonitor=false -c core.hooksPath=/dev/null ls-files -- node_modules 2>/dev/null) && test -z "$out"; then printf 'packages %s %s %s\\n' "$size" "$count" "$path"; fi; done; for by in 2 3; do `
     + `printf '%s\\n' "$units" | grep '^unit.*/' | sort -k$by,\${by}rn | head -n ${LISTED}; `
     + `printf '%s\\n' "$units" | grep '^unit' | grep -v / | sort -k$by,\${by}rn | head -n ${LISTED}; done; }; exit 0`;
   const ask = async (script: string, timeoutMs: number) => {
@@ -141,15 +156,24 @@ export async function measureHomeLeftOut(input: { runner: Pick<CommandManagedRun
   if (!lines.length || lines.includes("unsupported")) return undefined;
   const after = (word: string) => lines.filter(line => line.startsWith(`${word} `)).map(line => line.slice(word.length + 1));
   const names = after("name"), alone = (reason: HomeLeftOut["reason"], all = false) => conversationAlone(reason, names, all, after("kept"), after("beside"));
-  if (input.step) return alone("too_slow", input.step === 2);
+  if (input.step) return { leftOut: alone("too_slow", input.step === 2), packages: [] };
   const total = /^total (\d+) (\d+)$/.exec(lines.find(line => line.startsWith("total ")) ?? "");
-  if (!total) return alone("not_measured");
-  const units = new Map<string, HomeUnit>();
+  if (!total) return { leftOut: alone("not_measured"), packages: [] };
+  const size = { bytes: Number(total[1]), files: Number(total[2]) }, units = new Map<string, HomeUnit>(), packages: string[] = [];
   for (const line of lines) {
     const [, kind, size, count, copy, path] = /^(unit|own) (\d+) (\d+) ([01]) (.+)$/.exec(line) ?? [];
     if (path) units.set(path, { bytes: Number(size), files: Number(count), copy: copy === "1", own: kind === "own", path });
   }
-  const size = { bytes: Number(total[1]), files: Number(total[2]) };
+  for (const line of after("packages")) {
+    const [, bytes, files, path] = /^(\d+) (\d+) (.+)$/.exec(line) ?? [];
+    if (!path || !canStayOut(path)) continue;
+    packages.push(path);
+    for (const from of [size, ...[...units.values()].filter(unit => path === unit.path || path.startsWith(`${unit.path}/`))]) { from.bytes -= Number(bytes); from.files -= Number(files); }
+    units.delete(path);
+  }
   input.onSize?.(size);
-  return homeFoldersLeftOut(size, [...units.values()], names);
+  const leftOut = homeFoldersLeftOut(size, [...units.values()], names);
+  // What lies in a folder that stays out as a whole needs no word of its own.
+  const own = packages.filter(path => !leftOut?.paths.some(folder => path.startsWith(`${folder}/`))).sort();
+  return leftOut || own.length ? { ...leftOut ? { leftOut } : {}, packages: own } : undefined;
 }
