@@ -120,8 +120,24 @@ impl Machine {
         }
     }
 
+    /// The state directory under a name that nothing was saved to in this process, as a Runner that starts again finds it.
+    fn as_after_a_restart(&self) -> DurableRunnerConfig {
+        let name = self.root.join("home-after-a-restart");
+        symlink(self.root.join("home"), &name).unwrap();
+        DurableRunnerConfig {
+            state_dir: name.join("state"),
+            ..self.config()
+        }
+    }
+
     /// A Runner with an open conversation.
     fn opened(&self) -> NativeProviderCommandExecutor {
+        let mut runner = self.prepared();
+        send(&mut runner, 2, "session.open", json!({})).unwrap();
+        runner
+    }
+
+    fn prepared(&self) -> NativeProviderCommandExecutor {
         let mut runner =
             NativeProviderCommandExecutor::with_runner_config(&self.state_dir(), &self.config());
         let provider = json!({"kind": "pi_rpc", "provider": "pi_rpc", "driver": "pi_rpc", "providerVersion": "pi-rpc-v1",
@@ -129,7 +145,6 @@ impl Machine {
             "args": ["--state-file", self.root.join("provider.json"), "--durable-turn-ids"], "cwd": self.root,
             "model": "example/model", "instructions": "Answer the person.", "approvalPolicy": "never"});
         send(&mut runner, 1, "run.prepare", json!({"provider": provider})).unwrap();
-        send(&mut runner, 2, "session.open", json!({})).unwrap();
         runner
     }
 }
@@ -277,4 +292,133 @@ fn a_disk_that_does_not_come_back_is_still_an_error() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn the_first_save_of_a_runner_that_started_again_waits_as_well() {
+    // The journal.
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    store.load_or_create(&machine.config()).unwrap();
+    let config = machine.as_after_a_restart();
+    let store = DurableStateStore::new(&config.state_dir).unwrap();
+    let (mut state, recovered) = store.load_or_create(&config).unwrap();
+    assert!(recovered);
+    state.reconnect_count = 7;
+    while_away(&machine, || store.save(&state)).unwrap();
+    assert_eq!(machine.at_home("runner-state.json")["reconnectCount"], 7);
+
+    // The conversation.
+    let machine = Machine::new();
+    machine.prepared().shutdown().unwrap();
+    let config = machine.as_after_a_restart();
+    let mut runner = NativeProviderCommandExecutor::with_runner_config(&config.state_dir, &config);
+    assert!(runner.poll_events().unwrap().is_empty());
+    while_away(&machine, || send(&mut runner, 2, "session.open", json!({}))).unwrap();
+    assert_eq!(
+        machine.at_home("codex-provider-state.json")["lifecycle"],
+        "session_open"
+    );
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn a_disk_that_comes_back_with_an_older_save_of_this_runner_gets_the_new_one() {
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    let file = machine.disks[0].join("state/runner-state.json");
+    let older = fs::read(&file).unwrap();
+    for count in 1..4 {
+        state.reconnect_count = count;
+        store.save(&state).unwrap();
+    }
+    state.reconnect_count = 7;
+    fs::write(&file, &older).unwrap();
+    while_away(&machine, || store.save(&state)).unwrap();
+    assert_eq!(machine.at_home("runner-state.json")["reconnectCount"], 7);
+
+    // The conversation.
+    let machine = Machine::new();
+    let mut runner = machine.prepared();
+    let file = machine.disks[0].join("state/codex-provider-state.json");
+    let older = fs::read(&file).unwrap();
+    send(&mut runner, 2, "session.open", json!({})).unwrap();
+    fs::write(&file, &older).unwrap();
+    while_away(&machine, || {
+        send(&mut runner, 3, "turn.start", json!({"text": "Go on."}))
+    })
+    .unwrap();
+    assert_eq!(
+        machine.at_home("codex-provider-state.json")["activeProviderTurnId"],
+        "provider-turn-1"
+    );
+    runner.shutdown().unwrap();
+}
+
+/// The path shows the disk below for longer than the wait for a steady one, and this Runner, alone, goes on saving there. Its home
+/// then comes back with what it had saved on it before.
+#[test]
+fn a_home_that_comes_back_after_many_saves_on_the_disk_below_is_still_its_own() {
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    let mut save = |count: u64| {
+        state.reconnect_count = count;
+        store.save(&state)
+    };
+    save(1).unwrap();
+    for time in 1..3 {
+        machine.show(&machine.disks[1]);
+        for count in 0..100 {
+            save(time * 1_000 + count).unwrap();
+        }
+        machine.show(&machine.disks[0]);
+        save(time * 1_000 + 500).unwrap();
+        assert_eq!(
+            machine.at_home("runner-state.json")["reconnectCount"],
+            time * 1_000 + 500
+        );
+    }
+
+    // The conversation.
+    let machine = Machine::new();
+    let mut runner = machine.opened();
+    machine.show(&machine.disks[1]);
+    // Every message is a turn, and every turn several saves.
+    let mut turns = 0;
+    let mut turn = |runner: &mut NativeProviderCommandExecutor| {
+        turns += 1;
+        send(runner, 2 + turns, "turn.start", json!({"text": "Go on."})).unwrap();
+        let mut ended = false;
+        while !ended {
+            let events = runner.poll_events().unwrap();
+            runner.acknowledge_events(events.len()).unwrap();
+            ended = events
+                .iter()
+                .any(|event| event.event_type == "turn.completed");
+        }
+    };
+    for _ in 0..40 {
+        turn(&mut runner);
+    }
+    machine.show(&machine.disks[0]);
+    turn(&mut runner);
+    assert_eq!(
+        machine.at_home("codex-provider-state.json")["completedProviderTurnId"],
+        "provider-turn-41"
+    );
+    runner.shutdown().unwrap();
+}
+
+/// Does `act` while the disk is away for a good second.
+fn while_away<T>(machine: &Machine, act: impl FnOnce() -> T) -> T {
+    machine.show(&machine.root.join("nothing"));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(AWAY);
+            machine.show(&machine.disks[0]);
+        });
+        act()
+    })
 }

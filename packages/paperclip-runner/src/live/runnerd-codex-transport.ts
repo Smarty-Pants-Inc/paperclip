@@ -3201,6 +3201,13 @@ function readMaintenanceState(root: string) {
   };
 }
 
+/** Fork: no provider process and no turn, as a stop leaves it. A Runner that told the end of a turn an earlier program had left
+ * open leaves the same, but keeps that program's lifecycle, so that an earlier program goes on refusing the conversation. */
+export function savedProviderIsStopped(provider: Record<string, unknown>): boolean {
+  return provider.lifecycle === "prepared" || (provider.lifecycle === "reconciliation_required"
+    && provider.freshSessionRequired === true && provider.activeProviderTurnId == null);
+}
+
 /** An exact completed receipt is delivery evidence, never launch authority.
  * The caller must additionally own the preceding retired maintenance epoch. */
 function completedMaintenanceTerminalReceipt(
@@ -3218,7 +3225,7 @@ function completedMaintenanceTerminalReceipt(
     Number(pending.controllerSeq) <= 0 ||
     pending.controllerSeq !== state.runner.lastControllerCommandSeq ||
     state.runner.pendingProviderCleanup != null ||
-    state.provider.lifecycle !== "prepared" ||
+    !savedProviderIsStopped(state.provider) || // Fork
     state.provider.activeProviderTurnId != null ||
     !Array.isArray(commands)
   )
@@ -3328,7 +3335,7 @@ function assertMaintenanceBinding(
       allowRestoringOpen
         ? ["turn_active", "prepared", "session_open"]
         : ["turn_active", "prepared"]
-    ).includes(String(state.provider.lifecycle))
+    ).includes(String(state.provider.lifecycle)) && !savedProviderIsStopped(state.provider) // Fork
   )
     throw maintenanceDenied();
 }
@@ -4010,7 +4017,7 @@ async function settleRetainedRunnerdSessionOwned(
       completedTerminalEpochFingerprint = settled.fingerprint;
     }
     if (
-      settled.provider.lifecycle === "prepared" &&
+      savedProviderIsStopped(settled.provider) && // Fork
       settled.runner.pendingTerminalDelivery == null &&
       settled.runner.pendingProviderCleanup == null &&
       stopProven &&

@@ -127,6 +127,7 @@ export {
   settleRetainedRunnerdSession,
   retainedRunnerdCleanupProofIsCurrent,
   retainedRunnerdMaintenanceIsIdle,
+  savedProviderIsStopped,
   type RetainedRunnerdCleanupProof,
   type RetainedRunnerdMaintenanceEpochReceipt,
   type RunnerdCodexTransport,

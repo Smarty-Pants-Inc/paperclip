@@ -1,12 +1,14 @@
 //! Atomic replacement when a restoring filesystem temporarily rejects rename.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::durable::DurableRunnerError;
+use sha2::{Digest, Sha256};
+
+use crate::durable::{open_private_regular_file, DurableRunnerError};
 
 static EXDEV_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -147,6 +149,173 @@ const DISK_RETURN_BUDGET: Duration = EXDEV_RETRY_BUDGET;
 /// Fork: a disk counts as back once its path has shown the same device for this long.
 const DISK_STEADY: Duration = Duration::from_millis(500);
 
+/// Fork: a digest of a saved file's whole content.
+pub(crate) type StateDigest = [u8; 32];
+
+pub(crate) fn state_digest(bytes: &[u8]) -> StateDigest {
+    Sha256::digest(bytes).into()
+}
+
+/// Fork: the contents this Runner read or wrote last, newest last. More than one, because a disk can come back with an older one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LastContents {
+    contents: std::collections::VecDeque<StateDigest>,
+    /// A save has found another writer's state. From then on every save asks, not only one that is made again: the save after a
+    /// refused one, such as the end of a turn, would go over that state otherwise.
+    met_another: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The last one on each disk. While a path shows the disk below, any number of saves can go there; the home then comes back
+    /// with what this Runner had saved on it before.
+    on_disk: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, StateDigest>>>,
+}
+
+#[cfg(unix)]
+fn disk_of(metadata: &fs::Metadata) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::dev(metadata))
+}
+
+#[cfg(not(unix))]
+fn disk_of(_metadata: &fs::Metadata) -> Option<u64> {
+    None
+}
+
+impl LastContents {
+    fn disks(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, StateDigest>> {
+        self.on_disk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Like `add`, for a content just read from `file`.
+    pub(crate) fn add_read(&mut self, content: StateDigest, file: &fs::File) {
+        if let Some(disk) = file.metadata().ok().as_ref().and_then(disk_of) {
+            self.disks().insert(disk, content);
+        }
+        self.add(content);
+    }
+
+    pub(crate) fn add(&mut self, content: StateDigest) {
+        if self.contents.len() == 64 {
+            self.contents.pop_front();
+        }
+        self.contents.push_back(content);
+    }
+}
+
+/// Fork: the only contents that a repeated save may replace: what this Runner read or wrote last, and what it is saving now, which
+/// its first try can have left there. No lock keeps another Runner out of the directory, and while a save waits for its disk
+/// another one can take the session over and save what it has done.
+pub(crate) struct OwnContents {
+    pub(crate) before: LastContents,
+    pub(crate) saving: StateDigest,
+}
+
+impl OwnContents {
+    fn found(&self, file: &Path) -> io::Result<Option<(StateDigest, Option<u64>)>> {
+        let mut bytes = Vec::new();
+        let disk = match open_private_regular_file(file) {
+            Ok(mut file) => {
+                file.read_to_end(&mut bytes)?;
+                disk_of(&file.metadata()?)
+            }
+            // A disk that took the place of the other one for good has no file yet; that is nobody's.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some((state_digest(&bytes), disk)))
+    }
+
+    fn may_replace(&self, file: &Path) -> io::Result<()> {
+        match self.found(file)? {
+            Some((found, disk))
+                if found != self.saving
+                    && !self.before.contents.contains(&found)
+                    && disk.is_none_or(|disk| self.before.disks().get(&disk) != Some(&found)) =>
+            {
+                self.before.met_another.store(true, Ordering::Relaxed);
+                Err(io::Error::other(
+                    "the saved state belongs to another writer now and was left as it is",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn is_saved(&self, file: &Path) -> bool {
+        self.found(file)
+            .is_ok_and(|found| found.is_some_and(|(found, _)| found == self.saving))
+    }
+
+    /// Like [`rename_replace_retrying_exdev`]. With `ask`, and before every further try, the file must still be this Runner's own.
+    pub(crate) fn rename_replace(
+        &self,
+        temporary: &Path,
+        target: &Path,
+        ask: bool,
+    ) -> io::Result<()> {
+        let mut ask = ask || self.before.met_another.load(Ordering::Relaxed);
+        let started = Instant::now();
+        rename_replace_retrying_exdev_with(
+            temporary,
+            target,
+            EXDEV_RETRY_BUDGET,
+            |source, destination| {
+                if std::mem::replace(&mut ask, true) {
+                    self.may_replace(destination)?;
+                }
+                // A rename never leaves the disk of its source.
+                let disk = fs::metadata(source).ok().as_ref().and_then(disk_of);
+                fs::rename(source, destination)?;
+                if let Some(disk) = disk {
+                    self.before.disks().insert(disk, self.saving);
+                }
+                Ok(())
+            },
+            std::thread::sleep,
+            || started.elapsed(),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn device(directory: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(directory).ok().map(|metadata| metadata.dev())
+}
+
+#[cfg(unix)]
+fn saved_on() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, u64>>
+{
+    SAVED_ON
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Fork: reads a saved state and remembers the disk it was on, so that the first save of a Runner that started again is held to
+/// it like every later one.
+#[cfg(unix)]
+pub(crate) fn read_on_its_disk<T, E>(
+    file: &Path,
+    read: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let directory = file.parent().unwrap_or(file);
+    let before = device(directory);
+    let state = read()?;
+    if let (Some(before), Some(after)) = (before, device(directory)) {
+        if before == after {
+            saved_on().insert(directory.to_path_buf(), after);
+        }
+    }
+    Ok(state)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_on_its_disk<T, E>(
+    _file: &Path,
+    read: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    read()
+}
+
 /// Fork: on a restoring machine the program behind the disk can end and be started again. For about a second every path
 /// fails, and just before it is back the path shows the disk below for a moment: a save succeeds there and is then covered
 /// for good. So a save counts only when its directory showed the same device before and after it, the one of the last save.
@@ -154,25 +323,27 @@ const DISK_STEADY: Duration = Duration::from_millis(500);
 /// save is good. A disk that does not come back is an error, also when the save had ended well just before it went: then
 /// nobody can say where the file is. The disk that is whole at last is another device too: that costs one such wait and no
 /// second save.
+///
+/// A save that is made again, or on another disk than the last one, goes only over this Runner's own contents: `save` is told
+/// to ask right before it replaces the file. A save that finds another writer's state there leaves it and is an error, never a
+/// success. The first try on the disk of the last save goes over what is there, as before: a second start that was refused
+/// leaves its note in the file of the Runner that lives, and must not end it.
 #[cfg(unix)]
 pub(crate) fn save_on_a_returning_disk(
     file: &Path,
-    is_there: impl Fn() -> bool,
-    mut save: impl FnMut() -> Result<(), DurableRunnerError>,
+    own: &OwnContents,
+    mut save: impl FnMut(bool) -> Result<(), DurableRunnerError>,
 ) -> Result<(), DurableRunnerError> {
-    use std::os::unix::fs::MetadataExt;
     let directory = file.parent().unwrap_or(file);
-    let device = || fs::metadata(directory).ok().map(|metadata| metadata.dev());
-    let saved_on = || {
-        SAVED_ON
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
+    let device = || device(directory);
+    let is_there = || own.is_saved(file);
     let mut expected = saved_on().get(directory).copied();
+    let mut again = false;
     let started = Instant::now();
     loop {
         let before = device();
-        let result = save();
+        let result = save(again || (expected.is_some() && before != expected));
+        again = true;
         let after = device();
         let steady = expected.is_none() || (before == expected && after == expected);
         let mut good = steady;
@@ -217,10 +388,10 @@ pub(crate) fn save_on_a_returning_disk(
 #[cfg(not(unix))]
 pub(crate) fn save_on_a_returning_disk(
     _file: &Path,
-    _is_there: impl Fn() -> bool,
-    mut save: impl FnMut() -> Result<(), DurableRunnerError>,
+    _own: &OwnContents,
+    mut save: impl FnMut(bool) -> Result<(), DurableRunnerError>,
 ) -> Result<(), DurableRunnerError> {
-    save()
+    save(false)
 }
 
 #[cfg(test)]
@@ -292,8 +463,11 @@ mod tests {
         let save = |bytes: &[u8], and_then: &dyn Fn()| {
             save_on_a_returning_disk(
                 &file,
-                || fs::read(&file).is_ok_and(|saved| saved == bytes),
-                || {
+                &OwnContents {
+                    before: LastContents::default(),
+                    saving: state_digest(bytes),
+                },
+                |_| {
                     fs::write(&file, bytes).unwrap();
                     and_then();
                     Ok(())

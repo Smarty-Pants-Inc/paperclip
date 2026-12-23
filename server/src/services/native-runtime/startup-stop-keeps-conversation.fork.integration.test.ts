@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -32,6 +32,7 @@ describeEmbeddedPostgres("a person's Stop while a run is still starting (fork)",
     const agentId = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), hold = join(root, "hold"), held = join(root, "held");
+    const slow = join(root, "slow"), reading = join(root, "reading");
     await mkdir(root);
     await writeFile(calls, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -65,6 +66,8 @@ createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start' || method === 'thread/resume') appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
+  // The sandbox's disk is still coming back: the saved conversation can't be read while the file 'slow' is there. 'reading' says so.
+  if (method === 'thread/resume' && existsSync(${JSON.stringify(slow)})) return writeFileSync(${JSON.stringify(reading)}, '');
   child.stdin.write(line+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -96,7 +99,7 @@ child.on('exit', code => process.exit(code ?? 0));
         const bundle = createRunnerdCodexTransport({
           ...(provider === "pi_rpc" ? { provider: "pi_rpc" as const, piProxyPath: proxy, piRpcModel: model, codexCommand: fakeCodexAppServer }
             : { codexCommand: proxy }),
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [],
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [], sandboxDiskRestoring: () => existsSync(slow),
           stateDirectory: join(root, execution.session.normalizedSessionId!),
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
@@ -188,6 +191,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, comment, stop, commentThenStopWhileStarting,
       newSessionLine, providerWork, hold: () => writeFile(hold, ""), held: () => existsSync(held),
+      diskIsSlow: () => writeFile(slow, ""), diskIsBack: () => rm(slow), reading: () => existsSync(reading),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
   type Task = Awaited<ReturnType<typeof task>>;
@@ -286,4 +290,30 @@ child.on('exit', code => process.exit(code ?? 0));
     expectContinuationOf(next, stopped.id);
     await expectNewConversation(t, next);
   }, 180_000);
+
+  // The server waits up to 162 s for such a start. A person who presses Stop doesn't.
+  realProcessIt.each(["per_turn", "warm"] as const)(
+    "(e) a person's Stop while Pi waits for the sandbox's disk ends the start, and the next message goes on in the same conversation (%s Runner)",
+    async lifecycle => {
+      const t = await task({ lifecycle });
+      await t.diskIsSlow();
+      const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+      await waitForCondition("Pi asks for the saved conversation", async () => t.reading(), 60_000);
+      const runId = (await t.runs()).find(run => run.id !== t.first.id)!.id, pressed = performance.now();
+      const answer = await t.stop(runId, t.avery), answered = performance.now() - pressed;
+      await draining;
+      const ended = performance.now() - pressed, stopped = (await t.runs()).find(run => run.id === runId)!;
+      expect({ status: answer.status, answered: answered < 20_000, ended: ended < 25_000 }, `${Math.round(answered)} ms, ${Math.round(ended)} ms, ${JSON.stringify(answer.body)}`)
+        .toEqual({ status: 200, answered: true, ended: true });
+      expect(stopped).toMatchObject({ status: "cancelled", resultJson: { cancelledByUserId: t.avery,
+        nativeCancellation: { scope: "run", dispatchState: "acknowledged" } } });
+      await t.diskIsBack();
+      await t.comment(t.avery, "Only April, please.");
+      const next = (await t.drain()).at(-1)!;
+      expect(next.status, next.error ?? "the next run").toBe("succeeded");
+      expect(next.sessionIdBefore).toBe(t.first.sessionIdAfter);
+      expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
+      expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+      expect(await t.newSessionLine(next.id)).toBe(false);
+    }, 240_000);
 });
