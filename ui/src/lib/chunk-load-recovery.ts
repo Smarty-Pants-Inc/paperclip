@@ -12,6 +12,9 @@ export const RELOAD_NAVIGATION_MAX_MS = 60_000;
 // waits longer for the rollout to settle; after the last one the error shows.
 export const RELOAD_DELAYS_MS = [0, 2_000, 5_000];
 
+// Fork: how often a page asks for the server before it reloads itself.
+export const SERVER_ASK_MS = 2_000;
+
 const CHUNK_LOAD_ERROR_PATTERNS = [
   /^Unable to preload CSS for /,
   /^Failed to fetch dynamically imported module/,
@@ -61,6 +64,8 @@ type ChunkLoadRecoveryOptions = {
   isOnline?: () => boolean;
   navigationEvents?: ReloadEventSource | null;
   unloadEvents?: ReloadEventSource | null;
+  /** Fork: whether the server answers. While it does not, a reload would replace the page by the front door's error. */
+  serverAnswers?: () => Promise<boolean>;
 };
 
 type ReloadNavigation = "unknown" | "started" | "blocked";
@@ -82,6 +87,15 @@ function browserSessionStorage(): ReloadStorage | null {
   }
 }
 
+async function browserServerAnswers(): Promise<boolean> {
+  try {
+    const { status } = await fetch("/api/health", { cache: "no-store", signal: AbortSignal.timeout(SERVER_ASK_MS * 5) });
+    return ![502, 503, 504].includes(status);
+  } catch {
+    return false;
+  }
+}
+
 export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) {
   const readStorage = options.storage ?? browserSessionStorage;
   const reload = options.reload ?? (() => window.location.reload());
@@ -97,6 +111,9 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   let abandoned: { at: number; outcome: ChunkLoadRecoveryOutcome } | null = null;
   let pendingReloadTimer: ReturnType<typeof setTimeout> | null = null;
   let abandonTimer: ReturnType<typeof setTimeout> | null = null;
+  // Asked from the moment the app starts the recovery on.
+  let serverAnswers: (() => Promise<boolean>) | undefined;
+  let askingForServer: symbol | null = null;
   let navigation: ReloadNavigation = "unknown";
   let stopWatchingNavigation: (() => void) | null = null;
   const abandonedListeners = new Set<() => void>();
@@ -162,6 +179,20 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     reload();
   }
 
+  /** Reloads once the server answers, however long that takes. */
+  async function reloadWhenServerAnswers(answers: () => Promise<boolean>) {
+    const asking = askingForServer = Symbol("asking for the server");
+    while (!(await answers())) {
+      if (askingForServer !== asking) return;
+      await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, SERVER_ASK_MS); });
+      if (askingForServer !== asking) return;
+    }
+    if (askingForServer !== asking) return;
+    askingForServer = null;
+    abandonTimer = globalThis.setTimeout(checkReload, RELOAD_ABANDONED_MS);
+    startReload();
+  }
+
   function checkReload() {
     if (navigation === "started") {
       abandonTimer = globalThis.setTimeout(
@@ -215,6 +246,18 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     }
     reloading = true;
     waitForReload(chunkError);
+    const answers = serverAnswers;
+    if (answers) {
+      if (delayMs > 0) {
+        pendingReloadTimer = globalThis.setTimeout(() => {
+          pendingReloadTimer = null;
+          void reloadWhenServerAnswers(answers);
+        }, delayMs);
+      } else {
+        void reloadWhenServerAnswers(answers);
+      }
+      return true;
+    }
     abandonTimer = globalThis.setTimeout(checkReload, delayMs + RELOAD_ABANDONED_MS);
     if (delayMs > 0) {
       pendingReloadTimer = globalThis.setTimeout(() => {
@@ -230,9 +273,10 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   // Stops a delayed retry that has not started yet, for example when the user
   // navigates away from the failed route. A started reload cannot be stopped.
   function cancelPendingChunkLoadReload(): boolean {
-    if (pendingReloadTimer === null) return false;
-    globalThis.clearTimeout(pendingReloadTimer);
+    if (pendingReloadTimer === null && askingForServer === null) return false;
+    if (pendingReloadTimer !== null) globalThis.clearTimeout(pendingReloadTimer);
     pendingReloadTimer = null;
+    askingForServer = null;
     if (abandonTimer !== null) globalThis.clearTimeout(abandonTimer);
     abandonTimer = null;
     reloading = false;
@@ -262,6 +306,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   }
 
   function startChunkLoadRecovery(target: Pick<Window, "addEventListener" | "removeEventListener"> = window) {
+    serverAnswers = options.serverAnswers;
     const onPreloadError = (event: Event) => {
       const payload = (event as Event & { payload?: unknown }).payload;
       if (!isOnline()) {
@@ -285,7 +330,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   };
 }
 
-const browserRecovery = createChunkLoadRecovery();
+const browserRecovery = createChunkLoadRecovery({ serverAnswers: browserServerAnswers });
 
 export const reloadForChunkLoadError = browserRecovery.reloadForChunkLoadError;
 export const cancelPendingChunkLoadReload = browserRecovery.cancelPendingChunkLoadReload;
