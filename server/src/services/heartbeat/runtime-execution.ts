@@ -332,19 +332,19 @@ function readClippedChatWakeComment(
 export async function dispatchWithAdmissionTiming<T>(
   runId: string,
   admit: (
-    providerDispatch: (markDispatchStarted: () => void) => Promise<T>,
+    providerDispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
   ) => Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }>,
-  dispatch: (markDispatchStarted: () => void) => Promise<T>,
+  dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
 ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> {
   const admissionStartedAtMs = Date.now();
-  const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
+  const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted, answers) => {
     recordPreDispatchPhase(runId, {
       name: "execution.dispatch_admission",
       startedAtMs: admissionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: "ok",
     });
-    return dispatch(markDispatchStarted);
+    return dispatch(markDispatchStarted, answers);
   });
   return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
 }

@@ -229,6 +229,15 @@ describe("prepareAndSelectHeartbeatRuntime instruction overlap", () => {
 });
 
 describe("execution preparation phase attribution", () => {
+  it("hands the answers of the admitted run on to its dispatch", async () => {
+    const seen: Array<string | undefined> = [];
+    const guarded = await dispatchWithAdmissionTiming(randomUUID(),
+      async providerDispatch => ({ dispatched: true as const, resultPromise: providerDispatch(() => {}, "Answered questions") }),
+      async (_markDispatchStarted, answers) => { seen.push(answers); });
+    if (guarded.dispatched) await guarded.resultPromise;
+    expect(seen).toEqual(["Answered questions"]);
+  });
+
   it("records execution.secret_store, execution.budget_reservation, execution.dispatch_gate, and execution.dispatch_admission via dispatchWithAdmissionTiming before draining", async () => {
     vi.useFakeTimers();
     try {
