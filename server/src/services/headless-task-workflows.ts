@@ -649,14 +649,25 @@ export async function handoffTask(
 async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatService> | undefined, issueId: string,
   runId: string, actor: HeadlessActorContext): Promise<void> {
   if (!heartbeat) return;
-  const run = await heartbeat.getRun(runId).catch(() => null);
+  const fields = activityActorFields(actor);
+  const record = (action: string, agentId?: string) => db.insert(activityLog).values({ companyId: actor.companyId, ...fields, action,
+    entityType: "heartbeat_run", entityId: runId, details: { ...(agentId ? { agentId } : {}), source: "task_api_cancel", issueId } })
+    .then(() => undefined, err => logger.warn({ err, issueId, runId, action }, "failed to record the task cancel's run stop"));
+  let run: Awaited<ReturnType<typeof heartbeat.getRun>>;
+  try {
+    run = await heartbeat.getRun(runId);
+  } catch (err) {
+    // Without the run its task is unknown, so nothing is stopped. It may still be working: say so.
+    logger.warn({ err, issueId, runId }, "failed to read the run of a cancelled task; it may still be running");
+    await record("heartbeat.cancel_failed");
+    return;
+  }
   if (!run || !["queued", "running"].includes(run.status)) return;
   // The task's binding names the run that checked it out, which may be working another task (a parent's run
   // that checked out its child). Only a run working this task stops with it.
   const context = run.contextSnapshot as Record<string, unknown> | null;
   const runTaskId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
   if (runTaskId !== issueId) return;
-  const fields = activityActorFields(actor);
   if (actor.principalType === "agent" && actor.agentId) {
     await db.update(heartbeatRuns).set({
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -667,24 +678,23 @@ async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatSe
       sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`))
       .catch(err => logger.warn({ err, issueId, runId }, "failed to record the agent that cancelled the task's run"));
   }
-  const record = (action: string) => db.insert(activityLog).values({ companyId: run.companyId, ...fields, action,
-    entityType: "heartbeat_run", entityId: runId, details: { agentId: run.agentId, source: "task_api_cancel", issueId } })
-    .then(() => undefined, err => logger.warn({ err, issueId, runId, action }, "failed to record the task cancel's run stop"));
   try {
-    await heartbeat.cancelRun(runId, "Cancelled because the issue was set to cancelled", {
+    const stopped = await heartbeat.cancelRun(runId, "Cancelled because the issue was set to cancelled", {
       errorCode: "issue_cancelled",
       eventMessage: "run cancelled because the issue was set to cancelled",
       eventPayload: { issueId },
     });
-    await record("heartbeat.cancelled");
+    // A run that finished by itself before the stop comes back as it ended. It was not cancelled.
+    if (!stopped || ["succeeded", "failed", "interrupted", "timed_out"].includes(stopped.status)) return;
+    await record("heartbeat.cancelled", run.agentId);
   } catch (err) {
     // The durable Stop intent is committed; only its remote owner's acknowledgement is outstanding.
     if (err instanceof HttpError && (err.details as { code?: unknown } | undefined)?.code === "native_stop_pending") {
-      await record("heartbeat.cancelled");
+      await record("heartbeat.cancelled", run.agentId);
       return;
     }
     logger.warn({ err, issueId, runId }, "failed to cancel run for cancelled task");
-    await record("heartbeat.cancel_failed");
+    await record("heartbeat.cancel_failed", run.agentId);
   }
 }
 
