@@ -2445,6 +2445,10 @@
     "server/src/storage/s3-credential-refresh.test.ts": 1433,
     "server/src/storage/s3-presign.test.ts": 921,
     "server/src/storage/storage-unavailable.test.ts": 1097,
-    "server/src/url-utils.test.ts": 845
+    "server/src/url-utils.test.ts": 845,
+    "server/src/__tests__/chat-channels/github-review-head-writes.fork.integration.test.ts": 18758,
+    "server/src/__tests__/chat-channels/github-review-opening.fork.integration.test.ts": 25000,
+    "server/src/__tests__/chat-channels/github-review-publications.fork-saved-instructions.integration.test.ts": 10000,
+    "server/src/__tests__/chat-channels/github-review-response-head-writes.fork.integration.test.ts": 45120
   }
 }
