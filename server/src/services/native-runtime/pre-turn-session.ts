@@ -129,6 +129,16 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
     return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
   }
+  // Fork: the Runner ended by itself before it listened, on every try of this run (its port was taken). Its exit is
+  // confirmed and its journal shows that nothing was delivered: the conversation is still its last writer's.
+  if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.runnerExitedBeforeSessionOpen === true &&
+      row.detail.providerEventsExist === false && row.journal && checkpoint.cursor == null && record(checkpoint.identity).runId === row.id) {
+    const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
+    return saved?.providerSessionId && saved.sessionId === row.sessionId && saved.lastRunId !== row.id &&
+      saved.providerSessionId === checkpoint.providerSessionId && saved.threadId === checkpoint.sessionId &&
+      await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
+        runnerInstanceId: row.runnerInstanceId }, "attach") ? row : null;
+  }
   // Fork: a retired follower can own a journal even though its Runner never
   // received the attach. Neither missing turn events nor a closed lease alone
   // proves this. Do not use the refused controller directory as a checkpoint.
