@@ -71,6 +71,7 @@ export async function createNativeGitHubAccess(input: {
   };
   const launcherDirectory = githubOperationLauncherDirectory(launcherLocation);
   const launcherOwner = Symbol("GitHub launcher owner");
+  let stagedBroker: { url: string; token: string } | undefined;
   let active: Binding | null = null;
   let credentialRequests = 0; // Fork: of the active run.
   let stopped = false;
@@ -170,7 +171,8 @@ export async function createNativeGitHubAccess(input: {
       stopBridge(),
       new Promise<void>(resolve => server.close(() => resolve())),
       ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
-      ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
+      // Fork: this server's memory does not know when another one has taken the run and laid the launchers anew. Their broker file does.
+      ...(removeLaunchers ? [cleanupGitHubOperationLaunchers({ ...launcherLocation, onlyOfBroker: stagedBroker })] : []),
     ]);
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
@@ -242,6 +244,7 @@ export async function createNativeGitHubAccess(input: {
     };
     const stageLaunchers = (broker: { url: string; token: string }) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
+      stagedBroker = broker;
       return time("github_access_launchers", () => prepareLaunchers({
         ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
         env: {

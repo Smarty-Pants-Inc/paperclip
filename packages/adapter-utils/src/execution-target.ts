@@ -1772,12 +1772,20 @@ export function githubOperationLauncherDirectory(input: GitHubLauncherLocation):
     : path.join(os.tmpdir(), "paperclip-github-runtime", input.runId);
 }
 
+const githubBrokerFile = (broker: { url: string; token: string }) => `${JSON.stringify({ url: broker.url, token: broker.token })}\n`;
+
 /** Call only after execution settles, before releasing its remote environment lease. */
-export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocation): Promise<void> {
+export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocation & {
+  /** Fork: leave a remote directory alone unless its broker file still names this broker: another server may have laid it anew. */
+  onlyOfBroker?: { url: string; token: string };
+}): Promise<void> {
   const directory = githubOperationLauncherDirectory(input);
   if (input.target?.kind === "remote") {
     const result = await adapterExecutionTargetCommandRunner(input.target).execute({
-      command: "sh", args: ["-c", `rm -rf -- ${shellQuote(directory)}`],
+      // The file's hash, never its token, is on the command line.
+      command: "sh", args: ["-c", input.onlyOfBroker
+        ? `f=${shellQuote(path.posix.join(directory, "broker.json"))}; [ ! -f "$f" ] || case "$({ sha256sum "$f" || shasum -a 256 "$f"; } 2>/dev/null)" in ${createHash("sha256").update(githubBrokerFile(input.onlyOfBroker)).digest("hex")}*) ;; *) exit 0;; esac; rm -rf -- ${shellQuote(directory)}`
+        : `rm -rf -- ${shellQuote(directory)}`],
       cwd: input.target.remoteCwd, timeoutMs: githubPreparationTimeoutMs(input.target, 5_000),
     });
     if (result.exitCode !== 0) throw new Error("Could not clean managed GitHub launchers");
@@ -2356,7 +2364,7 @@ export async function prepareGitHubOperationLaunchers(input: {
     ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, anonymous: input.anonymous })] as const),
     ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, name === ".bashrc" ? bashProfile : profile] as const),
     [NO_ENV_DUMP_GUARD_FILE, NO_ENV_DUMP_GUARD],
-    ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
+    ...(input.broker ? [["broker.json", githubBrokerFile(input.broker)] as const] : []),
   ]);
   if (remote) {
     const runner = adapterExecutionTargetCommandRunner(remote);
