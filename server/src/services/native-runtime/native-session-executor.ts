@@ -27714,8 +27714,11 @@ async function createRunnerdBackendWithinSessionClaim(
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
-            if ((error as { runnerStateAbsent?: unknown } | null)?.runnerStateAbsent !== true || !prepareExternalRunnerState
-              || !["created", "replacement"].includes(sandboxLeaseAcquisition?.outcome ?? "")) throw error;
+            // Or this run goes back behind a turn that was cut: the cut Runner's state is in its place. The restore moves that aside first.
+            const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
+              && (await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted";
+            if (!prepareExternalRunnerState || !behindCutTurn && ((error as { runnerStateAbsent?: unknown } | null)?.runnerStateAbsent !== true
+              || !["created", "replacement"].includes(sandboxLeaseAcquisition?.outcome ?? ""))) throw error;
             committedRotationRoot = resolve(root, "authority-epochs", `epoch-${archive.archiveKey}`);
             try { await prepareExternalRunnerState(); } finally { committedRotationRoot = undefined; }
             const state = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory }).catch(() => null);
