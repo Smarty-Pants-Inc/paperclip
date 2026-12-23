@@ -78,8 +78,7 @@ describe.skipIf(!support.supported)("a backup of a database that falls silent", 
   it("ends a pg_dump that does not listen to the first signal", async () => {
     const child = pretendPgDump("trap '' TERM\nwhile true; do sleep 1; done");
     await expect(backup(folder(), { backupEngine: "pg_dump", silenceTimeoutSeconds: 1 })).rejects.toThrow("sent nothing");
-    expect(child.running()).toBe(true);
-    await expect.poll(child.running, { timeout: 10_000 }).toBe(false);
+    expect(child.running()).toBe(false);
   }, 60_000);
 
   it("lets a slow pg_dump finish that keeps sending", async () => {
