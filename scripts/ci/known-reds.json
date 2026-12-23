@@ -1493,13 +1493,6 @@
    "seen": "51065501172, 51090736059, 51187649715, 51192781793 and 1 more"
   },
   {
-   "title": "@paperclipai/server src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts > a warm owner whose idle close failed",
-   "file": "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
-   "error": "Error: ENOTEMPTY: directory not empty, rmdir '/tmp/pv-",
-   "since": "2026-12-23",
-   "seen": "51243710386"
-  },
-  {
    "title": "@paperclipai/server src/__tests__/pause-stops-every-run.integration.test.ts > a Stop that fails on one run still reaches the agent's other runs > a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged run when its terminal write succeeds",
    "file": "server/src/__tests__/pause-stops-every-run.integration.test.ts",
    "error": "AssertionError: expected undefined to match object { …(#) }",
@@ -1620,14 +1613,6 @@
    "seen": "51243862092"
   },
   {
-   "title": "@paperclipai/server src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts > run-event coalescing twins",
-   "file": "server/src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts",
-   "error": "Error: runner_prp_terminal_timeout",
-   "at": "}).catch((error) => { throw new Error(`${error instanceof Error ? …",
-   "since": "2026-12-23",
-   "seen": "51053763974, 51064415342, 51073319870, 51097461819 and 2 more"
-  },
-  {
    "title": "@paperclipai/server src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts > the next run after setup failed > answers the first press of the person in a new conversation when the unsaved folder stays behind",
    "file": "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
    "error": "to match object { Object (sessionId) }",
@@ -1642,6 +1627,85 @@
    "at": "await mkdir(providerPath);",
    "since": "2026-12-22",
    "seen": "51104720738, 51118522864, 51127572734, 51140767289 and 3 more"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/chat-channels/github-review-publications.integration.test.ts > chat channels: github review publications > GitHub agent review publications > stops the stale run and preserves the replacement wake (dispatch)",
+   "file": "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts",
+   "error": "AssertionError: expected Error: This automatic review was requeste… { …(#) } to match object { details: { …(#) } }",
+   "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
+   "since": "2026-12-23",
+   "seen": "#3819, #3830: green in the repeat"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/chat-channels/github-review-publications.integration.test.ts > chat channels: github review publications > GitHub agent review publications > stops the stale run and preserves the replacement wake (retry)",
+   "file": "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts",
+   "error": "AssertionError: expected Error: This automatic review was requeste… { …(#) } to match object { details: { …(#) } }",
+   "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
+   "since": "2026-12-23",
+   "seen": "#3819, #3830: green in the repeat"
+  },
+  {
+   "title": "@paperclipai/ui src/components/prompt-injection-prevention/PromptInjectionPreventionSettings.test.tsx > defers fetching models on passive mount until the model input is interacted with or connection changes",
+   "file": "ui/src/components/prompt-injection-prevention/PromptInjectionPreventionSettings.test.tsx",
+   "error": "AssertionError: expected to have a length of # but got +#",
+   "at": "expect(container.querySelectorAll(\"datalist option\")).toHaveLength…",
+   "since": "2026-12-23",
+   "seen": "51092472242, 51200895508, #3809, #3830"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts > the next run after setup failed > answers the first press of the person in a new conversation when the unsaved folder stays behind",
+   "file": "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
+   "error": "AssertionError: expected { Object (receivingRunId) } to match object { Object (sessionId) }",
+   "at": "expect(pin).toMatchObject({ sessionId: first.nativeSessionId });",
+   "since": "2026-12-23",
+   "seen": "#3814, #3796; bare line 2 of 8 beside 8 busy loops (51272341243)"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts > a person stops a native writer on SSH > Stop then a new comment: unverified history",
+   "file": "server/src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts",
+   "error": "Error: EACCES: permission denied, unlink '/tmp/#/t/paperclip-maintenance-#/instances/maintenance-test/runtime-context-#/bundles/#/AGENTS.md'",
+   "since": "2026-12-23",
+   "seen": "#3843: clean-up race of the test home"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > holds only a bounded size of 16 large results while the file store is late, and answers the others at once",
+   "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
+   "error": "AssertionError: expected [ { tool: 'read_file', …(#) }, …(#) ] to have a length of # but got #",
+   "at": "await vi.waitFor(() => expect(ran).toHaveLength(count), { timeou…",
+   "since": "2026-12-23",
+   "seen": "51257080566, 51257187077, #3627, #3783 and others: the file wavers under load"
+  },
+  {
+   "title": "[fork-parallel] › tests/e2e/chat-messages-stay-in-log.fork.journey.ts › a card answered during a reply stands as the answer, not as the text for the agent",
+   "file": "tests/e2e/chat-messages-stay-in-log.fork.journey.ts",
+   "error": "Error: expect(received).toBe(expected) // Object.is equality",
+   "at": "await expect.poll(async () => (await queue())[0]?.source?.kind, { timeout: 15_000 }).toBe(\"interaction\");",
+   "since": "2026-12-23",
+   "seen": "#3783, #3617: green in the repeat with #3648 and #3783"
+  },
+  {
+   "title": "[fork-parallel] › tests/e2e/chat-messages-stay-in-log.fork.journey.ts › a waiting message moves at once also while messages wait behind a new session",
+   "file": "tests/e2e/chat-messages-stay-in-log.fork.journey.ts",
+   "error": "Error: the server has not been asked yet",
+   "at": "expect(await stored(), \"the server has not been asked yet\").toEqual([first, second, third, after]);",
+   "since": "2026-12-23",
+   "seen": "ux-lead-2, Dec 23 09:42Z: green in two sister runs"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-first-stop-fence.fork.integration.test.ts > first-turn admission during a warm Codex launch > checks authority after opening: cap question",
+   "file": "server/src/services/native-runtime/native-first-stop-fence.fork.integration.test.ts",
+   "error": "NativeSessionCloseUnrecoverableError: provider_transport_failed: runner did not durably suspend before checkpoint",
+   "at": "throw new NativeSessionCloseUnrecoverableError(",
+   "since": "2026-12-23",
+   "seen": "Dec 22: 51090132802, 51135696833, 51150668024; #3817"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts > a restored Boat box loses its idle Runner before suspension > the next turn respects the suspended cut: unconfirmed inspection",
+   "file": "server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts",
+   "error": "AssertionError: {\"copied\":[\"ready\",\"suspended\"],\"tars\":#,\"error\":\"Error: runner_remote_process_identity_unavailable\",\"code\":\"native_session_interrupted\",\"diagnostics\":[\"stderr: [paperclip-runner] runn",
+   "at": "expect(second.error, proof).toBeNull();",
+   "since": "2026-12-23",
+   "seen": "#3774, #3830: one of the wavering variants"
   }
  ],
  "byDesign": [],

@@ -30,10 +30,14 @@ const SELF = /^Count of own reds/;
 const strip = (text) => text.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, '');
 /** One spelling for a title: single spaces, no line numbers, no durations. */
 export const plain = (title) => title.replace(/\s+/g, ' ').replace(/:\d+:\d+(?= ›)/, '').replace(/ \((?:retry #\d+|[\d.]+m?s)\)/g, '').trim();
+/** The made-up parts of a temporary path; what the path names stays: /tmp/#/t/native-restart-#/idle-close-state/#/runner. */
+const tempPath = (path) => path.split('/').map((part) => part.replace(/^pv-.*/, '#').replace(/-[A-Za-z0-9]{6}$/, '-#')).join('/');
 /** Errors differ in ids, times and paths between runs; compare what is left. */
-export const errorShape = (error) => error.replace(/[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d+(?:\.\d+)?/g, '#').replace(/\s+/g, ' ').trim();
+export const errorShape = (error) => error.replace(/\/tmp\/[^\s'"`]+/g, tempPath).replace(/[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d+(?:\.\d+)?/g, '#').replace(/\s+/g, ' ').trim();
 
 const ERROR_LINE = /(?:^|\s)(?:\w*Error\b|Error:|Test timeout|expected |Hook timed out|Unhandled)/;
+/** What Playwright prints under an error to explain it. Any other paragraph there is an error of its own ("Tearing down ... exceeded"). */
+const DETAIL = /^(?:Error Context|attachment #|Call [Ll]og|Locator|Expected|Received|Timeout|Usage|Retry #|expect\((?:received|locator)\)|at |- |tests\/|─|>|\||\d+ \|)/;
 const COMMON = /\b(?:to[A-Z]\w*|expect|locator|failed|AssertionError|TypeError|Error|expected|received|to|be|not|have|deeply|equal|a|length|of|but|got|Object|is|equality|Test|timed|out|in|ms|less|greater|than|null|undefined|true|false)\b|[\W_]/g;
 
 /** Does the row say more than "something was not as expected"? */
@@ -50,6 +54,7 @@ export function readFailures(log, dirs = {}) {
   const lines = strip(log).split('\n');
   const found = new Map();
   let root = '';
+  let suites = false;
   const heading = /^\s*FAIL\s|^\s+\d+\) \[|^✖ /;
   const errorsAfter = (index, browser) => {
     const errors = [];
@@ -59,7 +64,7 @@ export function readFailures(log, dirs = {}) {
       const line = lines[next];
       if (heading.test(line)) { if (errors.length || browser) break; continue; }
       if (browser && /^\s+\d+ (?:failed|flaky|passed|skipped|did not run|interrupted)\b|^##\[/.test(line)) break;
-      const starts = browser ? /^ {4}(?! *Error Context)(?:\w*Error\b|Test timeout |Worker |Unhandled )/.test(line) : !errors.length && next < index + 30 && ERROR_LINE.test(line);
+      const starts = browser ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line)) : !errors.length && next < index + 30 && ERROR_LINE.test(line);
       if (starts) {
         const text = line.trim().slice(0, 300);
         // Lines up to the code frame are one error: "toBeVisible() failed", then "element(s) not found".
@@ -75,6 +80,7 @@ export function readFailures(log, dirs = {}) {
   };
   lines.forEach((line, index) => {
     root = runRoot(line) ?? root;
+    suites = /^⎯+ Failed (Suites|Tests) \d+ ⎯+$/.exec(line.trim())?.[1].startsWith('S') ?? suites;
     // Vitest: " FAIL  project  file > suite > title", or " FAIL  project  file [ file ]" for a file that did not load.
     const vitest = /^\s*FAIL\s+((?:(\S+)\s+)?(\S+\.(?:test|spec)\.\w+)\s+(?:>.*|\[ .* \]))\s*$/.exec(line);
     // Playwright: "  1) [chromium] › file:10:3 › title ──".
@@ -88,7 +94,7 @@ export function readFailures(log, dirs = {}) {
     const errors = errorsAfter(index, Boolean(browser));
     const before = found.get(title)?.errors.filter((shown) => shown.error) ?? [];
     const all = [...before, ...errors.filter((shown) => shown.error || !before.length)];
-    found.set(title, { title, file, error: all[0].error, errors: all });
+    found.set(title, { title, file, error: all[0].error, errors: all, suite: Boolean(vitest) && suites });
   });
   return [...found.values()];
 }
@@ -157,8 +163,12 @@ export function outsideErrors(log) {
 /** The annotated error lines of a job, for jobs that fail without a test title. */
 export const jobErrors = (log) => [...new Set(strip(log).split('\n').filter((line) => /^##\[error\]/.test(line)).map((line) => line.slice(9).trim()))];
 
-/** Every error of the failure has to be one that a row for exactly this title names. */
+/**
+ * Every error of the failure has to be one that a row for exactly this title names. A suite whose set-up or clean-up failed
+ * is never known by chance: its tests may not have run at all.
+ */
 const matching = (rows, failure) => {
+  if (failure.suite) return [];
   const mine = rows.filter((row) => plain(row.title) === failure.title);
   const fits = (row, { error, at }) => error && errorShape(error).includes(errorShape(row.error)) && plain(row.at ?? '') === at;
   return mine.length && failure.errors.every((shown) => mine.some((row) => fits(row, shown))) ? mine : [];
