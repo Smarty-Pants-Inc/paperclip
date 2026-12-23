@@ -152,7 +152,7 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       await loseBox();
       t.provider.refuse = () => false;
       const [agent] = await t.db.select({ config: agents.adapterConfig }).from(agents).where(eq(agents.id, t.agentId));
-      await t.db.update(agents).set({ adapterConfig: { ...agent!.config, model: "example/other" } }).where(eq(agents.id, t.agentId));
+      await t.db.update(agents).set({ adapterConfig: { ...agent!.config, model: "elsewhere/other" } }).where(eq(agents.id, t.agentId));
       await turn("Please go on.");
       const model = await t.model(), said = model.at(-1)!;
       expect(model.filter(event => event.event === "start"), "a new conversation").toHaveLength(2);
