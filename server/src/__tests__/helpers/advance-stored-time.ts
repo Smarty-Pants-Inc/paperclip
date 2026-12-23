@@ -10,7 +10,22 @@ function earlier(value: unknown, ms: number): unknown {
   return value;
 }
 
+/** The database refused a lock in time. */
+const gaveWay = (error: unknown): boolean => Boolean(error && typeof error === "object"
+  && ((error as { code?: unknown }).code === "55P03" || gaveWay((error as { cause?: unknown }).cause)));
+
+/** Moves the clock between two transactions of the product, never into one: it gives way after a moment and tries again. If it waited,
+ * the database would find a deadlock after a second and could end the product's transaction, which no real clock ever does. */
 export async function advanceStoredTime(db: Db, ms: number) {
+  for (const until = Date.now() + 20_000; ;) {
+    try { return await moveStoredTime(db, ms); } catch (error) {
+      if (!gaveWay(error) || Date.now() > until) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+}
+
+async function moveStoredTime(db: Db, ms: number) {
   const columns = [...await db.execute<{ table: string; column: string }>(sql`select c.table_name as table, c.column_name as column
     from information_schema.columns c join information_schema.tables t on t.table_name = c.table_name and t.table_schema = c.table_schema
     where c.table_schema = 'public' and t.table_type = 'BASE TABLE' and c.data_type = 'timestamp with time zone' and c.is_generated = 'NEVER'`)];
@@ -18,6 +33,7 @@ export async function advanceStoredTime(db: Db, ms: number) {
   for (const { table, column } of columns) tables.set(table, [...tables.get(table) ?? [], column]);
   await db.transaction(async tx => {
     await tx.execute(sql`set local session_replication_role = replica`);
+    await tx.execute(sql`set local lock_timeout = '150ms'`);
     for (const [table, names] of tables) await tx.execute(sql.raw(`update "${table}" set ${names.map(column =>
       `"${column}" = "${column}" - interval '${ms} milliseconds'`).join(", ")}`));
     for (const row of await tx.select().from(environmentLeases))
