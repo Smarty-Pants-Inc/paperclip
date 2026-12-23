@@ -825,13 +825,13 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 let archiveHelperProgram: string | undefined;
 const packedArchiveHelper = () => archiveHelperProgram ??= Buffer.from(packedNodeProgram(remoteWorkspaceArchiveScript())).toString("base64");
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
-  options: { measureTree?: boolean; requireExistingRoot?: boolean } = {}) {
+  options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const directory = path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-snapshots", operationId);
   const helper = path.posix.join(directory, "archive.cjs");
   const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${TREE_SIZE_SCRIPT}(async()=>{
    const [root,dir,file,body,limitText]=process.argv.slice(1);let p='/';
-   for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);if(!${Boolean(options.requireExistingRoot)})await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
+   for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    for(const s of path.relative(root,dir).split('/')){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
    const temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
@@ -891,12 +891,6 @@ export type RemoteWorkspaceSavePhaseTiming = {
 
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
-/**
- * Lets a save leave out what its base has. The box compares with the list that it kept itself, and only if that is the
- * list of the base named here. `base` is null when there is none yet; then the box only keeps its list. No caller in the
- * product passes this: every server must read such a save first.
- */
-export type WorkspaceDeltaCapture = { saveId: string; base: { snapshotId: string; manifestDigest: string } | null };
 export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
 
 // Ours: transient read-only fallback failures of a save whose own capture met a full sandbox disk.
@@ -921,9 +915,6 @@ export async function captureRemoteWorkspaceArchive(input: {
    * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
    */
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
-  delta?: WorkspaceDeltaCapture;
-  /** Never create an empty source when replacing an uploaded archive. */
-  requireExistingRoot?: boolean;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1051,8 +1042,6 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
-  delta?: WorkspaceDeltaCapture;
-  requireExistingRoot?: boolean;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -1074,12 +1063,11 @@ async function captureSandboxWorkspaceArchive(input: {
       await manifest.cleanup();
     }
   }
-  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId,
-    { measureTree: true, requireExistingRoot: input.requireExistingRoot });
+  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
-   const [helper,root,directory,budget,published,options]=process.argv.slice(1),canonical=path.join(directory,published);
+   const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
     if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(dir)!==dir)throw Error('unsafe_capture');
@@ -1096,7 +1084,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...(options?[options]:[])],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1125,13 +1113,8 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  // A save that turns whole after its delta was refused captures again, so the two never share one published directory.
-  const published = input.delta?.base ? "captured-delta" : "captured";
-  const listPath = path.posix.join(input.remoteCwd, ".paperclip-runtime", "workspace-save-base", "list.json");
-  const captureOptions = !input.delta ? "" : JSON.stringify({ keepList: { snapshotId: input.delta.saveId, listPath },
-    ...(input.delta.base ? { base: { ...input.delta.base, listPath } } : {}) });
   const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs), published, captureOptions], undefined, captureTimeoutMs);
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
@@ -1154,7 +1137,7 @@ async function captureSandboxWorkspaceArchive(input: {
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
-  const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, published, "workspace.pcws") : staged.archive;
+  const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the
   // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
   if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {

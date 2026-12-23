@@ -78,8 +78,7 @@ export async function workspaceArchive(input: {
   countGitObjects?: boolean;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2" | "paperclip.remote-workspace-archive.v3"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
-  // The sandbox can be older than the server. Early Node 18 has these flags only on node:fs.
-  const { constants, createReadStream } = await import("node:fs");
+  const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
   const os = await import("node:os");
   const crypto = await import("node:crypto");
@@ -134,7 +133,7 @@ export async function workspaceArchive(input: {
   check();
   const hashFile = async (file: string) => {
     check();
-    const handle = await fs.open(file, constants.O_RDONLY);
+    const handle = await fs.open(file, fs.constants.O_RDONLY);
     try {
       const hash = crypto.createHash("sha256"), buffer = Buffer.allocUnsafe(1024 * 1024);
       let size = 0;
@@ -325,7 +324,7 @@ export async function workspaceArchive(input: {
     // A non-blocking open never waits on a named pipe; only a regular file is read.
     const readSmall = async (file: string) => {
       check();
-      const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => null);
+      const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK).catch(() => null);
       if (!handle) return null;
       try {
         if (!(await handle.stat()).isFile()) return null;
@@ -425,7 +424,7 @@ export async function workspaceArchive(input: {
     const changed = (check: string, key: string) => failChanged(check, key, logicalPath ?? path.relative(captureRoot, source));
     check();
     if (!verifySource) {
-      const handle = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
         const stat = await handle.stat();
         if (!stat.isFile()) changed("file_open", "type");
@@ -443,7 +442,7 @@ export async function workspaceArchive(input: {
       } finally { await handle.close(); }
     }
     const original = await fs.lstat(source, { bigint: true });
-    const handle = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const before = await handle.stat({ bigint: true });
       if (!before.isFile()) changed("file_open", "type");
@@ -1378,7 +1377,7 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
   } finally { await archive.close(); }
 }
 
-export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number; countGitObjects?: boolean }) {
+export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number }) {
   return runArchiveWorker({ ...input, kind: "restore" });
 }
 
@@ -1520,5 +1519,5 @@ export function packedNodeProgram(source: string): string {
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,...(digest ? JSON.parse(digest) : {})} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',countGitObjects:true,timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',countGitObjects:true,timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }
