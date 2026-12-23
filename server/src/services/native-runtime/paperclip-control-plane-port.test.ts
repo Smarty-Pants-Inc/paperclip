@@ -1094,6 +1094,8 @@ describe("PaperclipControlPlanePort conformance", () => {
       eventType: "item.delta", schemaVersion: 1, priority: 1, emittedAt,
       payload: { kind: "agentMessage", text: `chunk ${sourceSeq}` },
     });
+    // Initialize the private event connection's type catalog before measuring appends.
+    await runEventsDb(db).execute(sql`select 1`);
     // Every statement the driver sends, transaction control included.
     const options = runEventsDb(db).$client.options as { debug?: unknown };
     const statements: string[] = [];

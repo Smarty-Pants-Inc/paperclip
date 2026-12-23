@@ -743,7 +743,7 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
   const unsettledExhaustedHold = sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'
     and ${issueRecoveryActions.evidence}->'retainedSourceFallback' is null
     and (${issueRecoveryActions.status} in ('active', 'escalated')
-      or (${issueRecoveryActions.cause} = 'native_continuation_requires_reconciliation'
+      or (${issueRecoveryActions.cause} in ('native_continuation_requires_reconciliation', 'legacy_execution_requires_reconciliation')
         and ${issueRecoveryActions.status} = 'resolved'
         and ${issueRecoveryActions.outcome} = 'blocked')))`;
   const modeActionPrefilter = unfinishedOnly

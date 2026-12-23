@@ -151,7 +151,7 @@ export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
         or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'
           and ${issueRecoveryActions.evidence}->'retainedSourceFallback' is null
           and (${issueRecoveryActions.status} in ('active', 'escalated')
-            or (${issueRecoveryActions.cause} = 'native_continuation_requires_reconciliation'
+            or (${issueRecoveryActions.cause} in ('native_continuation_requires_reconciliation', 'legacy_execution_requires_reconciliation')
               and ${issueRecoveryActions.status} = 'resolved'
               and ${issueRecoveryActions.outcome} = 'blocked')))
         or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'

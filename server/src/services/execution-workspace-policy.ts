@@ -8,6 +8,7 @@ import type {
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import { asString, parseObject } from "../adapters/utils.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE, PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./workspace-recovery-codes.js";
 
 export type ParsedExecutionWorkspaceMode = Exclude<ExecutionWorkspaceMode, "inherit" | "reuse_existing">;
 
@@ -522,8 +523,7 @@ export function canApplyTaskWorkspaceSelectionAtAdmission(input: {
   return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner && !input.nativeReview;
 }
 
-export const PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE = "pending_task_workspace_recovery_settling";
-export const PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE = "pending_task_workspace_recovery_hold";
+export { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE, PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE };
 
 export type PendingTaskWorkspaceRecoveryHoldReason =
   | "running_holder"

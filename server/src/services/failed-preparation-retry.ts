@@ -3,7 +3,7 @@ import { parseObject } from "../adapters/utils.js";
 import { isResolvedInteractionContinuationWakeContext } from "../modules/run-dispatch/index.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
-import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./execution-workspace-policy.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./workspace-recovery-codes.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "./plugin-worker-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "./plugin-runner-task-cleanup-pending-error.js";

@@ -669,6 +669,19 @@ describe("first meaningful native agent event", () => {
   });
 });
 
+// Fork: a suspended provider state is read through a bounded file transfer, not shell output.
+function providerStateTransfer(remoteCwd: string, sessionId: string, transfer: (source: string, target: string) => Promise<void>) {
+  const session = createHash("sha256").update(sessionId).digest("hex");
+  const source = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions", session, "runner/codex-provider-state.json");
+  return async (operations: Array<{ files: Array<{ kind: string; sourcePath: string; targetPath: string }> }>) => {
+    const [file] = operations.flatMap(operation => operation.files);
+    if (operations.length !== 1 || operations[0]!.files.length !== 1 || file?.kind !== "file" || file.sourcePath !== source) {
+      throw new Error("Unexpected provider-state transfer");
+    }
+    await transfer(source, file.targetPath);
+  };
+}
+
 describe("remote controller restart adoption", () => {
   const identity = {
     runId: "run",
@@ -1048,7 +1061,10 @@ describe("remote controller restart adoption", () => {
         runnerExecutionTarget: {
           kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment", leaseId: priorIdentity.environmentLeaseId,
           providerKey: "daytona", reusableLeaseConfigured: true,
-          runner: { execute, syncIn: vi.fn(async () => undefined), syncOut: vi.fn(async () => undefined) },
+          runner: { execute, syncIn: vi.fn(async () => undefined),
+            syncOut: providerStateTransfer("/workspace", priorIdentity.normalizedSessionId, async (_source, target) => {
+              await writeFile(target, JSON.stringify(providerState), { mode: 0o600 });
+            }) },
           sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
         } as never,
       });
@@ -31801,7 +31817,8 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: "lease-created", providerKey: "daytona", reusableLeaseConfigured: true,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: resumed ? "resumed" : "created", providerLeaseId: targetProviderLeaseId },
-        runner: { execute: remoteExecute, syncIn },
+        runner: { execute: remoteExecute, syncIn,
+          syncOut: providerStateTransfer(remoteCwd, current.session.normalizedSessionId!, (source, target) => cp(source, target)) },
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();

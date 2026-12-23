@@ -1,6 +1,6 @@
 import type { DbOrTransaction } from "../runtime-types.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
-import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, getTableName, inArray, isNull, or, sql, Subquery, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, issueComments, issues } from "@paperclipai/db";
@@ -318,10 +318,15 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
       issueId: payloadIssueId.as("notice_issue_id"),
     });
-    const seededFrom = seedCte
-      ? baseSelect.from(seedCte).innerJoin(chatActions, eq(chatActions.id, seedCte.id))
-      : baseSelect.from(chatActions);
-    return seededFrom
+    // Keep the narrow candidate IDs, but fetch their actions once before joining
+    // conversations. Otherwise a conversation index can drive a rescan per row.
+    const settledWakes = seedCte ? new Subquery(sql`
+      with settled_wakes as materialized (
+        select ${chatActions}.* from ${chatActions}
+        inner join ${seedCte} on ${chatActions.id} = ${seedCte.id}
+      ) select * from settled_wakes`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions
+      : chatActions;
+    return baseSelect.from(settledWakes)
       .innerJoin(
         agentWakeupRequests,
         eq(agentWakeupRequests.id, chatActions.id),

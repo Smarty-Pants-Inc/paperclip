@@ -594,6 +594,7 @@ export class PaperclipRunnerToolAuthority {
   }
   #definitionsCache: {
     apiToolsEnabled: boolean;
+    traceSearchTool: ReturnType<typeof traceSearchDefinition>;
     assignedMcpTools: Binding["assignedMcpTools"];
     directToolNames: readonly string[] | undefined;
     hasCustomByteBudget: boolean;
@@ -610,6 +611,8 @@ export class PaperclipRunnerToolAuthority {
 
   #getDefinitionsCache() {
     const apiToolsEnabled = runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled);
+    // Losing the query role or deny-list location must withdraw the offer on this run too.
+    const traceSearchTool = traceSearchDefinition(this.binding.companyId);
     const assignedMcpTools = this.binding.assignedMcpTools;
     const currentDirectToolNames = assignedMcpTools?.directToolNames;
     const hasCustomByteBudget = Boolean(assignedMcpTools?.hasCustomByteBudget);
@@ -624,6 +627,7 @@ export class PaperclipRunnerToolAuthority {
     if (
       cached &&
       cached.apiToolsEnabled === apiToolsEnabled &&
+      cached.traceSearchTool === traceSearchTool &&
       cached.assignedMcpTools === assignedMcpTools &&
       directNamesMatch &&
       cached.hasCustomByteBudget === hasCustomByteBudget
@@ -632,6 +636,7 @@ export class PaperclipRunnerToolAuthority {
     }
     const fresh = {
       apiToolsEnabled,
+      traceSearchTool,
       assignedMcpTools,
       directToolNames: currentDirectToolNames ? [...currentDirectToolNames] : undefined,
       hasCustomByteBudget,
@@ -646,7 +651,7 @@ export class PaperclipRunnerToolAuthority {
   #hasDefinition(toolName: string): boolean {
     const cache = this.#getDefinitionsCache();
     if (!cache.toolNames) {
-      const defs = cache.withPreview ?? cache.withoutPreview ?? this.#computeDefinitions({ scriptPreview: false });
+      const defs = cache.withPreview ?? cache.withoutPreview ?? this.#computeDefinitions(false, cache.traceSearchTool);
       if (!cache.withoutPreview && !cache.withPreview) cache.withoutPreview = defs;
       cache.toolNames = new Set(defs.map((definition) => String(definition.name)));
     }
@@ -689,17 +694,17 @@ export class PaperclipRunnerToolAuthority {
     const cache = this.#getDefinitionsCache();
     if (scriptPreview) {
       if (!cache.withPreview) {
-        cache.withPreview = this.#computeDefinitions({ scriptPreview: true });
+        cache.withPreview = this.#computeDefinitions(true, cache.traceSearchTool);
       }
       return cache.withPreview.slice();
     }
     if (!cache.withoutPreview) {
-      cache.withoutPreview = this.#computeDefinitions({ scriptPreview: false });
+      cache.withoutPreview = this.#computeDefinitions(false, cache.traceSearchTool);
     }
     return cache.withoutPreview.slice();
   }
 
-  #computeDefinitions({ scriptPreview = true }: { scriptPreview?: boolean } = {}): Array<Record<string, unknown>> {
+  #computeDefinitions(scriptPreview: boolean, traceSearchTool: ReturnType<typeof traceSearchDefinition>): Array<Record<string, unknown>> {
     if (this.binding.nativeReview) {
       // Scope Paperclip control-plane actions. Provider file and shell access
       // still follow the configured agent/environment policy, including tests.
@@ -791,7 +796,6 @@ export class PaperclipRunnerToolAuthority {
     // closed unless this exact run carries the server-verified binding/scope.
     if (this.#downloadArtifactOffered(workMode)) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
-    const traceSearchTool = traceSearchDefinition(this.binding.companyId);
     if (traceSearchTool) definitions.push(traceSearchTool);
     if (this.#proposePullRequestAdvertised(workMode)) definitions.push(PROPOSE_PULL_REQUEST_DEFINITION);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
