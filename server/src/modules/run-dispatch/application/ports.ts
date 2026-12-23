@@ -68,7 +68,8 @@ export type AdmitReplacementRunnerLaunchInput = {
   configurationFence: NonNullable<DispatchResolvedInteractionInput<unknown>["configurationFence"]>;
 };
 
-export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string };
+export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string;
+  /** Fork: a Stop is on the run's record. */ stopped?: boolean };
 
 export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }
