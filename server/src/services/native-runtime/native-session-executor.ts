@@ -8481,6 +8481,22 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
   } catch { return false; }
 }
 
+async function verifyWarmCustodyBackupPublication(input: {
+  root: string; execution: NativeExecutionInput; runnerInstanceId: string;
+  captureManifest: NativeHarnessBackupManifest; custodyManifest: NativeHarnessBackupManifest;
+}, currentRoot: string): Promise<void> {
+  const verified = await verifyNativeHarnessBackupStreamed({
+    root: input.root, execution: input.execution, runnerInstanceId: input.runnerInstanceId,
+  }, [currentRoot]);
+  if (!verified || verified.root !== currentRoot
+    || verified.manifest.completedAt !== input.captureManifest.completedAt
+    || verified.manifest.completedAt !== input.custodyManifest.completedAt
+    || verified.manifest.sourceProviderLeaseId !== input.captureManifest.sourceProviderLeaseId
+    || canonicalJson(verified.manifest) !== canonicalJson(input.custodyManifest)) {
+    throw new Error("runner_warm_custody_backup_unverified");
+  }
+}
+
 /**
  * #24941: the custody copy of one settled warm capture. The idle Runner stays live and `ready`; only this copy is
  * marked `suspended`, as the warm promotion below marks its copy, so the ordinary restore, custody, retention and
@@ -27530,49 +27546,66 @@ async function createRunnerdBackendWithinSessionClaim(
                   }
                   await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
                 }
-                if (durableStorage && backupOwner) {
-                  await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
-                    scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
-                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
-                }
-                // Without durable storage the local publication below is the
-                // save; its result is uncertain once it starts, so keep the
-                // resume path rather than discard a backup that may exist.
-                if (!warm) onBackupStored();
-                await publishNativeHarnessBackup({
-                  db: input.db, companyId: runCtx.execution.binding.companyId,
-                  scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), backupRoot, pendingRoot,
-                  stamp: !warm && remoteTarget?.transport === "sandbox" && effectiveCheckpointLeaseId ? async currentRoot => {
-                    await recordHarnessBackupStampForCurrentLease({
-                      root: currentRoot, manifest, bytes: backupSpanAttributes.bytesTransferred,
-                    }, true, runCtx.remoteLeaseId);
-                  } : undefined,
-                });
-                if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
+                let warmCopyPublished = false;
                 if (warm && custodyRoot && custodyManifest) {
                   const savedRoot = custodyRoot, saved = custodyManifest;
                   const custodyStorage = durableNativeHarnessStorage();
                   const custodyOwner = custodyStorage
                     ? sessionHarnessBackupOwners.get(currentAuthority) ?? sessionHarnessBackupOwners.get(authorityEpoch) ?? null
                     : null;
-                  if (custodyStorage && !custodyOwner) throw new Error("native_harness_storage_owner_missing");
-                  if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
-                  if (custodyStorage && custodyOwner) {
-                    await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
-                      scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
+                  try {
+                    if (custodyStorage && !custodyOwner) throw new Error("native_harness_storage_owner_missing");
+                    if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                    if (custodyStorage && custodyOwner) {
+                      await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
+                        scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
+                        transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
+                    }
+                    await publishNativeHarnessBackup({
+                      db: input.db, companyId: input.execution.binding.companyId,
+                      scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"),
+                      backupRoot: harnessBackupRoot(root), pendingRoot: savedRoot,
+                      verify: async currentRoot => {
+                        if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                        await verifyWarmCustodyBackupPublication({
+                          root, execution: input.execution, runnerInstanceId: input.runnerInstanceId,
+                          captureManifest: manifest, custodyManifest: saved,
+                        }, currentRoot);
+                      },
+                      stamp: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId ? async currentRoot => {
+                        if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                        await recordHarnessBackupStampForCurrentLease({ root: currentRoot, manifest: saved,
+                          bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
+                      } : undefined,
+                    });
+                    warmCopyPublished = true;
+                  } catch (error) {
+                    const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
+                      .replace(/[\r\n]+/g, " ").slice(0, 512);
+                    await runCtx.onLog?.("stderr", `[paperclip-runner] warm custody save failed; writing the warm copy: ${detail || "unknown failure"}\n`).catch(() => undefined);
+                  }
+                }
+                if (!warmCopyPublished) {
+                  if (durableStorage && backupOwner) {
+                    await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
+                      scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
                       transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
                   }
+                  // Without durable storage the local publication below is the
+                  // save; its result is uncertain once it starts, so keep the
+                  // resume path rather than discard a backup that may exist.
+                  if (!warm) onBackupStored();
                   await publishNativeHarnessBackup({
-                    db: input.db, companyId: input.execution.binding.companyId,
-                    scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"),
-                    backupRoot: harnessBackupRoot(root), pendingRoot: savedRoot,
-                    stamp: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId ? async currentRoot => {
-                      if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
-                      await recordHarnessBackupStampForCurrentLease({ root: currentRoot, manifest: saved,
-                        bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
+                    db: input.db, companyId: runCtx.execution.binding.companyId,
+                    scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), backupRoot, pendingRoot,
+                    stamp: !warm && remoteTarget?.transport === "sandbox" && effectiveCheckpointLeaseId ? async currentRoot => {
+                      await recordHarnessBackupStampForCurrentLease({
+                        root: currentRoot, manifest, bytes: backupSpanAttributes.bytesTransferred,
+                      }, true, runCtx.remoteLeaseId);
                     } : undefined,
                   });
                 }
+                if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
               } finally {
                 if (!handedOver) await removeNativeHarnessBackup(pendingRoot);
                 if (custodyRoot) await removeNativeHarnessBackup(custodyRoot);
