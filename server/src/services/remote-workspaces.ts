@@ -871,7 +871,12 @@ export async function prepareRemoteWorkspace(input: {
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    // Fork: preparing the same writer again on the exact locked allocation
+    // must not erase its original baseline. Never infer one from dirty files.
+    const original = readUnchangedBaseline(workspace.metadata);
+    const samePreparation = initial.dirty && current.dirty && current.location && original && !original.releasedAt
+      && original.epoch === authority.epoch && original.runId === input.runId && original.snapshotId === initial.snapshotId;
+    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && (!initial.dirty || samePreparation) && migration === null
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;

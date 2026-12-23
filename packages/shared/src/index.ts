@@ -509,6 +509,7 @@ export {
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
@@ -1599,6 +1600,7 @@ export type {
   CompanySecretProviderConfig,
   SecretProviderConfigPayload,
   SecretProviderConfigHealthDetails,
+  OnePasswordProviderHealthFacts,
   SecretProviderConfigHealthResponse,
   SecretProviderConfigDiscoveryCandidate,
   SecretProviderConfigDiscoveryPreviewResult,
@@ -1641,6 +1643,7 @@ export type {
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolActionRequest,
   ToolAccessDecision,
@@ -2504,6 +2507,7 @@ export {
   awsSecretsManagerProviderConfigSchema,
   gcpSecretManagerProviderConfigSchema,
   vaultProviderConfigSchema,
+  onePasswordProviderConfigSchema,
   secretProviderConfigPayloadSchema,
   createSecretBindingSchema,
   rotateSecretSchema,
@@ -3327,3 +3331,5 @@ export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./types/primary-agent-link.js";
 export * from "./validators/primary-agent-link.js";
+export * from "./types/primary-agent-link-message.js";
+export * from "./validators/primary-agent-link-message.js";

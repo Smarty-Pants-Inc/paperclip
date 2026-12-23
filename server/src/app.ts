@@ -200,7 +200,8 @@ import {
 } from "./routes/chat-channels.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
-import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
+import { agentChatMessageRoutes, agentPrimaryAgentLinkMessageRoutes } from "./routes/agent-chat-messages.js";
+import { startPrimaryAgentLinkMessageWork } from "./services/primary-agent-link-messages.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -327,6 +328,7 @@ import {
 } from "./services/server-metrics.js";
 import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
 import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
+import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
 
 type UiMode = "none" | "static" | "vite-dev";
@@ -579,7 +581,9 @@ export async function createApp(
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
-  app.use("/api", apiServerTiming());
+  const serverTiming = apiServerTiming();
+  // Fork: only pages of this server read the header; the link exchange answers another server.
+  app.use("/api", (req, res, next) => /^\/primary-agent-link-exchange\/?$/i.test(req.path) ? next() : serverTiming(req, res, next));
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   // Authenticated internal peer-to-peer mesh endpoint. Mounted after
@@ -642,10 +646,15 @@ export async function createApp(
   );
   app.use("/api", apiCompression());
   app.use(httpLogger);
-  // Paperclip Cloud only: link server analytics events to the browser session
-  // that caused them. Self-hosted servers never mount this, so posthog-js
+  // Link server analytics events to the acting user, company, and browser
+  // session when direct PostHog delivery is on OR a server telemetry plugin
+  // subscriber is active (including `PAPERCLIP_POSTHOG_DIRECT=0`). Self-hosted
+  // servers without telemetry plugins skip context capture so posthog-js
   // tracing headers are ignored there.
-  const postHogRequestContext = postHogRequestContextMiddlewareForEnv();
+  const postHogRequestContext =
+    typeof serverTelemetry.resolveTelemetryRequestContextMiddleware === "function"
+      ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
+      : postHogRequestContextMiddlewareForEnv();
   if (postHogRequestContext) app.use(postHogRequestContext);
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
@@ -814,6 +823,7 @@ export async function createApp(
       return true;
     },
     budgetHooks: { cancelWorkForScope: connectionIntentHeartbeat.cancelBudgetScopeWork },
+    pluginWorkerManager: workerManager,
   });
   app.use(chatWebhookRoutes(chatChannels));
   // The instance validates single-use registration state and its trusted
@@ -893,6 +903,7 @@ export async function createApp(
   api.use(inboxAgentPolicyRoutes(db));
   api.use(agentCommentaryRoutes(db));
   api.use(agentChatMessageRoutes(db));
+  api.use(agentPrimaryAgentLinkMessageRoutes(db));
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
@@ -1138,7 +1149,7 @@ export async function createApp(
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
   api.use(toolTimingRoutes(db));
-  api.use(fastResponseRoutes(db));
+  api.use(fastResponseRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
   api.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
@@ -1503,6 +1514,11 @@ export async function createApp(
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
+  // Messages between a person's primary agents in two companies: the outbox and the wakes delivered messages owe.
+  const primaryAgentLinkHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+  startPrimaryAgentLinkMessageWork(db, deliveryWork, {
+    wakeup: (agentId, options) => primaryAgentLinkHeartbeat.wakeup(agentId, options as Parameters<typeof primaryAgentLinkHeartbeat.wakeup>[1]),
+  });
   // Upload sessions and cleanup deadlines live in the process that serves the upload.
   // API-only processes cannot hand this maintenance to a run controller. Like every
   // coordinator, it subscribes on the database work scope; it registers no

@@ -62,6 +62,8 @@ for (const [form, viewport] of [["desktop", DESKTOP], ["phone", PHONE]] as const
 test("a reply on a task an agent handed you still goes back to that agent", async ({ page, request }) => {
   const f = await setup(request);
   try {
+    // Paused until the task is handed over, so that no run of the agent is starting while the task moves.
+    await json(await request.post(`/api/agents/${f.agent.id}/pause`));
     const task = await createTask(request, f, "Confirm the delivery date", { assigneeAgentId: f.agent.id });
     // The agent asked its question on the task, and the task was then handed to the person.
     const sql = database();
@@ -72,6 +74,7 @@ test("a reply on a task an agent handed you still goes back to that agent", asyn
       await sql.end();
     }
     await json(await request.patch(`/api/issues/${task.id}`, { data: { assigneeAgentId: null, assigneeUserId: ME } }));
+    await json(await request.post(`/api/agents/${f.agent.id}/resume`));
     await openTask(page, f, task);
     await expect(assigneeLabel(page), "the composer suggests the agent that asked").toHaveText(f.agent.name, { timeout: 15_000 });
     const saved = await sendComment(page, request, task.id, "Use Monday.");

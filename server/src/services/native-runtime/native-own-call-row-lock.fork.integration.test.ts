@@ -1,13 +1,12 @@
-import { execFile } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDb, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, remotePreparedWorkspace, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { startSecondController } from "../../__tests__/helpers/second-controller.fork.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { invokeRunCallHandler, withLiveRunCallAdmission } from "../../http/live-run-call-admission.js";
@@ -30,6 +29,12 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
     vi.unstubAllEnvs();
   });
   let runs = 0;
+
+  const secondController = () => {
+    const controller = startSecondController(fixture.current.temporary.connectionString);
+    closing.push(controller.stop);
+    return controller;
+  };
 
   async function liveRun() {
     const run = await fixture.seedRun(`OWN${++runs}`);
@@ -108,18 +113,12 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
       return "free";
     }).catch((error: { cause?: { code?: string } }) => { if (error.cause?.code !== "55P03") throw error; return "held"; });
     const row = async () => (await outside.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
-    const takeOver = async () => {
-      const { stdout } = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"),
-        join(import.meta.dirname, "../../__tests__/helpers/native-restart-claim-process.fork.ts")], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, PEER_DATABASE_URL: temporary.connectionString, PEER_RUN_ID: runId } });
-      return JSON.parse(/^PEER (.*)$/m.exec(stdout)![1]!) as { kind: string; reason?: string; controllerGeneration?: number };
-    };
     const endLease = () => outside.transaction(async tx => {
       await tx.execute(sql`set local lock_timeout = '5s'`);
       await tx.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`clock_timestamp()` }).where(eq(nativeRunFinalizations.runId, runId));
     });
     const count = async (table: string) => Number((await outside.execute(sql.raw(`select count(*) as n from ${table}`)))[0]!.n);
-    return { ...lease, outside, call, whileOpen, rowIs, row, endLease, takeOver, count };
+    return { ...lease, outside, call, whileOpen, rowIs, row, endLease, count };
   }
   type Run = Awaited<ReturnType<typeof liveRun>>;
   const text = (statement: string) => (run: Run) => run.db.execute(sql.raw(statement));
@@ -229,6 +228,8 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
   });
 
   it("writes nothing for a call whose run was taken over during its read", async () => {
+    const next = secondController();
+    await next.ready;
     const run = await liveRun();
     const { db } = run;
     const refusals: string[] = [];
@@ -244,35 +245,40 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
       await refusal(() => db.execute(sql`select n from own_call_gate`));
     }, async () => {
       await run.endLease();
-      return run.takeOver();
+      return next.claim(run.runId);
     });
     expect(result).toMatchObject({ kind: "bootstrap_incomplete", controllerGeneration: 2 });
     expect({ answer, refusals: [...new Set(refusals)], calls: refusals.length }).toEqual({ answer: "done", refusals: ["native_run_call_lease_lost"], calls: 5 });
     expect(await run.count("own_call_notes")).toBe(0);
-  });
+  }, 90_000);
 
   it("does not repeat a refused statement for a run that was taken over in between", async () => {
+    const next = secondController();
+    await next.ready;
     const run = await liveRun();
     const { result, answer } = await run.whileOpen(() => run.db.execute(sql`select own_call_note('late') from own_call_gate`), async () => {
       await run.endLease();
-      return run.takeOver();
+      return next.claim(run.runId);
     });
     expect(result).toMatchObject({ controllerGeneration: 2 });
     expect(answer).toBe("native_run_call_lease_lost");
     expect(await run.count("own_call_notes")).toBe(0);
-  });
+  }, 90_000);
 
+  // Two takeovers, each a process of its own, after a lease of five seconds: 23 s on a busy test machine.
   it("makes a takeover wait for the commit of a statement that writes, also past the end of the lease", async () => {
+    const next = secondController(), last = secondController();
+    await Promise.all([next.ready, last.ready]);
     const run = await liveRun();
     await renewNativeSessionExecutionLease({ ...run, leaseTtlMs: 5_000 });
     const { result, answer } = await run.whileOpen(() => run.db.execute(sql`insert into own_call_notes select n from own_call_gate`), async () => {
       await waitForCondition("the lease to run out", async () => (await run.outside.execute(sql`select 1 from native_run_finalizations
         where run_id = ${run.runId} and lease_expires_at < clock_timestamp()`)).length > 0);
-      return { claim: await run.takeOver(), notes: await run.count("own_call_notes") };
+      return { claim: await next.claim(run.runId), notes: await run.count("own_call_notes") };
     });
     expect(result).toMatchObject({ claim: { kind: "awaiting_evidence", reason: "recovery_rows_busy" }, notes: 0 });
     expect(answer).toBe("done");
     expect(await run.count("own_call_notes")).toBe(1);
-    expect(await run.takeOver()).toMatchObject({ controllerGeneration: 2 });
-  });
+    expect(await last.claim(run.runId)).toMatchObject({ controllerGeneration: 2 });
+  }, 90_000);
 });
