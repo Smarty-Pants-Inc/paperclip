@@ -416,9 +416,9 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   // Maker references have just the two IDs. Also recheck older full snapshots.
   if (!action || (action.ownerType && !(action.ownerType === "agent" && isAssignmentRefusal(action.cause)))) {
     if (!action || !issueId || !agentId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return snapshot ?? null;
-    // Fork: a stop that is over keeps its notice; admission decides whether it still counts.
+    // Fork: a stop that is over keeps its notice, told as over and with no card: the card went with it. Admission decides whether it still counts.
     const [now] = await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1, false);
-    return now ? currentStallNotice(db, now, stall.relation === "blocker" ? "blocker" : "child", issueId, agentId) : snapshot;
+    return now ? currentStallNotice(db, now, stall.relation === "blocker" ? "blocker" : "child", issueId, agentId) : { ...stall, userCard: null, over: true };
   }
   if (!issueId || !agentId || !runId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
   const [current] = await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1);

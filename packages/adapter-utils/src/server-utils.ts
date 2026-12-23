@@ -714,6 +714,7 @@ type PaperclipWakeBlockerStall = {
     nextAction: string | null;
   };
   userCard: string | null; // Fork
+  over: boolean; // Fork
 };
 
 type PaperclipWakeBlockerSummary = {
@@ -1409,6 +1410,7 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       nextAction: text(action.nextAction),
     },
     userCard: text(stall.userCard), // Fork
+    over: stall.over === true, // Fork
   };
 }
 
@@ -3382,6 +3384,10 @@ function renderPaperclipWakePromptBody(
     const action = stall.recoveryAction;
     if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
       lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
+    } else if (stall.over) {
+      // Fork: it ended while this wake waited. Neither the old instruction nor a card stands any more.
+      lines.push("", "## Stalled dependency", "",
+        `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label} had stopped, and that is over: nobody has to act on it. Read its present state, then go on with this issue.`);
     } else if (stall.userCard) {
       // Fork: the server found a card for this stop in the user's list. Asking them again in a comment tells them of one stop twice.
       lines.push(

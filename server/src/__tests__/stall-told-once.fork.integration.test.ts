@@ -59,28 +59,30 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
     app.use(errorHandler);
-    /** The person settles the action and leaves the task blocked. */
-    const leaveBlocked = async () => {
+    const settle = async (outcome: string, sourceIssueStatus: string) => {
       const response = await request(app).post(`/api/issues/${childId}/recovery-actions/resolve`)
-        .send({ actionId, outcome: "blocked", sourceIssueStatus: "blocked", resolutionNote: "Not now." });
+        .send({ actionId, outcome, sourceIssueStatus, resolutionNote: "Not now." });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
     };
+    /** The person settles the action and leaves the task blocked, or finishes the task. */
+    const leaveBlocked = () => settle("blocked", "blocked");
+    const finish = () => settle("restored", "done");
     const wake = async () => {
       expect(await wakeWaitersOfStalledIssues(db, heartbeat.wakeup, { companyId })).toMatchObject({ woken: 1, failed: 0 });
     };
-    /** What the woken agent is told, and the cards the person has for the stopped task, both now. */
-    const told = async () => {
+    /** What the woken agent is told, and the cards the person has for the stopped task, both now. `counts`: whether the wake would still be admitted. */
+    const told = async (counts = true) => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
       expect(run).toMatchObject({ status: "queued" });
       const contextSnapshot = run!.contextSnapshot!;
-      expect(await verifyBlockerStallWake(db, { companyId, issueId: parentId, contextSnapshot, requestedByActorType: "system" })).toBe(true);
+      expect(await verifyBlockerStallWake(db, { companyId, issueId: parentId, contextSnapshot, requestedByActorType: "system" })).toBe(counts);
       const prompt = renderPaperclipWakePrompt(await buildPaperclipWakePayload({ db, companyId, agentId, runId: run!.id, contextSnapshot }));
       const feed = await attentionService(db).list(companyId, { userId, view: "all" });
       const cards = feed.items.filter(item => [item.subject.id, item.subject.metadata?.sourceIssueId, item.relatedIssue?.id].includes(childId));
       expect(prompt).toContain("## Stalled dependency");
       return { prompt, card: cards.length > 0, says: cards.map(card => card.sourceKind === "recovery_action" ? card.subject.title : card.whyNow) };
     };
-    return { companyId, childId, leaveBlocked, wake, told };
+    return { companyId, childId, leaveBlocked, finish, wake, told };
   }
   type Stalled = Awaited<ReturnType<typeof stalledChild>>;
   const ASKS_AGAIN = /so users see it here|Ask a user to act/;
@@ -116,6 +118,18 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(ASKS_AGAIN.test(told.prompt)).toBe(!card);
     // The card is quoted as the person sees it, never as it was when the wake was queued.
     expect(told.prompt.match(/the user's card says: (.*)/)?.[1]).toEqual(card ? expect.toBeOneOf(told.says) : undefined);
+  });
+
+  it.each([true, false])("tells of a stop that is over by the time of delivery as over, and of no card (the agent may read the task: %s)", async readable => {
+    const f = await stalledChild({ status: "active", ownerType: "board" }, readable);
+    await f.wake();
+    await f.finish();
+    const { prompt, card } = await f.told(false);
+    expect(card).toBe(false);
+    expect(prompt).toContain("is over");
+    expect(prompt).not.toMatch(KNOWS);
+    expect(prompt).not.toMatch(ASKS_AGAIN);
+    expect(prompt).not.toMatch(/Retry the run|needs user input|waits for a user/);
   });
 
   it.each([{ left: "open", leave: false }, { left: "blocked", leave: true }])("keeps to that for a task the agent may not read, left $left", async ({ leave }) => {
