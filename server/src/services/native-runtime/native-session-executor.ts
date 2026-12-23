@@ -2600,6 +2600,39 @@ async function warmSandboxTerminated(db: Db, entry: GivenUpWarmOwner): Promise<b
   });
 }
 
+/** Fork: the provider confirmed the stop of the run's own sandbox, and no other lease holds that sandbox now. A lease that is
+ * only `retained` is not this: a warm run ends that way with its sandbox still running and its session not saved yet. */
+async function warmSandboxStaysStopped(entry: WarmNativeSession, db = entry.sandboxLeaseDb): Promise<boolean> {
+  if (!db || !entry.providerLeaseId || !entry.environmentId) return false;
+  try {
+    if (!await warmSandboxTerminated(db, entry)) return false;
+    const [holder] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, entry.companyId),
+      eq(environmentLeases.providerLeaseId, entry.providerLeaseId),
+      inArray(environmentLeases.status, ["active", "retained", "pending_cleanup"]),
+    )).limit(1);
+    return !holder;
+  } catch (error) {
+    logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not read the warm session's sandbox lease before its close");
+    return false;
+  }
+}
+
+/** Fork: ends this server's side of a warm session whose sandbox is stopped. It sends the sandbox nothing: a command could start
+ * it again, with no run to stop it afterwards. What the session did not save stays on the sandbox's disk for the next run. */
+async function leaveStoppedWarmSandbox(entry: WarmNativeSession): Promise<void> {
+  entry.controllerDetachedForRestart = true;
+  const github = entry.githubAccess;
+  const results = await Promise.allSettled([
+    github?.abandon ? github.abandon() : github?.stop({ preserveLaunchers: true }),
+    entry.session.detachControllerForRestart?.(),
+    entry.instructionWorkingCopy?.retirementFailed?.(),
+  ]);
+  logger.info({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+    providerLeaseId: entry.providerLeaseId ?? null, unsettled: results.filter(result => result.status === "rejected").length },
+  "warm native session's sandbox is already stopped; left it stopped at controller restart");
+}
+
 async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession): Promise<boolean> {
   if (!entry.providerLeaseId || !entry.environmentId) return false;
   const [owner] = await db.select({ finishedAt: heartbeatRuns.finishedAt,
@@ -2722,7 +2755,8 @@ function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession, dela
 }
 
 /** Detach released owners and checkpoint unreleased owners before a controller
- * exits. Active turns keep their separate authenticated restart handoff. */
+ * exits. Active turns keep their separate authenticated restart handoff.
+ * Fork: an owner whose sandbox the provider already stopped is left without a command to it. */
 export async function closeIdleWarmNativeSessionsForRestart(input: {
   abort?: AbortSignal;
 } = {}): Promise<WarmNativeSessionCloseResult> {
@@ -2818,6 +2852,13 @@ async function closeIdleWarmNativeSessions(input: {
     let forcedStopFailure: unknown;
     const closing: Promise<void> = Promise.resolve().then(async () => {
       try {
+        if (!detach && input.detachReleased && await warmSandboxStaysStopped(entry)) {
+          await leaveStoppedWarmSandbox(entry);
+          forgetWarmNativeSession(sessionId, entry);
+          rememberProvenWarmOwnerClose(entry); // as below, where the same receipt ends a close that failed
+          closed += 1;
+          return;
+        }
         await (detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason,
           input.reason === "warm window ended" ? "warm_expiry" : "warm_sweep", input.forceStopUnsettled ? {
           discardUnsettledSession: true,
