@@ -9348,11 +9348,13 @@ export function issueRoutes(
   function stripIssueClaimTokenHash<T extends Record<string, unknown>>(
     row: T,
   ): Omit<T, "claimTokenHash"> {
-    if (!("claimTokenHash" in row)) {
+    // Fork: the owner change count is the server's own number and stays out of every answer too.
+    if (!("claimTokenHash" in row) && !("ownerChangeCount" in row)) {
       return row as Omit<T, "claimTokenHash">;
     }
-    const { claimTokenHash: _claimTokenHash, ...safe } = row as T & {
+    const { claimTokenHash: _claimTokenHash, ownerChangeCount: _ownerChangeCount, ...safe } = row as T & {
       claimTokenHash?: unknown;
+      ownerChangeCount?: unknown;
     };
     return safe;
   }
