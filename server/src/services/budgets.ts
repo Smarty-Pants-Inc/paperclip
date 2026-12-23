@@ -1055,17 +1055,25 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   }
 
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
-    context?: AdmissionContext) {
+    context?: AdmissionContext & { serializeReservations?: boolean }) {
     const { scopes, records, policies } = await readAdmissionScopes(db, companyId, agentId, context);
     const enforcedPolicies = policies.filter(
       (policy) => policy.isActive && policy.hardStopEnabled && policy.amount > 0,
     );
-    const enforcedObservations = enforcedPolicies.length > 0
-      ? await computeObservedSpends(db, enforcedPolicies, now, 128, { excludeRunId: context?.runId ?? null })
-      : [];
     const reservationIndexes = enforcedPolicies
       .map((policy, i) => (policy.metric === "billed_cents" ? i : -1))
       .filter((i) => i >= 0);
+    let observedAt = now;
+    if (context?.serializeReservations && reservationIndexes.length) {
+      // Participating admissions hold shared scope fences already. Take one
+      // transaction lock, never upgrade a scope or lock a policy. The next
+      // statement needs READ COMMITTED to see the previous waiter's hold.
+      await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_reservation:${companyId}`}, 0))`);
+      observedAt = new Date();
+    }
+    const enforcedObservations = enforcedPolicies.length > 0
+      ? await computeObservedSpends(db, enforcedPolicies, observedAt, 128, { excludeRunId: context?.runId ?? null })
+      : [];
     const admission = (block: Awaited<ReturnType<typeof reconcileScope>>) => ({ block,
       policies: reservationIndexes.map(i => enforcedPolicies[i]), observations: reservationIndexes.map(i => enforcedObservations[i]) });
     for (const [index, { scopeType, scopeId }] of scopes.entries()) {
@@ -1317,12 +1325,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         END
         ELSE 0
       END`;
-      // Cheap scalar exclusions run inside each unpriced candidate branch so
-      // zero-token metered rows are dropped before UNION deduplication and before
-      // probing heartbeat_runs for lost-receipt exemptions.
+      // Match the zero-token exemption in budget-exposure before UNION and
+      // the more expensive probes for lost run receipts.
       const unpricedCheapFilterExpr = sql`ce.cost_cents <= 0
         AND NOT (
           ce.billing_type IN ('metered_api', 'api', 'subscription')
+          AND NOT (ce.usage_kind = 'prompt_injection' AND ce.biller <> 'openrouter')
           AND ce.input_tokens = 0
           AND ce.cached_input_tokens = 0
           AND ce.output_tokens = 0
