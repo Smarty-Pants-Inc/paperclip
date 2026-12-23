@@ -26,14 +26,19 @@ export async function fellOpeningConversation(db: Pick<Db, "select">, input: {
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
   if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return false;
   // Includes both acceptance events and every progress event, in this company only.
+  return !await providerWorkedFor(db, { companyId, runId });
+}
+
+/** Whether the provider did anything for this run. Asked while it ends, when its own rows may not be settled yet. */
+export async function providerWorkedFor(db: Pick<Db, "select">, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
-  return !event && !result;
+  return !!event || !!result;
 }
 
-/** The same question about a run of which only the id is at hand. */
+/** `fellOpeningConversation` for a run of which only the id is at hand. */
 export async function runFellOpeningConversation(db: Pick<Db, "select">, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
   const [run] = await db.select({ issueId: heartbeatRuns.nativeIssueId, agentId: heartbeatRuns.agentId, normalizedSessionId: heartbeatRuns.nativeSessionId })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));

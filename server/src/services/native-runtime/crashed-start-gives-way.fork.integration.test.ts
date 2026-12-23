@@ -24,6 +24,7 @@ import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./
 import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { UNSAVED_LAST_TURN_REASON } from "./unsaved-last-turn.fork.js";
 
 const WORDS = "Check April too.";
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -338,6 +339,102 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expect.poll(async () => (await pass(20)).at(-1)!, { timeout: 90_000 }).toMatchObject({ status: "succeeded" });
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
+  /** From the next start on the sandbox shows the conversation as it was after the first turn. */
+  function showsOlder(one: string) {
+    const seen: { live?: string; file?: string; whole?: string } = {};
+    t.provider.beforeArchive = async path => {
+      if (seen.live) return;
+      Object.assign(seen, { live: path, file: join(dirname(path), "pi-sessions", "model", "session.jsonl") });
+      seen.whole = await readFile(seen.file!, "utf8");
+      expect(seen.whole.startsWith(one) && seen.whole.length > one.length, "one more turn than after the first").toBe(true);
+      await writeFile(seen.file!, one);
+    };
+    return seen as { live: string; file: string; whole: string };
+  }
+
+  const savedRuns = async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
+    .filter(b => b.status === "current").map(b => b.runId);
+
+  boxIt.each([["in the same sandbox", "this server"], ["in the same sandbox", "another server"], ["in a new sandbox", "this server"], ["in a new sandbox", "another server"]] as const)(
+    "an older version of the conversation, shown while the start falls, never becomes the save: the next start comes %s from %s", async (where, who) => {
+    const { one } = await twoTurnsAsleep(), other = who === "another server" ? await t.otherServer() : null, [good] = await savedRuns();
+    const shown = showsOlder(one);
+    const fallen = await fall(() => t.say(WORDS), false, () => shown.live);
+    expect(await readFile(shown.file, "utf8")).toBe(one);
+    if (where === "in a new sandbox") {
+      // First what the fallen start left behind is dealt with, the task's own files too.
+      await expect.poll(async () => { await pass(0); return (await t.holds()).some(h => h.evidence.runId === fallen.id
+        && (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete"); }, { timeout: 60_000 }).toBe(true);
+      expect(await savedRuns()).toEqual([good]);
+      const [old] = t.boxes.keys();
+      t.provider.resume = box => box === old ? "expired" : undefined;
+    } else {
+      await expect.poll(async () => (await pass(1, other?.wakeup as never)).length, { timeout: 90_000 }).toBe(4);
+      expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted" });
+      expect(await readFile(shown.file, "utf8"), "nothing was added to it").toBe(one);
+      expect(await savedRuns()).toEqual([good]);
+      await writeFile(shown.file, shown.whole);
+    }
+    await expect.poll(async () => (await pass(where === "in a new sandbox" ? 1 : 20, other?.wakeup as never)).at(-1)!, { timeout: 90_000 }).toMatchObject({ status: "succeeded" });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+    expect((await sandboxes()).size).toBe(where === "in a new sandbox" ? 2 : 1);
+    expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id))).toEqual([]);
+  }, 400_000);
+
+  boxIt("a copy taken after a turn from a sandbox that shows an older version never becomes the save, and the next copy does", async () => {
+    const { one } = await twoTurnsAsleep(), [good] = await savedRuns(), NEXT = "Check May as well.";
+    let live: string | undefined, whole: string | undefined, copies = 0;
+    t.provider.beforeArchive = async path => { live = path; };
+    t.provider.refuse = async transfer => {
+      if (transfer.direction !== "out" || !transfer.from.includes("/sessions/") || !await t.heard(WORDS)) return false;
+      const file = join(dirname(live!), "pi-sessions", "model", "session.jsonl");
+      if (++copies === 1) { whole = await readFile(file, "utf8"); await writeFile(file, one); }
+      else if (copies === 2) { expect(await savedRuns()).toEqual([good]); await writeFile(file, whole!); }
+      return false;
+    };
+    await t.say(WORDS);
+    const third = (await t.drain()).at(-1)!;
+    expect(third.status, third.error ?? "third turn").toBe("succeeded");
+    await expect.poll(async () => { await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" }); return savedRuns(); },
+      { timeout: 60_000 }).toEqual([third.id]);
+    expect(copies).toBeGreaterThan(1);
+    for (const box of t.boxes.values()) box.halt();
+    const [old] = t.boxes.keys();
+    t.provider.resume = box => box === old ? "expired" : undefined;
+    await t.say(NEXT);
+    await expect.poll(async () => { await pass(); return t.heard(NEXT); }, { timeout: 120_000 }).toBe(1);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2, 3]);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
+  boxIt.each(["is still kept ready", "sleeps", "is gone"])("a turn answered on an older version of the conversation leaves the save as it was, and its words are not lost: the sandbox %s", async then => {
+    const { one } = await twoTurnsAsleep(), [good] = await savedRuns(), NEXT = "Check May as well.";
+    showsOlder(one);
+    await t.say(WORDS);
+    const third = (await t.drain()).at(-1)!;
+    expect(third.status, third.error ?? "third turn").toBe("succeeded");
+    if (then === "is still kept ready") {
+      // The copy taken right after the turn has said it.
+      await expect.poll(async () => (await t.runs()).at(-1)!.runnerProfileJson?.nativeProviderStateUnsaved, { timeout: 30_000 }).toBeTruthy();
+    } else {
+      expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
+      for (const box of t.boxes.values()) box.halt();
+    }
+    expect(await savedRuns()).toEqual([good]);
+    const [old] = t.boxes.keys(), [opened] = await t.opens();
+    if (then === "is gone") t.provider.resume = box => box === old ? "expired" : undefined;
+    await t.say(NEXT);
+    const next = (await t.drain()).at(-1)!;
+    expect(next.status, next.error ?? "the next message's own run").toBe("succeeded");
+    expect(await t.heard(NEXT)).toBe(1);
+    const last = (await t.turns()).at(-1)!;
+    expect(last.thread, "not a conversation that lacks a turn").not.toBe(opened!.thread);
+    expect(last.text).toContain(WORDS);
+    // The "New session" line says why.
+    expect(JSON.stringify(await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))).toContain(UNSAVED_LAST_TURN_REASON);
   }, 400_000);
 
   boxIt("a sandbox that doesn't answer the question about the conversation is asked again by a later start", async () => {

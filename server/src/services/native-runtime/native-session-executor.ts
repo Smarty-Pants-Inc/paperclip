@@ -49,9 +49,9 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { runFellOpeningConversation } from "./fallen-start.fork.js";
+import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
-import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -11114,6 +11114,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
+  // Fork: the state of a start that fell after this run and ended in order, but was not saved. It is no receipt of this run's
+  // end. That start gives way when its state is put aside, as one whose Runner was cut off does.
+  if (!movedAllocation && !stoppedFollowerOwner && typeof state.runId === "string" && state.runId !== prior.runId
+    && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: state.runId })) return;
   if (!readsControlPlaneSuspendSettlement(state, root)) {
     throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
   }
@@ -26925,10 +26929,11 @@ async function createRunnerdBackendWithinSessionClaim(
                     let state = await inspectResumed();
                     // Fork: a server that did not put the good state aside itself meets the state of a start that fell after it.
                     // That start gives way here as it does anywhere else, and the good state is read in its place.
-                    if (state.incompleteReason === "not_suspended" && state.notSuspendedRunId && archiveExternalRunnerState && !unsentAttachPending()
-                      && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: state.notSuspendedRunId })) {
+                    const shownRunId = state.incompleteReason === "not_suspended" ? state.notSuspendedRunId : state.runnerState?.runId;
+                    if (typeof shownRunId === "string" && archiveExternalRunnerState && !archivedRotationRunnerStatePath && !unsentAttachPending()) {
                       const good = readRunnerdDurableIdentity(root) as DurableRecoveryIdentity | null;
-                      if (good) {
+                      if (good && good.runId !== shownRunId
+                        && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: shownRunId })) {
                         await archiveExternalRunnerState({ archiveKey: authorityArchiveKey(good), priorIdentity: good });
                         const archived = archivedRotationRunnerStatePath!;
                         archivedRotationRunnerStatePath = null;
@@ -27568,6 +27573,25 @@ async function createRunnerdBackendWithinSessionClaim(
                     throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
                   }
                   await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
+                }
+                // Fork: a copy that lacks a part of the saved conversation never becomes the save. The sandbox showed an older
+                // version of the file. A start without a turn added nothing: the save stays as it is. After a turn the copy is
+                // refused, and it is asked for again as after any transfer that failed. When the turn itself was answered on
+                // the older version, waiting is of no use: the run is marked, and the next one begins a new conversation.
+                const pi = input.execution.provider.kind === "pi_rpc";
+                if (pi) await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
+                const beside = pi ? await besideTheSave(resolve(harnessBackupRoot(root), "current"), pendingRoot, nativeSessionKey(input.execution)) : null;
+                if (beside) {
+                  const { companyId, runId } = runCtx.execution.binding;
+                  if (!warm && !suspendedIdle && !await providerWorkedFor(input.db, { companyId, runId })) {
+                    await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
+                    return;
+                  }
+                  if (beside === "parted" && !suspendedIdle && await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)) {
+                    await runCtx.onLog?.("stderr", "[paperclip-runner] The turn was answered on an older version of the conversation; its save was kept, and the next run begins a new one.\n");
+                    if (!warm) return;
+                  }
+                  throw new Error("runner_remote_checkpoint_failed: saved_history_out_of_sight");
                 }
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
