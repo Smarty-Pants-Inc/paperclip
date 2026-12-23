@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -434,12 +434,29 @@ export function approvalRoutes(
     }
 
     const actor = getActorInfo(req);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
+    const requestedByAgentId =
+      actor.actorType === "agent"
+        ? actor.actorId
+        : (approvalInput.requestedByAgentId ?? null);
+    if (requestedByAgentId && actor.actorType !== "agent") {
+      if (!uuidRe.test(requestedByAgentId.trim())) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+      const [requestingAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, requestedByAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!requestingAgent) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+    }
     const approval = await svc.create(companyId, {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
-      // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
-      requestedByAgentId:
-        actor.actorType === "agent" ? actor.actorId : approvalInput.requestedByAgentId ?? null,
+      requestedByAgentId,
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,
