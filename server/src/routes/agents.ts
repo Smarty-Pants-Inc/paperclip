@@ -4538,7 +4538,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ),
       getExperimentalSettings: () => instanceSettings.getExperimental(),
       listReadOnlyRuntimeSkillEntries: companySkills.listReadOnlyRuntimeSkillEntries,
-      listRuntimeSkillEntries: companySkills.listRuntimeSkillEntries,
       withAssignedSkillVersions,
     });
     res.json(payload);

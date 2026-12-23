@@ -1,6 +1,6 @@
 {
   "id": "f7203b97-0874-4866-a0e4-2d55ea63d0cc",
-  "prevId": "95e3e985-39e9-4442-aab8-2036aeabf09e",
+  "prevId": "73557369-52f1-45b2-bcfb-51268132225b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -24364,6 +24364,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "runtime_receipt": {
+          "name": "runtime_receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -38913,7 +38919,7 @@
       "checkConstraints": {
         "company_fast_responses_configured": {
           "name": "company_fast_responses_configured",
-          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null))"
+          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null) or (\"company_fast_responses\".\"connection_id\" is null and \"company_fast_responses\".\"model\" is null))"
         }
       },
       "isRLSEnabled": false
@@ -48514,24 +48520,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "answering_user_id": {
-          "name": "answering_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "authorizing_receipt_id": {
-          "name": "authorizing_receipt_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_at": {
-          "name": "held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "correlation_id": {
           "name": "correlation_id",
           "type": "text",
@@ -48602,6 +48590,24 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "answering_user_id": {
+          "name": "answering_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "authorizing_receipt_id": {
+          "name": "authorizing_receipt_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "held_at": {
+          "name": "held_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
