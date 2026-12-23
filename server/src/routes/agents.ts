@@ -5913,10 +5913,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(403).json({ error: "Forbidden" });
         return;
       }
+      if (actorAgent.id === existing.id) {
+        res.status(403).json({ error: "Agents cannot modify their own permissions" });
+        return;
+      }
       if (actorAgent.role !== "ceo") {
         res.status(403).json({ error: "Only CEO can manage permissions" });
         return;
       }
+      await assertCanUpdateAgent(req, existing);
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
@@ -6796,9 +6801,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // The lifecycle check above is sufficient only for a status-only peer change.
     const peerStatusOnly = primaryPeer && (requestedStatus === "paused" || requestedStatus === "idle")
       && Object.keys(patchData).length === 0;
-    if (profileOnlyChange) {
+    if (touchesProfileFields) {
       await assertCanApplyAgentProfileChange(req, existing);
-    } else if (!peerStatusOnly) {
+    }
+    if (!profileOnlyChange && !peerStatusOnly) {
       await assertCanConfigureAgentSetup(req, existing);
     }
 
