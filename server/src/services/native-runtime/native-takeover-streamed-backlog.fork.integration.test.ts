@@ -16,7 +16,7 @@ import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from ".
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
+import { appliedRunnerEventIds, recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 
 const provider = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/test/fixtures/fake-streaming-codex-app-server.mjs");
 const numbers = (text: unknown) => (String(text).match(/<\d+>/g) ?? []).map(number => Number(number.slice(1, -1)));
@@ -101,6 +101,7 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
             resumeProviderSession: recovery?.persistedSession } : {}),
           ...(adopt ? {
             applicationFrontier: () => runnerApplicationFrontier(db, binding, runnerInstanceId),
+            appliedRunnerEvents: (after: number) => appliedRunnerEventIds(db, binding, runnerInstanceId, after),
             recordedTurnItemIds: (turnId: string, itemIds: readonly string[]) => recordedRunnerTurnItemIds(db, binding, turnId, itemIds),
             runnerProcessLauncher: () => { throw new Error("duplicate runner spawn attempted"); },
             adoptExistingRunner: { ...adopt, signal: () => true, isAlive: () => processAlive(adopt.pid) },
@@ -130,6 +131,13 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
         JSON.stringify((JSON.parse(await readFile(join(stateDirectory, "runner", "runner-state.json"), "utf8")) as { outbox: unknown[] }).outbox.slice(-2)).includes("<2699>"), 90_000);
       await rm(join(stateDirectory, "control-plane"), { recursive: true, force: true });
       await restoreNativeRunnerCheckpoint(db, binding, stateDirectory, native.normalizedSessionId);
+      // The transcript can be ahead of the Runner's receipt: the streamed events it holds after any point are named, and no others.
+      const deliveries = (await rows()).filter(event => event.sourceInstanceId === runnerInstanceId).flatMap(event => event.runnerDelivery ? [event.runnerDelivery] : []);
+      const newest = deliveries.at(-1)!.sourceSeq;
+      for (const after of [newest, newest - 1, newest - 40, 0]) {
+        expect(new Set(await appliedRunnerEventIds(db, binding, runnerInstanceId, after)))
+          .toEqual(new Set(deliveries.filter(delivery => delivery.sourceSeq > after).map(delivery => delivery.sourceEventId)));
+      }
       const second = await serve({ pid: pid!, processGroupId: runnerProcessGroupId, startedAt });
       await writeFile(join(gates, "part-2"), "");
       const { result, error } = await second.outcome;

@@ -2284,6 +2284,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    */
   applicationFrontier?: () => Promise<RunnerApplicationFrontier | null>;
   /**
+   * Fork, exact reattach only: the source event ids of the Runner's events after `sourceSeq` that the run's own transcript holds.
+   * Asked only when that transcript is ahead of the restored journal: a streamed event is in no checkpoint, so a controller that was
+   * lost before the Runner had its receipt leaves it in the transcript alone, and the Runner sends it again.
+   */
+  appliedRunnerEvents?: (afterSourceSeq: number) => Promise<readonly string[]>;
+  /**
    * Exact reattach only: which of the given agent message item ids of one
    * provider turn the run's own transcript already holds any completion record
    * for. Asked only when delivery resumes after the Runner's ACK, which can be
@@ -4824,6 +4830,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   } | null = null;
   /** The Runner event an exact reattach resumed at, with what the transcript holds of it. */
   #appliedFrontierDelivery: CodexRunnerDelivery | null = null;
+  /** Fork: the streamed events the transcript held before its last one when it was ahead of this journal. Their numbers alone say nothing: another Runner counts from 1 again. */
+  #appliedAheadOfJournal: { through: number; sourceEventIds: ReadonlySet<string> } | null = null;
   /** The Runner's ACK when an exact reattach resumed before it: the events through it are delivered again. */
   #redeliveredThroughSourceSeq: number | null = null;
   /** The Runner's ACK when an exact reattach resumed after it: the reattached turn's unrecorded agent messages through it are delivered again. */
@@ -8621,6 +8629,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const fromAttachment = this.#eventSourceSeq, acknowledged = this.#eventSourceSeq = core.store.state.ackedSourceSeq;
       const frontier = await this.options.applicationFrontier();
       this.#resumeFromApplicationFrontier(committedEvents, frontier);
+      if (frontier !== null && frontier.sourceSeq > acknowledged && this.options.appliedRunnerEvents) {
+        this.#appliedAheadOfJournal = { through: frontier.sourceSeq, sourceEventIds: new Set(await this.options.appliedRunnerEvents(acknowledged)) };
+        this.#appliedFrontierDelivery = { ...frontier, committed: frontier.committed.map(output => ({ ...output })) };
+      }
       if (attachedAs !== undefined) {
         // A transcript that names no event of this journal says nothing: then the run is delivered again as a whole. One that is
         // ahead of this journal, whose checkpoint keeps no streamed event, has all that the journal holds.
@@ -10202,6 +10214,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // full, new events replace its prefix without increasing its length.
       if (fromDeferredQueue) this.#deferredTurnStartEvents.shift();
       else this.#eventSourceSeq = event.sourceSeq;
+      // Fork: the last one the transcript names comes again, as it does when the journal holds it; the driver tells what is there of it.
+      if (this.#appliedAheadOfJournal !== null && event.sourceSeq < this.#appliedAheadOfJournal.through
+        && (event.eventType === "item.delta" || event.eventType === "usage.reported")
+        && this.#appliedAheadOfJournal.sourceEventIds.has(event.sourceEventId)) continue;
       const paperclipDelivery = fromDeferredQueue && this.#unrecordedTurnItemDeliveries.has(event)
         ? undefined : this.#runnerDelivery(event);
       if (event.eventType === "semantic_tool.input" && paperclipDelivery) this.#redeliverSettledTerminalCall(event, paperclipDelivery);

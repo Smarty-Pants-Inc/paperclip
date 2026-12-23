@@ -1,4 +1,4 @@
-import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
+import { appliedRunnerEventIds, recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
@@ -24796,6 +24796,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // cannot, after the ACK, asking which of the reattached turn's agent messages the transcript holds.
   const reattachTransportOptions = input.restartRecovery?.kind === "reattach_remote_runner" ? {
     applicationFrontier: () => runnerApplicationFrontier(input.db, input.execution.binding, effectiveRunnerInstanceId),
+    appliedRunnerEvents: (afterSourceSeq: number) => appliedRunnerEventIds(input.db, input.execution.binding, effectiveRunnerInstanceId, afterSourceSeq), // Fork
     recordedTurnItemIds: (providerTurnId: string, itemIds: readonly string[]) =>
       recordedRunnerTurnItemIds(input.db, input.execution.binding, providerTurnId, itemIds),
   } : {};

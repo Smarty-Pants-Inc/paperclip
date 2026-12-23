@@ -265,4 +265,33 @@ describe("live events", () => {
       await transport.request("thread/read", {});
       expect(await readThrough(transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq)).toEqual(range(acked + 1, runner.lastSourceSeq));
     }, 60_000);
+
+  // A streamed event is in no checkpoint. The server that is lost right after it has stored some, and before the Runner had heard of
+  // it, leaves a transcript ahead of both; the Runner sends them again.
+  it.each([
+    { run: "a first run", attached: false, sameRunner: true }, { run: "a run that began with a run.attach", attached: true, sameRunner: true },
+    { run: "a run whose transcript names another Runner's events", attached: false, sameRunner: false },
+  ])("passes over the streamed events that only the transcript holds, and over no other: $run", async ({ attached, sameRunner }) => {
+    const { runner, first, attach, restore, core } = await session();
+    if (attached) {
+      const { commandId } = core().queueCommand("run.attach", {}, undefined, true);
+      await vi.waitFor(() => { expect(core().getCommand(commandId)?.status).toBe("completed"); }, { timeout: 10_000 });
+    }
+    await vi.waitFor(() => { expect(runner.ackedSourceSeq).toBe(runner.lastSourceSeq); }, { timeout: 10_000 });
+    await first.detachControllerForRestart();
+    await restore();
+    const acked = runner.ackedSourceSeq, stored = acked + 33;
+    runner.emit(...Array.from({ length: 80 }, (_, index): SyntheticEvent => index % 20 === 19
+      ? { eventType: "usage.reported", payload: { usage: { inputTokens: index, outputTokens: index, totalTokens: 2 * index } } }
+      : { eventType: "item.delta", payload: { itemId: "answer", kind: "agentMessage", text: `<${index}>` } }), output(0));
+    const named = (sourceSeq: number) => `${sameRunner ? "synthetic" : "another"}:${sourceSeq}`;
+    const second = attach({
+      applicationFrontier: async () => ({ sourceSeq: stored, sourceEventId: named(stored), committed: [] }),
+      appliedRunnerEvents: async (after: number) => range(after + 1, stored).map(named),
+    });
+    await second.transport.request("thread/read", {});
+    const seen = await readThrough(second.transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq);
+    // The last one it stored comes again: its canonical events may be there in part, and the driver tells which.
+    expect(seen).toEqual(range(sameRunner ? stored : acked + 1, runner.lastSourceSeq));
+  }, 60_000);
 });

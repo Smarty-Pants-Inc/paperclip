@@ -75,3 +75,36 @@ export async function runnerApplicationFrontier(db: Db, binding: { companyId: st
     before = rows.at(-1)!.sourceSeq!;
   }
 }
+
+/**
+ * Fork: the source event ids of the Runner's events after `afterSourceSeq` that this run's transcript names. Read newest first, as the
+ * frontier is, down to the first that is not after it, so a reattach reads the few streamed events that no checkpoint kept. Of a
+ * transcript that another Runner wrote, whose numbers say nothing here, it reads at most the newest `LIMIT` rows; none of its ids match.
+ */
+export async function appliedRunnerEventIds(db: Db, binding: { companyId: string; runId: string }, sourceInstanceId: string,
+  afterSourceSeq: number): Promise<string[]> {
+  const PAGE = 512, LIMIT = 8_192;
+  const ids = new Set<string>();
+  let before: number | null = null;
+  for (let read = 0; read < LIMIT; read += PAGE) {
+    const rows: { sourceSeq: number | null; eventId: string | null; deliverySeq: string | null }[] = await db.select({
+      sourceSeq: heartbeatRunEvents.sourceSeq,
+      eventId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,sourceEventId}'`,
+      deliverySeq: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,sourceSeq}'`,
+    }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, binding.companyId),
+      eq(heartbeatRunEvents.runId, binding.runId),
+      eq(heartbeatRunEvents.sourceInstanceId, sourceInstanceId),
+      isNotNull(heartbeatRunEvents.sourceSeq),
+      before === null ? undefined : lt(heartbeatRunEvents.sourceSeq, before),
+    )).orderBy(desc(heartbeatRunEvents.sourceSeq)).limit(PAGE);
+    for (const row of rows) {
+      if (!row.eventId || row.deliverySeq === null) continue;
+      if (Number(row.deliverySeq) <= afterSourceSeq) return [...ids];
+      ids.add(row.eventId);
+    }
+    if (rows.length < PAGE) break;
+    before = rows.at(-1)!.sourceSeq!;
+  }
+  return [...ids];
+}
