@@ -27,6 +27,7 @@ import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snap
 import { beginWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive,
   retireWorkspaceSnapshot, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
+import { inspectWorkspaceArchiveFile } from "./remote-workspace-archive-io.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 import { workspaceFileResourceService } from "./workspace-file-resources.js";
@@ -81,6 +82,19 @@ function openCompressed(bytes: Buffer) {
     });
     return Buffer.concat([bytes.subarray(0, listEnd), table, ...bodies]);
   } };
+}
+
+/** The compressed archive with one file listed at another size, so that it expands to `expanded` bytes. No stored file changes. */
+function listedAs(archive: Buffer, name: string, expanded: number) {
+  const end = 10 + archive.readUInt32BE(6), head = Buffer.from(archive.subarray(0, 10)), behind = Buffer.from(archive.subarray(end));
+  const list = JSON.parse(archive.subarray(10, end).toString()) as { entries: Array<{ path: string; size: number }> };
+  const file = list.entries.find(entry => entry.path === name)!, others = Number(behind.readBigUInt64BE()) - file.size;
+  // The list's own length counts, and changes with the number of digits in the size.
+  for (let pass = 0; pass < 3; pass++) file.size = expanded - 10 - Buffer.byteLength(JSON.stringify(list)) - others;
+  const written = Buffer.from(JSON.stringify(list));
+  head.writeUInt32BE(written.length, 6);
+  behind.writeBigUInt64BE(BigInt(others + file.size));
+  return Buffer.concat([head, written, behind]);
 }
 
 describe.skipIf(process.platform === "win32")("saves whose ordinary files are compressed one by one", () => {
@@ -554,7 +568,6 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   it.each([
     ["a damaged file", COMPRESSED, /remote_workspace_archive_file_(hash_mismatch|size_exceeded)/],
     ["a line break behind the list", COMPRESSED, /remote_workspace_archive_manifest_mismatch/],
-    ["one file too large for the free space", COMPRESSED, /remote_workspace_archive_no_room_to_expand/],
     ["a name that is too long for the disk", COMPRESSED, /ENAMETOOLONG/],
     ["a line break behind the list", PLAIN, /remote_workspace_archive_manifest_mismatch/],
   ] as const)("keeps the last readable save when its replacement has %s (%s)", async (fault, format, refusal) => {
@@ -567,10 +580,6 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       const list = JSON.parse(archive.subarray(10, end).toString()) as { entries: Array<{ path: string; size: number }> };
       const notes = list.entries.find(entry => entry.path === "notes.txt")!;
       if (fault === "a name that is too long for the disk") notes.path = "n".repeat(300);
-      if (fault === "one file too large for the free space") {
-        behind.writeBigUInt64BE(behind.readBigUInt64BE() - BigInt(notes.size) + 2n ** 52n);
-        notes.size = 2 ** 52;
-      }
       // The restore hashes the list as it writes it itself, so a line break behind it gives another digest.
       const written = Buffer.from(JSON.stringify(list) + (fault === "a line break behind the list" ? "\n" : ""));
       head.writeUInt32BE(written.length, 6);
@@ -591,6 +600,66 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       expect(reads).toBe(expected);
     }
     await expectFirstNote(workspaceId, older.id);
+  }, 120_000);
+
+  it("refuses a compressed save that expands past 32 GiB at the upload, stores nothing, and stores one of exactly 32 GiB", async () => {
+    const limit = 32 * 1024 ** 3;
+    const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
+    const run = await nextRun(workspaceId), { root, save } = await run.prepare();
+    await fs.writeFile(path.join(root, "notes.txt"), "second\n".repeat(2000));
+    compressing = true;
+    damaging = archive => listedAs(archive, "notes.txt", limit + 1);
+    const stored = () => s3.snapshot().objects;
+    const before = stored();
+    await expect(save()).rejects.toThrow(/^remote_workspace_snapshot_expanded_too_large$/);
+    expect(stored()).toEqual(before);
+    const [refused] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.parentSnapshotId, older.id));
+    expect(refused).toMatchObject({ status: "pending", objectKey: null, key: null });
+    expect(refused!.metadata?.uploads).toBeUndefined();
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+    expect(readRemoteWorkspaceAuthority(workspace!.metadata)!.snapshotId).toBe(older.id);
+    await expectFirstNote(workspaceId, older.id);
+
+    // The limit itself is allowed.
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.runId));
+    await setAuthority(workspaceId, { writerRunId: null, dirty: false, location: null });
+    damaging = archive => listedAs(archive, "notes.txt", limit);
+    const { saved } = await saveNext(workspaceId, "third\n", true);
+    expect(saved).toMatchObject({ status: "committed", format: COMPRESSED, parentSnapshotId: older.id });
+    expect((await inspectWorkspaceArchiveFile(await load(workspaceId, saved.id))).expandedBytes).toBe(limit);
+  }, 120_000);
+
+  it.each([["small", "first\n"], ["large", "first line of a large file\n".repeat(40)]])("refuses a %s compressed file that is shorter than its listed size", async (_, note) => {
+    const { workspaceId, saved } = await saveNext(null, note, true);
+    const whole = await fs.readFile(await load(workspaceId, saved.id)), end = 10 + whole.readUInt32BE(6);
+    const archive = listedAs(whole, "notes.txt", end + Number(whole.readBigUInt64BE(end)) + 1);
+    const archivePath = path.join(directory, `${randomUUID()}.pcws`), targetDir = path.join(directory, randomUUID());
+    await fs.writeFile(archivePath, archive);
+    await expect(restoreRemoteWorkspaceArchive({ archivePath, targetDir,
+      expectedManifestDigest: createHash("sha256").update(archive.subarray(10, 10 + archive.readUInt32BE(6))).digest("hex") }))
+      .rejects.toThrow(/^remote_workspace_archive_file_hash_mismatch$/);
+    await expect(fs.lstat(targetDir)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 120_000);
+
+  it("refuses to restore a compressed save that would leave less than 5% of the disk free, and writes nothing", async () => {
+    const { workspaceId, saved } = await saveNext(null, "first\n", true);
+    // Halfway between the two margins on this disk: more than 256 MiB would stay free, and less than 5% of the disk.
+    const disk = await fs.statfs(directory), free = disk.bavail * disk.bsize;
+    const share = disk.blocks * disk.bsize / 20, floor = 256 * 1024 * 1024;
+    expect(share, "5% of the test's disk is more than 256 MiB").toBeGreaterThan(floor);
+    expect(free, "more than 5% of the test's disk is free").toBeGreaterThan(share);
+    // The restore gets the archive directly: on a large disk, this size is past what an upload stores.
+    const archive = listedAs(await fs.readFile(await load(workspaceId, saved.id)), "notes.txt", Math.floor(free - (share + floor) / 2));
+    const archivePath = path.join(directory, `${randomUUID()}.pcws`);
+    await fs.writeFile(archivePath, archive);
+    // A folder that takes no new entry gives the same answer, not its own: nothing is written before the refusal.
+    const locked = await fs.mkdtemp(path.join(directory, "locked-"));
+    await fs.chmod(locked, 0o555);
+    await expect(restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(locked, "files"),
+      expectedManifestDigest: createHash("sha256").update(archive.subarray(10, 10 + archive.readUInt32BE(6))).digest("hex") }))
+      .rejects.toThrow(/^remote_workspace_archive_no_room_to_expand$/);
+    await fs.chmod(locked, 0o755);
+    expect(await fs.readdir(locked)).toEqual([]);
   }, 120_000);
 
   it("finishes a compressed save whose upload was stored before the server stopped", async () => {

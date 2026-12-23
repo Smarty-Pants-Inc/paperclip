@@ -1124,15 +1124,15 @@ export async function workspaceArchive(input: {
             await consume?.(part); digest.update(part); expanded += part.length;
           }
         } catch (error) { inflateFailed(error as { code?: unknown }); }
-        if (digest.digest("hex") !== entry.sha256 || (delta || input.kind === "rebuild") && expanded !== entry.size) fail("file_hash_mismatch");
+        if (expanded !== entry.size || digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
       };
       return { archive, compressed, delta, manifest, manifestBytes: bytes, table, notes, files, bodies, bodySize, archiveSize, readBody };
     } catch (error) { await archive.close(); throw error; }
   };
-  // Putting a save and its base together is work that no older format has, so it also leaves a share of a large disk.
-  const roomFor = async (directory: string, bytes: number, share: number) => {
+  // What is written on the server's disk must leave 5% of the disk free, 256 MiB at least, or nothing is written.
+  const roomFor = async (directory: string, bytes: number) => {
     const disk = await fs.statfs(directory);
-    return bytes <= disk.bavail * disk.bsize - Math.max(256 * 1024 * 1024, disk.blocks * disk.bsize * share);
+    return bytes <= disk.bavail * disk.bsize - Math.max(2 ** 28, disk.blocks * disk.bsize / 20);
   };
   if (input.kind === "rebuild") {
     // A refusal says which of the two is wrong. A full disk, a cancel or a failing read is neither.
@@ -1166,7 +1166,7 @@ export async function workspaceArchive(input: {
       // Every stored body comes from one input, at most once. Files reserves at most their combined
       // size for this output. Do not let re-encoding noncanonical notes break that bound.
       if (base && size > base.archiveSize + delta.archiveSize) throw new Error("remote_workspace_snapshot_delta_invalid");
-      if (input.outputPath && !await roomFor(path.dirname(input.outputPath), size, 0.05)) fail("no_room_to_expand");
+      if (input.outputPath && !await roomFor(path.dirname(input.outputPath), size)) fail("no_room_to_expand");
       if (input.outputPath) output = await fs.open(input.outputPath, "wx", 0o600);
       const digest = crypto.createHash("sha256"), held: Buffer[] = []; let heldBytes = 0, written = 0;
       const flush = async () => { for (const part of held.splice(0)) { await output?.writeFile(part); } heldBytes = 0; };
@@ -1198,9 +1198,8 @@ export async function workspaceArchive(input: {
     if (notes?.base) fail("base_not_applied");
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
-    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs
-    // in the sandbox, on the workspace's own) it must leave this much room, or nothing is written.
-    if (compressed && input.consumeArchive !== true && !await roomFor(parent, bodySize, delta ? 0.05 : 0)) fail("no_room_to_expand");
+    // A compressed archive can hold far more than its own size. A consuming restore runs in the sandbox, not on the server's disk.
+    if (compressed && input.consumeArchive !== true && !await roomFor(parent, bodySize)) fail("no_room_to_expand");
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
     check();
     // A consuming restore writes the bodies last to first and truncates the archive behind each.
