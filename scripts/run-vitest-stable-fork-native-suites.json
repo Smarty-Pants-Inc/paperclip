@@ -91,6 +91,8 @@
   "server/src/services/native-runtime/idle-save-tried-again.fork.integration.test.ts",
   "server/src/services/native-runtime/idle-chat-saved.fork.integration.test.ts",
   "server/src/services/native-runtime/older-save-in-new-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/every-save-damaged.fork.integration.test.ts",
+  "server/src/services/native-runtime/crashed-box-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
   "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"

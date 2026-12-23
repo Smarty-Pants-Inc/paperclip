@@ -6,6 +6,7 @@ import { afterAll, expect } from "vitest";
 import { environmentLeases, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { warmRetirementSaveWait } from "./native-session-executor.js";
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -15,9 +16,11 @@ describeEmbeddedPostgres("a sandbox whose wake answers expired", () => {
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   // The next message waits for the refused save before it starts. Here one repeat is enough.
-  const { delaysMs } = warmRetirementSaveWait;
+  const { delaysMs } = warmRetirementSaveWait, wait = { ...onlyCopyWait };
   warmRetirementSaveWait.delaysMs = [100];
-  afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; });
+  // While the newest turn is only in that sandbox, a start waits for it for minutes. Here for seconds.
+  Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+  afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; Object.assign(onlyCopyWait, wait); });
 
   /** The first turn is saved. Every save of the second one is refused, or none is. Then a wake of the box answers "expired". */
   async function wakeExpired(seen: ReturnType<NonNullable<Task["provider"]["inspect"]>>, newestSaved: boolean) {

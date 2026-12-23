@@ -10,7 +10,10 @@ import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-ba
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { isDamagedSave } from "./native-runtime/native-harness-object.js";
+import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, verifyDurableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
@@ -260,7 +263,8 @@ export function warmSaveDeadline(lease: EnvironmentLease) {
 // need a current publication from the writer whose retirement failed.
 export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease, ownerId?: string | null) {
   const verified = lease.providerLeaseId && await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
-    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId });
+    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })
+    .catch(error => { if (isDamagedSave(error)) return false; throw error; }); // Fork: a damaged save is none.
   if (ownerId) {
     const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
       issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
@@ -290,6 +294,67 @@ export async function sandboxSeenDestroyed(lease: { providerLeaseId: string | nu
   if (!lease.providerLeaseId) return false;
   const seen = await Promise.resolve().then(look).catch(() => undefined);
   return seen?.providerLeaseId === lease.providerLeaseId && seen.state === "destroyed";
+}
+
+/** Fork: whether the store holds a save of this task's conversation that opens, also one of an earlier turn: then it goes on from there (last-saved-turn.fork.ts). */
+export async function anySaveOpens(db: Db, lease: EnvironmentLease): Promise<boolean> {
+  const storage = durableNativeHarnessStorage();
+  if (!lease.issueId || !storage) return false;
+  const saves = await db.select({ scopeDigest: nativeHarnessBackups.scopeDigest, manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups)
+    .where(and(eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, lease.issueId), eq(nativeHarnessBackups.status, "current")));
+  for (const save of saves) {
+    if (await verifyDurableNativeHarnessBackup({ db, storage, companyId: lease.companyId, ...save })
+      .catch(error => { if (isDamagedSave(error)) return false; throw error; })) return true;
+  }
+  return false;
+}
+
+/** Fork: how long a sandbox is asked for what only it holds of a conversation while its provider does not say that it is gone, and how often. */
+export const onlyCopyWait = { ms: 10 * 60_000, everyMs: 60_000 };
+const WAITS_FOR_ONLY_COPY = "waitsForOnlyCopy";
+
+/**
+ * Fork: the start itself waits, as a run does whose sandbox stops answering in the middle of its turn: failed starts, one a minute,
+ * would hold back every automatic run of the company. The time counts from the first try of the first start that found the sandbox so,
+ * and a server that starts again goes on with it; after a Stop the next message has all of it again. The answer is the sandbox when
+ * it is back, "destroyed", or "over": the time is, or the need for it.
+ */
+export async function waitForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string; askedSince: number; isStillNeeded?: () => Promise<boolean>;
+  ask: () => Promise<Back | null>; isDestroyed: () => Promise<boolean> }): Promise<Back | "destroyed" | "over"> {
+  const { lease, runId } = input, mark = lease.metadata?.[WAITS_FOR_ONLY_COPY] as { runId?: unknown; since?: unknown; by?: unknown } | undefined;
+  const [before] = typeof mark?.by === "string" ? await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, mark.by))) : [];
+  let since = mark && mark.runId === lease.heartbeatRunId && before?.status !== "cancelled" ? Date.parse(String(mark.since)) : Number.NaN;
+  if (!Number.isFinite(since)) since = input.askedSince;
+  if (mark?.by !== runId || Date.parse(String(mark.since)) !== since) {
+    await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [WAITS_FOR_ONLY_COPY]:
+      { runId: lease.heartbeatRunId, since: new Date(since).toISOString(), by: runId } })}::jsonb` }).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id)));
+  }
+  const waits = async () => (await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, lease.companyId),
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))))[0];
+  const tell = async (state: "not_responding" | "back") => {
+    const run = await waits();
+    if (run) await appendHeartbeatRunEvent(db, { companyId: lease.companyId, agentId: run.agentId, runId, eventType: "native.runner_connection", stream: "system",
+      level: state === "back" ? "info" : "warn", message: state === "back" ? "The agent’s computer is back. Your agent is continuing where it left off."
+        : `The agent’s computer isn’t responding. Waiting up to ${onlyCopyWait.ms / 60_000} minutes for it to come back, then your agent continues on a new one.`,
+      payload: state === "back" ? { state } : { state, waitMinutes: onlyCopyWait.ms / 60_000, thenElsewhere: true } });
+  };
+  const end = since + onlyCopyWait.ms;
+  if (Date.now() < end) await tell("not_responding");
+  while (Date.now() < end) {
+    for (const next = Math.min(end, Date.now() + onlyCopyWait.everyMs); Date.now() < next;) {
+      await delay(Math.min(5_000, next - Date.now()));
+      if (!await waits()) throw new Error("The run was stopped while it waited for its sandbox.");
+    }
+    if (await input.isDestroyed()) return "destroyed";
+    if (input.isStillNeeded && !await input.isStillNeeded()) return "over";
+    const back = await input.ask().catch(() => null);
+    if (back) {
+      await tell("back");
+      return back;
+    }
+  }
+  return "over";
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
@@ -390,6 +455,8 @@ export async function retireReplacedReusableSandboxLease(input: {
   replacementLeaseId?: string;
   /** It was asked to destroy the sandbox, and its provider gave no receipt. The cleanup asks again. */
   destroyUnconfirmed?: boolean;
+  /** No save of its conversation opens, whatever its lease says of one: the cleanup only ever stops it (replacedSandboxUnsaved). */
+  onlyCopy?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -397,6 +464,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   // Fork: even a destroy can become a stop-only release. Never resume this predecessor.
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(), disposition: "retire",
+    ...(input.onlyCopy ? { onlyCopy: true } : {}),
   } };
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
