@@ -137,6 +137,82 @@ fn rename_replace_retrying_exdev_with(
     }
 }
 
+/// Fork: where the last save of each state directory went.
+static SAVED_ON: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Fork: longest wait for a disk that went away, as long as for a rejected rename.
+const DISK_RETURN_BUDGET: Duration = EXDEV_RETRY_BUDGET;
+/// Fork: a disk counts as back once its path has shown the same device for this long.
+const DISK_STEADY: Duration = Duration::from_millis(500);
+
+/// Fork: on a restoring machine the program behind the disk can end and be started again. For about a second every path
+/// fails, and just before it is back the path shows the disk below for a moment: a save succeeds there and is then covered
+/// for good. So a save counts only when its directory showed the same device before and after it, the one of the last save.
+/// Otherwise this waits until the device stands still and saves again, unless the file is there. Nothing goes on before the
+/// save is good; a disk that does not come back is the save's own error, as ever. The disk that is whole at last is another
+/// device too: that costs one such wait and no second save.
+#[cfg(unix)]
+pub(crate) fn save_on_a_returning_disk<E>(
+    file: &Path,
+    is_there: impl Fn() -> bool,
+    mut save: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    use std::os::unix::fs::MetadataExt;
+    let directory = file.parent().unwrap_or(file);
+    let device = || fs::metadata(directory).ok().map(|metadata| metadata.dev());
+    let saved_on = || {
+        SAVED_ON
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let mut expected = saved_on().get(directory).copied();
+    let started = Instant::now();
+    loop {
+        let before = device();
+        let result = save();
+        let after = device();
+        let steady = expected.is_none() || (before == expected && after == expected);
+        let mut good = steady;
+        if !steady {
+            // Wait until the path shows one device for a while.
+            let mut seen = after;
+            let mut since = Instant::now();
+            while seen.is_none() || since.elapsed() < DISK_STEADY {
+                if started.elapsed() >= DISK_RETURN_BUDGET {
+                    return result;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                let now = device();
+                if now != seen {
+                    (seen, since) = (now, Instant::now());
+                }
+            }
+            eprintln!(
+                "paperclip-runnerd: the disk of {} was replaced; waited {} ms",
+                file.file_name().unwrap_or_default().to_string_lossy(),
+                started.elapsed().as_millis(),
+            );
+            expected = seen;
+            good = result.is_ok() && is_there();
+        }
+        if good {
+            if let (true, Some(device)) = (result.is_ok(), device()) {
+                saved_on().insert(directory.to_path_buf(), device);
+            }
+            return result;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn save_on_a_returning_disk<E>(
+    _file: &Path,
+    _is_there: impl Fn() -> bool,
+    mut save: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    save()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

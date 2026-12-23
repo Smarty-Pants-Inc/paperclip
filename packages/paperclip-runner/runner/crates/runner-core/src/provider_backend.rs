@@ -3914,7 +3914,17 @@ impl CodexCommandExecutor {
         Ok(())
     }
 
+    /// Fork: a disk that goes away and comes back does not end the Runner, see there.
     fn write_state_bytes(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
+        let path = self.state_path();
+        crate::atomic_replace::save_on_a_returning_disk(
+            &path,
+            || fs::read(&path).is_ok_and(|saved| saved == bytes),
+            || self.write_state_bytes_once(bytes),
+        )
+    }
+
+    fn write_state_bytes_once(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
         fs::create_dir_all(&self.state_dir).map_err(|error| {
             DurableRunnerError::invalid(format!(
                 "failed to create provider state directory: {error}"

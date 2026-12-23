@@ -1333,7 +1333,15 @@ impl DurableStateStore {
     }
 
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
-        self.replace(state, None)
+        // Fork: a disk that goes away and comes back does not end the Runner, see there.
+        crate::atomic_replace::save_on_a_returning_disk(
+            &self.path,
+            || {
+                (*lock_digest(&self.owned))
+                    .is_some_and(|owned| self.read_if_owned(&owned).is_some())
+            },
+            || self.replace(state, None),
+        )
     }
 
     /// With `only_over`, replaces the saved state only while it still has that
