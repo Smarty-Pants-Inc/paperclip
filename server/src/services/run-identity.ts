@@ -756,7 +756,7 @@ export async function captureRunIdentityWithRetry<Scope extends RunIdentityReadS
     } catch (error) {
       if (!isRunIdentityReconcilingError(error)) throw error;
       if (attempt >= retryDelaysMs.length) {
-        // Fork: the Runner's error stands in the journal, and nobody would ever say more. A call after it is served.
+        // Fork: the Runner's error stands in the journal. Where it proves that the message was not taken, the call is served.
         const { settleFailedAcceptance } = await import("./open-steering-acceptance.fork.js");
         if (attempt > retryDelaysMs.length || !await settleFailedAcceptance(db, input.runId).catch(() => false)) throw error;
         continue;

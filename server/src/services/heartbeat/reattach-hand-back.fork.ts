@@ -3,6 +3,7 @@ import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import { handBackFailedReattachPreparation, REATTACH_PREPARATION_MAX_HAND_BACKS } from "../native-runtime/native-execution-lease.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
+import { errorForLog } from "../takeover-preparation.fork.js";
 import { agentDirectoryBusyRetryDelayMs } from "./agent-directory-busy.js";
 import { describeReattachPreparationFailure } from "./reattach-preparation-failure.js";
 
@@ -17,7 +18,7 @@ export async function handBackEarlyFailedReattach(db: Db, run: Pick<typeof heart
   const failure = describeReattachPreparationFailure(error, step), nextAttemptAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs());
   const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id, leaseOwner: claim.leaseOwner,
     controllerGeneration: claim.controllerGeneration, providerAttempt: claim.providerAttempt, failure, nextAttemptAt }).catch(handBackError => {
-    logger.warn({ err: handBackError, runId: run.id }, "a failed re-attach preparation could not be handed back");
+    logger.warn({ ...errorForLog(handBackError), runId: run.id }, "a failed re-attach preparation could not be handed back");
     return null;
   });
   if (!handBack?.handedBack) {

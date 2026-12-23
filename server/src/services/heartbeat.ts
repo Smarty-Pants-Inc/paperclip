@@ -54,7 +54,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
-import { prepareTakenOverRun } from "./takeover-preparation.fork.js";
+import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -2204,9 +2204,9 @@ export function heartbeatService(
       const takenOver = Boolean(runOptions.nativeRestartRecovery || runOptions.nativeResumeClaim || runOptions.nativeLeaseOwner);
       try {
         // Fork: whether a message its earlier owner steered in is part of this run is settled first.
-        if (takenOver) await settleAcceptanceLeftOpen(db, runId, runOptions.nativeRestartRecovery?.kind.startsWith("reattach_") === true)
-          .catch(error => logger.warn({ err: error, runId }, "could not settle a steered message left unconfirmed"));
-        await (takenOver ? prepareTakenOverRun(runId, attempt) : attempt());
+        const leftOpen = takenOver ? await settleAcceptanceLeftOpen(db, runId)
+          .catch(error => { logger.warn({ ...errorForLog(error), runId }, "could not settle a steered message left unconfirmed"); return null; }) : null;
+        await (takenOver ? prepareTakenOverRun(runId, leftOpen, attempt) : attempt());
       }
       finally {
         const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;

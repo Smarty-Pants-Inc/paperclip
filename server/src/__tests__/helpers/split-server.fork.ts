@@ -1,7 +1,7 @@
 // Fork: what a server does at its start when several of them share the work (PAPERCLIP_CROSS_PROCESS_WORK), as in index.ts:
 // it hears the others, keeps its own lease, may start runs, and sends what is steered into the runs it owns.
 import { provisionProcessWorkClaims, type Db } from "@paperclipai/db";
-import { registerBoardQueuedCommentSteering } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../../services/controller-instance-lease.js";
 import { registerCrossProcessWorkTopic, startCrossProcessWork } from "../../services/cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";

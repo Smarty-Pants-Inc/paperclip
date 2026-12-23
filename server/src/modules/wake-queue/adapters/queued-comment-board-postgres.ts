@@ -70,7 +70,7 @@ type IssueQueueState = {
 };
 
 const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
-const localSteeringOwnerId = randomUUID();
+export const localSteeringOwnerId = randomUUID();
 
 type ManualSteerAuthority = { userId: string; source: "session" | "local_implicit" };
 type PendingManualSteer = {

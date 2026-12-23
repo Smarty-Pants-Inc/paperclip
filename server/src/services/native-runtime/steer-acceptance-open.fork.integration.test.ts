@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, runIdentityContexts,
   toolApplications, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -18,6 +18,7 @@ import { actorMiddleware } from "../../middleware/auth.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { awaitAcceptanceLeftOpen, settleAcceptanceLeftOpen } from "../open-steering-acceptance.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { createToolGatewayService } from "../tool-gateway.js";
@@ -144,15 +145,16 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   /** Statements of other sessions that match, held before they write until the test lets them go or ends them. */
   async function holdWrites(table: string, condition: string) {
     const name = `held_${randomUUID().slice(0, 8)}`, holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await holder.execute(sql.raw(`select pg_advisory_lock(77)`));
+    const key = Math.floor(Math.random() * 1e9), mine = sql.raw(`locktype = 'advisory' and not granted and objid = ${key} and database = (select oid from pg_database where datname = current_database())`);
+    await holder.execute(sql.raw(`select pg_advisory_lock(${key})`));
     await holder.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
-      if ${condition} then perform pg_advisory_xact_lock_shared(77); end if; return new; end $$`));
+      if ${condition} then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
     await holder.execute(sql.raw(`create trigger ${name} before insert on ${table} for each row execute function ${name}()`));
-    const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where locktype = 'advisory' and not granted`)).length;
+    const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where ${mine}`)).length;
     return { waiting, async end() {
-      await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and not granted`);
+      await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where ${mine}`);
       await expect.poll(waiting).toBe(0);
-      await holder.execute(sql.raw(`select pg_advisory_unlock(77)`));
+      await holder.execute(sql.raw(`select pg_advisory_unlock(${key})`));
       await holder.execute(sql.raw(`drop function ${name}() cascade`));
       await holder.$client.end();
     } };
@@ -254,18 +256,37 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect((await delivered()).opened, "Ben's words get a turn").toBe(1);
   }, 200_000);
 
-  boxIt("counts as not taken when the Runner gets no answer from the model, and the run goes on", async () => {
+  boxIt("stays open when the Runner gets no answer from the model, and nothing is done in anybody's name", async () => {
     const run = await diesUnanswered();
     await takesOver(run);
-    // The Runner gives up on the model by itself. The turn still runs, and is not asked a second time.
-    await expect.poll(steered, { timeout: 120_000 }).toEqual([["Ben", "rejected"]]);
-    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
-    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    // The Runner gives up on the model by itself, after 30 s. The model has the words all the same.
+    await new Promise(resolve => setTimeout(resolve, 40_000));
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    expect(await asks(run, "March").answer).toMatchObject({ status: 409, body: { details: { code: "run_identity_reconciling" } } });
+    expect(await madeFor()).toEqual([]);
     const runs = await finish();
     expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
-    expect(await delivered()).toEqual({ steered: 1, opened: 1 });
-    expect(await steered(), "nobody reserved a place for it again").toEqual([["Ben", "rejected"]]);
+    expect(await delivered(), "Ben's own run answers it").toEqual({ steered: 1, opened: 1 });
   }, 280_000);
+
+  it.each([["when it is reserved after the next server has the run", false], ["while that sender can still send it", true]])("is left to its sender %s", async (_name, asLeftOpen) => {
+    if (!boxSupported) return;
+    const run = await annasTurn();
+    // The sender has reserved the message's place, looks for its files, and has sent nothing.
+    const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await holder.execute(sql`begin`);
+    await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+    try {
+      await writes(ben, WORDS);
+      await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "pending"]]);
+      void awaitAcceptanceLeftOpen(t.db, { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: run.id }, asLeftOpen ? await settleAcceptanceLeftOpen(t.db, run.id) : null).catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+    } finally { await holder.execute(sql`rollback`); await holder.$client.end(); }
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+    expect((await finish()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
 
   /** Ben's words are in Anna's running turn, and the Runner has not said so yet. */
   async function openSteer(person = ben) {
@@ -319,12 +340,12 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
   }, 200_000);
 
-  boxIt("serves the run's person when the Runner's error does not say whether the model has the message", async () => {
+  boxIt("serves nobody when the Runner's error does not say whether the model has the message", async () => {
     const run = await openSteer();
     await t.refuseSteer("the connection to the model broke");
     await t.release("steer");
-    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
-    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    expect(await asks(run, "March").answer).toMatchObject({ status: 409, body: { details: { code: "run_identity_reconciling" } } });
+    expect(await madeFor()).toEqual([]);
     const runs = await finish();
     expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
     expect(await delivered(), "this turn is not asked twice").toEqual({ steered: 1, opened: 1 });
