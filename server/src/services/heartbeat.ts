@@ -4003,8 +4003,10 @@ export function heartbeatService(
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
-        // Fork: a Stop recorded since the gate ends a fresh launch as that Stop, not as a failure of the run.
-        if (!admission.admitted) throw fresh && admission.stopped ? new NativeCancellationPendingRecoveryError() : conflict(admission.reason);
+        // Fork: a Stop recorded since the gate ends a fresh launch as that Stop, not as a failure of the run. Only where no Runner was
+        // asked for yet: a run that had asked for one (its warm Runner had closed) fails as before, and its executor gives its claim back.
+        if (!admission.admitted) throw fresh && admission.stopped && await nativeRunAskedForNoRunner(db, { companyId: run.companyId, runId: run.id })
+          ? new NativeCancellationPendingRecoveryError() : conflict(admission.reason);
       };
       // A fresh Runner gets the environment only after the gate, once its box is up (seconds on a stopped box).
       // Run the same fence again just before it is spawned: a change committed since the gate supersedes

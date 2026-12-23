@@ -28,25 +28,8 @@ import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { registerNativeCommandTopics } from "./native-command-delivery.js";
 import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
 
-/** Holds a Stop after it is written on the run, and before the server that prepares that run hears of it. The start's own end comes after
- * the press then: once that is answered, or waits for the acknowledgement of whoever has the run. */
-const held = vi.hoisted(() => ({ until: null as Promise<void> | null, reached: false, waits: () => {}, first: Promise.resolve() as Promise<unknown> }));
-vi.mock("./index.js", async original => {
-  const real = await original<typeof import("./index.js")>();
-  return { ...real, cancelNativeSession: async (...input: Parameters<typeof real.cancelNativeSession>) => {
-    if (!held.until) return real.cancelNativeSession(...input);
-    if (held.reached) { await held.until; await held.first; return real.cancelNativeSession(...input); }
-    const waits = new Promise<void>(resolve => { held.waits = resolve; });
-    const answer = held.until.then(() => real.cancelNativeSession(...input));
-    held.first = Promise.race([waits, answer.catch(() => undefined)]);
-    held.reached = true;
-    return answer;
-  } };
-});
-vi.mock("./native-cancellation-delivery.js", async original => {
-  const real = await original<typeof import("./native-cancellation-delivery.js")>();
-  return { ...real, waitForNativeCancellation: (...input: Parameters<typeof real.waitForNativeCancellation>) => { const answer = real.waitForNativeCancellation(...input); held.waits(); return answer; } };
-});
+// A server waits seven minutes for a Runner that went away. One case here takes a Runner away.
+vi.mock("./native-runner-recovery-contract.js", async original => ({ ...await original<typeof import("./native-runner-recovery-contract.js")>(), REMOTE_RUNNER_RECONNECT_GRACE_MS: 3_000 }));
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -175,6 +158,9 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
       `opens=${JSON.stringify(await t.opens())}`, `turns=${JSON.stringify((await t.turns()).map(turn => turn.before))}`].join("\n");
   }
 
+  /** Whether the server that prepares the run has acknowledged the Stop that is written on it. */
+  const told = async (runId: string) => ((await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.resultJson?.nativeCancellation as { dispatchState?: string } | undefined)?.dispatchState;
+
   /** The Stop ended the run, and left no card, no blocked task and no process. */
   async function expectNothingLeft(run: Run) {
     const seen = await report();
@@ -290,38 +276,25 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
   }), 120_000);
 
   // The Stop is written on the run, and the server that prepares the run has not heard of it. The start is refused in that moment. The
-  // claim of its executor stayed standing for about 40 seconds more, and the next message waited for it.
-  boxIt.each([["one server", false, false], ["servers that share their work", true, false], ["a press on another server", true, true]] as const)("answers the next message at once when the start was refused before the server heard of the Stop: %s", (_what, shared, elsewhere) => onTask(async () => {
-    if (shared) process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; else delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
-    const first = await firstTurn(), other = elsewhere ? await anotherServer() : null;
+  // claim of its executor stayed standing for about 40 seconds more, and the next message waited for it. The same moment on one server
+  // is played in startup-stop-keeps-conversation.
+  boxIt("answers the next message at once when the start was refused before the server heard of the Stop: a press on another server", () => onTask(async () => {
+    process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
+    const first = await firstTurn(), other = await anotherServer();
     const { run, draining, release } = await preparing("while the pack is sent");
     const thisRun = eq(nativeRunFinalizations.runId, run.id), claim = async () => (await t.db.select().from(nativeRunFinalizations).where(thisRun))[0]!;
-    const told = async () => ((await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.resultJson?.nativeCancellation as { dispatchState?: string } | undefined)?.dispatchState;
     const mine = await claim();
     expect(mine.leaseOwner).not.toBeNull();
-    let hear!: () => void, since = Date.now();
-    held.reached = false;
-    if (!other) held.until = new Promise<void>(resolve => { hear = resolve; });
+    expect(other.bootId).not.toBe(mine.controllerBootId);
     try {
-      const pressed = other ? other.stop(run.id) : stop(run.id);
-      if (other) {
-        expect(other.bootId).not.toBe(mine.controllerBootId);
-        // The press waits for this server, which nobody has told.
-        await expect.poll(told, { timeout: 20_000 }).toBe("pending");
-        release();
-      } else {
-        await expect.poll(() => held.reached, { timeout: 20_000 }).toBe(true);
-        release();
-        await Promise.race([draining, new Promise(resolve => setTimeout(resolve, 5_000))]);
-        expect(await told(), "the start is refused before the Stop is handed on").toBeUndefined();
-        held.until = null;
-        hear();
-      }
-      since = Date.now();
-      const answer = await pressed;
+      const pressed = other.stop(run.id);
+      // The press waits for this server, which nobody has told.
+      await expect.poll(() => told(run.id), { timeout: 20_000 }).toBe("pending");
+      release();
+      const since = Date.now(), answer = await pressed;
       expect.soft(answer.status, JSON.stringify(answer.body)).toBe(200);
       expect.soft(Date.now() - since, "ms until the press was answered").toBeLessThan(10_000);
-    } finally { held.until = null; hear?.(); await other?.close(); }
+    } finally { await other.close(); }
     await draining;
     expect.soft((await claim()).leaseOwner).toBeNull();
     await expectNothingLeft(run);
@@ -337,6 +310,63 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
     await t.say(NEXT);
     expect.soft(await answered(NEXT), "ms until the message was heard").toBeLessThan(20_000);
     await expectKept(first);
+  }), 300_000);
+
+  // The start takes over the warm Runner of the turn before and has asked for it. That Runner is gone in this moment, and a press comes in
+  // too. The start then asks for a new Runner and is refused. It asked for a Runner once, so what that one did is unknown: the run fails
+  // as before, and the next message begins a new conversation. But its executor is at its end, so its claim is given back at once.
+  boxIt.each([["one server", false], ["a press on another server", true]] as const)("gives the claim back at once when a Stop comes between a warm Runner that had closed and the new one: %s", (_what, elsewhere) => onTask(async () => {
+    if (elsewhere) process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; else delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    await startServer();
+    const other = elsewhere ? await anotherServer() : null, [box] = [...t.boxes.values()];
+    // The database keeps the start waiting where it writes down that it asks for its Runner.
+    await t.db.execute(sql.raw(`create function hold_request() returns trigger as $$ begin perform pg_advisory_xact_lock(330); return new; end $$ language plpgsql`));
+    await t.db.execute(sql.raw(`create trigger hold_request before insert on heartbeat_run_events for each row when (new.event_type = '${PROCESS_START_REQUESTED}') execute function hold_request()`));
+    const hold = await (t.db as unknown as { $client: { reserve(): Promise<{ unsafe(query: string): Promise<unknown>; release(): void }> } }).$client.reserve();
+    await hold.unsafe("select pg_advisory_lock(330)");
+    let held = true, asked!: () => void, between = false;
+    const goOn = async () => { if (held) { held = false; await hold.unsafe("select pg_advisory_unlock(330)"); hold.release(); } };
+    // What it asks of the sandbox after that waits here.
+    const over = new Promise<void>(resolve => { asked = resolve; });
+    letGo = asked;
+    const manager = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: any) => Promise<unknown> }, { call } = manager;
+    try {
+      await t.say(STOPPED);
+      const draining = t.drain();
+      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = 330 and not granted`)).length, { timeout: 60_000 }).toBe(1);
+      const run = (await t.runs()).at(-1)!, claim = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]!;
+      expect(run.id).not.toBe(first!.id);
+      // The server starts that Runner again for a while. It ends each time, until the server gives this connection up.
+      let quiet = 0;
+      await expect.poll(() => { if (box!.runners()) { box!.halt(); quiet = 0; } return ++quiet; }, { timeout: 120_000, interval: 250 }).toBeGreaterThan(24);
+      manager.call = async (plugin, method, params) => { between = true; await over; return call(plugin, method, params); };
+      await goOn();
+      await expect.poll(async () => between && (await events(run.id)).includes(PROCESS_START_REQUESTED), { timeout: 60_000 }).toBe(true);
+      const pressed = other ? other.stop(run.id) : stop(run.id);
+      if (other) await expect.poll(() => told(run.id), { timeout: 20_000 }).toBe("pending");
+      else await expect.poll(async () => (await t.runs()).at(-1)!.resultJson?.startupCancellation, { timeout: 20_000 }).toBeTruthy();
+      const since = Date.now();
+      asked();
+      await draining;
+      expect.soft(Date.now() - since, "ms until the refused start had ended").toBeLessThan(10_000);
+      const seen = await report();
+      expect.soft((await t.runs()).find(row => row.id === run.id)!.status, seen).toBe("failed");
+      expect.soft((await claim()).leaseOwner, seen).toBeNull();
+      await pressed;
+      await t.say(NEXT);
+      await answered(NEXT);
+      expect(await t.heard(NEXT), await report()).toBe(1);
+      expect((await t.runs()).at(-1)!.status, await report()).toBe("succeeded");
+    } finally {
+      asked();
+      await goOn();
+      await t.db.execute(sql.raw("drop trigger hold_request on heartbeat_run_events; drop function hold_request()"));
+      await other?.close();
+    }
   }), 300_000);
 
   // Who may go on in a task's conversation is not decided by this Stop. Another person's message finds the task as it would be
