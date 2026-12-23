@@ -90,6 +90,7 @@ describe("ingest guards", () => {
       ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
       ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
       // An argv list serialized as text: the element after a secret flag (the product redacts it in structured argv).
+      ["product_foundry_run_path", "/api/mcp/foundry-runs/" + alnum(16)],
       ["product_invitation_link", "join at https://app.example.test/in" + "vite/" + alnum(10)],
       ["product_invitation_token", "pcp_" + "invite_" + alnum(10)],
       ["product_argv_secret_flag", '["deploy", "--api' + '-key", "' + alnum(9) + '"]'],
@@ -324,6 +325,7 @@ describe("search tool", () => {
       ["product_authorization_scheme", "authorization" + "Header: Basic " + alnum(12)],
       ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
       ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
+      ["product_foundry_run_path", "Open /api/mcp/foundry-runs/" + alnum(16) + " now"],
       ["product_invitation_link", "Open https://app.example.test/in" + "vite/" + alnum(10) + " now"],
       ["product_invitation_token", "token pcp_" + "invite_" + alnum(10)],
     ];
