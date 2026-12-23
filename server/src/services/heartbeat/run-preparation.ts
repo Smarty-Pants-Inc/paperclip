@@ -1,3 +1,4 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -3240,7 +3241,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,
