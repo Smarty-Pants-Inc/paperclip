@@ -947,9 +947,10 @@ function invalidateGitHubRepositoryCatalog(db: Db, companyId: string | null | un
  * for the server at that address. An agent's change is refused as a whole, whatever it may configure. */
 function assertRepeatableWritesByPerson(context: ConnectionManagementContext | undefined, before: Record<string, unknown>, after: Record<string, unknown>) {
   if (!context || context.actor.type === "board") return;
-  if (before.repeatableWrites === after.repeatableWrites && (after.repeatableWrites === undefined || before.url === after.url)) return;
+  const sameServer = ["url", "endpoint", "remoteUrl", "sourceTemplateKey"].every(field => before[field] === after[field]);
+  if (before.repeatableWrites === after.repeatableWrites && (after.repeatableWrites === undefined || sameServer)) return;
   throw forbidden("Only a person at the board can mark a connection's writes as repeatable, change that mark, or give a marked connection another address. "
-    + "Nothing was changed. To save the rest, send `repeatableWrites` and `url` as they are stored.", { code: "repeatable_writes_person_only" });
+    + "Nothing was changed. To save the rest, send `repeatableWrites` and the address as they are stored.", { code: "repeatable_writes_person_only" });
 }
 
 export function toolAccessService(

@@ -56,4 +56,17 @@ describe("who marks a connection's writes as repeatable", () => {
     expect(await person("PATCH", path, { config: { url } })).toMatchObject({ status: 200 });
     expect((await stored()).config).toEqual({ url });
   });
+
+  it.each([
+    ["endpoint", "https://1.0.0.1/mcp"], ["remoteUrl", "https://1.0.0.1/mcp"], ["sourceTemplateKey", "gmail"],
+  ])("refuses an agent that puts another server under the mark by %s", async (field, value) => {
+    const { f, agent, stored } = await connection();
+    // Stored as older set-ups wrote it: without a url of its own.
+    const marked = { endpoint: url, repeatableWrites: true };
+    await harness.server.db.update(toolConnections).set({ config: marked, transportConfig: marked }).where(eq(toolConnections.id, (await stored()).id));
+    const before = await stored();
+    expect(await agent({ config: { ...marked, [field]: value } })).toMatchObject(refused);
+    expect(await stored(), f.agentId).toEqual(before);
+    expect(await agent({ config: { ...marked, note: "kept" } })).toMatchObject({ status: 200 });
+  });
 });
