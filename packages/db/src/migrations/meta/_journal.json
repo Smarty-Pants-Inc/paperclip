@@ -4210,6 +4210,13 @@
       "breakpoints": true
     },
     {
+      "idx": 612,
+      "version": "7",
+      "when": 1798024023494,
+      "tag": "0612_company_retry_of_index",
+      "breakpoints": true
+    },
+    {
       "idx": 630,
       "version": "7",
       "when": 1798675200000,
