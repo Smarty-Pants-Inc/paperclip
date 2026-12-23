@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent, PrimaryAgentLinkForPerson } from "@paperclipai/shared";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { QueryView } from "@/components/QueryView";
 import { primaryAgentApi } from "@/api/primaryAgent";
@@ -25,6 +26,7 @@ export function primaryAgentLinkStateText(link: PrimaryAgentLinkForPerson): stri
   }
   if (link.state === "needs_reissue") return "Needs re-issue by an admin";
   if (link.state === "waiting_for_peer") return "Waiting for the other side";
+  if (link.waitsForPerson) return "Waiting for you: your agents have written to each other for a while. Write in the thread to let them go on.";
   return "Open";
 }
 
@@ -80,6 +82,12 @@ export function PrimaryAgentLinks({ agent }: { agent: Agent }) {
                     <div className="mt-1 text-xs text-muted-foreground" data-testid="primary-agent-link-running-work">
                       {link.runningWork.length === 1 ? "1 run still going" : `${link.runningWork.length} runs still going`}
                     </div>
+                  ) : null}
+                  {link.threadIssueId ? (
+                    <Link to={`/issues/${link.threadIssueId}`} className="mt-1 inline-block text-xs text-primary hover:underline"
+                      data-testid="primary-agent-link-thread">
+                      Open thread
+                    </Link>
                   ) : null}
                 </div>
                 {link.canRestart ? (

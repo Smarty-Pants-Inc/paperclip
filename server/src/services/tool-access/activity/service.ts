@@ -161,7 +161,16 @@ listConnectionActivity: async (
       const mayReadText = await readCallTextVisibility(db, {
         companyId: connection.companyId, actor: managementContext?.actor, connectionIds: [connection.id],
       });
-      const events = rows.map(row => mayReadText(row) ? toToolCallEvent(row) : withholdCallEventText(toToolCallEvent(row)));
+      const invocationIds = [...new Set(rows.flatMap(row => row.invocationId ?? []))];
+      const invocationArguments = new Map(invocationIds.length === 0 ? [] : (await db
+        .select({ id: toolInvocations.id, argumentsSummary: toolInvocations.argumentsSummary })
+        .from(toolInvocations)
+        .where(and(eq(toolInvocations.companyId, connection.companyId), inArray(toolInvocations.id, invocationIds))))
+        .map(row => [row.id, row.argumentsSummary] as const));
+      const events = rows.map(row => {
+        const event = toToolCallEvent(row, row.invocationId ? invocationArguments.get(row.invocationId) : null);
+        return mayReadText(row) ? event : withholdCallEventText(event);
+      });
 
       const issueIds = [
         ...new Set(rows.map((row) => row.issueId).filter(Boolean)),
@@ -360,9 +369,9 @@ listConnectionActivity: async (
         const apiActionRequest = actionRequest
           ? toToolActionRequest(actionRequest)
           : null;
-        const apiAuditEvents = auditEvents.map(toToolCallEvent);
+        const apiAuditEvents = auditEvents.map((event) => toToolCallEvent(event, invocation.argumentsSummary));
         const apiLatestAuditEvent = latestAuditEvent
-          ? toToolCallEvent(latestAuditEvent)
+          ? toToolCallEvent(latestAuditEvent, invocation.argumentsSummary)
           : null;
         const pendingAction =
           actionRequest && actionRequest.status === "pending"

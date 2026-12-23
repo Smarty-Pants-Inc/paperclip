@@ -661,10 +661,21 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   return { answer: await handler({ db, ...verified }), authenticated: true };
 }
 
+const NEVER_CONNECTED = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+/** Whether a call failed before anything left this server. After any other failure the other server may have acted on it. */
+function neverConnected(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 4) return false;
+  const { code, cause, errors } = error as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (typeof code === "string" && NEVER_CONNECTED.has(code)) return true;
+  if (Array.isArray(errors) && errors.length > 0) return errors.every((one) => neverConnected(one, depth + 1));
+  return neverConnected(cause, depth + 1);
+}
+
 /**
  * Sends one envelope from this half to the other: in this process when the other half lives here (after the
  * sender's transaction committed), else over guarded HTTP from the server process, never from a run's box.
- * Both ways carry the same bytes and the same statement. `status: 0` means no answer arrived.
+ * Both ways carry the same bytes and the same statement. `status: 0` means no answer arrived;
+ * `sent: false` beside it says that nothing left this server.
  */
 export async function sendPrimaryAgentLinkEnvelope(
   db: Db,
@@ -677,7 +688,7 @@ export async function sendPrimaryAgentLinkEnvelope(
     return refusal(413, "body_too_large", "The request body is too large.");
   }
   // Taken off the list, a server is not called any more; what waits for it is tried again later, or runs out.
-  if (!primaryAgentLinkServerApproved(db, link.peerServer)) return { status: 0, json: { code: "peer_server_not_approved" } };
+  if (!primaryAgentLinkServerApproved(db, link.peerServer)) return { status: 0, json: { code: "peer_server_not_approved", sent: false } };
   const { assertion } = await signPrimaryAgentLinkAssertion(db, { link, kind: envelope.kind, bodySha256: sha256Hex(rawBody) });
   if (link.peerServer === primaryAgentLinkOwnOrigin(db)) {
     return handlePrimaryAgentLinkExchange(db, { assertion, rawBody });
@@ -698,7 +709,7 @@ export async function sendPrimaryAgentLinkEnvelope(
       json = {};
     }
     return { status: response.status, json };
-  } catch {
-    return { status: 0, json: { code: "unreachable" } };
+  } catch (error) {
+    return { status: 0, json: { code: "unreachable", ...(neverConnected(error) ? { sent: false } : {}) } };
   }
 }

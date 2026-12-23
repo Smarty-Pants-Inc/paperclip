@@ -1396,7 +1396,18 @@ type Answer = { status: number; body: any };
       expect.soft(description, op.summary).toContain("link_change_limit");
       expect.soft(description, op.summary).toContain("60");
       expect.soft(description, op.summary).toContain("each switch");
+      expect.soft(op.responses[409]?.description, op.summary).toContain("4,096 recorded changes");
     }
+    const own = paths[`${company}/primary-agent-account-links`].post, claim = paths[`${company}/primary-agent-account-links/claims`].post;
+    expect.soft(own.responses[403]?.description).toContain("not_link_person");
+    for (const op of [own, claim]) expect.soft(op.description, op.summary).toContain("422 self_link, invalid_peer_server");
+    // What the other server answers does not always come through as it was said, and a success is not an open link.
+    expect.soft(own.description).toContain("429 invalid_answer");
+    expect.soft(own.responses[429]?.description).toContain("invalid_answer");
+    expect.soft(own.description).toContain("does not say that the link is open");
+    // How long an older or unused claim stays is not promised.
+    expect.soft(claim.description).toContain("Rely only on the newest claim");
+    for (const status of [400, 403, 503]) expect.soft(paths["/api/primary-agent-link-exchange"].post.responses[status], `exchange ${status}`).toBeDefined();
     expect.soft(makeHalf.responses[409]?.description).toContain("link_limit");
     const adminStop = paths[`${halves}/{linkId}/admin-stop`].post;
     expect(adminStop.responses[422]).toBeUndefined();
