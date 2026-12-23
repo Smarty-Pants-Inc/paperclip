@@ -265,6 +265,7 @@ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
+  evaluateAgentInvokabilityFromDb,
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
@@ -6730,7 +6731,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // that waits goes on then. A reviewer works on another agent's task by right.
             const takesUpNow = async (agentId: string) => {
               const [earlier] = await tx.select().from(agents).where(and(eq(agents.companyId, issue.companyId), eq(agents.id, agentId)));
-              if (!earlier || !(await getAgentInvokability(earlier)).invokable) return false;
+              if (!earlier || !(await evaluateAgentInvokabilityFromDb(tx as unknown as Db, earlier)).invokable) return false;
               const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
                 .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
               return Number(running?.count ?? 0) < parseHeartbeatPolicy(earlier).maxConcurrentRuns;

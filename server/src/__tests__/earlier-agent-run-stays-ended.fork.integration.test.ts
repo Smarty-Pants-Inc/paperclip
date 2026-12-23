@@ -1,10 +1,13 @@
 // test-budget:allow-standalone-db: fork-only caught RED for a previous agent's queued run; the owning suite is an upstream file that fork cases may not extend
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, isNotNull } from "drizzle-orm";
+import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns,
   issues } from "@paperclipai/db";
+import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A task names the run that holds it. When that pointer is lost, the next wake looks for a run of the task that is still
@@ -14,12 +17,22 @@ describe("a queued run of the agent that had the task before", () => {
   let db: ReturnType<typeof createDb>;
   const userId = "task-owner";
   let companyCount = 0;
+  let stop: (() => Promise<void>) | null = null;
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("earlier-agent-run-");
     db = createDb(temporary.connectionString, { maxConnections: 6 });
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: "owner@example.invalid", createdAt: new Date(), updatedAt: new Date() });
+    if (!crossProcessWorkEnabled()) return;
+    // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that holds the dispatch lease starts runs.
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => { throw error; } });
+    const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true });
+    registerRunStartHandover(starts);
+    stop = async () => { registerRunStartHandover(null); await starts.stop(); await coordinator.stop(); };
+    await starts.ready;
+    await starts.begin();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
+    await stop?.();
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();
   }, 60_000);
@@ -96,6 +109,37 @@ describe("a queued run of the agent that had the task before", () => {
     expect(runs.filter(run => run.agent !== 1)[0]).toEqual({ agent: 2, status: "succeeded", errorCode: null, started: true });
     expect(runs.filter(run => run.agent === 1), "the earlier run and no other").toHaveLength(1);
     expect((await f.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  }, 120_000);
+
+  it("asks for no other database connection while it holds the task", async () => {
+    const f = await fixture(), size = 3;
+    await f.wake(f.first);
+    await db.update(agents).set({ reportsTo: f.third }).where(eq(agents.id, f.first));
+    await f.handOver(f.second);
+    // As many wakes as the server has connections. All of them wait for the task, so none is left over.
+    const small = createDb(temporary.connectionString, { maxConnections: size, applicationName: "crowded" });
+    const heartbeat = heartbeatService(small);
+    let settled = 0;
+    const wakes: Promise<unknown>[] = [];
+    try {
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+        for (let index = 0; index < size; index++) wakes.push(heartbeat.wakeup(f.second, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: f.issueId, mutation: "update" },
+          contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.update" } }).finally(() => { settled += 1; }));
+        void Promise.allSettled(wakes);
+        await expect.poll(async () => Number((await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+          where application_name = 'crowded' and wait_event_type = 'Lock'`))[0]!.waiting), { timeout: 30_000 }).toBe(size);
+      });
+      await expect.poll(() => settled, { timeout: 30_000, message: "every wake gets its turn" }).toBe(size);
+      await Promise.all(wakes);
+    } finally {
+      await small.$client.end({ timeout: 1 });
+      await Promise.allSettled(wakes);
+    }
+    expect((await f.runs()).map(run => [run.agent, run.status])).toEqual([[1, "cancelled"], [2, "queued"]]);
+    await f.free();
+    expect((await f.runs())[1]).toEqual({ agent: 2, status: "succeeded", errorCode: null, started: true });
   }, 120_000);
 
   it("does not hide a run that the task's agent already has", async () => {
