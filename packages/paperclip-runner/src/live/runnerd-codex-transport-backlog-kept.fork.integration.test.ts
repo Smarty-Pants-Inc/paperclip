@@ -454,7 +454,7 @@ describe("a second controller is lost during the replay", () => {
 
 // A conversation that goes on in a new run: that run's journal begins with a run.attach.
 describe("a run that began with a run.attach is taken over", () => {
-  const attachedRun = async (count: number, streamed = 0) => {
+  const attachedRun = async (count: number, streamed = 0, after = 0) => {
     const worked = await session();
     const { commandId } = worked.core().queueCommand("run.attach", {}, undefined, true);
     await vi.waitFor(() => expect(worked.core().getCommand(commandId)?.status).toBe("completed"));
@@ -465,7 +465,7 @@ describe("a run that began with a run.attach is taken over", () => {
     }
     if (streamed > 0) {
       worked.runner.emit({ eventType: "item.completed", payload: { itemId: "whole", kind: "agentMessage", status: "completed", text: "The whole message." } });
-      worked.runner.emit(...deltas(streamed));
+      worked.runner.emit(...deltas(streamed), ...items(after));
       await readThrough(live, worked.runner.lastSourceSeq);
     }
     await vi.waitFor(() => expect(worked.runner.ackedSourceSeq).toBe(worked.runner.lastSourceSeq));
@@ -504,6 +504,17 @@ describe("a run that began with a run.attach is taken over", () => {
     const { value } = await transport.notifications()[Symbol.asyncIterator]().next();
     expect(asked).toEqual(["whole"]);
     expect(value).toMatchObject({ method: "item/completed", params: { item: { id: "whole", text: "The whole message." } } });
+  }, 40_000);
+
+  it("and is given a finished message again that its transcript lacks before the last event it names", async () => {
+    const { runner, attach, applied } = await attachedRun(200, 1, 3);
+    const last = runner.lastSourceSeq;
+    const { transport } = attach({ ...applied(last), recordedTurnItemIds: async () => [] });
+    await transport.request("thread/read", {});
+    runner.emit(...items(1));
+    const notifications = transport.notifications()[Symbol.asyncIterator]();
+    expect((await notifications.next()).value).toMatchObject({ method: "item/completed", params: { item: { id: "whole", text: "The whole message." } } });
+    expect(await readThrough(notifications, last + 1)).toEqual([last, last + 1]);
   }, 40_000);
 
   it("with a Runner that was started again, when only the journal names the conversation", async () => {

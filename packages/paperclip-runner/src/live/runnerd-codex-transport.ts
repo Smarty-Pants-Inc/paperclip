@@ -8620,10 +8620,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // One decision: when the frontier does not deliver the acknowledged
     // events again, delivery resumes after the ACK, and only the reattached
     // turn's agent messages the transcript lacks are delivered again.
+    // Fork: also after a run.attach, and there before the transcript's last event too: such a run was delivered again as a whole.
     this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && resumesAtTranscript && // Fork: also after a run.attach.
+      warmRecovery === null && exactAuthority && resumesAtTranscript &&
       !sourceAttachmentTarget && this.options.recordedTurnItemIds &&
-      this.#redeliveredThroughSourceSeq === null
+      (this.#redeliveredThroughSourceSeq === null || attachedAs !== undefined)
         ? this.#eventSourceSeq
         : null;
     const adoptedProviderIdentityIndex =
