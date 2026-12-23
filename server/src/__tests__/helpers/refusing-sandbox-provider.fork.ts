@@ -76,7 +76,7 @@ mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 // Pi's own contract: a new process names the turn its predecessor left open as failed, lost on restore.
-let lost = null, endless = false;
+let lost = null, endless = false, stopping;
 if (existsSync(home + "/provider.json")) {
   const saved = JSON.parse(readFileSync(home + "/provider.json", "utf8"));
   lost = saved.activeTurnId;
@@ -90,6 +90,13 @@ createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   // An endless turn has begun, and never says that it ended.
   if (endless && frame.method && frame.method !== "turn/started") return;
+  if (stopping && frame.method === "turn/completed") {
+    // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off. Neither has an answer.
+    frame.params.turn.status = stopping === "person_stop" ? "completed" : "interrupted";
+    stopping = undefined;
+    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    return;
+  }
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "The turn was lost when Pi started again." } }];
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
@@ -109,7 +116,10 @@ createInterface({ input: child.stdout }).on("line", line => {
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   // Pi ends the turn it works on when it is told to.
-  if (method === "turn/interrupt") endless = false;
+  if (method === "turn/interrupt" && endless) {
+    endless = false;
+    stopping = params.reason ?? "cancel";
+  }
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
