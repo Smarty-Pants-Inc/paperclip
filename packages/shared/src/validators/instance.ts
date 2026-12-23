@@ -41,6 +41,19 @@ const modelAfterRefusalListSchema = z.union([modelAfterRefusalModelsSchema, z.ob
   }).strict().optional(),
 }).strict()]);
 
+/** The saved lists, read one by one: a damaged entry is dropped alone, and never costs another entry, company or setting. Where what
+ * counts as a review cannot be read, the company's whole list is dropped: without it a review could follow the entries of other work. */
+export function readSavedModelAfterRefusal(raw: unknown): Record<string, z.infer<typeof modelAfterRefusalListSchema>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).flatMap(([companyId, saved]) => {
+    if (!z.string().uuid().safeParse(companyId).success || !saved || typeof saved !== "object") return [];
+    const models = (Array.isArray(saved) ? saved : Array.isArray((saved as { models?: unknown }).models) ? (saved as { models: unknown[] }).models : [])
+      .flatMap(entry => modelAfterRefusalEntrySchema.safeParse(entry).data ?? []).slice(0, 50);
+    const list = modelAfterRefusalListSchema.safeParse(Array.isArray(saved) ? models : { ...saved, models });
+    return list.success ? [[companyId, list.data]] : [];
+  }));
+}
+
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
   feedbackDataSharingPreference: feedbackDataSharingPreferenceSchema.default(

@@ -41,6 +41,7 @@ import {
   DEFAULT_BACKUP_RETENTION,
   PAPERCLIP_CLOUD_MANAGED_BY,
   instanceGeneralSettingsSchema,
+  readSavedModelAfterRefusal,
   type InstanceGeneralSettings,
   instanceExperimentalSettingsSchema,
   type InstanceExperimentalSettings,
@@ -232,9 +233,11 @@ export async function resolveWorktreeRunExecutionActivationState(options: {
 }
 
 function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
-  const parsed = instanceGeneralSettingsStorageSchema.safeParse(raw ?? {});
+  // Fork: the lists of models are read apart, so that a damaged one costs no other setting.
+  const { modelAfterRefusal: savedLists, ...others } = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const parsed = instanceGeneralSettingsStorageSchema.safeParse(others);
   if (parsed.success) {
-    const listedCompanies = Object.entries(parsed.data.modelAfterRefusal ?? {}).filter(([, list]) => !Array.isArray(list) || list.length > 0);
+    const listedCompanies = Object.entries(readSavedModelAfterRefusal(savedLists)).filter(([, list]) => !Array.isArray(list) || list.length > 0);
     return {
       censorUsernameInLogs: parsed.data.censorUsernameInLogs ?? false,
       feedbackDataSharingPreference:

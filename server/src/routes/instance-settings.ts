@@ -276,9 +276,8 @@ export function instanceSettingsRoutes(
             entityType: "instance_settings",
             entityId: updated.id,
             details: {
-              general: { ...visibleGeneral(updated.general),
-                // Fork: a company's history names its own list, when this save changed it.
-                ...(Object.hasOwn(req.body.modelAfterRefusal ?? {}, companyId) ? { modelAfterRefusal: { [companyId]: updated.general.modelAfterRefusal?.[companyId] ?? [] } } : {}) },
+              // Fork: without the list of models after a refusal. Members and agents of a company read its history.
+              general: visibleGeneral(updated.general),
               changedKeys: Object.keys(req.body).sort(),
             },
           }),
