@@ -21,9 +21,13 @@ export async function retryContinuesFromLastSave(db: Db, source: WorkspaceRecove
   return { [RETRY_FROM_LAST_SAVE_KEY]: own !== null && (own.writerRunId !== run.id || await heldSourceEpoch(db, run) !== null) };
 }
 
-/** What the card says after a start that could not open the task's last save, once the next Retry goes on without it. Null: the usual words. */
-export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { companyId: string; issueId: string; errorCode: string | null | undefined }): Promise<string | null> {
-  if (input.errorCode !== REMOTE_WORKSPACE_RESTORE_FAILED_CODE) return null;
+/** What the card says after a start that did no work, once the next Retry goes on without the task's last save, because starts could not
+ * open it. The last start need not be one of them: it asks what Retry asks. Null: the usual words. */
+export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { companyId: string; issueId: string;
+  run: { errorCode?: string | null; resultJson?: unknown } | null | undefined }): Promise<string | null> {
+  const { errorCode, resultJson } = input.run ?? {};
+  const nothingDone = (resultJson as { executionRecovery?: { providerWorkStarted?: unknown } } | null | undefined)?.executionRecovery?.providerWorkStarted === false;
+  if (errorCode !== REMOTE_WORKSPACE_RESTORE_FAILED_CODE && !nothingDone) return null;
   const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);

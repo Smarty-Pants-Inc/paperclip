@@ -46,7 +46,7 @@ export async function escalateRemoteWorkspaceRestoreFailure(db: Db, run: Run): P
         restoreFailure: run.error,
         executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
       },
-      nextAction: await leavesSaveNextAction(tx, { companyId: run.companyId, issueId: issue.id, errorCode: run.errorCode }) ?? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, // Fork
+      nextAction: await leavesSaveNextAction(tx, { companyId: run.companyId, issueId: issue.id, run }) ?? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, // Fork
       maxAttempts: null,
       wakePolicy: null,
       createOnly: true,

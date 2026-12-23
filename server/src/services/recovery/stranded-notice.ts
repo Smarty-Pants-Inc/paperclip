@@ -606,14 +606,15 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const knownNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  // Fork: words of its own are always about a saved workspace that could not be put back, whatever ended the last start.
+  const knownNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""] ?? (input.nextAction ? WORKSPACE_SCAN_NOTICES.remote_workspace_restore_failed : undefined);
   const scanNotice = knownNotice && input.nextAction ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
-  const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
+  const connectionFailure = failure && !input.nextAction && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
   const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
