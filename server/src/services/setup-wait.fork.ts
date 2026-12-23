@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, issueRecoveryActions, type Db, type heartbeatRuns } from "@paperclipai/db";
 import { readRunFailureCause, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { isSetupFailureBeforeProviderWork } from "./continuation-cause.js";
+import { REFUSED_INPUT_ERRORS } from "./provider-input-codes.fork.js";
 import { readWorkspaceProviderFailure, workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 
 // Fork: a run that could not get a computer, or whose workspace could not be set up. The assigned-work sweep tries the task again by itself for as long as the
@@ -63,13 +64,13 @@ export const setupWaitEvidence = (wait: SetupWait) => ({ [KEY]: wait });
 const setupCommandFailed = (result: unknown) => Boolean(result && typeof result === "object" && (result as Record<string, unknown>).setupCommandFailure);
 
 type FailedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "errorCode"> & Partial<Pick<typeof heartbeatRuns.$inferSelect,
-  "retryOfRunId" | "wakeupRequestId" | "createdAt">> & { contextSnapshot?: unknown; resultJson?: unknown };
+  "error" | "retryOfRunId" | "wakeupRequestId" | "createdAt">> & { contextSnapshot?: unknown; resultJson?: unknown };
 
 /** The wait that this failed run starts or carries on, or null when it failed for another reason. */
 export async function setupWaitOf(db: Pick<Db, "select">, scope: { companyId: string; issueId: string }, run: FailedRun | null | undefined): Promise<SetupWait | null> {
   if (!run || !isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: run.resultJson })) return null;
   // The project's own setup command failed: its card names the command to fix.
-  if (setupCommandFailed(run.resultJson)) return null;
+  if (setupCommandFailed(run.resultJson) || REFUSED_INPUT_ERRORS.includes(run.error ?? "")) return null;
   const missing = readRunFailureCause(run.resultJson) === "lease_acquire_failed" ? "computer" as const : "workspace" as const;
   const why = missing === "workspace" ? workspaceProviderFailureMessage(readWorkspaceProviderFailure(run.resultJson)) : null;
   const now = { missing, ...(why ? { why } : {}) };
