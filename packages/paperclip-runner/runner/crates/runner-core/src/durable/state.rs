@@ -1252,7 +1252,12 @@ impl DurableStateStore {
                         "failed to read durable state {}: {error}",
                         self.path.display()
                     ))
-                })?
+                })?;
+                // Fork: see `LastContents`.
+                self.last
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .add_read(state_digest(&bytes), &file);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let state = DurableState::new(config);

@@ -163,9 +163,36 @@ pub(crate) struct LastContents {
     /// A save has found another writer's state. From then on every save asks, not only one that is made again: the save after a
     /// refused one, such as the end of a turn, would go over that state otherwise.
     met_another: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The last one on each disk. While a path shows the disk below, any number of saves can go there; the home then comes back
+    /// with what this Runner had saved on it before.
+    on_disk: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, StateDigest>>>,
+}
+
+#[cfg(unix)]
+fn disk_of(metadata: &fs::Metadata) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::dev(metadata))
+}
+
+#[cfg(not(unix))]
+fn disk_of(_metadata: &fs::Metadata) -> Option<u64> {
+    None
 }
 
 impl LastContents {
+    fn disks(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, StateDigest>> {
+        self.on_disk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Like `add`, for a content just read from `file`.
+    pub(crate) fn add_read(&mut self, content: StateDigest, file: &fs::File) {
+        if let Some(disk) = file.metadata().ok().as_ref().and_then(disk_of) {
+            self.disks().insert(disk, content);
+        }
+        self.add(content);
+    }
+
     pub(crate) fn add(&mut self, content: StateDigest) {
         if self.contents.len() == 64 {
             self.contents.pop_front();
@@ -183,20 +210,27 @@ pub(crate) struct OwnContents {
 }
 
 impl OwnContents {
-    fn found(&self, file: &Path) -> io::Result<Option<StateDigest>> {
+    fn found(&self, file: &Path) -> io::Result<Option<(StateDigest, Option<u64>)>> {
         let mut bytes = Vec::new();
-        match open_private_regular_file(file) {
-            Ok(mut file) => file.read_to_end(&mut bytes)?,
+        let disk = match open_private_regular_file(file) {
+            Ok(mut file) => {
+                file.read_to_end(&mut bytes)?;
+                disk_of(&file.metadata()?)
+            }
             // A disk that took the place of the other one for good has no file yet; that is nobody's.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        Ok(Some(state_digest(&bytes)))
+        Ok(Some((state_digest(&bytes), disk)))
     }
 
     fn may_replace(&self, file: &Path) -> io::Result<()> {
         match self.found(file)? {
-            Some(found) if found != self.saving && !self.before.contents.contains(&found) => {
+            Some((found, disk))
+                if found != self.saving
+                    && !self.before.contents.contains(&found)
+                    && disk.is_none_or(|disk| self.before.disks().get(&disk) != Some(&found)) =>
+            {
                 self.before.met_another.store(true, Ordering::Relaxed);
                 Err(io::Error::other(
                     "the saved state belongs to another writer now and was left as it is",
@@ -208,7 +242,7 @@ impl OwnContents {
 
     fn is_saved(&self, file: &Path) -> bool {
         self.found(file)
-            .is_ok_and(|found| found == Some(self.saving))
+            .is_ok_and(|found| found.is_some_and(|(found, _)| found == self.saving))
     }
 
     /// Like [`rename_replace_retrying_exdev`]. With `ask`, and before every further try, the file must still be this Runner's own.
@@ -228,7 +262,13 @@ impl OwnContents {
                 if std::mem::replace(&mut ask, true) {
                     self.may_replace(destination)?;
                 }
-                fs::rename(source, destination)
+                // A rename never leaves the disk of its source.
+                let disk = fs::metadata(source).ok().as_ref().and_then(disk_of);
+                fs::rename(source, destination)?;
+                if let Some(disk) = disk {
+                    self.before.disks().insert(disk, self.saving);
+                }
+                Ok(())
             },
             std::thread::sleep,
             || started.elapsed(),

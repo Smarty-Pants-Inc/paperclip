@@ -2535,7 +2535,7 @@ impl CodexCommandExecutor {
         }
         self.owned_states
             .borrow_mut()
-            .add(crate::atomic_replace::state_digest(&input));
+            .add_read(crate::atomic_replace::state_digest(&input), &file);
         let Ok(mut state) = serde_json::from_slice::<Value>(&input) else {
             return Ok(());
         };
@@ -3251,7 +3251,7 @@ impl CodexCommandExecutor {
         })?;
         self.owned_states
             .borrow_mut()
-            .add(crate::atomic_replace::state_digest(&input));
+            .add_read(crate::atomic_replace::state_digest(&input), &file);
         let mut state: CodexProviderState = serde_json::from_slice(&input).map_err(|error| {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
