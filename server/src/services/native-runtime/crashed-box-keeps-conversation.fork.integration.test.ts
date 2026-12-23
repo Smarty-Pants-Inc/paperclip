@@ -12,6 +12,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Please go on.", CUT = "Your last turn was cut off when the sandbox stopped, and you don't remember it.";
 const PERSON = "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
@@ -30,12 +31,14 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
   afterEach(async () => { await t?.close(); });
 
   /** One finished turn, saved; then a turn that has begun when every process in the sandbox is gone at once. */
-  async function crash(inTheSilence?: () => Promise<unknown>) {
+  async function crash(inTheSilence?: () => Promise<unknown>, cold = false) {
     await t.say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status),
       { timeout: 15_000 }).toContain("current");
+    // Nobody wrote for a while: the session was closed. The next turn begins with a Runner of its own, which put the saved one's state away.
+    if (cold) expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
     await t.endlessNextTurn();
     void t.say("Check April too.").catch(() => undefined);
     await expect.poll(async () => {
@@ -85,8 +88,8 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
   const retry = async () => t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: (await t.runs())[1]!.id,
     requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } } as never);
 
-  boxIt.each(["the person writes", "the person wrote in the silence", "the person presses Retry", "nobody writes"])("goes on in the same conversation from the last saved turn when %s", async who => {
-    const { first, box, at } = await crash(who === "the person wrote in the silence" ? () => t.say(WORDS) : undefined);
+  boxIt.each(["the person writes", "the person wrote in the silence", "the person presses Retry", "nobody writes", "the turn that was cut had begun after a pause", "nobody writes, and the turn that was cut had begun after a pause"])("goes on in the same conversation from the last saved turn when %s", async who => {
+    const { first, box, at } = await crash(who === "the person wrote in the silence" ? () => t.say(WORDS) : undefined, who.endsWith("after a pause"));
     // The provider's record does not name every crash. The sandbox itself knows since when it is up.
     if (who === "the person presses Retry") {
       t.provider.lastReboot = () => undefined;
@@ -97,7 +100,7 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     if (who === "the person writes") t.provider.files = () => looks++ ? "whole" : "loading";
     // Every file reads right meanwhile, so nobody waits longer than a minute for it.
     if (who === "nobody writes") t.provider.files = () => "loading";
-    if (who === "the person writes") await t.say(WORDS);
+    if (who === "the person writes" || who === "the turn that was cut had begun after a pause") await t.say(WORDS);
     if (who === "the person presses Retry") await retry();
     const { opens, last, said, more, told, seen } = await next(240_000);
     expect(more, seen).toBe(1);
