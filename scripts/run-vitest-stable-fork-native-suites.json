@@ -80,6 +80,7 @@
   "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts",
   "server/src/__tests__/replaced-sandbox-selection.fork.integration.test.ts",
   "server/src/services/native-runtime/stored-copy-after-break.fork.integration.test.ts",
+  "server/src/__tests__/person-stop-then-next-message.fork.integration.test.ts",
   "server/src/services/native-runtime/native-turn-start-refusal.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-mode.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-conversation.fork.integration.test.ts",
@@ -88,5 +89,6 @@
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
   "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
+  "server/src/services/heartbeat/message-after-settled-hold.fork.integration.test.ts",
   "server/src/services/native-runtime/steer-late-receipt.fork.integration.test.ts"
 ]
