@@ -43,8 +43,14 @@ async function working(plan: Plan) {
   let checkpoint: DurablePrpCheckpoint | null = null, pid: number | null = null;
   const bundles: Array<ReturnType<typeof createCapabilityRunnerdCodexTransport>> = [];
   cleanups.push(async () => {
+    // A test can have started a second Runner. Each writes to its directory until it is gone.
+    const pids = new Set([pid, ...bundles.map(bundle => bundle.evidence().runnerPid)]);
     for (const bundle of bundles) await bundle.detachControllerForRestart().catch(() => undefined);
-    if (pid !== null) { try { process.kill(-pid, "SIGKILL"); } catch { /* It has exited. */ } }
+    for (const runner of pids) if (runner) {
+      const signal = (name: NodeJS.Signals | 0) => { try { return process.kill(-runner, name); } catch { return false; } };
+      signal("SIGKILL");
+      await vi.waitFor(() => expect(signal(0)).toBe(false), { timeout: 10_000 });
+    }
     server.closeAllConnections();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     await rm(root, { recursive: true, force: true });
