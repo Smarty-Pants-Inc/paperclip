@@ -265,6 +265,28 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
   });
 
+  // Fork: the list of what a Pi session's save leaves out grows from build to build, always at its end.
+  it.each([["any name", 0], ["models.json", 7], ["the five names after it", 8], ["the last six", 13]] as const)(
+    "reads a Pi WEB proof written before %s was left out", async (_what, length) => {
+    const f = await controllerFixture(true, "none");
+    const current = nativeSessionExecutor.resolveNativeHarnessPersistenceProfile({ ...f.execution, provider: { kind: "pi_rpc", model: "example/model" },
+      session: { ...f.execution.session, driverKind: "pi_rpc" } } as never);
+    const written = (excludeEntries: readonly string[]) => ({ ...current, directories: current.directories.map(directory => directory.name === "runner" ? { ...directory, excludeEntries } : directory) });
+    const list = current.directories.find(directory => directory.name === "runner")!.excludeEntries;
+    expect(list.length).toBeGreaterThan(length);
+    const policy = vi.spyOn(nativeSessionExecutor, "resolveNativeHarnessPersistenceProfile").mockReturnValue(written(list.slice(0, length)));
+    try {
+      await preserveNativeHarnessFilesystemIndependence(db, { ...f.input, mode: "web_evidence" });
+      policy.mockReturnValue(current);
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
+      // Any other list was never written by a server.
+      policy.mockReturnValue(written([...list.slice(0, length), "unknown", ...list.slice(length)]));
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
+      policy.mockReturnValue(written(length ? list.slice(1) : ["unknown"]));
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(length === 0);
+    } finally { policy.mockRestore(); }
+  });
+
   it("keeps current Codex WEB writers on the current credential exclusion policy", async () => {
     const f = await controllerFixture(true, "none");
     await mkdir(join(f.sourceRoot, "codex-home"), { mode: 0o700 });

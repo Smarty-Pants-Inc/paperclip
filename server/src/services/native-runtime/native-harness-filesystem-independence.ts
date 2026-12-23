@@ -543,14 +543,16 @@ function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: 
     const manifests = new Map(web.skills.map(skill => [skill.bundleDigest, skill.manifestDigest]));
     // C99: a pi_rpc receipt written before the runner directory left the session's tool stores out
     // of its save is checked against the profile it was written under (the same directories, no exclusions).
-    const beforePiExclusions = resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "pi_rpc"
-      ? profiles.map(profile => profile.name === "runner" ? { ...profile, excludeEntries: [] } : profile) : null;
+    // Fork: so is one written under any shorter list. New names come at its end only (PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES).
+    const underShorterPiList = resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "pi_rpc"
+      ? (profiles.find(profile => profile.name === "runner")?.excludeEntries ?? []).map((_, length) => profiles.map(profile =>
+        profile.name === "runner" ? { ...profile, excludeEntries: profile.excludeEntries.slice(0, length) } : profile)) : [];
     // A receipt written before Pi's models.json was excluded (the same lists less that last entry)
     // is checked against the profile it was written under. Where the list has no such entry this is the current profile.
     const beforePiModels = profiles.map(profile => ({ ...profile,
       excludeEntries: profile.excludeEntries.filter(entry => !/(?:^|\/)pi-home\/(?:agent\/)?models\.json$/u.test(entry)) }));
     if (web.profileDigest !== digest(profiles) && web.profileDigest === digest(beforePiModels)) profiles = beforePiModels;
-    else if (beforePiExclusions && web.profileDigest === digest(beforePiExclusions)) profiles = beforePiExclusions;
+    else if (web.profileDigest !== digest(profiles)) profiles = underShorterPiList.find(shorter => digest(shorter) === web.profileDigest) ?? profiles;
     const profileDigest = digest(profiles);
     if (web.profileDigest !== profileDigest && !(resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "codex"
       && profileDigest === CODEX_WEB_PROFILE_WITH_AUTH_REFRESH
