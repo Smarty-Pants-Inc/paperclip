@@ -134,6 +134,8 @@ export interface TaskChatMessageItem {
   /** A native saved answer whose native completion is not recorded yet: its footer shows no number. */
   nativeEndPending?: boolean;
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
+  /** Who an agent answered these questions for, when a person's own main agent answered for them. */
+  answeredForLabel?: string;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
   fastReplyText?: string;

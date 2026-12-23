@@ -1,4 +1,4 @@
-import type { PrimaryAgentLinkForPerson, PrimaryAgentPreference, UpdatePrimaryAgent, UpdatePrimaryAgentListing } from "@paperclipai/shared";
+import type { PrimaryAgentLinkForPerson, PrimaryAgentPreference, UpdatePrimaryAgent, UpdatePrimaryAgentAnswers, UpdatePrimaryAgentListing } from "@paperclipai/shared";
 import { api } from "./client";
 
 /** conversationIssueId: the owner's one conversation with the agent when the viewer may read it (read only for them), else null. */
@@ -23,4 +23,7 @@ export const primaryAgentApi = {
   /** The signed-in person shows or hides their own main agent in other people's SMARTIES list. */
   setListing: (companyId: string, body: UpdatePrimaryAgentListing) =>
     api.put<PrimaryAgentPreference>(`/companies/${companyId}/primary-agent/me/listing`, body),
+  /** The signed-in person lets their own main agent answer the cards and approvals that are theirs (off by default). */
+  setAnswers: (companyId: string, body: UpdatePrimaryAgentAnswers) =>
+    api.put<PrimaryAgentPreference>(`/companies/${companyId}/primary-agent/me/answers`, body),
 };

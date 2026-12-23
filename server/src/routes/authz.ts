@@ -6,6 +6,7 @@ import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/
 import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
 import { PRIVATE_THREAD_RESPONSE_HEADER } from "../services/native-runtime/runner-api-sensitive-response.js";
 import { dashboardConversationReadable, ownerRuleCoversTask, type DashboardConversationFields } from "../services/responsibility-privacy.js";
+import { boardKeyIsLimited } from "../services/message-credential.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -207,6 +208,17 @@ export function assertBoardOrAgent(req: Request) {
   throw forbidden("User or agent access required");
 }
 
+/**
+ * The person themself, signed in: a browser session, a Cloud workspace session that is not a support login, or the
+ * implicit local board's own person. Never an agent, a board key, an assistant connection or a support session. A
+ * setting that only the person may change for themself checks this.
+ */
+export function signedInPerson(actor: Request["actor"]): actor is Request["actor"] & { userId: string } {
+  if (actor.type !== "board" || !actor.userId) return false;
+  if (actor.source === "local_implicit") return true;
+  return (actor.source === "session" || actor.source === "cloud_tenant") && actor.supportSession !== true;
+}
+
 export function assertInstanceAdmin(req: Request) {
   assertBoard(req);
   if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
@@ -251,17 +263,10 @@ export function assertCompanyAccess(req: Request, companyId: string) {
           code: "company_scope_denied",
         });
       }
-      if (req.actor.keyScopes) {
-        const hasChannelRestriction = Array.isArray(req.actor.keyScopes.channels);
-        const actionsList = req.actor.keyScopes.actions;
-        const allowsWildcardAction =
-          Array.isArray(actionsList) &&
-          actionsList.some((action) => action.trim() === "*");
-        if (hasChannelRestriction || (Array.isArray(actionsList) && !allowsWildcardAction)) {
-          throw forbidden("Scoped board API key cannot access unrestricted company routes", {
-            code: "scope_denied",
-          });
-        }
+      if (boardKeyIsLimited(req.actor.keyScopes)) {
+        throw forbidden("Scoped board API key cannot access unrestricted company routes", {
+          code: "scope_denied",
+        });
       }
     }
     const allowedCompanies = req.actor.companyIds ?? [];

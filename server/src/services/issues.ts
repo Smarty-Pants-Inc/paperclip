@@ -1,6 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
+import { withoutSenderCredential, type MessageCredential } from "./message-credential.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -4084,8 +4085,10 @@ function resolveIssueLabelsForRow(
   return { kvLabels: unifiedKvLabels, labels: projectedLabels, labelIds };
 }
 
-type IssueListInputRow = Omit<IssueRow, "claimTokenHash"> & {
+type IssueListInputRow = Omit<IssueRow, "claimTokenHash" | "ownerChangeCount"> & {
   claimTokenHash?: unknown;
+  /** For the answer check only (owner-answer-record.ts); no list reads it. */
+  ownerChangeCount?: number;
 };
 
 function cloneRowWithoutClaimTokenHash<T extends Record<string, unknown>>(
@@ -16153,6 +16156,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Server-only: the kind of sign-in that sends this chat message (message-credential.ts). */
+        senderCredential?: MessageCredential | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
@@ -16255,7 +16260,7 @@ export function issueService(db: Db) {
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
         if (existing) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
-          return existing;
+          return withoutSenderCredential(existing);
         }
       }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
@@ -16562,6 +16567,7 @@ export function issueService(db: Db) {
             noSync: options.headlessPeerComment.noSync,
           } : {}),
           clientRequestId: options?.clientRequestId ?? null,
+          senderCredential: options?.senderCredential ?? null,
           presentation,
           metadata,
           chatDeliveryIntent: options?.chatDeliveryIntent ?? null,
