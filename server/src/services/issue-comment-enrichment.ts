@@ -202,7 +202,6 @@ export async function readIssueCommentRunLogText(
           offset,
           limitBytes: Math.min(ISSUE_COMMENT_RUN_LOG_DERIVATION_CHUNK_BYTES, remainingBytes),
           signal: controller.signal,
-          recordedBytes: run.logBytes ?? undefined,
         },
       );
       controller.signal.throwIfAborted();

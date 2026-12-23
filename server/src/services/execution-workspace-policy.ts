@@ -6,7 +6,9 @@ import type {
   ProjectExecutionWorkspacePolicy,
   SharedWorkspaceConcurrency,
 } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
 import { asString, parseObject } from "../adapters/utils.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE, PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./workspace-recovery-codes.js";
 
 export type ParsedExecutionWorkspaceMode = Exclude<ExecutionWorkspaceMode, "inherit" | "reuse_existing">;
 
@@ -516,6 +518,56 @@ export function canApplyTaskWorkspaceSelectionAtAdmission(input: {
   admittedInput: unknown;
   restarting: boolean;
   hasLeaseOwner: boolean;
+  nativeReview?: boolean;
 }): boolean {
-  return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner;
+  return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner && !input.nativeReview;
+}
+
+export { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE, PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE };
+
+export type PendingTaskWorkspaceRecoveryHoldReason =
+  | "running_holder"
+  | "recovery_lease"
+  | "run_active"
+  | "finalization_pending"
+  | "environment_lease"
+  | "environment_cleanup_failed"
+  | "workspace_finalize_running"
+  | "workspace_finalize_failed"
+  | "accepted_result_unfinalized";
+
+export class PendingTaskWorkspaceRecoveryHoldError extends HttpError {
+  readonly code: string;
+  readonly reason: PendingTaskWorkspaceRecoveryHoldReason;
+  readonly settling: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      reason: PendingTaskWorkspaceRecoveryHoldReason;
+      settling: boolean;
+    },
+  ) {
+    const code = options.settling
+      ? PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE
+      : PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE;
+    super(409, message, { code, reason: options.reason, settling: options.settling });
+    this.name = "PendingTaskWorkspaceRecoveryHoldError";
+    this.code = code;
+    this.reason = options.reason;
+    this.settling = options.settling;
+  }
+}
+
+export function findPendingTaskWorkspaceRecoveryHoldError(
+  error: unknown,
+): PendingTaskWorkspaceRecoveryHoldError | null {
+  const pending: unknown[] = [error];
+  for (let seen = 0; pending.length > 0 && seen < 16; seen += 1) {
+    const current = pending.shift();
+    if (current instanceof PendingTaskWorkspaceRecoveryHoldError) return current;
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    if (current instanceof Error && current.cause !== undefined) pending.push(current.cause);
+  }
+  return null;
 }
