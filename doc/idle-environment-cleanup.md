@@ -65,6 +65,38 @@ already pending claim remain covered by its existing deadline. Deletion removes
 work; an already scheduled reconciliation observes that removal. Independent SQL
 writers and another server process are not covered by these process-local signals.
 
+## A release held for an earlier session
+
+A run can borrow the sandbox of the run before it. The earlier run's warm session
+is saved only when it closes. If that close is busy or fails, the release of the
+borrower keeps the sandbox running and marks its lease with `warmCloseOwed`. The
+task's next run waits for that lease.
+
+The mark limits how long a close can hold back the stop: five minutes, never
+renewed. It is not a timer. The first release pass after the limit stops and keeps
+the sandbox, and when that pass runs depends on what the lease records:
+
+| On the lease | Written when | Next release pass |
+| --- | --- | --- |
+| `releaseDeferral` | The borrower's runtime was chosen (`runtimeMode` is `native`) | At its saved retry time. The delays grow, but no retry skips past the limit. While the mark names the server of an earlier run's session, a retry is due every 30 seconds |
+| `borrowedCloseBootId` in the mark, and no deferral | The borrower was stopped, or failed, before its runtime was chosen | Every 30 seconds, and at the limit. Until the limit, another server releases the sandbox only when the named one has closed the session, has answered that it holds none, or is gone |
+| Neither | Not expected | None of its own. Only another cleanup signal for the company, the lease or the run, a server start, or the end of the holding server leads to one |
+
+## Stopping a borrowed warm sandbox
+
+A run can borrow a sandbox and be cancelled before it starts its own Runner.
+Look back to the last native run that actually did work on that allocation.
+
+The active borrower's `warmCloseOwed` mark holds the original stop for up to
+five minutes. A live peer is asked to close through the existing hand-over
+queue. The release retry checks again within 30 seconds and at the deadline;
+it does not extend the deadline. A current dispatch lease or fence grace still
+counts. The coordinator keeps the proven close across status settlement. An
+owner that has already let go can instead answer on this lease for its exact
+run and boot. That answer ends the wait, but is **not** a close or a save.
+Older holds without a run ID still use the close, liveness and deadline checks.
+Neither a wake nor a stop request is a provider receipt.
+
 ## Creation ownership
 
 A creation operation retains company, original environment, run, request identity,
