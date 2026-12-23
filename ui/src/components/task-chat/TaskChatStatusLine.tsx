@@ -39,7 +39,6 @@ const activityLabels: Readonly<Record<string, string>> = {
   "Confirming execution": "Working",
   "Checking recovery": "Working",
   "Queued": "Starting",
-  "Waiting to start": "Starting",
   "Preparing run": "Preparing the workspace",
   "Workspace ready": "Connecting to the model",
   "Conversation ready": "Connecting to the model",
@@ -122,7 +121,7 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
   state: TaskChatLineState;
   waitAction?: ReactNode;
   clockKey: string;
-  clockScope?: "run" | "turn";
+  clockScope?: "run" | "turn" | "provider wait";
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */

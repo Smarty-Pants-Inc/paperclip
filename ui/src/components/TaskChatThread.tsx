@@ -5598,7 +5598,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // the same turn's start as the stopped footer, not a previous send's clock.
   const stoppingTurnClock = stoppingReply && statusLineRun?.id === tailRunId && tailClock?.startedAtMs != null
     ? tailClock : undefined;
-  const statusLineClock = stoppingTurnClock ?? (statusLineRun ? runClocksById.get(statusLineRun.id) : undefined);
   // Status may use a legacy ACK as delivery, but never as a placement read.
   // Input-aware streams must identify this question's own session input.
   const statusLineTranscript = statusLineRun ? transcriptByRun.get(statusLineRun.id) ?? [] : [];
@@ -5741,13 +5740,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusAgent = statusLineRun ? agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "") : undefined;
   const directGrok = statusAgent?.adapterType === "paperclip_runner" && statusAgent.adapterConfig?.provider === "grok_bot"
     && !aiConnectionRouterBindingSchema.safeParse(statusAgent.runtimeConfig?.aiConnection).success;
-  const grokAwaitingPickup = statusLineRun?.status === "running" && liveExecution?.phase === "waiting_for_provider";
-  const grokQueued = conversationMode && statusLineRun?.status === "queued" && !liveExecution?.cause &&
-    !agentQueueWaitOf(liveExecution) && (!liveExecution || liveExecution.phase === "queued");
-  const waitingSince = grokAwaitingPickup ? Date.parse(liveExecution.lastConfirmedActivityAt ?? "")
-    : grokQueued ? toMs(statusLineRun.createdAt) : null;
-  const showGrokConnection = useWaitingToStart(Boolean(directGrok && !stoppingReply && (grokQueued || grokAwaitingPickup)),
-    waitingSince != null && Number.isFinite(waitingSince) ? waitingSince : null);
+  const grokAwaitingPickup = directGrok && !stoppingReply && statusLineRun?.status === "running" && liveExecution?.phase === "waiting_for_provider";
+  const grokQueued = directGrok && !stoppingReply && conversationMode && statusLineRun?.status === "queued" && !liveExecution?.cause &&
+    !agentQueueWaitOf(liveExecution) && (!liveExecution || liveExecution.phase === "queued") &&
+    !statusLineNativeLabel && !taskChatActivityLabel(statusLineReplyItems) && !tailResuming;
+  const waitingSince = grokAwaitingPickup ? toMs(liveExecution.lastConfirmedActivityAt) || null
+    : grokQueued ? toMs(statusLineRun.createdAt) || null : null;
+  const showGrokConnection = useWaitingToStart(waitingSince !== null, waitingSince);
+  // A confirmed pickup supersedes generic startup copy, not a specific step or live activity.
+  const fallbackActivity = directGrok && statusLineRun?.status === "running" && liveExecution?.phase === "working"
+    ? liveExecution.label : tailPreparationLabel;
+  // Only a direct Grok offer uses its pickup time. Never substitute run age for an unknown offer time.
+  const statusLineClock = grokAwaitingPickup ? { startedAtMs: waitingSince, finishedAtMs: null }
+    : stoppingTurnClock ?? (statusLineRun ? runClocksById.get(statusLineRun.id) : undefined);
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={statusAgent}
     waitAction={showGrokConnection && statusAgent ? (
@@ -5756,7 +5761,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </Link>
     ) : null}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
-    clockScope={stoppingTurnClock ? "turn" : "run"}
+    clockScope={grokAwaitingPickup ? "provider wait" : stoppingTurnClock ? "turn" : "run"}
     startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply && !statusLineRepeatsQueuedRow
       ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
@@ -5771,7 +5776,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : statusLineFollowup?.deliveryPreview === "steer" || (statusUserComment && steersIntoLiveReply(statusUserComment.id))
             ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? tailPreparationLabel,
+        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? fallbackActivity,
       items: statusLineReplyItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
