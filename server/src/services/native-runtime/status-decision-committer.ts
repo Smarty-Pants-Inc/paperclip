@@ -1910,7 +1910,9 @@ export async function commitNativeStatusDecision(input: {
     retiredAutomaticReview: { contractId: string; governanceGate: NativeGovernanceGate | null; hasUnresolvedIssueBlockers: boolean } | null;
   };
   requireModelRejectionOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
-  requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
+  requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null;
+    /** Fork: a person's Stop replaced the tool-call-limit continuation, whose own reason asks for this check. */
+    noQueuedChatRequest?: boolean };
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
   /** Several servers: the finalizer token that decides, and the run's Stop the decision was built on. */
@@ -2334,7 +2336,8 @@ export async function commitNativeStatusDecision(input: {
     if (input.requireModelRejectionOwner || input.requireProviderFailureOwner) {
       const owner = (input.requireProviderFailureOwner ?? input.requireModelRejectionOwner)!;
       if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
-          || reasonCode === NATIVE_HISTORY_CUT_CODE || reasonCode === NATIVE_HISTORY_CUT_EXHAUSTED_CODE) &&
+          || reasonCode === NATIVE_HISTORY_CUT_CODE || reasonCode === NATIVE_HISTORY_CUT_EXHAUSTED_CODE
+          || input.requireProviderFailureOwner?.noQueuedChatRequest) &&
           await hasQueuedChatRequest(tx, { companyId: input.companyId, issueId: issue.id, agentId: owner.agentId })) {
         throw new NativeStatusRaceError();
       }

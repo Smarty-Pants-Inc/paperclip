@@ -11,6 +11,7 @@ import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { attentionService } from "../attention.js";
 import * as heartbeatModule from "../heartbeat.js";
 import { CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -90,6 +91,23 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect.soft((await t.runs()).find(run => run.id === finished.id)?.resultJson, "a finished run's result stays as it was").toEqual(finished.resultJson);
     expect.soft(await recorded(t, next.id)).toEqual({ events: ["run cancelled"], activity: 1 });
     await due(t); await due(t);
+    expect(await turns(t)).toBe(before);
+  }, 90_000);
+
+  realProcessIt.each(LIMITS)("a person who stops the planned continuation gets no card for it, before or after: %s", async mode => {
+    const t = await open(undefined, true);
+    const cards = async () => (await attentionService(t.db).list(t.companyId, { userId: t.owner, view: "all" })).items
+      .filter(item => [item.subject.id, item.relatedIssue?.id, item.subject.metadata?.sourceIssueId].includes(t.issueId)).map(item => item.whyNow);
+    const next = await endsAtLimit(t, mode), before = await turns(t);
+    expect(await cards(), "the task goes on by itself").toEqual([]);
+    await stop(t, next.retryOfRunId!);
+    expect(await waiting(t)).toBeUndefined();
+    expect.soft(await cards(), "the person stopped it and knows").toEqual([]);
+    for (let pass = 0; pass < 2; pass++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await due(t);
+    }
+    expect.soft(await cards()).toEqual([]);
     expect(await turns(t)).toBe(before);
   }, 90_000);
 
