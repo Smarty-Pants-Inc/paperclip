@@ -3242,7 +3242,8 @@ export async function buildPaperclipWakePayload(input: {
             ),
           }
         // Fork: the turn before was stopped, and this run has taken the place of its continuation.
-        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId }),
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,
