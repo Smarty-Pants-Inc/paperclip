@@ -296,14 +296,17 @@ export async function sandboxSeenDestroyed(lease: { providerLeaseId: string | nu
   return seen?.providerLeaseId === lease.providerLeaseId && seen.state === "destroyed";
 }
 
-/** Fork: whether the store holds a save of this task's conversation that opens, also one of an earlier turn: then it goes on from there (last-saved-turn.fork.ts). */
-export async function anySaveOpens(db: Db, lease: EnvironmentLease): Promise<boolean> {
+/**
+ * Fork: whether the store holds a save of this task's conversation that opens, also one of an earlier turn: then it goes on from there (last-saved-turn.fork.ts).
+ * It is asked for the task that starts. The last lease of its sandbox can be that of another task in the same folder.
+ */
+export async function anySaveOpens(db: Db, task: { companyId: string; issueId: string | null }): Promise<boolean> {
   const storage = durableNativeHarnessStorage();
-  if (!lease.issueId || !storage) return false;
+  if (!task.issueId || !storage) return false;
   const saves = await db.select({ scopeDigest: nativeHarnessBackups.scopeDigest, manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups)
-    .where(and(eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, lease.issueId), eq(nativeHarnessBackups.status, "current")));
+    .where(and(eq(nativeHarnessBackups.companyId, task.companyId), eq(nativeHarnessBackups.issueId, task.issueId), eq(nativeHarnessBackups.status, "current")));
   for (const save of saves) {
-    if (await verifyDurableNativeHarnessBackup({ db, storage, companyId: lease.companyId, ...save })
+    if (await verifyDurableNativeHarnessBackup({ db, storage, companyId: task.companyId, ...save })
       .catch(error => { if (isDamagedSave(error)) return false; throw error; })) return true;
   }
   return false;

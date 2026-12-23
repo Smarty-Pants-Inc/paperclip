@@ -2515,7 +2515,7 @@ function createSandboxEnvironmentDriver(
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
-        let savedConversationLost = outgrownLease !== null && !await anySaveOpens(db, outgrownLease);
+        let savedConversationLost = outgrownLease !== null && !await anySaveOpens(db, input);
         // Fork: no save of the conversation opens, and that sandbox is not proven gone. It is stopped and keeps its disk.
         let mayHoldOnlyCopy = false;
         let replacementReason:
@@ -2731,7 +2731,7 @@ function createSandboxEnvironmentDriver(
             retiredFirst = true;
           };
           if (noSaveForReplacement && !providerLease) {
-            savedConversationLost = !await anySaveOpens(db, reusableLease);
+            savedConversationLost = !await anySaveOpens(db, input);
             mayHoldOnlyCopy = !await seenDestroyed();
             if (mayHoldOnlyCopy) await giveUp();
           }
@@ -2771,7 +2771,7 @@ function createSandboxEnvironmentDriver(
                   replacingUnretiredOwner = backup === "unsaved_owner";
                 }
               }
-              savedConversationLost = !providerLease && !await anySaveOpens(db, reusableLease);
+              savedConversationLost = !providerLease && !await anySaveOpens(db, input);
             }
             // A verified lease-bound backup or exact private warm source
             // authorizes replacement, not lease-end proof or promotion.
