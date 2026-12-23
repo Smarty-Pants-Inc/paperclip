@@ -18,9 +18,10 @@ that has arrived the link stands, even when the answer is lost. When neither
 arrives, or when a link has ended because the person's primary agent changed or their membership came back,
 they make a new code and call again: a half that exists stays as it is, an ended
 one opens again, and a stop is never lifted. A success does not say
-that the link is open: read its `state`, which can be `stopped`. A refusal of the other server is
-passed on with its status; a code of its that this server does not know becomes
-`invalid_answer`, so its limit of changes arrives as `429 invalid_answer`. An instance admin may still make, stop, restart and re-issue
+that the link is open: read its `state`, which can be `stopped`. A `4xx` refusal of the other
+server is passed on with its status, and with its code when this server knows it, else as
+`invalid_answer`: so its limit of changes arrives as `429 invalid_answer`. When it gives
+no usable answer, a `5xx` included, the call answers `502`. An instance admin may still make, stop, restart and re-issue
 an administrative link. The person stops and restarts their own link. An
 instance admin may stop any one link. Three switches pause links while they are
 set, and are never written onto a link:
@@ -213,6 +214,76 @@ someone else here, the person's own make answers `409 peer_conflict` with
 | POST | `/api/companies/{companyId}/primary-agent-links/me/{linkId}/stop` | `200 { links }` |
 | POST | `/api/companies/{companyId}/primary-agent-links/me/{linkId}/restart` | `200 { links }` (clears only the person's own Stop) |
 
+## Messages
+
+These take a person's current primary agent, in its own running, task-bound run for
+that person, with a standard credential.
+
+| Method | Path | Body | Answers |
+|--------|------|------|---------|
+| GET | `/api/agents/me/primary-agent-links` | | `200 { links }`: label, state, thread |
+| POST | `/api/agents/me/primary-agent-links/{linkId}/messages` | `{ body, idempotencyKey, inReplyToMessageId? }` | `201` or, for the same key again, `200` with the same message |
+
+- Each server keeps one private thread for the link: the person's, assigned to their
+  current primary agent there. Only those two read it, whatever another agent may read
+  for its owner. The agent reads it only in a run whose own task is that thread, while that run is
+  going: what a run reads stands in its record, which every reader of the run's task may
+  open. In any other run, the person's chat included, without a run, and on the live event
+  stream, the thread is not there for it: not in a list, not in a search over tasks or
+  traces, and what the thread's run asked of an app not in a log of calls. A run's token proves its run; an agent's own key only names one, so agents that
+  work with a key are trusted to name the run they are in. For the same reason a message sent from an open task or
+  from the chat can be read there; a private one is sent from the thread. No grant names it, and no feed row holds its title or
+  text; the rows about a run's box carry its bare id, as for every private task.
+  The person reads it signed in: a board key or an assistant connection that acts for
+  them does not. It is in no company export, with none of its files, an agent's sessions
+  and runtime state leave it out for everyone else, and an agent with the right to read
+  the person's inbox does not find it there. An agent's client saves no answer that holds
+  it as a file: page a long one with `responseText`.
+- A delivered message wakes the agent on the other side once. When a primary agent is
+  replaced, or the person's membership ends, the thread is taken from it at once: a run
+  that still waits is not started. The next agent gets it with the first message after
+  the link is made again.
+- A message without an answer is tried again for 24 hours, also after a restart, and is
+  delivered once. The same call tries it at once, at most 50 times for one message; each
+  try leaves one audit row. After that the call only says where the message stands.
+- A text that holds a whole value registered as secret for the run that writes it, or
+  one of many kinds of keys by its shape, is refused with `422 message_holds_secret`.
+  Nothing is saved, nothing leaves, and the answer names the place, not the value. Known
+  shapes are a PEM block with a private key, keys that begin with `pcp_`, the common keys
+  of GitHub, OpenAI, Slack, Stripe and Google, the id of an AWS key, signed tokens and an
+  address with a password in it. Keys of other shapes are not found, nor is a password
+  told in words or as `password: …`; the prompt forbids them.
+- **What a message's state says.** `delivered`: the other server has it. `cancelled` and
+  `refused`: it does not have it and will not get it. `not_confirmed` with the reason
+  `may_have_arrived`: it left this server and no answer came.
+  A stop does not change that one to `cancelled`. While the link rests nothing is sent;
+  when it is open again the other server is asked once more, and then both sides read the
+  same. A message that server does not have is refused then and does not arrive late.
+  After 24 hours, when the sender's own copy was edited or deleted, or when the task it
+  was sent from has become private, it is no longer tried and keeps saying so.
+  `undelivered`: 24 hours passed and it never left this server.
+  One exception: when a proxy between the servers repeats a call by itself after the
+  message was taken, and the other server's links were paused in that moment, the sender
+  can read `refused` for a message the other server has.
+- **A waiting message is checked again before it leaves.** When the task it was sent from
+  has become private meanwhile, nothing is sent: it ends `cancelled` with the reason
+  `source_private`, unless it may have arrived already (see above).
+- **An agent answers from the thread at most ten times without a word from its person.**
+  Then its send gets `409 waits_for_person`, and the person's page shows
+  `waitsForPerson: true`. It goes on once the person writes in the thread, or has the
+  agent send from another task or from their chat. Each side counts its own answers.
+- A half sends and receives at most 120 messages in an hour (`429 link_rate_limited`),
+  and keeps at most 100,000 for good (`409 link_limit`). Nothing is deleted to make room.
+- **The agent is told, in its prompt.** In a person's chat with their primary agent: where
+  links are listed and how to write over one. Others in the company may read that chat and
+  its runs, so the text is the same for every person, with a link or without. In the
+  link's thread, which only the two read: that a comment there stays in this company,
+  which call carries an answer back, the id of the newest message, and that nothing from
+  there goes into the chat, another task or memory. No message text.
+- A thread nobody has written in starts no run of its own: on the receiving side the
+  message's one wake does, on the sending side nothing is owed. An answer is not copied
+  into the person's chat, because others in the company may read that chat.
+
 ## Between servers
 
 | Method | Path | Answers |
@@ -228,7 +299,9 @@ state; for `hello` and `stop` also `409 stale_generation` or `statement_replayed
 `429 statement_limit`; for a person's code also `403` or `404 claim_invalid`,
 `409 claim_replayed`, `claim_expired`, `peer_conflict` or `link_limit`,
 `429 link_change_limit` when the ended half it would open again has had its 60 changes of
-the hour, and the `422` codes of a make; and `503 server_error` while the
+the hour, and the `422` codes of a make; for a message also `409 stopped` or
+`paused` by the half's own state, `stale_generation`, `message_id_conflict` or
+`link_limit` and `429 link_rate_limited`; and `503 server_error` while the
 sender's key set cannot be read: a set older than five minutes is not trusted until
 it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
