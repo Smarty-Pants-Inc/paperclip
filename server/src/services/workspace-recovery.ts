@@ -328,13 +328,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
             if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
-            const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
-              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
-              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
-            if (!prepared) return null;
+            const claim = { pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 };
+            // Fork: one write to the lease. A second one would lock the rows it refers to, and wait there for a writer that waits for this lease.
+            if (!hasStopOnlyCleanup(fresh)) return fresh.status === "released"
+              ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh, claim)
+              : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh, undefined, undefined, claim);
             const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
-              ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
-                pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
+              ${JSON.stringify(claim)}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
             return claimed;
           });
@@ -366,12 +366,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             eq(environmentLeases.id, lease.id))).for("update");
           if (!fresh || !hasRemoteTerminationReceipt(fresh) || fresh.providerLeaseId !== lease.providerLeaseId)
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
-          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
+          const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, {
+            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 });
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-            pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
-          })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
-          return claimed;
+          return pending;
         });
         let renewal = Promise.resolve();
         const keepalive = setInterval(() => { renewal = renewal.then(async () => {
