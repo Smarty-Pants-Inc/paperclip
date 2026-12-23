@@ -4,7 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
-import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 /** Fork: a start that fell while Pi opened the saved conversation. Its own settled rows say so, and no turn, provider
  * event or result of it exists: the conversation is where the last good turn left it. */
