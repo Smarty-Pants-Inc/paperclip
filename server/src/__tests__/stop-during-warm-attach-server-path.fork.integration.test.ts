@@ -228,6 +228,10 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
         }
       } catch { /* ps unavailable */ }
       // Opt-in, for a person reading a run by hand: keep the server's and the provider's logs.
+      try {
+        const all = readFileSync(path.join(work, "server.log"), "utf8").split("\n");
+        all.forEach((line, i) => { if (/"?statusCode"?:\s*5\d\d|\b500\b.*(POST|comments)|POST .*comments.* 500|unhandled/i.test(line)) process.stdout.write(`${all.slice(Math.max(0, i - 6), i + 40).map(l => `SRVLOG ${l.slice(0, 400)}`).join("\n")}\nSRVEND\n`); });
+      } catch { /* no log */ }
       const keep = process.env.PAPERCLIP_TEST_KEEP_LOGS_DIR;
       if (keep) for (const name of ["server.log", "provider/provider.log"]) {
         if (existsSync(path.join(work, name))) copyFileSync(path.join(work, name), path.join(keep, `${path.basename(work)}-${path.basename(name)}`));
