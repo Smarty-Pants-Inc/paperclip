@@ -240,10 +240,12 @@ SQL uses the driver default. With `false`, preparation stays disabled.
 With `true`, a database client and its private pools admit up to 1,000 distinct
 SQL texts for preparation, first come, and never evict one. The usual limit is
 8,192 characters per text. Beside those 1,000, up to 64 SELECTs that the
-application marks as pinned hold slots of their own, at most 4 texts for each
+application marks as pinned hold slots of their own, at most 8 texts for each
 pin name, so a call site whose text varies cannot take them all. One SELECT
 explicitly marked as long holds one more slot. A marked text may have up to
-40,960 characters; a mark that holds no slot is reported once in the log. A
+40,960 characters; a mark that holds no slot is reported in the log, once
+for each name and cause: too long, too many texts, not at the beginning of the
+statement, or lost because what the statement returns has changed. A
 marked text takes its slot whatever the 1,000 hold; a pinned SELECT past its
 bounds competes for one of the 1,000 like any other text. These slots are
 shared by the pools and are not freed if the statement is demoted. The

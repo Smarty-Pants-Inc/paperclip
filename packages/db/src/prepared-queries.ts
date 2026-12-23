@@ -7,9 +7,10 @@ export const MARKED_PREPARED_QUERY_TEXT_MAX_LENGTH = 40_960;
 export const LONG_PREPARED_SELECT_HINT = "/* paperclip:prepare-long */";
 /** How many pinned texts a state holds outside the first-come limit. */
 export const PREPARED_QUERY_PIN_LIMIT = 64;
-/** How many texts one pin name holds, so one call site whose text varies cannot take every pin. */
-export const PREPARED_QUERY_PIN_TEXTS_PER_NAME = 4;
+/** How many texts one pin name holds, so one call site whose text varies cannot take every pin. Our server met up to six kinds at one site. */
+export const PREPARED_QUERY_PIN_TEXTS_PER_NAME = 8;
 const PIN_NAME = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+const ANY_MARK = /\/\* paperclip:prepare-(?:pin:([^ *]+)|long) \*\//;
 const PINNED_PREFIX = /^\s*(?:select (?:distinct )?|with (?:recursive )?)\/\* paperclip:prepare-pin:([a-z0-9][a-z0-9.-]{0,63}) \*\/ /;
 /**
  * The marker of a pinned SELECT: a hot statement held in a slot of its own, beside the first-come limit, so it stays
@@ -104,13 +105,14 @@ export function isPreparedStatementFailure(error: unknown): boolean {
     || (typeof message === "string" && message.includes("cached plan must not change result type")));
 }
 
-/** A mark whose text outgrew its limit is planned on every call again, and nothing else shows it. Once for each name. */
-function reportUnheld(state: PreparedQueryState, name: string, text: string): void {
-  if (state.reported.has(name)) return;
-  state.reported.add(name);
-  console.warn(`Prepared statement mark "${name}" holds no slot of its own: ${text.length} characters (limit ${state.markedMaxLength}), `
+/** A mark whose text holds no slot is planned on every call again, and nothing else shows it. Once for each name and cause. */
+function reportUnheld(state: PreparedQueryState, name: string, text: string, cause = ""): void {
+  if (state.reported.has(name + cause)) return;
+  state.reported.add(name + cause);
+  console.warn(`Prepared statement mark "${name}" holds no slot of its own: ${cause}${text.length} characters (limit ${state.markedMaxLength}), `
     + `${state.pinNames.get(name) ?? 0} of ${PREPARED_QUERY_PIN_TEXTS_PER_NAME} texts of this name and ${state.pinsTaken} of ${state.pinLimit} slots taken`);
 }
+const markIn = (text: string) => { const mark = ANY_MARK.exec(text); return mark && (mark[1] ?? "long"); };
 
 function shouldPrepare(state: PreparedQueryState, text: string): boolean {
   if (state.texts.has(text) || state.pinned.has(text) || state.long === text) return true;
@@ -134,6 +136,10 @@ function shouldPrepare(state: PreparedQueryState, text: string): boolean {
       return true;
     }
     reportUnheld(state, pinName, text);
+  } else {
+    const misplaced = markIn(text);
+    // A short text with the hint for a long one takes a first-come slot like any other.
+    if (misplaced && (misplaced !== "long" || text.length > state.maxLength)) reportUnheld(state, misplaced, text, "the mark does not begin the statement, ");
   }
   if (text.length > state.maxLength) return refuse();
   // A pinned text past its name's bound or the pin limit competes for a first-come slot like any other.
@@ -149,6 +155,8 @@ function demote(state: PreparedQueryState, text: string): void {
   if (state.long === text) state.long = null;
   state.demoted.add(text);
   state.stats.demoted++;
+  const lost = markIn(text);
+  if (lost) reportUnheld(state, lost, text, "what it returns has changed, so it is planned at every call until this process ends, ");
 }
 
 const TRANSACTION_SETUP = /^\s*set\s+transaction\b/i;

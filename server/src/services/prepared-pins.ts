@@ -5,7 +5,7 @@ import { sql, type AnyColumn, type SQL } from "drizzle-orm";
  * Hot selects that hold a prepared-statement slot of their own, beside the first-come texts (doc/DATABASE.md). A
  * process prepares the first 1,000 texts it meets and never evicts one, so a hot select first met later would be
  * planned on every call. Each name is one call site whose text is fixed in the marked shape (no list whose length
- * varies); one name holds at most four texts, and all names share 64 slots (PREPARED_QUERY_PIN_LIMIT).
+ * varies); one name holds at most eight texts, and all names share 64 slots (PREPARED_QUERY_PIN_LIMIT).
  */
 export type PreparedPin =
   | "assigned-work.issue-list"

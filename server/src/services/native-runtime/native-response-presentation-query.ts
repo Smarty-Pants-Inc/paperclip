@@ -1,6 +1,6 @@
-import { alias, QueryBuilder } from "drizzle-orm/pg-core";
+import { alias, QueryBuilder, type PgTable } from "drizzle-orm/pg-core";
 import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
-import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, getTableColumns, getTableName, gt, isNotNull, isNull, notExists, or, sql, Subquery, type AnyColumn, type SQL } from "drizzle-orm";
 import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 import { preparedStatements } from "../prepared-statements.js";
@@ -192,6 +192,16 @@ function exactRunCandidateQuery(scope: QueryScope, after?: ScopeValue) {
     )).orderBy(asc(heartbeatRuns.id)).limit(100);
 }
 
+/**
+ * Fork: the one row of a table with this key, read again for each row before it. OFFSET 0 keeps the other conditions out of the lookup.
+ * Joined freely, the plan PostgreSQL keeps for one task expects one run and reads every run of the task again for each of them.
+ */
+function byKey(table: PgTable, key: SQL, as = table) {
+  return new Subquery(sql`select * from ${table} where ${key} offset 0`, getTableColumns(as), getTableName(as)) as unknown as SQL;
+}
+const finalizationOf = (runId: AnyColumn) => byKey(nativeRunFinalizations, eq(nativeRunFinalizations.runId, runId));
+const decisionOfFinalization = () => byKey(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId), decision);
+
 function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
   const result = buildResultSubquery(db);
   const task = sql`(${issues.conversationAgentId} is null or nullif(${issues.conversationUserId}, '') is null)`;
@@ -203,10 +213,10 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: S
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     taskReply: sql<boolean>`coalesce(${task} and ${result.disposition} in ('done', 'needs_review', 'blocked'), false)`.as("task_reply"),
   }).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, sourceRunBinding())
+    .innerJoinLateral(finalizationOf(heartbeatRuns.id), sourceRunBinding())
     .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
     .innerJoinLateral(result, sql`true`)
-    .innerJoin(decision, and(eq(decision.id, nativeRunFinalizations.decisionId),
+    .innerJoinLateral(decisionOfFinalization(), and(eq(decision.id, nativeRunFinalizations.decisionId),
       eq(decision.companyId, nativeRunFinalizations.companyId), eq(decision.issueId, nativeRunFinalizations.issueId),
       eq(decision.runId, heartbeatRuns.id), eq(decision.assessmentId, nativeRunFinalizations.assessmentId)))
     .where(and(
@@ -243,18 +253,18 @@ function failedYieldedCandidateQuery(db: QueryBuilder, scope?: QueryScope, after
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     taskReply: sql<boolean>`false`.as("task_reply"),
   }).from(nativeRunResults)
-    .innerJoin(nativeRunFinalizations, and(
+    .innerJoinLateral(finalizationOf(nativeRunResults.runId), and(
       eq(nativeRunFinalizations.resultId, nativeRunResults.id),
       eq(nativeRunFinalizations.companyId, nativeRunResults.companyId),
       eq(nativeRunFinalizations.issueId, nativeRunResults.issueId),
       eq(nativeRunFinalizations.runId, nativeRunResults.runId),
     ))
-    .innerJoin(heartbeatRuns, and(
+    .innerJoinLateral(byKey(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId)), and(
       sourceRunBinding(),
       eq(heartbeatRuns.completionContractId, nativeRunResults.completionContractId),
     ))
     .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
-    .innerJoin(decision, and(eq(decision.id, nativeRunFinalizations.decisionId),
+    .innerJoinLateral(decisionOfFinalization(), and(eq(decision.id, nativeRunFinalizations.decisionId),
       eq(decision.companyId, nativeRunFinalizations.companyId), eq(decision.issueId, nativeRunFinalizations.issueId),
       eq(decision.runId, heartbeatRuns.id), eq(decision.assessmentId, nativeRunFinalizations.assessmentId)))
     .where(and(

@@ -1,7 +1,13 @@
+import "../services/heartbeat.js";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, companies, createDb, heartbeatRuns, issues, preparedStatementStats, type Db } from "@paperclipai/db";
+import { chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
+import { classifyCandidateAction, verifyCandidateRecoveryActions } from "../services/execution-blocker-candidates.js";
+import { restoreHoldReleasedForCurrentOwnerPredicate } from "../services/execution-blocker.js";
+import { readNativeResponsePresentationCandidates } from "../services/native-runtime/native-response-presentation-query.js";
+import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { nativeProgressPageStatement } from "../services/chat-native-progress.js";
 import { readGitHubResponseRuns } from "../services/chat-channels/github/response-run-state.js";
 import { fixedLimit, rowsOfLists } from "../services/prepared-pins.js";
@@ -49,6 +55,83 @@ describe.skipIf(!support.supported)("plans PostgreSQL keeps", () => {
   it("the latest run of one GitHub request", async () => {
     const request = { companyId, endpointId: randomUUID(), agentId, issueId, deliveryId: randomUUID(), sourceMessageId: null };
     expect(await keeps(() => readGitHubResponseRuns(db, [request as never]), "github_response_request")).toEqual({ kept: 5, own: 5 });
+  }, 60_000);
+
+  it("all seven marked places hold a slot of their own", async () => {
+    const own = createDb(temporary.connectionString, { prepare: true, maxConnections: 1 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const scope = { companyId, issueId };
+      const progress = nativeProgressPageStatement(own, { since: new Date(0), scope, cursor: null, pageSize: 200 });
+      await progress.statement.execute(progress.values);
+      await readGitHubResponseRuns(own, [{ companyId, endpointId: randomUUID(), agentId, issueId, deliveryId: randomUUID(), sourceMessageId: null } as never]);
+      await chatRunSourceMessageIds(own, [{ id: randomUUID(), companyId, agentId, responsibleUserId: "u", activeIdentityContextId: randomUUID(), nativeIssueId: issueId, issueId: null, contextSnapshot: {} } as never],
+        { allowLegacyWakeComment: true, provider: "github" } as never);
+      const action = { id: randomUUID(), cause: "legacy_execution_requires_reconciliation", evidence: {}, status: "active" } as never;
+      await verifyCandidateRecoveryActions(own, companyId, [{ action, meta: classifyCandidateAction(action) }], restoreHoldReleasedForCurrentOwnerPredicate);
+      await readNativeResponsePresentationCandidates(own, scope);
+      const sweep = assignedWorkSweep(own, { enqueueWakeup: (async () => null) as never });
+      await sweep.listSuspects(scope as never, null, 100);
+      await sweep.listSuspects({ companyId, issueIds: [randomUUID(), randomUUID()] } as never, null, 100);
+      const held = await own.execute<{ mark: string }>(sql`select distinct substring(statement from 'paperclip:prepare-(?:pin:)?([a-z0-9.-]+)') as mark from pg_prepared_statements
+        where statement like '%paperclip:prepare-%' and statement not like '%pg_prepared_statements%' order by 1`);
+      expect(held.map(({ mark }) => mark)).toEqual(["assigned-work.issue-list", "chat.native-progress-page", "chat.run-origin-walk", "execution-blocker.verify-candidate",
+        "github.response-run-state", "long", "native.response-presentation"]);
+      expect(preparedStatementStats(own)).toMatchObject({ pinned: 6 });
+      expect(warn.mock.calls.filter(([line]) => String(line).includes("Prepared statement mark"))).toEqual([]);
+    } finally { warn.mockRestore(); await own.$client.end({ timeout: 1 }); }
+  }, 60_000);
+
+  it("the answers of one task read each of its runs once, and find the same as a free join", async () => {
+    // One task whose runs all ended waiting for an answer; every third one failed and has its answer still to present. Beside it very many
+    // tasks with one run each: by its statistics PostgreSQL expects one run for each task.
+    const task = randomUUID(), runs = 600, all = 20_000;
+    const taskOf = sql`case when n <= ${runs}::int then ${task}::uuid else md5('other' || n)::uuid end`;
+    await db.insert(issues).values({ id: task, companyId, title: "Long", status: "in_progress", assigneeAgentId: agentId });
+    const id = (kind: string) => sql`md5(${`${task}${kind}`}::text || n)::uuid`;
+    await db.execute(sql`set session_replication_role = replica`);
+    await db.execute(sql`insert into heartbeat_runs (id, company_id, agent_id, status, runtime_mode, native_issue_id, completion_contract_id, native_phase, created_at, finished_at, context_snapshot, result_json)
+      select ${id("run")}, ${companyId}::uuid, ${agentId}::uuid, case when n % 3 = 0 then 'failed' else 'succeeded' end, 'native', ${taskOf}, ${id("contract")}, 'committed', now(), now(),
+        jsonb_build_object('issueId', (${taskOf})::text), '{}'::jsonb from generate_series(1, ${all}::int) as n`);
+    await db.execute(sql`insert into native_run_results (id, company_id, issue_id, run_id, turn_id, completion_contract_id, server_fingerprint, schema_status, result_json, canonical_sha256)
+      select ${id("result")}, ${companyId}::uuid, ${taskOf}, ${id("run")}, 't', ${id("contract")}, 'f' || n, 'accepted', jsonb_build_object(
+        'terminal', jsonb_build_object('runTerminalState', 'succeeded', 'reportedWorkDisposition', 'yielded', 'turnTerminalState', 'completed'), 'acceptedOutcome', null,
+        'result', jsonb_build_object('schema', 'paperclip.run_result.v1', 'reportedWorkDisposition', 'yielded', 'summary', 'x', 'attentionRequests', '[]'::jsonb,
+          'continuation', jsonb_build_object('kind', 'response_wake', 'idempotencyKey', 'k', 'summary', 'x'))), 'x' from generate_series(1, ${all}::int) as n`);
+    await db.execute(sql`insert into native_run_finalizations (run_id, company_id, issue_id, phase, result_id, assessment_id, decision_id)
+      select ${id("run")}, ${companyId}::uuid, ${taskOf}, 'committed', ${id("result")}, ${id("assessment")}, ${id("decision")} from generate_series(1, ${all}::int) as n`);
+    await db.execute(sql`insert into status_decisions (id, company_id, issue_id, run_id, assessment_id, decision_version, policy_version, from_status, to_status, reason_code, decision_json, decision_digest, application_state)
+      select ${id("decision")}, ${companyId}::uuid, ${taskOf}, ${id("run")}, ${id("assessment")}, n, '1', 'in_progress', 'in_progress', 'response_wake_waiting', '{}', 'd' || n, 'applied' from generate_series(1, ${all}::int) as n`);
+    await db.execute(sql`set session_replication_role = origin`);
+    await db.execute(sql`analyze heartbeat_runs, native_run_results, native_run_finalizations, status_decisions, issues`);
+
+    const own = createDb(temporary.connectionString, { prepare: true, maxConnections: 1 });
+    try {
+      const sent: Array<{ text: string; values: unknown[] }> = [], unsafe = own.$client.unsafe.bind(own.$client);
+      own.$client.unsafe = ((text: string, values: unknown[] = [], ...rest: unknown[]) => { sent.push({ text, values }); return unsafe(text, values as never, ...rest as []); }) as never;
+      expect(await readNativeResponsePresentationCandidates(own, { companyId, issueId: task })).toHaveLength(100);
+      const { text, values } = sent.find((statement) => statement.text.includes("ordered_candidate"))!;
+      const free = text.replace(/inner join lateral \(select \* from "(\w+)" where [^()]+ offset 0\) "(\w+)" on/g, (_all, table, name) => `inner join "${table}"${name === table ? "" : ` "${name}"`} on`);
+      expect(free).not.toContain("offset 0");
+      const written = `(${values.map((value) => `'${value}'`).join(", ")})`;
+      const seen: Record<string, { rows: string[]; read: number }> = {};
+      for (const [name, statement] of [["key", text], ["join", free]] as const) {
+        await unsafe(`prepare ${name}_form as ${statement}`);
+        await unsafe("set plan_cache_mode = force_generic_plan");
+        const [explained] = await unsafe(`explain (analyze, format json) execute ${name}_form${written}`) as unknown as [{ "QUERY PLAN": [{ Plan: Record<string, unknown> }] }];
+        let read = 0;
+        const walk = (node: Record<string, unknown>) => {
+          if (node["Relation Name"]) read += (Number(node["Actual Rows"]) + Number(node["Rows Removed by Filter"] ?? 0)) * Number(node["Actual Loops"]);
+          for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) walk(child);
+        };
+        walk(explained["QUERY PLAN"][0].Plan);
+        await unsafe("set plan_cache_mode = auto");
+        seen[name] = { rows: (await unsafe(`execute ${name}_form${written}`) as unknown as object[]).map((row) => JSON.stringify(row)), read };
+      }
+      expect(seen.key!.rows).toHaveLength(100);
+      expect(seen.key!.rows).toEqual(seen.join!.rows);
+      expect(seen.key!.read, `rows read; with a free join ${seen.join!.read}`).toBeLessThan(10 * runs);
+    } finally { await own.$client.end({ timeout: 1 }); }
   }, 60_000);
 
   it("a list of one entry gives the same rows as the list written with more, and a limit that is no whole number is refused", async () => {

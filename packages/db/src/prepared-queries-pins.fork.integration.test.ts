@@ -84,8 +84,8 @@ describe.skipIf(!support.supported)("pinned and long prepared texts beside the f
         await run(`select ${hint("varying")} 1 as varying_${length} where 1 in (${list})`, Array.from({ length }, () => 1));
       }
       await run(pin("unrelated", "pinned_unrelated"));
-      expect(await held()).toEqual(["pinned_unrelated", "varying_1", "varying_2", "varying_3", "varying_4"]);
-      expect(preparedQueryStats(state)).toMatchObject({ texts: 0, pinned: 5, unprepared: 61 });
+      expect(await held()).toEqual(["pinned_unrelated", ...Array.from({ length: 8 }, (_, index) => `varying_${index + 1}`)]);
+      expect(preparedQueryStats(state)).toMatchObject({ texts: 0, pinned: 9, unprepared: 57 });
     });
   });
 
@@ -113,6 +113,7 @@ describe.skipIf(!support.supported)("pinned and long prepared texts beside the f
 
   it("does not give a demoted pin's slot to another pin", async () => {
     const read = `select ${hint("demoted")} value as pinned_read from prepared_pin_fixture where id = $1`;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await withState({ limit: 0, pinLimit: 1 }, async ({ run, first, held, state }) => {
       expect(await first(read, ["a"])).toEqual([{ pinned_read: 5 }]);
       expect(await held()).toEqual(["pinned_read"]);
@@ -122,12 +123,15 @@ describe.skipIf(!support.supported)("pinned and long prepared texts beside the f
       try {
         expect(await first(read, ["a"])).toEqual([{ pinned_read: "5" }]);
         expect(preparedQueryStats(state)).toMatchObject({ pinned: 0, demoted: 1, restartedTransactions: 1 });
+        expect(warn).toHaveBeenCalledOnce();
+        expect(String(warn.mock.calls[0]![0])).toMatch(/^Prepared statement mark "demoted" holds no slot of its own: what it returns has changed, so it is planned at every call/);
         // The slot stays taken: another pin, with no first-come room, runs unprepared.
         await run(pin("next", "pinned_next"));
         expect(await held()).not.toContain("pinned_next");
         expect(preparedQueryStats(state)).toMatchObject({ texts: 0, pinned: 0, unprepared: 1 });
       } finally {
         await setup.unsafe("alter table prepared_pin_fixture alter column value type integer");
+        warn.mockRestore();
       }
     });
   });
@@ -153,6 +157,22 @@ describe.skipIf(!support.supported)("pinned and long prepared texts beside the f
         expect(preparedQueryStats(state)).toMatchObject({ pinned: 3, unprepared: 3 });
         expect(warn).toHaveBeenCalledOnce();
         expect(String(warn.mock.calls[0]![0])).toMatch(/^Prepared statement mark "outgrown" holds no slot of its own: 41\d{3} characters \(limit 40960\)/);
+      });
+    } finally { warn.mockRestore(); }
+  });
+
+  it("says it when a mark stands where it is not found, once for each name", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await withState({ limit: 0 }, async ({ run, held }) => {
+        const misplaced = [`select 1 as one, ${hint("second-column")} $1::integer as a`, `SELECT ${hint("capitals")} $1::integer as b`,
+          `select  ${hint("two-spaces")} $1::integer as c`, `select ${hint("line-break")}\n$1::integer as d`,
+          `select 1 as first, /* paperclip:prepare-long */ $1::integer as e /* ${"x".repeat(9_000)} */`];
+        for (const text of [...misplaced, ...misplaced]) await run(text);
+        await run("select /* paperclip:prepare-long */ $1::integer as short_text");
+        expect(await held()).toEqual([]);
+        expect(warn.mock.calls.map(([line]) => /mark "([^"]+)" holds no slot of its own: the mark does not begin the statement/.exec(String(line))?.[1]))
+          .toEqual(["second-column", "capitals", "two-spaces", "line-break", "long"]);
       });
     } finally { warn.mockRestore(); }
   });
