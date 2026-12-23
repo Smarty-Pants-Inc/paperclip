@@ -6,6 +6,7 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
+import { readIssueReopenResumeEvidence } from "./issue-reopen-resume-evidence.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -14483,6 +14484,33 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        const reopenResumeEvidence = readIssueReopenResumeEvidence(updated.id);
+        if (
+          reopenResumeEvidence &&
+          updated.status === "todo" &&
+          receiptExisting.status === reopenResumeEvidence.reopenedFrom &&
+          receiptExisting.status !== updated.status
+        ) {
+          await logActivity(tx as unknown as Db, {
+            companyId: updated.companyId,
+            actorType: reopenResumeEvidence.actorType,
+            actorId: reopenResumeEvidence.actorId,
+            agentId: reopenResumeEvidence.agentId ?? null,
+            runId: reopenResumeEvidence.runId ?? null,
+            agentApiKeyId: reopenResumeEvidence.agentApiKeyId ?? null,
+            action: "issue.reopened_for_resume",
+            entityType: "issue",
+            entityId: updated.id,
+            details: {
+              status: "todo",
+              reopenedFrom: reopenResumeEvidence.reopenedFrom,
+              resumeIntent: true,
+              followUpRequested: true,
+              source: "comment",
+              identifier: updated.identifier ?? null,
+            },
+          }, activityPublications);
+        }
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
         // Fork: a replaced title is withdrawn too.
         if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
