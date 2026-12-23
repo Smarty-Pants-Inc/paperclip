@@ -4180,6 +4180,13 @@
       "when": 1797911737903,
       "tag": "0605_primary_agent_link_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 606,
+      "version": "7",
+      "when": 1797939586208,
+      "tag": "0606_onepassword_pointer_index",
+      "breakpoints": true
     }
   ]
 }
