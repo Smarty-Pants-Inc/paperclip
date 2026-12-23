@@ -2,7 +2,7 @@ import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-o
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
-import { REFUSED_INPUT_ERRORS } from "../setup-wait.fork.js";
+import { REFUSED_INPUT_ERRORS } from "../provider-input-codes.fork.js";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";

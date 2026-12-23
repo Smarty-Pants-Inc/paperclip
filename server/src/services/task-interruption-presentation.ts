@@ -1015,6 +1015,8 @@ export async function taskInterruptionPresentations(
      * not paused (a paused project and a budget stop still count). Only for
      * read-only reports of what a pause hides: it reports no failure. */
     liftPause?: boolean;
+    /** Fork: false leaves out the words about a wait. The sweep reads its facts so, because the words ask the sweep. */
+    setupWaits?: boolean;
   },
 ) {
   const selected = input.filter(issue => issue.companyId === companyId);
@@ -1486,7 +1488,7 @@ export async function taskInterruptionPresentations(
 
   applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
   // Fork: a task that waits for a computer says so. `state` stays what it is, so the sweep reads the same facts.
-  const setupWaits = await setupWaitCards(db, companyId, activeIssues.flatMap(issue => {
+  const setupWaits = await setupWaitCards(db, companyId, options?.setupWaits === false ? [] : activeIssues.flatMap(issue => {
     const presentation = result.get(issue.id);
     return issue.status === "blocked" && presentation?.state === "failed" && presentation.canRetry && presentation.observedRunId
       ? [{ issueId: issue.id, runId: presentation.observedRunId }] : [];

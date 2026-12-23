@@ -27,7 +27,7 @@ export const WaitingForAComputer: Story = {
   play: async ({ canvasElement }) => { await expect(within(canvasElement).getByRole("button", { name: "Try now" })).toBeVisible(); },
 };
 export const NoComputerAfterADay: Story = {
-  args: { presentation: card({ state: "stopped", title: "Still no computer after a day",
+  args: { presentation: card({ state: "stopped", title: "Still no computer after 24 hours",
     message: "Paperclip has stopped trying. Your message is saved, but nothing starts until you press Retry." }) },
   play: async ({ canvasElement }) => { await expect(within(canvasElement).getByRole("button", { name: "Retry" })).toBeVisible(); },
 };
@@ -39,7 +39,7 @@ export const BlockedByAPerson: Story = {
   args: { presentation: card({ state: "blocked", title: "This task is blocked", message: "Nothing starts until it’s unblocked. Your message is saved." }) },
 };
 const workspaceStopped = card({ state: "stopped", title: "This task’s workspace couldn’t be set up", checkEnvironment: true,
-  message: "Paperclip tried for a day and stopped. Your message is saved, but nothing starts until you press Retry." });
+  message: "Paperclip tried for 24 hours and stopped. Your message is saved, but nothing starts until you press Retry." });
 export const WorkspaceStopped: Story = {
   args: { presentation: workspaceStopped },
   play: async ({ canvasElement }) => {

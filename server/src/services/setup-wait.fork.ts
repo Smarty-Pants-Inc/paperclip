@@ -1,8 +1,8 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, issueRecoveryActions, type Db, type heartbeatRuns } from "@paperclipai/db";
 import { readRunFailureCause, type TaskInterruptionPresentation } from "@paperclipai/shared";
-import { isSetupFailureBeforeProviderWork } from "./continuation-cause.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES } from "./provider-input-redaction.js";
+import { continuationCauseIsSystemOwned, isSetupFailureBeforeProviderWork } from "./continuation-cause.js";
+import { REFUSED_INPUT_ERRORS } from "./provider-input-codes.fork.js";
 import { readWorkspaceProviderFailure, workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 
 // Fork: a run that could not get a computer, or whose workspace could not be set up. The assigned-work sweep tries the task again by itself for as long as the
@@ -10,9 +10,6 @@ import { readWorkspaceProviderFailure, workspaceProviderFailureMessage } from ".
 // list say the same. The card's own state stays "failed": the sweep reads that state, and it must not read a retry
 // that nobody scheduled.
 const KEY = "setupWait" as const;
-
-/** Input that the server refuses to send is no wait: the next try meets the same refusal. Setup records the refusal's own code as the run's error. */
-export const REFUSED_INPUT_ERRORS: readonly string[] = [PROVIDER_INPUT_ID_HOLDS_VALUE, ...PROVIDER_INPUT_NOT_SENT_CODES];
 
 type SetupWait = {
   missing: "computer" | "workspace";
@@ -31,14 +28,23 @@ const HOUR_MS = 60 * 60_000;
 
 function duration(ms: number): string {
   const hours = Math.max(1, Math.round(ms / HOUR_MS));
-  if (hours < 20) return hours === 1 ? "an hour" : `${hours} hours`;
-  const days = Math.floor(hours / 24);
-  return days <= 1 ? "a day" : `${days} days`;
+  if (hours < 48) return hours === 1 ? "an hour" : `${hours} hours`;
+  return `${Math.floor(hours / 24)} days`;
+}
+
+/** What starts the task again, for a person who has the button and for one who only reads. */
+function stoppedMessage(what: string, wait: SetupWait) {
+  const start = `${what} ${wait.personMessage ? "Your message is saved, but nothing starts" : "Nothing starts"} until`;
+  return { message: `${start} you press Retry.`, readerMessage: `${start} someone who may retry this task does.` };
 }
 
 const ASK_ADMIN = "If it fails again, ask an admin to check the agent’s environment.";
 /** The hold's own text: the same words, for places that cannot show the card's link. */
 export const setupWaitText = (card: SetupWaitCard) => card.checkEnvironment ? `${card.message} ${ASK_ADMIN}` : card.message;
+
+/** The title of the attention entry of a wait that nothing ends by itself. The hold's own text promised that it goes on. */
+export const setupWaitLeftText = (wait: SetupWait) => `${wait.missing === "computer" ? "This run couldn’t get a computer" : "This task’s workspace couldn’t be set up"}, and Paperclip isn’t trying again by itself.${
+  wait.personMessage ? " Your message is saved." : ""} Look at the task to decide how it goes on.`;
 
 export function setupWaitCard(wait: SetupWait, personBlocked = false): SetupWaitCard {
   if (personBlocked) return { state: "blocked", title: "This task is blocked",
@@ -46,14 +52,13 @@ export function setupWaitCard(wait: SetupWait, personBlocked = false): SetupWait
   if (wait.missing === "workspace") {
     const why = wait.why ? ` ${wait.why.replace(/[.!?]+$/, "")}.` : "";
     if (wait.stoppedAt) return { state: "stopped", title: "This task’s workspace couldn’t be set up", checkEnvironment: true,
-      message: `Paperclip tried for ${duration(Date.parse(wait.stoppedAt) - Date.parse(wait.since))} and stopped.${why} ${wait.personMessage
-        ? "Your message is saved, but nothing starts" : "Nothing starts"} until you press Retry.` };
+      ...stoppedMessage(`Paperclip tried for ${duration(Date.parse(wait.stoppedAt) - Date.parse(wait.since))} and stopped.${why}`, wait) };
     return { state: "waiting", title: "Waiting to start", message: `This task’s workspace couldn’t be set up yet, so no work has started.${why} ${
       wait.personMessage ? "Your message is saved, and Paperclip" : "Paperclip"} tries again automatically.` };
   }
   if (wait.stoppedAt) return { state: "stopped",
     title: `Still no computer after ${duration(Date.parse(wait.stoppedAt) - Date.parse(wait.since))}`,
-    message: `Paperclip has stopped trying. ${wait.personMessage ? "Your message is saved, but nothing starts" : "Nothing starts"} until you press Retry.` };
+    ...stoppedMessage("Paperclip has stopped trying.", wait) };
   return { state: "waiting", title: "Waiting for a computer", message: `This run couldn’t get a computer yet. ${wait.personMessage
     ? "Your message is saved, and the agent" : "The agent"} starts automatically as soon as there is one.` };
 }
@@ -66,12 +71,14 @@ export const setupWaitEvidence = (wait: SetupWait) => ({ [KEY]: wait });
 
 const setupCommandFailed = (result: unknown) => Boolean(result && typeof result === "object" && (result as Record<string, unknown>).setupCommandFailure);
 
-type FailedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "errorCode"> & Partial<Pick<typeof heartbeatRuns.$inferSelect,
-  "error" | "retryOfRunId" | "wakeupRequestId" | "createdAt">> & { contextSnapshot?: unknown; resultJson?: unknown };
+type FailedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "errorCode"> & Partial<Pick<typeof heartbeatRuns.$inferSelect,
+  "error" | "retryOfRunId" | "wakeupRequestId" | "createdAt">> & { contextSnapshot?: unknown; runnerProfileJson?: unknown; resultJson?: unknown };
 
 /** The wait that this failed run starts or carries on, or null when it failed for another reason. */
 export async function setupWaitOf(db: Pick<Db, "select">, scope: { companyId: string; issueId: string }, run: FailedRun | null | undefined): Promise<SetupWait | null> {
   if (!run || !isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: run.resultJson })) return null;
+  // Nor does the sweep try again after a plain refusal of the provider, such as a 403 or a 404.
+  if (!continuationCauseIsSystemOwned({ ...run, error: run.error ?? null })) return null;
   // The project's own setup command failed: its card names the command to fix.
   if (setupCommandFailed(run.resultJson) || REFUSED_INPUT_ERRORS.includes(run.error ?? "")) return null;
   const missing = readRunFailureCause(run.resultJson) === "lease_acquire_failed" ? "computer" as const : "workspace" as const;
@@ -107,10 +114,13 @@ export async function setupWaitCards(db: Db, companyId: string, tasks: Array<{ i
       inArray(issueRecoveryActions.sourceIssueId, tasks.map(task => task.issueId)),
       inArray(issueRecoveryActions.status, ["active", "escalated"]), sql`${issueRecoveryActions.evidence} ? ${KEY}`));
   const runs = new Map(tasks.map(task => [task.issueId, task.runId]));
+  // A wait that nothing ends by itself gets no card of its own: the failed run's card asks a person, as for any other failure.
+  const promised = rows.flatMap(row => row.personBlocked || readSetupWait(row.evidence)?.stoppedAt ? [] : [row.issueId]);
+  const quiet = promised.length ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksWithQuietSetupWait(db, companyId, promised) : new Set<string>();
   return new Map(rows.flatMap(row => {
     const wait = readSetupWait(row.evidence);
     const evidence = row.evidence as Record<string, unknown>;
-    return wait && (evidence.latestRunId ?? evidence.runId) === runs.get(row.issueId)
+    return wait && (evidence.latestRunId ?? evidence.runId) === runs.get(row.issueId) && (row.personBlocked || wait.stoppedAt || quiet.has(row.issueId))
       ? [[row.issueId, setupWaitCard(wait, row.personBlocked)] as const] : [];
   }));
 }
