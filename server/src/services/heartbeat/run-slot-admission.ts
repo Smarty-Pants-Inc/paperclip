@@ -7,6 +7,7 @@ import {
   resolveExternalOverlapCheck,
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { serverRunLimit } from "./server-run-limit.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
@@ -91,6 +92,9 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
 // own concurrency per live conversation, never any other issue's run.
 export function reservedRunSql() {
   const r = heartbeatRuns, i = issues;
+  // Keep the indexed issue ID typed. Older snapshots may have a malformed
+  // issueId, and all populated bindings must still agree exactly below.
+  const contextId = canonicalExecutionUuid(sql`${r.contextSnapshot} ->> 'issueId'`);
   const notSuperseded = sql`coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)`;
   // A member's own agent's run parked for a configuration change and re-queued as the same run (state 'ready',
   // configuration-supersession.ts) stays reserved; a receipt in any other state does not.
@@ -100,7 +104,7 @@ export function reservedRunSql() {
       or (${notSuperseded} and exists (select 1 from ${i}
       where ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId} and ${i.assigneeAgentId} = ${r.agentId}
         and ${i.conversationUserId} is not null
-        and ${i.id}::text = coalesce(${r.issueId}::text, ${r.nativeIssueId}::text, ${r.contextSnapshot} ->> 'issueId')
+        and ${i.id} = coalesce(${r.issueId}, ${r.nativeIssueId}, ${contextId})
         and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
         and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
 }

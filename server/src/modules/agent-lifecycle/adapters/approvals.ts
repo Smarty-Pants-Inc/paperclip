@@ -3,7 +3,7 @@ import { agentAppearanceSchema } from "@paperclipai/shared";
 import { approvals, type Db } from "@paperclipai/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../../../errors.js";
-import { approvalResolutionRecords, resolvableApprovalStatuses, type ApprovalResolutionHooks } from "../../../lib/approval-records.js";
+import { approvalResolutionRecords, resolvableApprovalStatuses } from "../../../lib/approval-records.js";
 import { agentRecords } from "./records.js";
 import { createLifecycleStore } from "./postgres.js";
 import type { LifecycleEffects } from "./effects.js";
@@ -19,7 +19,7 @@ type HireDecisionResult = {
 
 export function hireApprovalService(db: Db, effects: LifecycleEffects) {
   const { getExistingApproval, resolveApproval } = approvalResolutionRecords(db);
-  async function decide(target: HireDecisionTarget, status: "approved" | "rejected", userId: string, note?: string | null, hooks?: ApprovalResolutionHooks): Promise<HireDecisionResult | null> {
+  async function decide(target: HireDecisionTarget, status: "approved" | "rejected", userId: string, note?: string | null): Promise<HireDecisionResult | null> {
     const initial = typeof target === "string"
       ? await agentRecords(db, effects).getById(target)
       : await getExistingApproval(target.approvalId);
@@ -52,9 +52,8 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
         }
       }
       if (approvalId) {
-        // Fork: delegated approval decisions validate and attribute inside the decision transaction.
         const result = await resolveApproval(approvalId, status, userId, note, tx,
-          status === "approved" ? row => prepareRunner(row.payload) : undefined, hooks);
+          status === "approved" ? row => prepareRunner(row.payload) : undefined);
         approval = result.approval;
         applied = result.applied;
       } else if (status === "approved") {

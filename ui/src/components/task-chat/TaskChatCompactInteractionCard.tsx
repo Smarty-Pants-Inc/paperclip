@@ -971,7 +971,6 @@ function ConfirmationCard({
               }}
               ariaLabelledBy={`${interaction.id}-reject-reason-label`}
               testId="plan-revision-composer"
-              showImageAttachControls={false}
             />
           ) : (
             <Textarea

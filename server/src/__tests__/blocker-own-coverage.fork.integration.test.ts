@@ -497,7 +497,7 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect(await rearmExhaustedStopProof(h.db, source, prior, at)).toBe(true);
     expect(await rearmExhaustedStopProof(h.db, source, prior, at)).toBe(false);
     const scheduled = await readHold(f);
-    expect(scheduled).toMatchObject({ id: hold.id, status: "resolved", outcome: "blocked", ownerType: "system", evidence: {
+    expect(scheduled).toMatchObject({ id: hold.id, status: hold.status, outcome: hold.outcome, ownerType: "system", evidence: {
       stopProofRecovery: { rearms: count, previousGenerationId: prior.generationId },
       systemRecovery: { sourceRunId: f.runId, state: "scheduled", attempts: 0 },
     } });
@@ -552,6 +552,25 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         // A separate exact continuation still owns the next step even when the re-arm budget is spent.
         await checkSave(f, true);
       }
+      await recordFreshContinuationCheck(h.db, source, { kind: "person_owned", reason: "blocked_by_another_decision" });
+      await checkSave(f, false);
+    });
+
+  it.each([0, 1, STOP_PROOF_MAX_REARMS])(
+    "an active export is covered between stop-check rounds until they are spent: %i used", async rearms => {
+      const f = await fileRecovery("scheduled", { exportHold: true });
+      const { source } = await exhaustStopProof(f, Date.now());
+      for (let count = 1; count <= rearms; count++) {
+        await rearmStopProof(f, count, readStopProofRecovery((await readHold(f)).evidence)?.nextRearmAt ?? Date.now());
+      }
+      const remaining = rearms < STOP_PROOF_MAX_REARMS;
+      expect(await readHold(f)).toMatchObject({ ownerType: remaining ? "system" : "board", status: "active",
+        evidence: { systemRecovery: { state: "exhausted" } } });
+      if (!remaining) {
+        expect(await cards(f.companyId)).toMatchObject([{ sourceKind: "recovery_action", subject: { id: source.actionId } }]);
+        return;
+      }
+      await checkSave(f, true);
       await recordFreshContinuationCheck(h.db, source, { kind: "person_owned", reason: "blocked_by_another_decision" });
       await checkSave(f, false);
     });

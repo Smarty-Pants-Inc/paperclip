@@ -215,6 +215,8 @@ const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
 const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-executable";
 const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
+const MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS: usize = 16;
+const MAX_PROVIDER_RPC_FRAME_ID_BYTES: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
@@ -956,6 +958,7 @@ pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
     stderr_tail: BoundedLogBuffer,
+    rpc_frame_tail: VecDeque<Value>,
     config: CodexProviderConfig,
     authorized_tools: Vec<AuthorizedTool>,
     next_request_id: u64,
@@ -1422,6 +1425,7 @@ impl CodexProvider {
                 MAX_PROVIDER_STDERR_LINES,
                 MAX_PROVIDER_STDERR_BYTES,
             ),
+            rpc_frame_tail: VecDeque::new(),
             config: config.clone(),
             authorized_tools,
             next_request_id: 1,
@@ -2604,7 +2608,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line)?;
+            let message = self.parse_inbound_provider_message(&line)?;
             if self
                 .pending_messages
                 .len()
@@ -3226,19 +3230,21 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
-                }
-                error
-            })?;
+            let message = self
+                .parse_inbound_provider_message(&line)
+                .map_err(|error| {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    error
+                })?;
             (message, trace_frame_id)
         };
         if !allow_control && !self.disconnected_message_is_passive(&message) {
@@ -4028,7 +4034,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line)?;
+            let message = self.parse_inbound_provider_message(&line)?;
             let bytes = json_size(&message, "buffered Codex provider message")?;
             self.pending_message_bytes =
                 retain_buffered_message_bytes(self.pending_message_bytes, bytes).ok_or_else(
@@ -4229,7 +4235,62 @@ impl CodexProvider {
                 );
             }
         }
-        self.process.send(value)
+        self.process.send(value)?;
+        self.record_rpc_frame("outbound", value);
+        Ok(())
+    }
+
+    fn record_rpc_frame(&mut self, direction: &str, value: &Value) {
+        self.rpc_frame_tail
+            .push_back(rpc_frame_summary(direction, value));
+        while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
+            self.rpc_frame_tail.pop_front();
+        }
+    }
+
+    fn parse_inbound_provider_message(&mut self, line: &str) -> Result<Value, LocalRunnerError> {
+        match parse_provider_message(line) {
+            Ok(value) => {
+                self.record_rpc_frame("inbound", &value);
+                Ok(value)
+            }
+            Err(error) => {
+                self.rpc_frame_tail.push_back(json!({
+                    "direction": "inbound",
+                    "type": "unparseable",
+                    "id": Value::Null,
+                }));
+                while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
+                    self.rpc_frame_tail.pop_front();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Diagnostic only: a bounded tail of the provider's last RPC frame types
+    /// and ids. Never frame params, results or message text.
+    pub(crate) fn recent_rpc_frames(&self) -> Vec<Value> {
+        self.rpc_frame_tail.iter().cloned().collect()
+    }
+
+    /// Diagnostic only: how the process exit reached the runner. Names the
+    /// exit code, signal and which stdout/stderr reader saw EOF.
+    pub(crate) fn exit_path_diagnostic(
+        &self,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Value {
+        json!({
+            "exitCode": exit_code,
+            "signal": signal,
+            "stdoutReaderEof": self.process.stdout_reader_saw_eof(),
+            "stderrReaderEof": self.process.stderr_reader_saw_eof(),
+            "stdoutReaderFailed": self.process.stdout_failed(),
+            "stdoutDrained": self.process.stdout_drained(),
+            "outputChannelDisconnected": self.process.output_channel_disconnected(),
+            "closeOrder": self.process.close_order(),
+        })
     }
 
     fn trace_inbound(&mut self, line: &str) -> Option<u64> {
@@ -4305,19 +4366,21 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
-                }
-                ProviderRequestError::Ambiguous(error)
-            })?;
+            let message = self
+                .parse_inbound_provider_message(&line)
+                .map_err(|error| {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    ProviderRequestError::Ambiguous(error)
+                })?;
             if message.get("id").and_then(Value::as_u64) == Some(request_id)
                 && message.get("method").is_none()
             {
@@ -4686,6 +4749,40 @@ fn stopped_tool_reply(provider: &str) -> Value {
         reply["outcome"] = json!("cancelled");
     }
     reply
+}
+
+fn bounded_rpc_frame_id(value: &str) -> String {
+    let mut end = value.len().min(MAX_PROVIDER_RPC_FRAME_ID_BYTES);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end]
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+fn rpc_frame_summary(direction: &str, value: &Value) -> Value {
+    let id = value
+        .get("id")
+        .filter(|id| !id.is_null())
+        .and_then(|id| match id {
+            Value::String(text) => Some(Value::String(bounded_rpc_frame_id(text))),
+            Value::Number(number) => Some(Value::Number(number.clone())),
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+    let frame_type = match value.get("method").and_then(Value::as_str) {
+        Some(method) => bounded_method(method),
+        None if value.get("error").is_some() => "error".to_owned(),
+        None if value.get("result").is_some() => "response".to_owned(),
+        None => "unknown".to_owned(),
+    };
+    json!({
+        "direction": direction,
+        "type": frame_type,
+        "id": id,
+    })
 }
 
 fn parse_provider_message(line: &str) -> Result<Value, LocalRunnerError> {

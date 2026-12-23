@@ -32,6 +32,25 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-sidebar-chat-filter.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-steer-placement.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-chat-messages-in-a-row.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
+    },
+    {
+      "config": "playwright-reasoning-display.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,

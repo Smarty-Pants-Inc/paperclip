@@ -4220,6 +4220,17 @@ impl CodexCommandExecutor {
                 {
                     next_state.config.model = config.model.clone();
                 }
+                // Fork: a kept Pi session can move to a successor provider pack, whose driver
+                // has its own path. On the same condition as the model (a fresh run, and no
+                // provider process), the next launch runs the controller's command. A relative
+                // path is not taken, so the profile check below refuses it like any other change.
+                if config.provider == "pi_rpc"
+                    && self.awaiting_new_run_attach
+                    && next_state.provider_process_generation > 0
+                    && config.command.is_absolute()
+                {
+                    next_state.config.command = config.command.clone();
+                }
             }
             if config != next_state.config {
                 return Err(DurableRunnerError::invalid(
@@ -6751,10 +6762,19 @@ impl CodexCommandExecutor {
                         .provider
                         .as_ref()
                         .and_then(|provider| provider.last_output_age_ms());
+                    let last_rpc_frames = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.recent_rpc_frames())
+                        .unwrap_or_default();
                     let stderr_tail = self
                         .provider
                         .as_mut()
                         .map(|provider| provider.recent_stderr_tail());
+                    let exit_path = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.exit_path_diagnostic(exit_code, signal));
                     self.provider = None;
                     if !success {
                         let state = self
@@ -6774,6 +6794,8 @@ impl CodexCommandExecutor {
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
+                                "lastRpcFrames": last_rpc_frames,
+                                "exitPath": exit_path,
                                 "processGeneration": process_generation,
                             }),
                         });

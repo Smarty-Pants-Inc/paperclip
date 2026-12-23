@@ -20,10 +20,14 @@ function savingFiles() {
   const { status, outcome, cause, ownerType, evidence } = issueRecoveryActions;
   const state = sql`${evidence}#>>'{systemRecovery,state}'`;
   const activeSave = sql`(${ownerType} = 'system' and ${state} in ('scheduled', 'running', 'awaiting_evidence'))`;
-  const adoptedExport = sql`(${status} = 'active' and ${activeSave}
+  const undecided = sql`(${evidence}->'executionReconciliation' is null and ${evidence}->'freshContinuation' is null
+    and ${evidence}->'retainedSourceFallback' is null)`;
+  // Between two rounds of stop checks the system keeps the hold. The reader below checks that a round is left.
+  const stopCheckWait = sql`(${ownerType} = 'system' and ${state} = 'exhausted' and ${undecided}
+    and ${evidence}#>>'{systemRecovery,failure,code}' = 'agent_stop_unconfirmed')`;
+  const adoptedExport = sql`(${status} = 'active' and (${activeSave} or ${stopCheckWait})
     and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`;
-  const afterSave = sql`(${evidence}->'executionReconciliation' is null and ${evidence}->'freshContinuation' is null
-    and ${evidence}->'retainedSourceFallback' is null and (
+  const afterSave = sql`(${undecided} and (
       (${ownerType} = 'system' and ${state} = 'complete' and ${evidence} ? 'freshContinuationCheck')
       or (${ownerType} in ('system', 'board') and ${state} = 'exhausted'
         and (${evidence} ? 'freshContinuationCheck' or ${evidence}#>>'{systemRecovery,failure,code}' = 'agent_stop_unconfirmed'))))`;

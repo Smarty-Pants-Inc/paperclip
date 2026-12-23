@@ -1,6 +1,6 @@
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
-import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses, type ApprovalResolutionHooks } from "../lib/approval-records.js";
+import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses } from "../lib/approval-records.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -200,10 +200,9 @@ export function approvalService(db: Db) {
     await builtInAgentService(database).ensure(companyId, sourceBuiltInAgentKey);
   }
 
-  async function decideHire(target: string | { approvalId: string }, status: "approved" | "rejected", userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) {
+  async function decideHire(target: string | { approvalId: string }, status: "approved" | "rejected", userId: string, note?: string | null) {
     const lifecycle = createAgentLifecycle(db);
-    // Fork: delegated approval decisions pass transaction hooks through hire decisions too.
-    const result = await (status === "approved" ? lifecycle.approveHire : lifecycle.rejectHire)(target, userId, note, hooks);
+    const result = await (status === "approved" ? lifecycle.approveHire : lifecycle.rejectHire)(target, userId, note);
     if (result?.hireApprovedAgentId && result.approval) {
       await reconcileApprovedBuiltInAgent(result.approval.companyId, result.approval.payload, db);
       void notifyHireApproved(db, { companyId: result.approval.companyId, agentId: result.hireApprovedAgentId,
@@ -212,10 +211,10 @@ export function approvalService(db: Db) {
     return result;
   }
 
-  async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) {
+  async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null) {
     const approval = await getExistingApproval(id);
     if (approval.type === "hire_agent") {
-      const result = await decideHire({ approvalId: id }, status, userId, note, hooks);
+      const result = await decideHire({ approvalId: id }, status, userId, note);
       if (result?.applied) {
         void decisionPrioritizationService(db)
           .recordBehaviorForCard({
@@ -236,8 +235,7 @@ export function approvalService(db: Db) {
         userId,
       });
     }
-    // Fork: delegated approval decisions validate and attribute inside the decision transaction.
-    const resolved = await resolveApproval(id, status, userId, note, db, undefined, hooks);
+    const resolved = await resolveApproval(id, status, userId, note);
     if (resolved.applied && approval.payload?.kind === "record_requirement_review") {
       await syncRecordReviewFromBoardApproval({
         db,
@@ -261,9 +259,9 @@ export function approvalService(db: Db) {
     return resolved;
   }
   return { ...records,
-    approveHire: (agentId: string, userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) => decideHire(agentId, "approved", userId, note, hooks),
-    rejectHire: (agentId: string, userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) => decideHire(agentId, "rejected", userId, note, hooks),
-    approve: (id: string, userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) => decide(id, "approved", userId, note, hooks),
-    reject: (id: string, userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) => decide(id, "rejected", userId, note, hooks),
+    approveHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "approved", userId, note),
+    rejectHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "rejected", userId, note),
+    approve: (id: string, userId: string, note?: string | null) => decide(id, "approved", userId, note),
+    reject: (id: string, userId: string, note?: string | null) => decide(id, "rejected", userId, note),
   };
 }
