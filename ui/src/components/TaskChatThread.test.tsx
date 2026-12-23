@@ -7926,7 +7926,7 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     const progress = assistantEntry(run.startedAt, "Inspecting storage.", "progress");
     nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
     render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
-    expect(dockLabel()).toBe("Working");
+    expect(dockLabel()).toBe("Writing the answer");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     const activity = Array.from(container.querySelectorAll('[data-conversation-text="progress"]'))
       .find(element => element.textContent === progress.text);
