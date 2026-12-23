@@ -195,13 +195,17 @@ async function priorRestoreClaimStillHolds(
 }
 
 /**
- * Fork: whether the conversation as this run saved it can be opened in another sandbox, as the records stand now: it is still
- * the session's current save, and the sandbox it was made in allows the restore. Changes nothing. False when in doubt.
+ * Fork: whether the conversation can be opened in another sandbox as its last saved run left it, as the records stand now: that is
+ * still the session's current save, and the sandbox it was made in allows the restore. Changes nothing. False when in doubt.
+ * `writerRunId` can be a start that crashed while it opened the conversation. It has no save of its own, and the one before it holds
+ * everything: the restore is refused when any provider work was recorded after that save.
  */
 export async function savedConversationOpensElsewhere(db: Db, input: { companyId: string; issueId: string; writerRunId: string; sessionId: string }): Promise<boolean> {
-  const saves = await db.select({ scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(
-    eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, input.issueId),
-    eq(nativeHarnessBackups.runId, input.writerRunId), eq(nativeHarnessBackups.status, "current")));
+  const current = await db.select({ runId: nativeHarnessBackups.runId, scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256 })
+    .from(nativeHarnessBackups).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, nativeHarnessBackups.companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId)))
+    .where(and(eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, input.issueId),
+      eq(nativeHarnessBackups.status, "current"), eq(heartbeatRuns.nativeSessionId, input.sessionId)));
+  const own = current.filter(save => save.runId === input.writerRunId), saves = own.length ? own : current;
   if (saves.length !== 1) return false;
   const leases = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
