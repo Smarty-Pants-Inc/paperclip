@@ -50,7 +50,7 @@ import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.j
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { runFellOpeningConversation } from "./fallen-start.fork.js";
-import { conversationHoldsSave, resolveRunnerAuthorityCollision, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -26906,7 +26906,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await restoreBackupIntoResumedSandbox(interruptedStart);
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
                     const reuseStartedAtMs = Date.now();
-                    const state = await measureNativeRunnerSpan(
+                    const inspectResumed = () => measureNativeRunnerSpan(
                       input.trace,
                       "sandbox.lease.resume",
                       // Fork: a new conversation that could not be saved yet is only in this box, and refusing it would lose it.
@@ -26921,6 +26921,20 @@ async function createRunnerdBackendWithinSessionClaim(
                         },
                       },
                     );
+                    let state = await inspectResumed();
+                    // Fork: a server that did not put the good state aside itself meets the state of a start that fell after it.
+                    // That start gives way here as it does anywhere else, and the good state is read in its place.
+                    if (state.incompleteReason === "not_suspended" && state.notSuspendedRunId && archiveExternalRunnerState && !unsentAttachPending()
+                      && await runFellOpeningConversation(input.db, { companyId: input.execution.binding.companyId, runId: state.notSuspendedRunId })) {
+                      const good = readRunnerdDurableIdentity(root) as DurableRecoveryIdentity | null;
+                      if (good) {
+                        await archiveExternalRunnerState({ archiveKey: authorityArchiveKey(good), priorIdentity: good });
+                        const archived = archivedRotationRunnerStatePath!;
+                        archivedRotationRunnerStatePath = null;
+                        await showArchivedState(remoteCommandRunner, posix.join(remoteStateDirectory!, "runner-state.json"), archived);
+                        state = await inspectResumed();
+                      }
+                    }
                     if (
                       !state.complete ||
                       !state.runnerState ||

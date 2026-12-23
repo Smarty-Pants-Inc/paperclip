@@ -146,6 +146,18 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await readFile(good)).toEqual(saved);
   }, 400_000);
 
+  boxIt.each([false, true])("another server goes on with the saved conversation in the same sandbox, the fallen Runner cut off: %s", async cutOff => {
+    const first = await sleepingConversation(), other = await t.otherServer();
+    let live: string | undefined, archive: string | undefined;
+    t.provider.beforeArchive = async (path, archived) => { live = path; archive = archived; };
+    await fall(() => t.say(WORDS), cutOff, () => live);
+    const good = archive!, saved = await readFile(good);
+    await expect.poll(async () => (await pass(1, other.wakeup as never)).length, { timeout: 90_000 }).toBe(3);
+    await expectSameConversation(first, 2);
+    expect(t.boxes.size).toBe(1);
+    expect(await readFile(good), "the good state is where it was").toEqual(saved);
+  }, 400_000);
+
   /** Retry is pressed after two falls while the fallen Runner's process record is still out of sight, so it is refused. */
   async function refusedRetry(first: Awaited<ReturnType<typeof savedConversation>>) {
     let live: string | undefined;
@@ -263,7 +275,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return { first, one: one! };
   }
 
-  boxIt.each((["this server", "another server"] as const).flatMap(who => [true, false].map(cutOff => ({ who, cutOff }))).filter(({ who, cutOff }) => who === "this server" || !cutOff))(
+  boxIt.each((["this server", "another server"] as const).flatMap(who => [true, false].map(cutOff => ({ who, cutOff }))))(
     "a sandbox that shows an older version of the conversation is not taken at its word: $who starts next, the fallen Runner cut off: $cutOff", async ({ who, cutOff }) => {
     const { first, one } = await twoTurnsAsleep(), other = who === "another server" ? await t.otherServer() : null;
     let live: string | undefined;
