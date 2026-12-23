@@ -815,6 +815,12 @@ export type CancelRunOptions = {
     /** Finish the Stop this caller already recorded on the run. Its fence keeps the run's
      * recorded cancellation, with any budget Stop committed since, instead of replacing it. */
     finishRecordedStop?: boolean;
+    /** Leave a native run alone whose successful answer is already accepted: only its workspace is still being
+     * saved, and its finalizer delivers the answer. Checked under the run lock, before the Stop is recorded. */
+    keepAcceptedAnswer?: boolean;
+    /** With `keepAcceptedAnswer`: the agent that cancels a native run. It is recorded with the Stop, under the same
+     * lock, unless someone already stopped the run. The first canceller and their recorded Stop stay. */
+    cancelledByAgentId?: string;
     /** How long a native Stop waits for another controller's acknowledgement
      * (default 20 s). An agent stop records every run's intent with 0, then waits once. */
     nativeAckWaitMs?: number;
@@ -2001,6 +2007,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       cancelledByActorType: options.resultJson?.cancelledByActorType,
       cancelledByUserId: options.resultJson?.cancelledByUserId,
     };
+    // Result publication/event append takes the run lock too, so the caller holds it for this read.
+    const providerFinished = async (tx: Db, current: typeof heartbeatRuns.$inferSelect) => {
+      if (current.runtimeMode !== "native" || !["running", "succeeded"].includes(current.status)) return false;
+      if (current.status === "succeeded" || nativeRunSavedSucceeded(current.resultJson)) return true;
+      const [terminal] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, current.companyId), eq(heartbeatRunEvents.runId, runId),
+        eq(heartbeatRunEvents.eventType, "run.terminal"), isNotNull(heartbeatRunEvents.sourceEventId),
+        sql`${heartbeatRunEvents.payload}#>>'{prpEvent,sourceKind}' = 'control_plane'`,
+        nativeTerminalEventSucceededSql(heartbeatRunEvents.payload),
+      )).limit(1);
+      return Boolean(terminal);
+    };
     // Saved whole with the Stop: the executor may end the run before this call does, and then ends it as asked here.
     // An Interrupt so keeps the queue whose message it sends.
     const stopRequest: RecordedStopRequest = { reason, errorCode: options.errorCode, resultJson: options.resultJson,
@@ -2040,17 +2058,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (managerId !== null && !await holdsHiringManagerAuthority(tx as unknown as Db, current.companyId, managerId, current.agentId)) {
           throw forbidden(managerDenial);
         }
-        // Result publication/event append takes this run lock too. A finished
-        // provider has no Stop to dispatch; leave its existing finalizer alone.
-        if (personOrManagerStop && current.runtimeMode === "native" && ["running", "succeeded"].includes(current.status)) {
-          const [terminal] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-            eq(heartbeatRunEvents.companyId, current.companyId), eq(heartbeatRunEvents.runId, runId),
-            eq(heartbeatRunEvents.eventType, "run.terminal"), isNotNull(heartbeatRunEvents.sourceEventId),
-            sql`${heartbeatRunEvents.payload}#>>'{prpEvent,sourceKind}' = 'control_plane'`,
-            nativeTerminalEventSucceededSql(heartbeatRunEvents.payload),
-          )).limit(1);
-          if (current.status === "succeeded" || nativeRunSavedSucceeded(current.resultJson) || terminal) { completionWon = true; return true; }
-        }
+        // A finished provider has no Stop to dispatch; leave its existing finalizer alone.
+        if (personOrManagerStop && await providerFinished(tx as unknown as Db, current)) { completionWon = true; return true; }
         if (options.cancellationRequestId) {
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,
             options.cancellationRequestedByUserId ?? null);
@@ -2225,15 +2234,27 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // additional durable fence before its cancellation path.
     const needsRemoteCancellationFence = Boolean(remoteOwnerBootId) && !hasPersistedCancellationState(run);
     if (!committedBudgetCancellation && (options.expectedStatus || options.budgetEnforcement || needsRemoteCancellationFence || (!options.cancellationRequestId && (run.runtimeMode === "native" || (!run.runtimeModeResolvedAt && !running && !control))))) {
+      let keepRecordedStop = Boolean(options.nativeStopRecovery || options.finishRecordedStop);
       const fence = async (tx: Db) => {
+        let agentAttribution: Record<string, string> = {};
+        if (options.keepAcceptedAnswer) {
+          const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+            eq(heartbeatRuns.companyId, run!.companyId))).for("update");
+          if (current && await providerFinished(tx, current)) return null;
+          if (current?.resultJson?.cancelledByActorType) keepRecordedStop = true;
+          else if (current?.runtimeMode === "native" && options.cancelledByAgentId) {
+            agentAttribution = { cancelledByActorType: "agent", cancelledByAgentId: options.cancelledByAgentId };
+            cancellation = requestedRunCancellation(agentAttribution, reason);
+          }
+        }
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
         const [fenced] = await tx.update(heartbeatRuns).set({
           // Record handoff intent before native cancellation can finalize and release
           // the run. Only its audited stop acknowledgement suppresses recovery.
-          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution,
-            preserveCancellation: Boolean(options.nativeStopRecovery || options.finishRecordedStop),
+          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution: { ...attribution, ...agentAttribution },
+            preserveCancellation: keepRecordedStop,
             reassignmentStopRequested: options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true }),
-        }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
+        }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run!.companyId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
         ))).returning();
         return fenced ?? null;
@@ -2262,7 +2283,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           logger.warn({ err, runId: run.id }, "failed to resolve remote controller boot id after cancellation fence");
         }
       }
-      if (options.nativeStopRecovery || options.finishRecordedStop
+      if (keepRecordedStop
         || parseObject(parseObject(run.resultJson?.startupCancellation).budgetEnforcement).scopeType) {
         cancellation = readRunCancellation(run.resultJson) ?? cancellation;
         reason = cancellation.reason;

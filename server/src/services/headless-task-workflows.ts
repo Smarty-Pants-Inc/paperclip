@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
@@ -670,12 +670,14 @@ async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatSe
   const context = run.contextSnapshot as Record<string, unknown> | null;
   const runTaskId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
   if (runTaskId !== issueId) return;
-  if (actor.principalType === "agent" && actor.agentId) {
+  // The first canceller stays. A native run gets its canceller with the Stop itself, under the run lock.
+  const cancellingAgentId = actor.principalType === "agent" ? actor.agentId : null;
+  if (cancellingAgentId) {
     await db.update(heartbeatRuns).set({
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-        cancelledByActorType: "agent", cancelledByAgentId: actor.agentId,
+        cancelledByActorType: "agent", cancelledByAgentId: cancellingAgentId,
       })}::jsonb`,
-    }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId),
+    }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.runtimeMode, "native"),
       inArray(heartbeatRuns.status, ["queued", "running"]),
       sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`))
       .catch(err => logger.warn({ err, issueId, runId }, "failed to record the agent that cancelled the task's run"));
@@ -685,9 +687,11 @@ async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatSe
       errorCode: "issue_cancelled",
       eventMessage: "run cancelled because the issue was set to cancelled",
       eventPayload: { issueId },
+      keepAcceptedAnswer: true,
+      ...(cancellingAgentId ? { cancelledByAgentId: cancellingAgentId } : {}),
     });
-    // A run that finished by itself before the stop comes back as it ended. It was not cancelled.
-    if (!stopped || ["succeeded", "failed", "interrupted", "timed_out"].includes(stopped.status)) return;
+    // A run that finished before the stop, or only still saves its workspace, was not cancelled.
+    if (stopped?.status !== "cancelled") return;
     await record("heartbeat.cancelled", run.agentId);
   } catch (err) {
     // The durable Stop intent is committed; only its remote owner's acknowledgement is outstanding.
