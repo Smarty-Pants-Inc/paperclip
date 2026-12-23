@@ -319,9 +319,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const file = shape === "upload and card" || chat;
     // Keep the unverified folder cases too: a Retry of that exact unchanged start still owes the same session.
     t.provider.reopenRecordedFolder = !shape.endsWith("Retry") && !shape.includes("unverified folder");
-    if (file) await t.writeMonthOnNextTurn();
+    const racing = shape.endsWith("may begin anew");
+    if (file || racing) await t.writeMonthOnNextTurn();
     const first = await firstTurn(chat);
-    if (file) expect(await readFile(wordPath(first), "utf8")).toBe("March");
+    if (file || racing) expect(await readFile(wordPath(first), "utf8")).toBe("March");
     const earlierCrash = shape.includes("earlier crash");
     // History before the failed upload: the earlier thread/resume crash did not publish a new writer.
     // It is not a proved unused start, so a full Retry-chain check would refuse the owner's plain comment.
@@ -380,7 +381,6 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
-    const racing = shape.endsWith("may begin anew");
     const retry = racing || shape.endsWith("Retry");
     if (readFailed) {
       expect(failed.error).toContain("provider_state_unreadable");
@@ -486,6 +486,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(notices).toHaveLength(1);
       expect(notices[0]!.body).toContain(unavailable ? "last turn couldn't be saved" : "New session");
     } else await expectSameConversation(first);
+    if (racing && completed.nativeSessionId === first.nativeSessionId) expect(await readFile(wordPath(completed), "utf8"), "the files of the turn before").toBe("March");
     if (!readFailed) {
       expect(t.boxes.has(box!)).toBe(true);
       // A start that is proven unused leaves the box as it was: the same one goes on. Once that start's files were read out of the box and
