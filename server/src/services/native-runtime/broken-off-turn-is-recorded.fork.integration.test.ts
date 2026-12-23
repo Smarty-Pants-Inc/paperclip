@@ -255,6 +255,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       const [id] = [...t.boxes.keys()];
       await box.stop();
       t.boxes.delete(id!);
+      inItsLastDays();
       await serverWorks(async () => (await mark(cut.id)) !== undefined, 90_000);
       expect(await mark(cut.id), await seen()).toMatchObject({ state: "nothing_to_take", reason: "sandbox_gone" });
       expect(await ofRun(cut.id)).toEqual([]);
@@ -298,6 +299,20 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       expect(next!.getTime() - Date.now(), "it looks again in hours, not minutes").toBeGreaterThan(60 * 60_000);
       expect(calls).toEqual([]);
       expect(await mark(cut.id)).toBeUndefined();
+      // In its last days it is opened, but not when a start of the task may be about to take it, and not when another lease has it.
+      inItsLastDays();
+      const [run] = (await t.runs()).filter(row => row.id === cut.id), [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, cut.id));
+      const start = { ...run!, id: randomUUID(), status: "queued", finishedAt: null, wakeupRequestId: null } as typeof run;
+      await t.db.insert(heartbeatRuns).values(start!);
+      expect(await take(cut.id), "a start waits").toBeInstanceOf(Date);
+      await t.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, start!.id));
+      const other = { ...lease!, id: randomUUID(), createdAt: new Date(lease!.createdAt.getTime() - 1), status: "retained" };
+      await t.db.insert(environmentLeases).values(other as never);
+      expect(await take(cut.id), "another lease has it").toBeInstanceOf(Date);
+      await t.db.delete(environmentLeases).where(eq(environmentLeases.id, other.id));
+      await t.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, start!.id));
+      expect(calls).toEqual([]);
+      expect(await mark(cut.id)).toBeUndefined();
       await undo();
       await t.say(NEXT);
       const last = (await t.drain()).at(-1)!;
@@ -318,7 +333,8 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       expect([...t.boxes.keys()], "in the same sandbox").toHaveLength(1);
       await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
       // The server stops a sandbox that was left running for the next turn, once that time is over: a day at the most.
-      expect((await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 25 * 60 * 60_000))).stopping).toBe(1);
+      await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 25 * 60 * 60_000));
+      expect(await t.db.select({ status: environmentLeases.status }).from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, last.id))).toEqual([{ status: "pending_cleanup" }]);
       await brokeOff(cut.id);
       expect(await owed(cut.id), "the save of another conversation doesn't hold it").toBe(true);
       inItsLastDays();
