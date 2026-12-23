@@ -82,8 +82,21 @@ const object = (v: unknown): Record<string, unknown> => v && typeof v === "objec
  * Why a connection never opened: refused, unknown host, failed TLS handshake. fetch writes a request only to an open
  * connection, and fails the waiting one with this same error, so an error in this set proves that nothing was sent.
  */
-const connectionFailures = new WeakSet<object>();
-subscribe("undici:client:connectError", message => { connectionFailures.add(object(object(message).error)); });
+const connectionFailures = processWideConnectionFailures();
+/** One listener for the process, also when this module is loaded again: a second one would keep the first copy of every module alive. */
+function processWideConnectionFailures(): WeakSet<object> {
+  const key = Symbol.for("paperclip.prompt-injection.connection-failures");
+  const shared = globalThis as unknown as Record<symbol, WeakSet<object> | undefined>;
+  const known = shared[key];
+  if (known) return known;
+  const failures = new WeakSet<object>();
+  shared[key] = failures;
+  subscribe("undici:client:connectError", message => {
+    const error = (message as { error?: unknown } | null)?.error;
+    if (error && typeof error === "object") failures.add(error);
+  });
+  return failures;
+}
 export async function runPromptInjectionProvider(input: {
   credential: string; model: string; prompt: string; signal?: AbortSignal;
   /** A gateway connection's saved address and protocol. Without one the request goes to OpenRouter. */
