@@ -21334,9 +21334,9 @@ const SANDBOX_DISK_FULL_PATTERN =
 export const oldCheckpointCopies = { minutes: 10, atOnce: 3 };
 const CHECKPOINT_COPY_NAME = `.paperclip-checkpoint-${["????????", "????", "????", "????", "????????????"].join("-")}`;
 
-/** Fork: `rm -rf` stops at a folder that nobody may write to, as Go keeps its packages. `drop` makes what is left writable;
- * neither command follows a link out of the copy. */
-const DROP_CHECKPOINT_COPY = `drop() { rm -rf -- "$1" 2>/dev/null || { chmod -R u+rwX -- "$1"; rm -rf -- "$1"; } 2>/dev/null; }; `;
+/** Fork: `rm -rf` stops at a folder that nobody may write to, as Go keeps its packages. Then what is left becomes writable
+ * first; neither command follows a link out of the copy. */
+const dropCheckpointCopy = (word: string) => `rm -rf -- ${word} 2>/dev/null || { chmod -R u+rwX -- ${word}; rm -rf -- ${word}; } 2>/dev/null; `;
 const shellQuoted = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 /**
@@ -21352,7 +21352,7 @@ async function removeRemoteCheckpointSnapshot(
   const result = await runner
     .execute({
       command: "sh",
-      args: ["-c", `${DROP_CHECKPOINT_COPY}drop ${copy}; if [ -e ${copy} ]; then echo kept; fi; ` +
+      args: ["-c", `${dropCheckpointCopy(copy)}if [ -e ${copy} ]; then echo kept; fi; ` +
         `find ${shellQuoted(posix.dirname(snapshotPath))} -maxdepth 1 -type d -name '${CHECKPOINT_COPY_NAME}' ! -path ${copy} -exec echo other \\; -quit 2>/dev/null; :`],
       bypassSession: true,
       timeoutMs: 30_000,
@@ -21380,14 +21380,14 @@ export async function clearOldCheckpointCopies(input: {
   if (!leftOut) return;
   const result = await input.runner.execute({
     command: "sh",
-    args: ["-c", `${DROP_CHECKPOINT_COPY}find ${shellQuoted(input.directory)} -maxdepth 1 -type d -name '${CHECKPOINT_COPY_NAME}' ` +
+    args: ["-c", `find ${shellQuoted(input.directory)} -maxdepth 1 -type d -name '${CHECKPOINT_COPY_NAME}' ` +
       // By the last change to the folder itself: unpacking gives it the older date of its source.
       `-cmin +${oldCheckpointCopies.minutes} 2>/dev/null | { n=0; while [ "$n" -lt ${oldCheckpointCopies.atOnce} ] && IFS= read -r old; do ` +
       `kb=$(du -sk -- "$old" 2>/dev/null | cut -f1); ` +
       // An error while looking counts as a file found.
       `other=$(cd "$old" && find . \\( ${leftOut} \\) -prune -o ! -type d -print -quit 2>/dev/null || echo unread); ` +
       `if [ -n "$other" ]; then echo "kept $kb"; continue; fi; ` +
-      `drop "$old"; if [ -e "$old" ]; then echo "left $kb"; else echo "cleared $kb"; fi; n=$((n+1)); done; }`],
+      `${dropCheckpointCopy('"$old"')}if [ -e "$old" ]; then echo "left $kb"; else echo "cleared $kb"; fi; n=$((n+1)); done; }`],
     bypassSession: true,
     timeoutMs: 30_000,
   }).catch(() => null);
