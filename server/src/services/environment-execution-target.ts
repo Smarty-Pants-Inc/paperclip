@@ -127,6 +127,7 @@ function sandboxLeaseAcquisitionFromMetadata(
       ? { previousProviderLeaseId: candidate.previousProviderLeaseId }
       : {}),
     ...(reason ? { reason } : {}),
+    ...((leaseMetadata?.boatHydration as { hydrated?: unknown } | null | undefined)?.hydrated === false ? { diskRestoring: true as const } : {}), // Fork
     ...sandboxRestartMetadata({ metadata: { ...candidate,
       handledProcessRestartKey: leaseMetadata?.handledProcessRestartKey ?? candidate.handledProcessRestartKey } }),
   };
