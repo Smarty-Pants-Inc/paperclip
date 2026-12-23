@@ -2164,7 +2164,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       return run;
     }
-    const agent = await getAgent(run.agentId);
     let errorCode = options.errorCode ?? "cancelled";
     const [savedIssueCancelActor] = options.errorCode === "issue_cancelled" && !options.resultJson
       ? await db.select({
@@ -2256,17 +2255,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         errorCode = readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) ?? errorCode;
       }
     }
-    const resultJson = { ...(agent
-      ? {
-          ...mergeRunStopMetadataForAgent(agent, "cancelled", {
-            resultJson: parseObject(run.resultJson),
-            errorCode,
-            errorMessage: reason,
-          }),
-          ...(options.resultJson ?? {}),
-        }
-      : options.resultJson), cancellation };
-
     try {
       // Durable cancellation state is now persisted in Postgres (authoritative
       // truth). When another process owns this live run, fire a best-effort
@@ -2315,8 +2303,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         );
       }
       const stopRequestedAt = Date.now();
-      const cancellation = await (async () => {
+      const cancellationOutcome = await (async () => {
         try {
+          const agent = await getAgent(run.agentId);
+          const resultJson = { ...(agent
+            ? {
+                ...mergeRunStopMetadataForAgent(agent, "cancelled", {
+                  resultJson: parseObject(run.resultJson),
+                  errorCode,
+                  errorMessage: reason,
+                }),
+                ...(options.resultJson ?? {}),
+              }
+            : options.resultJson), cancellation };
           if (control) {
             await db
               .update(heartbeatRuns)
@@ -2540,7 +2539,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
         }
       })();
-      const cancelled = cancellation.run;
+      const cancelled = cancellationOutcome.run;
       if (cancelled?.status === "cancelled") {
         abortRunPreparation(run.id, reason);
       }
@@ -2548,7 +2547,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // The run's terminal state is committed with its Stop proof. A failure from
       // here on is this run's cleanup, not its Stop; a caller that keeps the two
       // apart takes it through onSettlementError.
-      if (cancellation.updated && cancelled) await (async () => {
+      if (cancellationOutcome.updated && cancelled) await (async () => {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),

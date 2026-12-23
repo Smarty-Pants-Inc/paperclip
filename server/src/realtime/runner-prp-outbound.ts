@@ -14,6 +14,7 @@ import type {
 const DEFAULT_STARTUP_DEADLINE_MS = 120_000;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+const INITIAL_STARTUP_CONNECT_DELAYS_MS = [40, 80, 150, 250, 500, 1_000] as const;
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 // Before the first authentication runnerd is usually still starting, and it
 // listens within tens of ms of its start: redial on a short fixed step for a
@@ -723,9 +724,11 @@ export function connectRunnerPrpIngress(input: {
         }
         // Fork: only where the launch can't say when its Runner listens; anywhere else the backoff is enough.
         const fast = input.runnerJustLaunched === true && !readySettled && attempt < STARTUP_FAST_REDIALS;
-        const base = fast ? STARTUP_REDIAL_MS : RECONNECT_DELAYS_MS[
-          Math.min(readySettled || !input.runnerJustLaunched ? attempt : attempt - STARTUP_FAST_REDIALS, RECONNECT_DELAYS_MS.length - 1)
-        ]!;
+        const delays = readySettled || input.runnerJustLaunched
+          ? RECONNECT_DELAYS_MS
+          : INITIAL_STARTUP_CONNECT_DELAYS_MS;
+        const step = !readySettled && input.runnerJustLaunched ? attempt - STARTUP_FAST_REDIALS : attempt;
+        const base = fast ? STARTUP_REDIAL_MS : delays[Math.min(step, delays.length - 1)]!;
         attempt += 1;
         await delay(Math.max(1, Math.round(base * (0.75 + random() * 0.5))), abort.signal);
       }

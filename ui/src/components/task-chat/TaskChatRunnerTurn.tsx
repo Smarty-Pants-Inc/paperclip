@@ -99,6 +99,7 @@ function RunnerTurnStatus({
   finishedAtMs,
   continuedAfterSteering = false,
   waitingLabel,
+  waitingForProvider,
   working = false,
   personStopped = false,
 }: {
@@ -108,6 +109,7 @@ function RunnerTurnStatus({
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
   waitingLabel?: string | null;
+  waitingForProvider: boolean;
   working?: boolean;
   personStopped?: boolean;
 }) {
@@ -131,6 +133,7 @@ function RunnerTurnStatus({
   const suffix = waitingLabel || clockInDock ? "" : terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
+  const statusVisibility = waitingForProvider ? undefined : "group-has-[[data-work-disclosure]]/runner:hidden";
 
   if (currentRunId && currentRunId === runId && !failed) return null;
   return (
@@ -141,8 +144,8 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className="group-has-[[data-work-disclosure]]/runner:hidden"> · </span></span> : null}
-      <span className="group-has-[[data-work-disclosure]]/runner:hidden">{label}<span data-conversation-meta="">{suffix}</span></span>
+      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );
 }
@@ -218,6 +221,7 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
     : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null)
       ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
         continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)}
+        waitingForProvider={props.status === "running" && props.execution?.phase === "waiting_for_provider"}
         working={props.working === true} personStopped={props.personStopped} />;
   // Standalone startup feedback is not an identity or a reserved header box.
   if (!props.hasContent) return feedback;
@@ -706,7 +710,7 @@ function RunnerTurnContent({
     /> });
   }
   // The header owns named waits, including submission delays before a run ID exists.
-  if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
+  if (dockRunId === undefined && execution?.phase !== "waiting_for_provider" && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
       <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}

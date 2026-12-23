@@ -178,27 +178,27 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
                 <ToastProvider>
                   <MutationErrorToastBridge />
                   <PrimaryAgentProvider>
+                  <DialogProvider>
                   <LiveUpdatesProvider>
                     <TooltipProvider>
                       <CompanyAwareBreadcrumbProvider>
                         <SidebarProvider>
                           <PanelProvider>
                             <PluginLauncherProvider>
-                              <DialogProvider>
-                                <TaskCancellationProvider>
+                              <TaskCancellationProvider>
                                 <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews>
                                   <PinnedNavigationProvider>
                                     <FinishedReasoningDefault.Provider value="inline"><App /></FinishedReasoningDefault.Provider>
                                   </PinnedNavigationProvider>
                                 </CompanyLinkPreviews></CompanyVoiceCalls></DesignSandboxProvider>
-                                </TaskCancellationProvider>
-                              </DialogProvider>
+                              </TaskCancellationProvider>
                             </PluginLauncherProvider>
                           </PanelProvider>
                         </SidebarProvider>
                       </CompanyAwareBreadcrumbProvider>
                     </TooltipProvider>
                   </LiveUpdatesProvider>
+                  </DialogProvider>
                   </PrimaryAgentProvider>
                 </ToastProvider>
               </EditorAutocompleteProvider>
