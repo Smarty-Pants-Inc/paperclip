@@ -819,8 +819,9 @@ export async function workspaceArchive(input: {
       const table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
       // Git's packs and loose objects are compressed already. Each chunk of another file is deflated on its own
       // and flushed to a byte boundary, so the chunks and one empty last block form a single deflate stream.
+      // The fastest level: the next run waits for this, and on source trees the save gets only about 8% larger.
       const deflate = (bytes: Buffer, finishFlush: number) => new Promise<Buffer>((resolve, reject) =>
-        zlib.deflateRaw(bytes, { finishFlush }, (error, packed) => error ? reject(error) : resolve(packed)));
+        zlib.deflateRaw(bytes, { finishFlush, level: zlib.constants.Z_BEST_SPEED }, (error, packed) => error ? reject(error) : resolve(packed)));
       const deflates = (entry: Entry) => compress && entry.size! > 0 && !/(?:^|\/)\.git\/objects\//u.test(entry.path);
       const writeRow = (index: number, deflated: boolean, stored: number) => {
         if (!compress) return;
