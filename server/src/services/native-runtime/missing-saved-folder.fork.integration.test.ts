@@ -249,7 +249,7 @@ exec $own "$@"
   const answered = async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0;
 
   const snapshotRequest = (req: IncomingMessage) => req.url!.includes("/workspace-snapshots/") && (req.method === "GET" || req.method === "HEAD");
-  const SAYS_MISSING = "The saved files of this task are missing in the store.";
+  const SAYS_MISSING = "The saved files of this task are missing";
   /** Only in the agent's own notice. The person's stands in the task, where the next turn reads it as every message there. */
   const TELLS_AGENT = "You go on in the same conversation, in a new folder with the same path.";
   const heads = async (name: string) => (await git(join(directory, "remotes", name), "rev-parse", "HEAD")).slice(0, 12);
@@ -284,7 +284,10 @@ exec $own "$@"
       expect(told[0]).toContain(plain);
       expect(words[0]!.text).toMatch(new RegExp(`${plain} \\([^)]*commit ${await heads(name)}\\)`));
     }
-    for (const name of expected.refused ?? []) for (const text of [told[0], words[0]!.text]) expect(text).toContain(`${name.replace(".git", "")} refused access`);
+    for (const name of (expected.refused ?? []).map(name => name.replace(".git", ""))) {
+      expect(told[0]).toContain(`${name} isn't in it either: access to it was refused.`);
+      expect(words[0]!.text).toContain(`${name} refused access`);
+    }
 
     // The old save is as it was, and the new one doesn't come after it.
     const rows = await snapshots(), old = rows.find(row => row.id === before.saved.id)!, now = rows.filter(row => row.executionWorkspaceId === old.executionWorkspaceId).at(-1)!;
@@ -347,8 +350,13 @@ exec $own "$@"
     expect((await fetch(objectUrl(before.saved.objectKey!), { method: "HEAD" })).status).toBe(200);
   }, 280_000);
 
-  const NEWEST = "The newest saved files of this task are missing. It goes on from the version saved at ";
-  const ofVersion = (row: Saved) => `${NEWEST}${row.createdAt.toISOString().slice(0, 16).replace("T", " ")} UTC; what was changed after that is not in it.`;
+  const NEWEST = "The newest save of this task's files is missing. The task goes on from an older one, made ";
+  /** What the person reads: how much is missing, and not when it was saved. */
+  const ofSpan = (made: string, those: string) => `${NEWEST}${made} earlier. Changes to files from ${those} may be gone; the conversation is all still here. `
+    + "If something you need is missing, ask the agent to do it again.";
+  const VERSION = "The newest saved files of this task are missing. It goes on from the version saved at ";
+  /** What the agent reads: the time itself, as it compares commits with it. */
+  const ofVersion = (row: Saved) => `${VERSION}${row.createdAt.toISOString().slice(0, 16).replace("T", " ")} UTC; what was changed after that is not in it.`;
   const DONT_FORCE = "The remote can be ahead of this folder: fetch before you go on, and never force a push.";
   /** Four finished turns, each with its save. `draft.txt` says in which one it was saved; so does a commit that was never pushed. Then
    * the box is gone. */
@@ -372,11 +380,15 @@ exec $own "$@"
     return { newest, older, own };
   }
 
-  boxIt.each([["the next older save is there", 0], ["the next older save is damaged", 1],
-    ["the next older save is damaged, and only the server's cache has it whole", 1], ["the next older save is to be deleted", 1],
-    ["its owner gave the next older save up", 1]] as const)("goes on from an older save of the folder, once, and says so: %s", async (how, taken) => {
+  const MINUTE = 60_000, HOUR = 60 * MINUTE;
+  boxIt.each([["the next older save is there", 0, 24.1 * MINUTE, "25 minutes", "those 25 minutes"], ["the next older save is damaged", 1, 59_000, "less than a minute", "that time"],
+    ["the next older save is damaged, and only the server's cache has it whole", 1, 90.5 * MINUTE, "about 2 hours", "those 2 hours"],
+    ["the next older save is to be deleted", 1, 49 * HOUR, "about 3 days", "those 3 days"],
+    ["its owner gave the next older save up", 1, MINUTE, "1 minute", "that minute"]] as const)("goes on from an older save of the folder, once, and says so: %s", async (how, taken, span, made, those) => {
     await withRepositories("main.git", "second.git");
-    const { newest, older, own } = await savedFourTimes(), expected = older[taken]!, next = older[0]!;
+    const { newest, older, own } = await savedFourTimes(), next = older[0]!, savedAt = new Date(newest.createdAt.getTime() - span);
+    await t.db.update(executionWorkspaceSnapshots).set({ createdAt: savedAt }).where(eq(executionWorkspaceSnapshots.id, older[taken]!.id));
+    const expected = { ...older[taken]!, createdAt: savedAt };
     await takeAway(newest.objectKey!);
     const cached = how.endsWith("cache has it whole");
     /** Opens the next older save as a start does. */
@@ -408,8 +420,10 @@ exec $own "$@"
     expect(existsSync(join(path, later))).toBe(false);
     expect(await git(path, "rev-parse", "HEAD")).toBe(own[taken + 1]);
     expect(await git(path, "rev-parse", "origin/main")).not.toBe(await git(root, "rev-parse", "HEAD"));
-    // Both are told, once, with the time.
-    expect((await said()).filter(text => text.includes(NEWEST))).toEqual([ofVersion(expected)]);
+    // Both are told, once: the person how much is missing, the agent since when.
+    expect((await said()).filter(text => text.includes(NEWEST))).toEqual([ofSpan(made, those)]);
+    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).find(comment => comment.body.includes(NEWEST))!.presentation)
+      .toMatchObject({ title: "Newest files are missing", detailsDefaultOpen: true });
     const told = turns.filter(turn => turn.text!.includes(DONT_FORCE));
     expect(told.map(turn => turn.text)).toEqual([expect.stringContaining(ofVersion(expected))]);
     expect(told[0]!.text).toContain(WORDS);
@@ -637,7 +651,7 @@ exec $own "$@"
         expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
         expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
         expect(existsSync(join(await folder(), "of-the-second.txt"))).toBe(false);
-        expect((await said()).filter(text => text.includes(NEWEST))).toEqual([ofVersion(older)]);
+        expect((await said()).filter(text => text.includes(NEWEST))).toHaveLength(1);
         expect((await t.turns()).filter(turn => turn.text!.includes(DONT_FORCE)).map(turn => turn.text)).toEqual([expect.stringContaining(WORDS)]);
         await removeBox();
       }
@@ -659,15 +673,18 @@ exec $own "$@"
     await t.say("Check June."); await t.drain();
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(await heardLast()).toContain(STILL);
-    expect((await said()).filter(text => text.includes("refuse"))).toHaveLength(1);
+    expect((await said()).filter(text => text.includes("refused"))).toHaveLength(1);
     await rm(join(directory, "closed"));
     await removeBox();
     await t.say("Check July."); await t.drain();
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(existsSync(join(await folder(), (await repositories())["closed.git"]!, "code.txt"))).toBe(true);
-    const OPENED = "closed could be fetched now and is in the folder.";
-    expect(await heardLast()).toContain(OPENED);
-    expect((await said()).filter(text => text.includes(OPENED))).toHaveLength(1);
+    expect(await heardLast()).toContain("closed could be fetched now and is in the folder.");
+    expect((await said()).filter(text => text === "closed is in the folder now.")).toHaveLength(1);
+    // The loss stands open, the later news doesn't.
+    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)).orderBy(asc(issueComments.createdAt)))
+      .filter(comment => comment.body.includes(SAYS_MISSING) || comment.body.includes("in the folder now")).map(comment => comment.presentation))
+      .toMatchObject([{ title: "Saved files are missing", detailsDefaultOpen: true }, { detailsDefaultOpen: false }]);
     await t.say("Check August."); await t.drain();
     expect(await heardLast()).not.toContain("savedFolderNotice");
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2, 3, 4, 5, 6]);
@@ -718,10 +735,9 @@ exec $own "$@"
     expect(await git(join(root, (await repositories())["second.git"]!), "rev-parse", "HEAD")).toMatch(new RegExp(`^${await heads("second.git")}`));
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     const told = (await said()).filter(text => text.includes(SAYS_MISSING));
-    expect(told).toEqual([expect.stringContaining("closed refused access")]);
+    expect(told).toEqual([expect.stringContaining("closed isn't in it either: access to it was refused. Once access works again, ask the agent here to fetch it.")]);
     expect(told[0]).toContain("with second fetched again");
     expect((await t.turns()).at(-1)!.text).toContain(`In it, fetched again from the remote: second (branch main, commit ${await heads("second.git")}).`);
-    expect(told[0]).toContain("No later start fetches closed by itself. Once its remote gives access again, ask the agent here to fetch it into the folder.");
     // What the notice says to do holds: what is fetched into the folder in a turn is saved with it and comes back in the next sandbox.
     await removeBox(); await rm(join(directory, "closed"));
     await t.say("Check June."); await t.drain();
@@ -778,7 +794,7 @@ exec $own "$@"
 
   /** What the task says and what its open cards say. */
   const offered = async () => [...await said(), ...(await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction)].join(" ");
-  const WITHOUT = "Press Retry to go on without the saved files";
+  const WITHOUT = "Press Retry only if you can do without them";
 
   /** Whatever is asked for isn't there, unless it is spared, and what is written now can be read again. */
   function anotherPrefix(spared: (req: IncomingMessage) => boolean = () => false) {
@@ -810,7 +826,7 @@ exec $own "$@"
     await t.say(WORDS); await t.drain();
     await expectNothingGivenUp(before);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
-    expect(await said()).toEqual(expect.arrayContaining([expect.stringContaining("up to eight older saved folders of this company and found none there")]));
+    expect(await said()).toEqual(expect.arrayContaining([expect.stringContaining("no other saved files of this organization either")]));
     expect(await offered()).toContain(WITHOUT);
     expect(await recorded(before.saved.id)).toEqual([expect.objectContaining({ objectKey: before.saved.objectKey, setAside: false })]);
     expect(await offered()).not.toContain(before.saved.objectKey);

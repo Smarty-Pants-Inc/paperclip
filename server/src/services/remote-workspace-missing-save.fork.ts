@@ -30,6 +30,8 @@ export const MISSING_SAVES = "remoteWorkspaceMissingSaves";
 const SCHEMA = "paperclip.remote-workspace-missing-save.v1";
 export type MissingSave = {
   schema: typeof SCHEMA; snapshotId: string; epoch: number; runId: string; foundAt: string;
+  /** When the missing save was made. */
+  savedAt?: string;
   /** The object's key, without the prefix in the storage settings: a store that keeps versions can bring it back. */
   objectKey: string;
   /** The older save of the same folder that the task went on from. Without one it went on in a new folder. */
@@ -220,7 +222,10 @@ export async function setMissingSaveAside(tx: Transaction, input: { workspace: W
   const listed = receipt as { snapshotId?: unknown; repositories?: unknown } | undefined, inSource = current.source.repositories ?? [];
   const ofMissing = listed?.snapshotId === snapshotId && Array.isArray(listed.repositories) ? { ...listed, repositories: listed.repositories as typeof inSource } : { repositories: inSource };
   const branches = Object.fromEntries((initialRecipe(workspace)?.repositories ?? []).flatMap(({ path, branch }) => branch ? [[path, branch]] : []));
+  const [gone] = await tx.select({ savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots)
+    .where(and(eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.id, snapshotId)));
   const missing: MissingSave = { schema: SCHEMA, snapshotId, epoch, runId: input.runId, foundAt: new Date().toISOString(), objectKey: input.objectKey,
+    ...(gone ? { savedAt: gone.savedAt.toISOString() } : {}),
     ...(older ? { older: { snapshotId: older.id, savedAt: older.savedAt.toISOString() } } : {}), directory: input.directory, branches, refused: [], told: {} };
   const next: RemoteWorkspaceAuthority = older ? { ...current, snapshotId: older.id } : { ...current, snapshotId: null, location: null };
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...metadata, remoteWorkspace: next,
@@ -262,16 +267,34 @@ const listed = (names: string[]) => names.length < 2 ? names.join("") : `${names
 type Repository = { path: string; repoUrl: string; refused: boolean; head?: { commit: string | null; branch: string | null } };
 const NOTICE = "This is a Paperclip system notice, not a message from a person. ";
 const names = (repositories: Repository[]) => listed([...new Set(repositories.map(({ repoUrl }) => repositoryName(repoUrl)))]);
+const several = (repositories: Repository[]) => new Set(repositories.map(({ repoUrl }) => repositoryName(repoUrl))).size > 1;
 const standing = (repositories: Repository[]) => listed([...new Set(repositories.map(({ repoUrl, head }) => repositoryName(repoUrl) + (head?.commit
   ? ` (${head.branch ? `branch ${head.branch}` : "no branch"}, commit ${head.commit.slice(0, 12)})` : "")))]);
+/** What the person reads of repositories that aren't in the folder. */
+function refusedWords(refused: Repository[]) {
+  if (!refused.length) return "";
+  // The main repository's place is the folder itself, which has files by the next start: no later start fetches it there.
+  const main = refused.filter(repository => repository.path === "."), many = several(refused);
+  return ` ${names(refused)} ${many ? "aren't" : "isn't"} in it either: access to ${many ? "them" : "it"} was refused.${
+    main.length ? ` Once access works again, ask the agent here to fetch ${main.length < refused.length ? names(main) : "it"}.` : ""}`;
+}
+/** How much later the missing save was made, always rounded up: a person wants to know how much is gone, not when. */
+function spanBetween(older: string, missing: string | undefined): { made: string; those: string } | null {
+  const minutes = (Date.parse(missing ?? "") - Date.parse(older)) / 60_000;
+  if (!(minutes >= 0)) return null;
+  if (minutes < 1) return { made: "less than a minute", those: "that time" };
+  const [count, unit] = minutes <= 90 ? [minutes, "minute"] : minutes <= 48 * 60 ? [minutes / 60, "hour"] : [minutes / (24 * 60), "day"];
+  const n = Math.ceil(count), span = `${n} ${unit}${n === 1 ? "" : "s"}`;
+  return { made: unit === "minute" ? span : `about ${span}`, those: n === 1 ? `that ${unit}` : `those ${span}` };
+}
 function firstNotice(fetched: Repository[], refused: Repository[]) {
   const without = refused.length ? ` The remote of ${names(refused)} refused access, so that is not in it.` : "";
   // The main repository's place is the folder itself, which has files by the next start.
   const main = refused.filter(repository => repository.path === ".");
   return {
-    person: `The saved files of this task are missing in the store. The task goes on in the same conversation, in a new folder${
-      fetched.length ? `, with ${names(fetched)} fetched again` : ""}.${without} Files that were neither pushed nor attached to the task are not in it.${
-      main.length ? ` No later start fetches ${names(main)} by itself. Once its remote gives access again, ask the agent here to fetch it into the folder.` : ""}`,
+    person: `The saved files of this task are missing. The task goes on in the same conversation, in a new folder${
+      fetched.length ? `, with ${names(fetched)} fetched again` : ""}. Files that were only in the old folder are gone. If you need one of them, `
+      + `ask the agent to make it again.${refusedWords(refused)}`,
     agent: `${NOTICE}The saved files of this task are missing in the store. You go on in the same conversation, in a new folder with the same path. ${
       fetched.length ? `In it, fetched again from the remote: ${standing(fetched)}.` : "It is empty."}${without} `
       + "Don't count on anything else you remember from before. A commit counts only if it is in these repositories now. "
@@ -282,11 +305,15 @@ function firstNotice(fetched: Repository[], refused: Repository[]) {
 }
 
 /** The folder of an older save. Nothing in it was fetched or changed, so its branches can be behind what the agent has pushed. */
-function olderNotice(savedAt: string, refused: Repository[]) {
+function olderNotice(savedAt: string, missingSavedAt: string | undefined, refused: Repository[]) {
+  const span = spanBetween(savedAt, missingSavedAt);
+  // The agent compares commits with the time, so it reads the time itself.
   const said = `The newest saved files of this task are missing. It goes on from the version saved at ${savedAt.slice(0, 16).replace("T", " ")} UTC; what was changed after that is not in it.${
     refused.length ? ` The remote of ${names(refused)} refused access, so that is not in it either.` : ""}`;
   return {
-    person: said,
+    person: `The newest save of this task's files is missing. The task goes on from an older one${span ? `, made ${span.made} earlier` : ""}. Changes to files ${
+      span ? `from ${span.those}` : "made since then"} may be gone; the conversation is all still here. If something you need is missing, ask the agent to do it again.${
+      refusedWords(refused)}`,
     agent: `${NOTICE}${said} You go on in the same conversation, in that older folder at the same path. Commits you made after that time and had not pushed, `
       + "stashes, uncommitted changes and files from after it are gone, though you may remember them. "
       + "The remote can be ahead of this folder: fetch before you go on, and never force a push. Look before you rely on a file. The person has been told.",
@@ -329,19 +356,22 @@ export async function tellMissingSave(db: Db, input: { companyId: string; worksp
         .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, before.runId))) : [];
       heard = before.runId === null || told?.status === "succeeded";
     }
-    const whole = record.older ? olderNotice(record.older.savedAt, refused) : firstNotice(all.filter(repository => !repository.refused), refused);
+    const whole = record.older ? olderNotice(record.older.savedAt, record.savedAt, refused) : firstNotice(all.filter(repository => !repository.refused), refused);
     // No later start asks the main repository again, so there is no news of it.
     const still = refused.filter(repository => repository.path !== ".");
     const changed = [opened.length ? `${names(opened)} could be fetched now and is in the folder.` : "",
       still.length ? `The remote of ${names(still)} still refuses access, so that is not in the folder.` : ""].filter(Boolean).join(" ");
-    const say = async (key: string, body: string, title: string, tone: "warning" | "info") => {
+    const news = [opened.length ? `${names(opened)} ${several(opened) ? "are" : "is"} in the folder now.` : "",
+      still.length ? `${names(still)} ${several(still) ? "are" : "is"} still missing: access to ${several(still) ? "them" : "it"} is refused.` : ""].filter(Boolean).join(" ");
+    const say = async (key: string, body: string, title: string, tone: "warning" | "info", open = false) => {
       const clientRequestId = `missing-save:${record.snapshotId}${key}`;
       const { issueService } = await import("./issues.js");
-      await issueService(tx as unknown as Db).addComment(input.issueId, body, {}, { authorType: "system", clientRequestId, presentation: systemNoticePresentation({ tone, title }) });
+      await issueService(tx as unknown as Db).addComment(input.issueId, body, {}, { authorType: "system", clientRequestId, presentation: { ...systemNoticePresentation({ tone, title }), detailsDefaultOpen: open } });
     };
-    if (!before) await say("", whole.person, "Saved files are missing", "warning");
+    // A loss stands open: a person must not have to look for it.
+    if (!before) await say("", whole.person, record.older ? "Newest files are missing" : "Saved files are missing", "warning", true);
     else if (JSON.stringify(before.refused) !== JSON.stringify(paths) && changed) {
-      await say(`:${input.runId}:${createHash("sha256").update(JSON.stringify(paths)).digest("hex").slice(0, 16)}`, changed, "Repositories of the new folder", still.length ? "warning" : "info");
+      await say(`:${input.runId}:${createHash("sha256").update(JSON.stringify(paths)).digest("hex").slice(0, 16)}`, news, "Repositories of the new folder", still.length ? "warning" : "info");
     }
     await changeCurrent(tx, workspace, () => ({ told: { ...record.told, [input.issueId]: { runId: heard ? null : input.runId, refused: paths } } }));
     return !heard ? whole.agent : changed ? NOTICE + changed : null;

@@ -27,17 +27,16 @@ export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
 
 /** Fork: the task's save is not there, and no other saved folder was found that proves the store to be the right one. A person decides. */
 export const REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION =
-  "The store doesn't have this task's saved files. Paperclip then looked for up to eight older saved folders of this company and "
-  + "found none there. So the storage settings may be wrong, and no agent work started. "
-  + "Check the storage settings, or bring the files back into the store, and then write to the task again. "
-  + "Press Retry to go on without the saved files, in a new folder.";
+  "This task's saved files can't be found, and no other saved files of this organization either. The storage is probably not set up "
+  + "right, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and the task goes on "
+  + "with its files. Press Retry only if you can do without them: it goes on in a new folder.";
 
 /** Fork: many folders have lost their newest save within an hour. What Retry then takes depends on what is there. */
 export const REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION =
-  "The newest saved files of this task can't be found, and the same happened to other tasks within the last hour. The storage is "
-  + "probably not set up right, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here "
-  + "and the task goes on with its files. Press Retry only if you can do without the newest ones: it goes on from an older save, or "
-  + "in a new folder if there is none.";
+  "The newest saved files of this task can't be found, and the same happened to other tasks within the last hour. The storage itself "
+  + "probably has a problem, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here and "
+  + "the task goes on with all its files. Press Retry only if you can't wait: the task then goes on from an older save, or in a new "
+  + "folder if there is none, and the newest changes don't come back by themselves.";
 
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
