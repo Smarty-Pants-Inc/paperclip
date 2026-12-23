@@ -420,6 +420,16 @@ export function summarizeToolInput(input: unknown): string | undefined {
   );
 }
 
+/** Ours: whether `summarizeToolInput` lists the call's raw arguments, because none of them names its subject. */
+export function summaryIsArguments(input: unknown): boolean {
+  if (typeof input === "string") return /^\s*[[{]/.test(input);
+  if (input == null || typeof input !== "object") return false;
+  return !TARGET_KEYS.some((key) => {
+    const value = (input as Record<string, unknown>)[key];
+    return typeof value === "string" && value.trim() && !isOpaqueId(value);
+  });
+}
+
 /**
  * Display name for a tool call. Live acpx `tool_call` events carry real names
  * ("Read", "Bash", mcp__server__tool); legacy stored logs may not — those fall
@@ -739,6 +749,8 @@ function providerActivityItem(
     updatedAtMs: Date.parse(entry.ts),
     ...(entry.family === "tool_execution"
       ? {
+          appToolName: stringValue(entry.payload.appToolName),
+          subjectIsArguments: entry.payload.subjectIsArguments === true ? true as const : undefined,
           activityId: stringValue(entry.payload.executionId),
           parentToolUseId: stringValue(entry.payload.parentItemId),
         }
@@ -866,6 +878,8 @@ function mergeProviderActivityItem(
       ? incoming.summary
       : previous.summary,
     details: [...details.values()],
+    appToolName: incoming.appToolName ?? previous.appToolName,
+    subjectIsArguments: providerItemDetail(incoming, "Subject") ? incoming.subjectIsArguments : previous.subjectIsArguments,
     parentToolUseId: incoming.parentToolUseId ?? previous.parentToolUseId,
   };
 }
@@ -950,7 +964,10 @@ function applyToolDetail(tool: TaskChatToolItem, detail: NonNullable<Extract<Tra
     ? detail.target ?? detail.subject
     : detail.subject ?? detail.target;
   // Older runs carry no subject; keep the input summary they already had.
-  if (subject) tool.target = clip(subject, 400);
+  if (subject) {
+    tool.target = clip(subject, 400);
+    delete tool.targetIsArguments;
+  }
   if (detail.description) tool.description = detail.description;
   if (detail.exitCode !== undefined) tool.exitCode = detail.exitCode;
   if (detail.durationMs !== undefined) tool.durationMs = detail.durationMs;
@@ -1139,6 +1156,7 @@ export function transcriptToTaskChatItems(
               existing.rawName = entry.name ?? undefined;
             } else if (!existing.target && entry.name !== existing.rawName) {
               existing.target = clip(entry.name!, TARGET_MAX);
+              delete existing.targetIsArguments;
             }
           }
           if (entry.detail) applyToolDetail(existing, entry.detail);
@@ -1154,6 +1172,7 @@ export function transcriptToTaskChatItems(
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
             target: summarizeToolInput(entry.input),
+            ...(summaryIsArguments(entry.input) ? { targetIsArguments: true as const } : {}),
             ...(toolInputTaskRef(entry.input) ? { taskRefId: toolInputTaskRef(entry.input) } : {}),
             ...(wrappedAppToolName(entry.name, entry.input) ? { appToolName: wrappedAppToolName(entry.name, entry.input) } : {}),
             status: "in_progress",

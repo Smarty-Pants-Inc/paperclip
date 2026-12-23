@@ -11,6 +11,7 @@ All environment variables that Paperclip uses for server configuration.
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
 | `PAPERCLIP_SERVER_ROLE` | (unset) | Only read when cross-process work is enabled. `api` serves HTTP and WebSockets without claiming runs or running controller queues. `controller` owns runs and runs background queues. Unset preserves the combined server. When cross-process work is enabled, other values fail startup. See [Split server processes](#split-server-processes). |
+| `PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS` | (unset) | Comma-separated https origins of the servers that links between a person's primary agents may name, beside this server itself. Unset: links stay inside this server. A server taken off the list is not called and not answered from the next start. Links also need the server's own switch, `enablePrimaryAgentLinks`, which is off until an instance admin turns it on. |
 | `PAPERCLIP_CROSS_PROCESS_WORK` | (unset) | Set to `true` on all processes of a shared instance. Run-owning processes need a current dispatch lease to claim queued runs. They do not yield to the newest process. Every process, `api` included, also needs the controller instance lease, which lets peers recover a stopped process's runs and claims: with `PAPERCLIP_CONTROLLER_INSTANCE_LEASE=off`, startup fails. For a persistent instance directory, this also enables PostgreSQL work notifications. |
 | `PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS` | (unset) | Read only when `PAPERCLIP_CROSS_PROCESS_WORK=true`, and then required. Comma-separated `host:port` or `host:port/database` entries naming every database endpoint the server connects to. Each listed endpoint must reach PostgreSQL directly, with no transaction or session pooler. Startup fails when the list is missing or does not name an endpoint in use. On Supabase, list `db.<project-ref>.supabase.co:5432`, never a `*.pooler.supabase.com` host or port 6543. |
 | `PAPERCLIP_CONNECTION_CONTENT_DELETION` | (off) | Deletion of what agents read through connections. Off unless set to the exact text `on`. While it is off nothing is deleted and no deletion is queued: Delete data is refused and its button is hidden, and no run log, run record, run event or saved response is touched. If a Google Workspace connection's access ends (grant revoked, connection removed, member removed, instance removed, or Google reports access ended), or a user asks for a deletion, a task is raised at once for the agent named in `PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS`, and that agent takes the case to the product owner the same hour. There is one task per connection and start while it is open: the same start again for that connection (another request, another grant revoked, the enrollment page read again) is recorded on the connection as repeated and raises no second task; a different start raises its own task; instance removal is raised once per connection. The task names the connection only by the first 8 characters of its id. The case is recorded in the same transaction as the access change (if that record cannot be written, the access change fails and reports the error), and the connection content deletion queue's worker writes its task; a task whose write fails, or waits more than 10 seconds on a lock, is tried again once 30 seconds have passed since its failure (a pass may take longer, so this is not an exact interval), without holding back other cases, and on the next start. The task-content deletion queue stays paused, and work recorded for it earlier waits; a removed task's content cleanup is still recorded, and it waits. Ordinary storage cleanup keeps running for stored files queued as files (a removed attachment's file, a deleted company's or removed task's stored files); run logs, saved responses, and stored objects queued before this change (whose kind cannot tell a file from a saved response) wait. Not covered by this setting: Google technical information retention keeps running. After 30 days it clears the error text of Google tool calls, of their tool-call events and of the task interaction results linked to them. It clears Google connections' health text and strips their catalog entries after 30 days, or at once for a removed connection, and it drops a revoked Google grant's OAuth details at once. Set `on` on every API and controller and restart them all to delete; starting any controller with `on` can process earlier waiting work, including deleting run logs. Nobody turns this on, on any server of ours, without the product owner's word in the register. Turning it on is an exception to the product owner's rule that a trace is never deleted or altered. Nobody removes or revokes the Google Workspace connection 34fa0e0f without the product owner's word. |
@@ -241,6 +242,25 @@ Daytona snapshot for future leases.
   hidden draft overrides so the server applies the existing defaults. Tasks
   launched from a workspace or parent task keep that explicit context. Hide the two
   experimental isolation toggles separately when the operator manages them.
+- `tasks.privacy` turns off new private work. The "Private task" choice on a
+  new task, "Make private" on a task, and the private switch on an open project
+  disappear, and every request that would make a task, project or channel
+  private by its own mark returns `403 settings_operator_managed`, whoever sends
+  it: a person, an agent, a plugin, or a product feature such as a responsibility
+  conversation or a project skill's test run. Nothing of a refused request is
+  saved, and an accepted plan with such a sub-task is refused whole. Only the
+  first-run welcome chat stays private. Work that inherits privacy is unchanged:
+  a task under a private task, handed off from a private chat, created by a run
+  on a private task, or filed in or moved into a private project or channel is
+  still private. Private work that already exists keeps its readers, and "Make
+  public" still works. On a private task, a repeated private mark may come only
+  with a title, a description or a move; send any other edit without it. A plan
+  that was half made when the key was set is finished by sending it again
+  without the private marks and with no other change; the sub-tasks that exist
+  stay as they are. While the key is set, every accepted plan is saved whole or
+  not at all, and a failed request on these routes is logged and reported without
+  its text. The log also keeps only the type, code and stack frames of a database
+  error, except where a log line quotes the error in words of its own.
 
 Unknown keys are logged and ignored, so one list can be rolled across a fleet
 of mixed app versions, and retired keys (like `instance.heartbeats`, whose
@@ -272,7 +292,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference`). The operator value substitutes for the
+`feedbackDataSharingPreference` and `reasoningDisplayDefault`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -285,6 +305,10 @@ Example: `PAPERCLIP_SETTING_DEFAULTS='{"feedbackDataSharingPreference":"allowed"
 defaults AI feedback sharing to allowed; pairing it with
 `instance.general.feedbackDataSharingPreference` in `PAPERCLIP_HIDDEN_SETTINGS`
 also hides the control and floors value-changing writes.
+
+Example: `PAPERCLIP_SETTING_DEFAULTS='{"reasoningDisplayDefault":"folded"}'`
+folds agents' reasoning in chats for everyone who has not set "Show reasoning"
+for that agent. A person's own choice wins. Without it, reasoning shows Inline.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy

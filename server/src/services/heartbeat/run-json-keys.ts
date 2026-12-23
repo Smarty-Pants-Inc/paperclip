@@ -19,12 +19,26 @@ type JsonObjectColumn = typeof heartbeatRuns.resultJson | typeof heartbeatRuns.c
  * boolean, JSON null) has none of the keys and reads as null. Property reads on
  * the result therefore see what they would have seen on the whole value. The
  * result is typed with only these keys.
+ *
+ * `within` narrows a picked key's own object the same way, for a key such as
+ * `paperclipWake` that carries the task's whole thread. A picked value that is
+ * not an object is returned as it is stored.
  */
-export function heartbeatRunJsonKeys<const K extends string>(column: JsonObjectColumn, keys: readonly [K, ...K[]]) {
+export function heartbeatRunJsonKeys<const K extends string>(
+  column: JsonObjectColumn,
+  keys: readonly [K, ...K[]],
+  within: { readonly [P in NoInfer<K>]?: readonly [string, ...string[]] } = {},
+) {
   // The keys are code constants; inline them so the statement text is stable.
-  const list = sql.raw(keys.map((key) => `'${key.replaceAll("'", "''")}'`).join(", "));
+  const literal = (key: string) => `'${key.replaceAll("'", "''")}'`;
+  const list = sql.raw(keys.map(literal).join(", "));
+  const nested = (Object.entries(within) as [string, readonly string[]][]).map(([key, inner]) =>
+    `when picked.key = ${literal(key)} and jsonb_typeof(picked.value) = 'object' then (
+        select coalesce(jsonb_object_agg(part.key, part.value), '{}'::jsonb)
+        from jsonb_each(picked.value) as part where part.key in (${inner.map(literal).join(", ")}))`);
+  const value = sql.raw(nested.length > 0 ? `case ${nested.join(" ")} else picked.value end` : "picked.value");
   return sql`case jsonb_typeof(${column})
-    when 'object' then (select coalesce(jsonb_object_agg(picked.key, picked.value), '{}'::jsonb)
+    when 'object' then (select coalesce(jsonb_object_agg(picked.key, ${value}), '{}'::jsonb)
       from jsonb_each(${column}) as picked where picked.key in (${list}))
     when 'string' then ${column}
     else null end`.mapWith((value: unknown) => column.mapFromDriverValue(value) as { [P in K]?: unknown } | null);

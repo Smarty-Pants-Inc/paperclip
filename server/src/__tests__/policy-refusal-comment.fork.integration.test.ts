@@ -53,7 +53,7 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
       const { db, companyId, issueId, agentId } = t;
       const question = scenario !== "confirmation";
       const card = await issueThreadInteractionService(db).create({ id: issueId, companyId }, question ? {
-        kind: "ask_user_questions", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?",
+        kind: "ask_user_questions", resolverPolicy: "anyone", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?",
           selectionMode: "single", required: true, options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
       } : { kind: "request_confirmation", continuationPolicy: "wake_assignee_on_accept", payload: { version: 1, prompt: "Use the current report?" } }, { agentId });
       expect(card.effectiveResolverPolicy).toBe("anyone");
