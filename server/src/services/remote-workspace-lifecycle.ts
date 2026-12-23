@@ -103,7 +103,12 @@ export async function cleanupRemoteWorkspaceAllocation(input: {
     if (!destroyed(stored)) {
       const released = await input.destroyLease({ companyId: workspace.companyId, workspaceId: workspace.id,
         leaseId: location.leaseId, environmentId: location.environmentId, providerLeaseId: location.providerLeaseId });
-      if (!destroyed(released)) throw new Error("remote_workspace_cleanup_unconfirmed");
+      // Fork: Boat answers a destroy with exactly `stopped`: the box has ended and Boat keeps its disk, so no later destroy can answer
+      // anything else. The files are in the committed save checked above. The claim cleared any earlier receipt, so this one answers
+      // this destroy. Every other provider must still prove the destroy.
+      const stoppedAndKept = released?.provider === "boat" && hasRemoteTerminationReceipt(released)
+        && (released.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "stopped";
+      if (!destroyed(released) && !stoppedAndKept) throw new Error("remote_workspace_cleanup_unconfirmed");
     }
     await input.db.update(executionWorkspaces)
       .set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,location}', 'null'::jsonb)`, updatedAt: new Date() })
