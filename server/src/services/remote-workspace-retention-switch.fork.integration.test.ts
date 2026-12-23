@@ -63,7 +63,7 @@ beforeEach(async () => {
 type Saved = Awaited<ReturnType<typeof save>>;
 type Row = typeof snapshots.$inferSelect;
 /** A save as the product makes and stores it. A replaced one is due unless the test says otherwise. */
-async function save(workspaceId: string, generation: number, parent: Saved | null, change: Partial<Row> = {}) {
+async function save(workspaceId: string, generation: number, parent: Pick<Row, "id"> | null, change: Partial<Row> = {}) {
   const { id } = await beginWorkspaceSnapshot(db, { companyId, workspaceId, generation, epoch: generation, operationId: randomUUID(),
     parentSnapshotId: parent?.id ?? null });
   const bytes = randomBytes(4096), archivePath = path.join(root, id);
