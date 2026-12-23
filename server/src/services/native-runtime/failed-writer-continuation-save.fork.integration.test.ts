@@ -94,8 +94,10 @@ describe("a fresh continuation never hands on a failed native writer's workspace
   /** The task's last save, as an earlier turn left it: its record and its object in the store. */
   async function storeLastSave(f: Writer) {
     const objectKey = `${f.companyId}/workspace-snapshots/${f.workspaceId}/${f.snapshotId}/archive`;
+    const [operation] = await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.workspaceId, issueId: f.issueId,
+      phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date() }).returning();
     await db.insert(executionWorkspaceSnapshots).values({ id: f.snapshotId, companyId: f.companyId, executionWorkspaceId: f.workspaceId,
-      sourceRunId: f.predecessorRunId, sourceOperationId: randomUUID(), generation: 1, epoch: EPOCH - 1, status: "committed", objectKey,
+      sourceRunId: f.predecessorRunId, sourceOperationId: operation!.id, generation: 1, epoch: EPOCH - 1, status: "committed", objectKey,
       sha256: "c".repeat(64), byteSize: 100, key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
     await getStorageService().putFile({ companyId: f.companyId, namespace: "workspace-snapshots", originalFilename: null, objectKey,
       contentType: "application/octet-stream", body: Buffer.alloc(100) });

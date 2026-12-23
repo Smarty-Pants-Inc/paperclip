@@ -277,12 +277,18 @@ export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string
   return { ...authority, workspaceId: workspace.id };
 }
 
-/** Fork: the failed start left no record of the task's folder, and nothing else speaks against that folder: no files of that start under
- * recovery or in need of a repair, none saved the older way, no sandbox of it that is still in use or could not be cleaned up. */
-async function neverReachedFolder(db: Db, source: typeof heartbeatRuns.$inferSelect, holds: { cause: string | null; evidence: Record<string, unknown> | null }[]) {
-  if (source.runnerProfileJson?.remoteWorkspace != null || source.runnerProfileJson?.nativeWorkspaceSync != null
-    || sourceNeedsWorkspaceRepair(null, source.resultJson)
+/** Fork: the two reasons why the checks above found no folder to go on in although the task has its own: the failed start left no record of
+ * one, or it still holds this very folder, with files that are not saved. A message waits for them there, or goes on from the last save, and
+ * so does Retry. Any other reason stands: files of that start under recovery or in need of a repair, files saved the older way, work in
+ * another folder, a sandbox of a start without a record that is still in use or could not be cleaned up. */
+async function ownFolderIsOnlyMissed(db: Db, source: typeof heartbeatRuns.$inferSelect, holds: { cause: string | null; evidence: Record<string, unknown> | null }[],
+  own: { workspaceId: string; writerRunId: string | null }) {
+  if (source.runnerProfileJson?.nativeWorkspaceSync != null || sourceNeedsWorkspaceRepair(null, source.resultJson)
     || holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) || sourceNeedsWorkspaceRepair(hold.cause, null))) return false;
+  if (source.runnerProfileJson?.remoteWorkspace != null) {
+    const reference = remoteWorkspaceRunReferenceSchema.safeParse(source.runnerProfileJson.remoteWorkspace);
+    return reference.success && reference.data.workspaceId === own.workspaceId && own.writerRunId === source.id;
+  }
   const [open] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, source.companyId),
     eq(environmentLeases.heartbeatRunId, source.id), or(isNull(environmentLeases.releasedAt), eq(environmentLeases.cleanupStatus, "failed")))).limit(1);
   return !open;
@@ -647,9 +653,9 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         });
         return readiness;
       }
-      // Fork: the failed start left no record of the task's saved folder. That is no reason for another one. Every other reason stands.
+      // Fork: the task's own saved folder, if only one of two named reasons kept it out above. Every other reason stands.
       const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source, retry: true });
-      if (own && (await neverReachedFolder(db, source, holds)
+      if (own && (await ownFolderIsOnlyMissed(db, source, holds, own)
         || await admittedToOwnFolder(db, { companyId: run.companyId, issueId, retryRequestId: wake.id, workspaceId: own.workspaceId }))) return asMessage();
     }
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(

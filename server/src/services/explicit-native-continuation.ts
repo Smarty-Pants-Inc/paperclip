@@ -862,7 +862,7 @@ export async function admitExplicitNativeContinuation(input: {
     // this same step: until then it holds the folder.
     const own = sourceRunIds.size === 1 && freshCandidates.every(candidate => candidate.remote)
       ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run,
-        retry: Boolean(input.taskRetryRequestId), seen: input.savedFolder === undefined && input.dryRun ? null : input.savedFolder }) : null;
+        retry: Boolean(input.taskRetryRequestId), seen: input.savedFolder }) : null;
     if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) {
       givenUp = last.run; lastSaveIn = own.workspaceId; holdsFolder = own.writerRunId === last.run.id;
     }
