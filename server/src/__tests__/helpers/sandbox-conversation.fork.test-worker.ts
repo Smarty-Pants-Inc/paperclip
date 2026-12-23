@@ -26,7 +26,7 @@ export type Controller = {
   pressRetry(by: string): Promise<Run>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
-type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
+type Port = { connected?: boolean; send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
 
 /** Calls in both directions between the two processes. */
 export function channel(port: Port, handle: (name: string, args: any[]) => Promise<unknown>) {
@@ -35,7 +35,7 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
     if (message.name) {
       const answer = await handle(message.name, message.args).then(result => ({ result }),
         error => ({ error: redactSensitiveText(error instanceof Error ? error.message : String(error)) }));
-      port.send!({ id: message.id, args: [], ...answer });
+      if (port.connected) port.send!({ id: message.id, args: [], ...answer }); // A server that was killed meanwhile hears no answer.
       return;
     }
     const { resolve, reject } = asked.get(message.id)!;
