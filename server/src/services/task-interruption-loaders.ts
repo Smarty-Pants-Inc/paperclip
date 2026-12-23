@@ -1,5 +1,6 @@
 import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
-import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { latestAttemptAt } from "./native-runtime/native-run-order.fork.js";
 import { alias, union } from "drizzle-orm/pg-core";
 import {
   agents,
@@ -51,7 +52,7 @@ export function boundedJsonString(value: SQL, limit: number) {
  *
  * Uses a direct `issues.execution_run_id` live-owner join followed by chained
  * `LEFT JOIN LATERAL` probes (`native` -> `first_class` -> `legacy`) bounded by
- * `created_at >= coalesce(prior.created_at, '-infinity'::timestamptz)` so
+ * the oldest run of a full `native` window so
  * PostgreSQL pushes the timestamp floor into `heartbeat_runs_company_issue_created_idx`
  * and `heartbeat_runs_company_ctx_issue_created_idx` instead of scanning every
  * historical native run on those indexes. Also consolidates the 5 correlated
@@ -66,6 +67,9 @@ export type LoadLatestInterruptionRunsOptions = {
   terminalIssueIds?: ReadonlySet<string>;
   blockedIssueIds?: ReadonlySet<string>;
 };
+
+/** How many of a task's last-made runs can hide one that waited longer and started later. */
+const LATEST_ATTEMPT_WINDOW = 8;
 
 export async function loadLatestInterruptionRuns(
   db: Db,
@@ -101,56 +105,30 @@ export async function loadLatestInterruptionRuns(
     ),
   );
 
-  const nativeCandidate = db
-    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status })
-    .from(heartbeatRuns)
-    .where(and(
-      sql`${ownerRun.id} is null`,
-      sql`${requestedUuid} is not null`,
-      eq(heartbeatRuns.companyId, companyId),
-      eq(heartbeatRuns.nativeIssueId, requestedUuid),
-      taskAttemptCondition(),
-    ))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(1)
-    .as("native_interruption_run");
-
-  const firstClassCandidate = db
-    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status })
-    .from(heartbeatRuns)
-    .where(and(
-      sql`${ownerRun.id} is null`,
-      sql`${requestedUuid} is not null`,
-      eq(heartbeatRuns.companyId, companyId),
-      isNull(heartbeatRuns.nativeIssueId),
-      eq(heartbeatRuns.issueId, requestedUuid),
-      sql`${heartbeatRuns.createdAt} >= coalesce(${nativeCandidate.createdAt}, '-infinity'::timestamptz)`,
-      sql`(${nativeCandidate.id} is null or (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${nativeCandidate.createdAt}, ${nativeCandidate.id}))`,
-      taskAttemptCondition(),
-    ))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(1)
-    .as("first_class_interruption_run");
-
-  const bestPriorId = sql`coalesce(${firstClassCandidate.id}, ${nativeCandidate.id})`;
-  const bestPriorCreatedAt = sql`coalesce(${firstClassCandidate.createdAt}, ${nativeCandidate.createdAt})`;
-
-  const legacyCandidate = db
-    .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status })
-    .from(heartbeatRuns)
-    .where(and(
-      sql`${ownerRun.id} is null`,
-      eq(heartbeatRuns.companyId, companyId),
-      isNull(heartbeatRuns.nativeIssueId),
-      isNull(heartbeatRuns.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${requestedIssueId}`,
-      sql`${heartbeatRuns.createdAt} >= coalesce(${bestPriorCreatedAt}, '-infinity'::timestamptz)`,
-      sql`(${bestPriorId} is null or (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${bestPriorCreatedAt}, ${bestPriorId}))`,
-      taskAttemptCondition(),
-    ))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(1)
-    .as("legacy_interruption_run");
+  // Fork: the latest attempt is the start that came last, as for Retry: a run made earlier can have waited and started last.
+  // The indexes give the runs made last; only those few are put into that order, so a list of tasks stays cheap. A full
+  // first window bounds the other two, which would otherwise read past every native run of a long task.
+  // Columns made by an expression are named with their table: the query builder leaves it out, and two tables have them.
+  const latestOf = (name: string, ofTask: SQL | undefined, prior?: { id: SQLWrapper; at: SQLWrapper }) => {
+    const own = (column: string) => sql.raw(`"${name}s"."${column}"`);
+    const made = db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, madeAt: sql`${heartbeatRuns.createdAt}`.as("made_at"),
+      startedAt: latestAttemptAt().as("attempt_at") }).from(heartbeatRuns)
+      .where(and(sql`${ownerRun.id} is null`, eq(heartbeatRuns.companyId, companyId), ofTask, taskAttemptCondition()))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(LATEST_ATTEMPT_WINDOW).as(`${name}s`);
+    return db.select({ id: made.id, status: made.status, at: sql`${own("attempt_at")}`.as("latest_at"),
+      floor: sql`case when count(*) over () = ${LATEST_ATTEMPT_WINDOW} then min(${own("made_at")}) over () end`.as("made_floor") }).from(made)
+      .where(prior && sql`(${prior.id} is null or (${own("attempt_at")}, ${made.id}) > (${prior.at}, ${prior.id}))`)
+      .orderBy(desc(own("attempt_at")), desc(own("made_at")), desc(made.id)).limit(1).as(name);
+  };
+  const latestAt = (name: string) => sql.raw(`"${name}"."latest_at"`);
+  const nativeCandidate = latestOf("native_interruption_run",
+    and(sql`${requestedUuid} is not null`, eq(heartbeatRuns.nativeIssueId, requestedUuid)));
+  const sinceFloor = sql`${heartbeatRuns.createdAt} >= coalesce("native_interruption_run"."made_floor", '-infinity'::timestamptz)`;
+  const firstClassCandidate = latestOf("first_class_interruption_run",
+    and(sql`${requestedUuid} is not null`, isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, requestedUuid), sinceFloor), { id: nativeCandidate.id, at: latestAt("native_interruption_run") });
+  const legacyCandidate = latestOf("legacy_interruption_run",
+    and(isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${requestedIssueId}`, sinceFloor),
+    { id: sql`coalesce(${firstClassCandidate.id}, ${nativeCandidate.id})`, at: sql`coalesce(${latestAt("first_class_interruption_run")}, ${latestAt("native_interruption_run")})` });
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
   const selectedRunStatus = sql<string>`coalesce(${ownerRun.status}, ${legacyCandidate.status}, ${firstClassCandidate.status}, ${nativeCandidate.status})`;

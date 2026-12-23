@@ -26,6 +26,7 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { attemptStartedAt } from "./native-runtime/native-run-order.fork.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
@@ -227,7 +228,7 @@ export async function retireSupersededTaskRetry(db: Db, input: {
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  )).orderBy(desc(attemptStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
@@ -397,8 +398,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`), taskAttemptCondition()))
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
-        and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
-        desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+        and (${heartbeatRuns.status} in ('queued', 'scheduled_retry') or ${liveExecutionOwnerCondition(issue.companyId, issue.id)}) then 0 else 1 end`] : []),
+        // Fork: the attempt that started last. A waiting run counts when the person saw it: the task's page shows it first.
+        desc(attemptStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     // A click on the scheduled run itself coalesces into it. Once Stop's startupCancellation fence commits,
     // promotion refuses the run (run-dispatch postgres adapter), so the click is stale. Same predicate as that guard.
     const startupFence = latest?.resultJson?.startupCancellation;
@@ -740,7 +742,7 @@ async function continueRefusedTaskChatRetry(db: Db, wake: typeof agentWakeupRequ
       startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, wake.companyId), or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`), taskAttemptCondition()))
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      .orderBy(desc(attemptStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     if (latest?.id !== intent.sourceRunId || !latest.finishedAt) return false;
     if (intent.initiatedBy) {
       const [joined] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
