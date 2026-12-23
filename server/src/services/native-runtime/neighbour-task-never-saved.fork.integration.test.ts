@@ -6,11 +6,12 @@ import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environments, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { environmentLeases, environments, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "And what about May?";
 
@@ -25,6 +26,14 @@ describeEmbeddedPostgres("a saved task beside one without a save that opens, in 
   });
   afterEach(async () => { Object.assign(onlyCopyWait, usual); await t?.close(); }, 180_000);
 
+  /** A second task of the same agent in the same folder. */
+  async function neighbourTask() {
+    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId)), other = randomUUID();
+    await t.db.insert(issues).values({ id: other, companyId: t.companyId, title: "Another matter", status: "in_progress", priority: "medium", assigneeAgentId: t.agentId,
+      responsibleUserId: t.owner, createdByUserId: t.owner, projectId: task!.projectId, executionWorkspaceId: task!.executionWorkspaceId,
+      executionWorkspacePreference: "reuse_existing", executionWorkspaceSettings: task!.executionWorkspaceSettings });
+    return other;
+  }
   const saves = async (issueId: string) => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, issueId))).map(row => row.status);
 
   boxIt.each((["never saved", "saved, and the save is damaged"] as const).flatMap(neighbour => ["no longer fits its settings", "answers its wake with expired", "does not start"].map(how => [how, neighbour] as const)))(
@@ -33,11 +42,7 @@ describeEmbeddedPostgres("a saved task beside one without a save that opens, in 
     const first = (await t.drain()).at(-1)!;
     expect(first.status, first.error ?? "first turn").toBe("succeeded");
     await expect.poll(() => saves(t.issueId), { timeout: 15_000 }).toEqual(["current"]);
-    const [box] = [...t.boxes.keys()], other = randomUUID();
-    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
-    await t.db.insert(issues).values({ id: other, companyId: t.companyId, title: "Another matter", status: "in_progress", priority: "medium", assigneeAgentId: t.agentId,
-      responsibleUserId: t.owner, createdByUserId: t.owner, projectId: task!.projectId, executionWorkspaceId: task!.executionWorkspaceId,
-      executionWorkspacePreference: "reuse_existing", executionWorkspaceSettings: task!.executionWorkspaceSettings });
+    const [box] = [...t.boxes.keys()], other = await neighbourTask();
     // From the other task's turn on, or once that is saved, no save gets out of this sandbox.
     let closed = neighbour === "never saved";
     let refused = 0;
@@ -85,5 +90,43 @@ describeEmbeddedPostgres("a saved task beside one without a save that opens, in 
     else expect.soft(told).toEqual(["New session · Earlier messages are still available."]);
     expect([...t.boxes.keys()].filter(id => id !== box), "in another sandbox").toHaveLength(1);
     expect(t.boxes.has(box!), "the only copy of the other task's turn is there").toBe(true);
+  }, 240_000);
+
+  // The other way round: the task that worked there last is saved, and the only copy of this one's last answer is in the sandbox.
+  boxIt("waits for the sandbox with its own last answer when the other task there is saved", async () => {
+    Object.assign(onlyCopyWait, { ms: 60_000, everyMs: 4_000 });
+    await t.say("Check March.");
+    const first = (await t.drain()).at(-1)!, [box] = [...t.boxes.keys()];
+    await expect.poll(() => saves(t.issueId), { timeout: 15_000 }).toEqual(["current"]);
+    t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/");
+    await t.say("Check April too.");
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    // Nobody writes for a while: the sandbox is stopped, and the session that could not be saved is closed.
+    await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, box!));
+    await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(box!); }, { timeout: 60_000, interval: 1_000 }).toBe(false);
+    await expect.poll(async () => {
+      const { closed, busy, failed } = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      return closed + busy + failed;
+    }, { timeout: 60_000, interval: 1_000 }).toBe(0);
+    t.provider.refuse = () => false;
+    const other = await neighbourTask();
+    t.workOn(other);
+    await t.say("Another matter.");
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    await expect.poll(() => saves(other), { timeout: 15_000 }).toEqual(["current"]);
+    expect([...t.boxes.keys()], "both work in one sandbox").toEqual([box]);
+    // One of the two at a time: the server has let the other task's session go.
+    expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
+    let asked = 0;
+    t.provider.resume = () => ++asked <= 2 ? "expired" : undefined as never;
+    t.provider.inspect = () => "active";
+    t.workOn(t.issueId);
+    await t.say(WORDS);
+    const last = (await t.drain()).at(-1)!;
+    expect(last.status, last.error ?? "").toBe("succeeded");
+    expect(asked, "asked again").toBe(3);
+    expect(last.nativeSessionId, "its own conversation").toBe(first.nativeSessionId);
+    expect((await t.turns()).at(-1)!.before, "it knows both turns").toBe(2);
+    expect([...t.boxes.keys()], "in its own sandbox").toEqual([box]);
   }, 240_000);
 });

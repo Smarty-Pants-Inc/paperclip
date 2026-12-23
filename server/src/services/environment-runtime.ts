@@ -2724,7 +2724,9 @@ function createSandboxEnvironmentDriver(
           if (!providerLease && askedForResume && canWait()) {
             // Fork: no older save counts yet while the newest answer is only in that sandbox (last-saved-turn.fork.ts).
             const { newestAnswerIsOnlyInSandbox } = await import("./native-runtime/last-saved-turn.fork.js");
-            const isStillNeeded = () => newestAnswerIsOnlyInSandbox(db, reusableLease);
+            // Its last lease can be another task's in the same folder: then either of the two can have its newest answer only there.
+            const isStillNeeded = async () => await newestAnswerIsOnlyInSandbox(db, reusableLease)
+              || reusableLease.issueId !== input.issueId && !await leavesConversation() && await newestAnswerIsOnlyInSandbox(db, { ...reusableLease, issueId: input.issueId });
             if (noSaveForReplacement && !await seenDestroyed()) await waitForSandbox();
             else if (await isStillNeeded() && !await seenDestroyed()) await waitForSandbox(isStillNeeded);
           }
