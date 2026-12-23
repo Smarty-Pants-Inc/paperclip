@@ -21,6 +21,7 @@ export function agentRunAuthenticationQuery(db: Db, input: AgentRunAuthenticatio
     contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
       'conversationMode', ${heartbeatRuns.contextSnapshot}->'conversationMode'
     )`,
+    executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
     ...requestRunIdentityFields,
     linkThreadId: runLinkThreadId,
   }).from(heartbeatRuns).where(and(

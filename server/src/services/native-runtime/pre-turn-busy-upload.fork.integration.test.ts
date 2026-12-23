@@ -72,6 +72,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   /** The server's own periodic work, with every wait it recorded already over. */
   async function pass(due?: Map<string, number>, stopBeforeDelivery = false) {
     const last = (await t.runs()).at(-1)!;
+    // File recovery works in real time and has half an hour. Let it end before the clock moves on, or the task gives it up.
+    await expect.poll(async () => (await t.holds()).filter(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "running").length,
+      { timeout: 30_000 }).toBe(0);
     // A pass can observe a save still running and set the next check relative
     // to its supplied clock. Advance to that deadline, not the previous pass.
     const signIn = last.errorCode === "runner_ingress_startup_failed";
@@ -190,6 +193,37 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(t.boxes.size).toBe(2);
     await expectSameConversation(first);
   }, 240_000);
+
+  boxIt("does not retire or retry a refused upload after another controller takes ownership", async () => {
+    await firstTurn();
+    const opened = await t.opens(), turns = await t.turns();
+    const owner = randomUUID();
+    let generation: number | undefined;
+    let refusals = 0;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction !== "in" || !to.includes("/sessions/")) return false;
+      if (++refusals === 1) {
+        const source = (await t.runs()).at(-1)!;
+        const [moved] = await t.db.update(nativeRunFinalizations).set({ leaseOwner: owner,
+          controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1` })
+          .where(sql`${nativeRunFinalizations.runId} = ${source.id} and ${nativeRunFinalizations.phase} = 'observed'
+            and ${nativeRunFinalizations.leaseOwner} is not null and ${nativeRunFinalizations.runnerRetirement} is null`)
+          .returning({ generation: nativeRunFinalizations.controllerGeneration });
+        generation = moved?.generation;
+      }
+      return true;
+    };
+    await t.say(WORDS, { refreshTools: true });
+    const runs = await t.drain();
+    expect(runs).toHaveLength(2);
+    const [row] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runs[1]!.id));
+    expect(generation).toBeDefined();
+    expect(row).toMatchObject({ leaseOwner: owner, controllerGeneration: generation, runnerRetirement: null });
+    expect(refusals).toBe(1);
+    expect(await t.opens()).toEqual(opened);
+    expect(await t.turns()).toEqual(turns);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 120_000);
 
   boxIt.each([undefined, 93_000, "recovered folder"] as const)("keeps the conversation when the upload at the start is refused twice in a row, delay: %s", async mode => {
     const first = await firstTurn();
