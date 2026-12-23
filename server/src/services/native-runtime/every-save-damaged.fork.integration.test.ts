@@ -5,12 +5,13 @@ import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { environmentLeases, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Please go on.";
 
@@ -170,6 +171,40 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       expect(notices).toEqual([NEW]);
       expect(await cleanUp(t, box!)).toEqual({ there: true, runs: false, others: 1 });
     } finally { Object.assign(onlyCopyWait, usual); await t.close(); }
+  }, 300_000);
+
+  // An earlier conversation of the task has a good save. That says nothing about the one that the person is in.
+  boxIt.each(["damaged", "gone from the store"])("keeps the disk of a sandbox that no longer fits when the save of its last conversation is %s and an older conversation's is good", async how => {
+    const t = await refusingSandboxTask(fixture);
+    try {
+      resetBacklogContinuationPacingForTests(t.db);
+      const saves = async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(row => row.status === "current");
+      const turn = async (words: string, context = {}) => {
+        await t.say(words, context);
+        const run = (await t.drain()).at(-1)!;
+        expect(run.status, run.error ?? words).toBe("succeeded");
+        expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
+        return run;
+      };
+      const older = await turn("Check March."), newest = await turn("Check April in a new conversation.", { forceFreshSession: true });
+      expect(newest.nativeSessionId).not.toBe(older.nativeSessionId);
+      expect((await saves()).map(row => row.runId).sort(), "each conversation has its save").toEqual([older.id, newest.id].sort());
+      const [box] = [...t.boxes.keys()];
+      expect(t.boxes.size, "both in one sandbox").toBe(1);
+      for (const { runId, reference } of await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))) {
+        if (runId !== newest.id) continue;
+        const object = `${process.env.PAPERCLIP_STORAGE_S3_ENDPOINT}/${process.env.PAPERCLIP_STORAGE_S3_BUCKET}/${(reference as { objectKey: string }).objectKey}`;
+        expect((await fetch(object, how === "damaged" ? { method: "PUT", body: "damaged" } : { method: "DELETE" })).ok).toBe(true);
+      }
+      for (const name of readdirSync(t.controller, { recursive: true }).map(String)) {
+        if (name.includes("failover-backups") && name.endsWith("runner-state.json")) writeFileSync(join(t.controller, name), "{}");
+      }
+      await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+      await t.say(WORDS);
+      const { seen } = await answered(t, 0);
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(await cleanUp(t, box!), seen).toEqual({ there: true, runs: false, others: 1 });
+    } finally { await t.close(); }
   }, 300_000);
 
   boxIt.each(["damaged", "gone from the store"])("answers the person's message in a new conversation when every save is %s", async how => {

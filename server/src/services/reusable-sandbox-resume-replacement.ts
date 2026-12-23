@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, type PluginEnvironmentLeaseObservation, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -6,7 +6,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
+import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -307,6 +307,24 @@ export async function anySaveOpens(db: Db, lease: EnvironmentLease): Promise<boo
       .catch(error => { if (isDamagedSave(error)) return false; throw error; })) return true;
   }
   return false;
+}
+
+/**
+ * Fork: whether the last turn of each of these conversations can be opened without the sandbox that made these saves. It is asked
+ * for that very save, or for a later one of the same conversation, which went on elsewhere. A good save of another conversation
+ * of the task says nothing about it.
+ */
+export async function lastTurnsOpen(db: Db, lease: Pick<EnvironmentLease, "companyId" | "providerLeaseId">, turns: { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]): Promise<boolean> {
+  const notDamaged = (error: unknown) => { if (isDamagedSave(error)) return false; throw error; };
+  const storage = durableNativeHarnessStorage();
+  for (const { stamp, lastTurn } of turns) {
+    if (await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId, stamp, providerLeaseId: lease.providerLeaseId! }).catch(notDamaged)) continue;
+    const [newer] = storage ? await db.select({ manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, lease.companyId),
+      eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.status, "current"), gt(nativeHarnessBackups.createdAt, lastTurn))) : [];
+    if (!newer || newer.manifestSha256 === stamp.manifestSha256 || !await verifyDurableNativeHarnessBackup({ db, storage: storage!, companyId: lease.companyId,
+      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256 }).catch(notDamaged)) return false;
+  }
+  return true;
 }
 
 /** Fork: how long a sandbox is asked for what only it holds of a conversation while its provider does not say that it is gone, and how often. */

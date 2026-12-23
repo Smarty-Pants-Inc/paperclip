@@ -34,6 +34,7 @@ import {
   reusableSandboxBackupState,
   warmSaveDeadline,
   anySaveOpens,
+  lastTurnsOpen,
   waitForOnlyCopy,
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
@@ -2011,7 +2012,7 @@ function createSandboxEnvironmentDriver(
       const stored = await environmentsSvc.getLeaseById(lease.id);
       const turns = input.heartbeatRunId && stored && (stored.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined)?.adapterType === "paperclip_runner"
         ? await turnsInSandbox(db, stored) : "none";
-      const onlyCopy = turns === "saved" && !await anySaveOpens(db, stored!); // A damaged save is none.
+      const onlyCopy = typeof turns === "object" && !await lastTurnsOpen(db, stored!, turns); // A damaged save is none.
       if (turns === "only here" || onlyCopy) {
         if (!await retireReplacedReusableSandboxLease({ db, lease: stored!, companyId: stored!.companyId, heartbeatRunId: input.heartbeatRunId!, onlyCopy })) {
           throw conflict("Reusable sandbox lease ownership changed during replacement.");
