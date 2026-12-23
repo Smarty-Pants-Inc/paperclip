@@ -15,6 +15,10 @@ function createSql() {
   return postgres(config.database.connectionString, { max: 1 });
 }
 
+/** The server saves once more by itself when a hold comes from an older way of saving, and offers no Retry until then. This hold is a current one. */
+const capturePolicyVersion = Number(/REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = (\d+)/
+  .exec(fs.readFileSync("server/src/services/remote-workspace-snapshot-archive.ts", "utf8"))![1]);
+
 /** Seed a failed remote-workspace save whose only recovery blocker is a missing Git object. */
 async function seedGitObjectMissingHold(sql: SqlClient, input: {
   companyId: string;
@@ -79,7 +83,7 @@ async function seedGitObjectMissingHold(sql: SqlClient, input: {
   `;
   const generationId = randomUUID();
   const systemRecovery = {
-    schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3,
+    schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion,
     sourceRunId: runId, revision: 6, generationId, intentId: null, phase: "preserve_files",
     state: "exhausted", attemptId: null, attempts: 6, retriesUsed: 5,
     firstFailureAt: now.getTime() - 60 * 60_000, nextAttemptAt: null,
