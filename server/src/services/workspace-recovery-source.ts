@@ -27,20 +27,45 @@ export function workspaceSourceBindingFailure(reason: WorkspaceSourceVerificatio
 
 export class WorkspaceSourceInspectionLimit extends Error {}
 
-// A resolved hold that a sibling's save settled has nothing left to recover,
-// so it is never selected again, even when it names a historical source.
-export function workspaceRecoverySourceEligible(includeCompleted = false) {
-  const actionEligible = sql`(${issueRecoveryActions.status} in ('active', 'escalated') or
-    (${issueRecoveryActions.status} = 'cancelled'
-      and ${inArray(issueRecoveryActions.cause, workspaceExportCauses)}
-      and jsonb_typeof(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}') = 'array'
-      and ${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}' <> '[]'::jsonb) or
+// Discovery, adoption and a worker holding an earlier candidate must agree.
+// A resolved-but-blocked file obligation and a historical maintenance record
+// created without a disposition still own files. A closed hold does not regain
+// that authority just because backfill attached its historical source.
+export function workspaceRecoveryActionEligible() {
+  const runId = sql`${issueRecoveryActions.evidence}->>'runId'`;
+  // Request IDs survive completion and exhaustion for idempotency. Only an
+  // outstanding receipt authorizes a save independently of the closed hold.
+  const requested = sql`(${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' in ('queued', 'recovering')
+    and jsonb_typeof(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}') = 'array'
+    and ${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}' <> '[]'::jsonb)`;
+  return sql`(${issueRecoveryActions.status} in ('active', 'escalated') or
+    (${issueRecoveryActions.status} = 'cancelled' and ${inArray(issueRecoveryActions.cause, workspaceExportCauses)} and ${requested}) or
     (${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence}->'siblingWorkspaceRecovery' is null and (
-      (${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+      ${requested} or
+      (${issueRecoveryActions.outcome} = 'blocked'
+        and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
         and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
-        and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${heartbeatRuns.id}::text) or
-      (${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,schema}' = 'paperclip.historical-workspace-source.v1'
-        and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${heartbeatRuns.id}::text))))`;
+        and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${runId}) or
+      ((${issueRecoveryActions.outcome} = 'blocked' or (${issueRecoveryActions.outcome} is null and ${issueRecoveryActions.resolvedAt} is null))
+        and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,schema}' = 'paperclip.historical-workspace-source.v1'
+        and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${runId}))))`;
+}
+
+/** An action the next adoption pass can take. Export-only actions are not restore holds. */
+export function awaitingWorkspaceAdoption(source: "restore" | "restore_or_export") {
+  const restore = sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`;
+  return and(
+    workspaceRecoveryActionEligible(),
+    sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+    sql`${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
+    // Match the adoption index predicate even when PostgreSQL plans without bind values.
+    source === "restore" ? restore : or(restore,
+      sql`${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')`),
+  )!;
+}
+
+export function workspaceRecoverySourceEligible(includeCompleted = false) {
+  const actionEligible = workspaceRecoveryActionEligible();
   return and(
     sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
     includeCompleted ? sql`(${actionEligible} or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete')` : actionEligible,

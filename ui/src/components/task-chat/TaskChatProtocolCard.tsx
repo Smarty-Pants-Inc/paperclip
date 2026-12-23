@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import type { IssueThreadInteraction } from "@paperclipai/shared";
+import { useContext, useEffect, useMemo, useState } from "react";
+import { TaskChatQuestionInteractionsContext } from "./TaskChatQuestionInteractionsContext";
 import { TaskChatImageGrid } from "./TaskChatImageGrid";
 import { imageResourceSource } from "./image-resources";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
@@ -62,8 +62,7 @@ import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromDocumentSummary, subjectFromWorkProduct, workProductStateBadge } from "@/components/artifacts/v1";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
-/** Saved questions, not a provider turn's end, own whether a person can answer. */
-export const TaskChatQuestionInteractionsContext = createContext<readonly IssueThreadInteraction[]>([]);
+export { TaskChatQuestionInteractionsContext };
 
 export interface TaskChatProtocolCardProps {
   item: TaskChatProtocolItem;
@@ -716,7 +715,7 @@ function RuntimeQuestionReceipt({
         >
           <CircleHelp
             aria-hidden
-            className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+            className="tc-question-icon h-3.5 w-3.5 shrink-0 text-muted-foreground"
             data-testid="task-chat-runtime-request-icon"
           />
         </span>
@@ -989,7 +988,7 @@ function RuntimeRequestCard({
         setExpanded(event.currentTarget.open);
       }} className="group w-full" data-testid="task-chat-pending-runtime-request">
         <summary className="flex cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1"><span className="block text-xs">{title}</span><span className="block truncate">{item.prompt}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0 group-open:rotate-90" />
         </summary>

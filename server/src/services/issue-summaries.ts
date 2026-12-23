@@ -1,4 +1,5 @@
 import { issueStatusProjectionFields } from "./issue-display-status.js";
+import { hasOpenRecovery } from "./issue-blocker-attention-probe.js";
 import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
@@ -28,6 +29,9 @@ export async function listIssueSummaries(
     identifier: issues.identifier,
     status: issues.status,
     ...issueStatusProjectionFields(),
+    // Request-local hint only. The blocker reader checks the actual owner and resume state.
+    hasOpenRecovery: sql<boolean>`case when ${issues.status} = 'blocked' then
+      ${hasOpenRecovery(sql`"issues"."company_id"`, sql`"issues"."id"`)} else false end`,
     updatedAt: issues.updatedAt,
     externalConversationState: externalConversationStateSql(),
     projectId: issues.projectId,

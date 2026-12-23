@@ -559,6 +559,8 @@ function chooseHeartbeatRunResponse(input: {
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
+  /** A person's chat reads the model's final prose as the reply even when the run owns a pending card or ends yielded with its turn unfinished (the card stays the action). */
+  chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
@@ -760,7 +762,10 @@ function chooseHeartbeatRunResponse(input: {
 
   const existingText = readCommentText(input.existingComment?.body);
   if (input.nativeConversationFinalResponse) {
-    if (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished)) return {
+    // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
+    // card to present it. Without the flag, and for a task, the upstream rule holds.
+    const finalProse = input.chatProseBesideCard === true && explicitProviderFinal && !!finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+    if (!finalProse && (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished))) return {
       text: null,
       decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_conversation_response"] }),
     };
@@ -787,8 +792,12 @@ function chooseHeartbeatRunResponse(input: {
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
-  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
+  const comparableFinal = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
+    !isStructuredSemanticResultText(finalAgentText);
+  // Only this resolver proves that a saved comment holds the final. Keep the exact event
+  // on reuse so a later input handback need not repeat that comparison on stored text.
+  const existingHoldsFinal = comparableFinal && holdsWholeLines(existingText, finalAgentText);
+  const finalOutsideExisting = comparableFinal && !existingHoldsFinal &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
@@ -800,6 +809,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: answerComment.id,
+        sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
     };
@@ -810,6 +820,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: input.existingComment.id,
+        sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
     };

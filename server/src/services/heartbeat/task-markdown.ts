@@ -103,6 +103,8 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental automation conversation (enableResponsibilities): the
   // standing instructions for the agent turning one manual task into an automation.
   automationConversationGuidance?: string | null;
+  // A person's links to their primary agents in other companies: how this agent reaches them, in the link's thread and in their chat.
+  primaryAgentLinkGuidance?: string | null;
   // Experimental agent-written status (enableResponsibilities): the
   // instructions on a status update request, and the short reminder on other
   // work under a responsibility this agent reports on.
@@ -294,6 +296,9 @@ export function buildPaperclipTaskMarkdown(input: {
     }
     if (input.automationConversationGuidance) {
       lines.push("", "Automation conversation:", input.automationConversationGuidance);
+    }
+    if (input.primaryAgentLinkGuidance) {
+      lines.push("", "Primary agent links:", input.primaryAgentLinkGuidance);
     }
     if (input.responsibilityStatusUpdateGuidance) {
       lines.push("", "Status update:", input.responsibilityStatusUpdateGuidance);

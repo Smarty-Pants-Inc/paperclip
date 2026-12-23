@@ -1,3 +1,5 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
@@ -15,6 +17,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { AgentStatusBadge } from "../components/StatusBadge";
 import { agentDisplayStatus } from "../lib/agent-status-presentation";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
@@ -32,7 +35,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
+import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -204,6 +207,13 @@ export function filterOrgTree(nodes: OrgNode[], tab: FilterTab, builtInAgentIds:
 export type AgentsView = "list" | "org";
 
 export function Agents({ initialView = "list" }: { initialView?: AgentsView } = {}) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "agents");
+  if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
+  return <AgentsContent initialView={initialView} />;
+}
+
+function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = {}) {
   const agentChatPins = useAgentChatPins();
   const [query, setQuery] = useState("");
   const chartActionsRef = useRef<OrgChartActions | null>(null);
@@ -234,6 +244,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
 
   const {
     agentsQuery,
+    orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
     environmentsEnabled,
@@ -259,6 +270,8 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  const orgTreeView = useQueryView(orgTreeQuery);
+  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -476,6 +489,14 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
           No organizational hierarchy defined.
         </p>
       )}
+      {effectiveView === "org" && orgTreeView.kind === "error" && (
+        <QueryErrorState
+          error={orgTreeView.error}
+          action="load the org chart"
+          onRetry={orgTreeView.retry}
+          retrying={orgTreeView.isFetching}
+        />
+      )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>
           <ConfigureBuiltInAgentModal
@@ -637,15 +658,17 @@ function AgentMetaColumns({
   showEnvironment: boolean;
 }) {
   const model = getConfiguredModel(agent);
+  // Fork: print the model that answers; the saved name stays on hover.
+  const answer = modelAnswer(useModelAnswers(), model);
   const adapterLabel = getAdapterLabel(agentDisplayAdapterType(agent));
   return (
     <>
       <div className="w-44 min-w-0 leading-tight">
         <div
           className="truncate font-mono text-xs text-muted-foreground"
-          title={model ?? undefined}
+          title={answer ? savedNameNote(answer) : model ?? undefined}
         >
-          {model ?? "—"}
+          {answer?.shown ?? model ?? "—"}
         </div>
         <div className="truncate font-mono text-(length:--text-micro) text-muted-foreground/70" title={adapterLabel}>
           {adapterLabel}

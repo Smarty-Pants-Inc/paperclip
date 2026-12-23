@@ -939,36 +939,54 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     // binding policy; anyone else's request is refused before it writes.
     const agentSort = req.body.agentSort as AgentSecretSortChoice | undefined;
     if (agentSort !== undefined) assertSecretDefinitionAdmin(req, companyId);
+    const provider = req.body.provider ?? defaultProvider;
+    const actor = { userId: req.actor.userId ?? "board", agentId: null };
 
-    const created = await svc.create(
-      companyId,
-      {
+    // A 1Password link of a field this company already links returns that pointer; it is not a new creation.
+    const { secret: created, created: isNew } = provider === "onepassword"
+      ? await svc.linkOnePassword(companyId, {
         name: req.body.name,
-        key: req.body.key,
-        provider: req.body.provider ?? defaultProvider,
         providerConfigId: req.body.providerConfigId,
         managedMode: req.body.managedMode,
         value: req.body.value,
         description: req.body.description,
         externalRef: req.body.externalRef,
         providerVersionRef: req.body.providerVersionRef,
-        providerMetadata: req.body.providerMetadata,
-      },
-      { userId: req.actor.userId ?? "board", agentId: null },
-    );
+      }, actor)
+      : {
+        secret: await svc.create(
+          companyId,
+          {
+            name: req.body.name,
+            key: req.body.key,
+            provider,
+            providerConfigId: req.body.providerConfigId,
+            managedMode: req.body.managedMode,
+            value: req.body.value,
+            description: req.body.description,
+            externalRef: req.body.externalRef,
+            providerVersionRef: req.body.providerVersionRef,
+            providerMetadata: req.body.providerMetadata,
+          },
+          actor,
+        ),
+        created: true,
+      };
 
-    await logActivity(db, {
-      companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "secret.created",
-      entityType: "secret",
-      entityId: created.id,
-      details: { name: created.name, provider: created.provider },
-    });
+    if (isNew) {
+      await logActivity(db, {
+        companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret.created",
+        entityType: "secret",
+        entityId: created.id,
+        details: { name: created.name, provider: created.provider },
+      });
+    }
     if (agentSort !== undefined) {
-      const actor = userSecretDefinitionActivityActor(req);
-      await proposals.sortNewSecret(companyId, created.id, agentSort, { ...actor, userId: req.actor.userId ?? null });
+      const sorter = userSecretDefinitionActivityActor(req);
+      await proposals.sortNewSecret(companyId, created.id, agentSort, { ...sorter, userId: req.actor.userId ?? null });
     }
 
     res.status(201).json(created);

@@ -26,7 +26,7 @@ import {
   useTaskChatComposerTakeoverActions,
 } from "./TaskChatComposerTakeoverContext";
 import { questionImages } from "./question-images";
-import { hasTextConstraints } from "@/lib/question-card";
+import { acknowledgementOption, hasTextConstraints } from "@/lib/question-card";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
 
@@ -50,11 +50,13 @@ export interface QuestionFormProps {
   footerSlot?: ReactNode;
   id: string;
   presentation?: "default" | "decision";
-  /** A decision card's ask already is this (single) question's prompt. */
+  /** The decision heading already renders this single prompt and owns its label id. */
   promptStated?: boolean;
   questionSet: PaperclipQuestionSet;
   initialResponse?: PaperclipQuestionResponse | null;
   implicitCustomAnswer?: boolean;
+  /** Ours: a card in the older format is never drawn as a one-button acknowledgement. */
+  noAcknowledgement?: boolean;
   inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
   draftView?: QuestionView;
@@ -167,7 +169,7 @@ function SelectOption({
       aria-disabled={disabled ? "true" : undefined}
       tabIndex={disabled ? -1 : 0}
       className={cn(
-        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
+        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
           ? uiStyle("bg-foreground/5", "bg-selected")
           : recommended
@@ -269,6 +271,7 @@ function QuestionFormForRequest({
   questionSet,
   initialResponse,
   implicitCustomAnswer = false,
+  noAcknowledgement = false,
   inlineTextOption,
   draftKey,
   draftView,
@@ -357,6 +360,8 @@ function QuestionFormForRequest({
     );
   const answer = answers[question.id] ?? {};
   const selected = answer.selectedOptionIds ?? [];
+  // Ours: an acknowledgement (one option, no custom answer) is its prompt and one button.
+  const acknowledgement = inlineTextOption || noAcknowledgement ? null : acknowledgementOption(questionSet);
   const multiple = question.answerMode === "multi_select";
   const allowsCustom =
     question.answerMode !== "text" &&
@@ -463,6 +468,12 @@ function QuestionFormForRequest({
     } finally {
       setWorking(null);
     }
+  }
+
+  function acknowledge(option: { id: string }) {
+    const draft = latestDraft();
+    void submit({ ...draft, answers: { ...draft.answers, [question.id]: { selectedOptionIds: [option.id] } },
+      customActive: { ...draft.customActive, [question.id]: false } });
   }
 
   async function cancel() {
@@ -600,20 +611,22 @@ function QuestionFormForRequest({
             {question.header}
           </p>
         ) : null}
-        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
-          <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
-            {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody
-              mediaMode="render"
-              linkIssueReferences={true}
-              onImageClick={handleImageClick}
-              className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
-            >
-              {question.prompt}
-            </MarkdownBody>
-          </div>
-          {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
-            {uiRefresh ? null : " · "}{question.required ? "Required" : "Optional"}
+        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
+          {decision && promptStated ? null : (
+            <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
+              {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
+              <MarkdownBody
+                mediaMode="render"
+                linkIssueReferences={true}
+                onImageClick={handleImageClick}
+                className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
+              >
+                {question.prompt}
+              </MarkdownBody>
+            </div>
+          )}
+          {decision && !acknowledgement ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+            {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
           </span> : null}
         </div>
         {question.helpText ? (
@@ -643,7 +656,7 @@ function QuestionFormForRequest({
             imageUploadHandler={imageUploadHandler && images.stage}
             imagePreviewHandler={images.preview}
             mentions={mentions}
-            autoFocus={!decision}
+            autoFocus={!decision && Boolean(takeoverActions)}
             onUploadingChange={setInputUploading}
             onSubmit={() => {
               progressOrSubmit();
@@ -651,7 +664,7 @@ function QuestionFormForRequest({
             attachAriaLabel={`Attach image to answer for ${question.prompt}`}
           />
         </div>
-      ) : (
+      ) : acknowledgement ? null : (
         <div
           className={cn("grid grid-cols-1 gap-1.5", !decision && "mt-3")}
           role={multiple ? "group" : "radiogroup"}
@@ -787,7 +800,7 @@ function QuestionFormForRequest({
       </div>
       <DecisionCardFooter leading={footerSlot} className="mt-3">
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
-          {cancelAction ? (
+          {cancelAction && (!acknowledgement || takeoverActions) ? (
             <Button
               type="button"
               size="sm"
@@ -801,7 +814,7 @@ function QuestionFormForRequest({
               Cancel
             </Button>
           ) : null}
-          {!question.required ? (
+          {!question.required && !acknowledgement ? (
             <Button
               type="button"
               size="sm"
@@ -817,12 +830,12 @@ function QuestionFormForRequest({
             size="sm"
             data-wrap-label
             disabled={busy}
-            onClick={progressOrSubmit}
+            onClick={acknowledgement ? () => acknowledge(acknowledgement) : progressOrSubmit}
           >
             {working === "submit" ? (
               <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
             ) : null}
-            {isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
+            {acknowledgement ? acknowledgement.label : isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
           </Button>
         </div>
       </DecisionCardFooter>

@@ -1,5 +1,6 @@
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
+import { runActivityTouch } from "../run-activity-clock.js";
 import type { RunLogHandle, RunLogPublishedSpanBatch } from "../run-log-store.js";
 
 export const runSpanCountSql = sql<number>`coalesce((${heartbeatRuns.logSpanIndex}->>'spanCount')::bigint, 0)`;
@@ -78,7 +79,7 @@ export async function publishRunSpanBatches(
     ), published as (
       update ${heartbeatRuns}
       set next_event_seq = prepared.first_seq + ${count}::bigint,
-          updated_at = greatest(${heartbeatRuns.updatedAt}, now()),
+          updated_at = ${runActivityTouch(sql`now()`, "latest")},
           log_span_index = ${heartbeatRuns.logSpanIndex} || jsonb_build_object(
             'ranges', prepared.prior_ranges || prepared.indexed_ranges,
             'spanCount', ${runSpanCountSql} + ${count}::bigint,

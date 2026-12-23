@@ -212,6 +212,8 @@ type ProviderVaultForm = {
   address: string;
   mountPath: string;
   secretPathPrefix: string;
+  /** A 1Password vault's 26-character id. */
+  vaultId: string;
 };
 
 type SafeProviderErrorDetails = {
@@ -239,7 +241,15 @@ const PROVIDER_ORDER: SecretProvider[] = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "onepassword",
 ];
+
+const ONEPASSWORD_VAULT_ID_RE = /^[a-z0-9]{26}$/i;
+
+/** Whether a provider's vaults list their entries for import: the descriptor's flag. */
+function providerListsRemoteSecrets(providers: SecretProviderDescriptor[], provider: SecretProvider): boolean {
+  return providers.find((entry) => entry.id === provider)?.listsRemoteSecrets === true;
+}
 
 function defaultProviderVaultStatus(provider: SecretProvider): SecretProviderConfigStatus {
   return provider === "gcp_secret_manager" || provider === "vault" ? "coming_soon" : "ready";
@@ -263,6 +273,7 @@ function emptyProviderVaultForm(provider: SecretProvider = "local_encrypted"): P
     address: "",
     mountPath: "",
     secretPathPrefix: "",
+    vaultId: "",
   };
 }
 
@@ -309,6 +320,7 @@ function providerVaultFormFromConfig(config: CompanySecretProviderConfig): Provi
     region: providerConfigValue(config.config, "region"),
     namespace: providerConfigValue(config.config, "namespace"),
     secretNamePrefix: providerConfigValue(config.config, "secretNamePrefix"),
+    vaultId: providerConfigValue(config.config, "vaultId"),
     kmsKeyId: providerConfigValue(config.config, "kmsKeyId"),
     ownerTag: providerConfigValue(config.config, "ownerTag"),
     environmentTag: providerConfigValue(config.config, "environmentTag"),
@@ -514,6 +526,16 @@ export function getCreateProviderBlockReason(
   if (mode === "external" && provider.supportsExternalReferences === false) {
     return `${provider.label} does not support linked external references.`;
   }
+  // A link-only provider (1Password) stores nothing of its own: a link always names one of its vaults.
+  if (isLinkOnlyProvider(provider) && providerConfig?.provider !== provider.id) {
+    return `A ${provider.label} link names one of its vaults, and this company has none that is ready. Add one under Vaults.`;
+  }
+  // And that vault is a link target only while its status is `ready`, the one status the server accepts for a link, a
+  // binding or a read. An allow-list: a vault in `warning`, or in any status but `ready`, is no link target.
+  if (isLinkOnlyProvider(provider) && providerConfig && providerConfig.status !== "ready") {
+    return getProviderConfigBlockReason(providerConfig) ??
+      `This ${provider.label} vault's status is ${providerConfig.status.replace("_", " ")}, and a ${provider.label} link needs one that is ready.`;
+  }
   const selectedProviderConfigBlockReason = providerConfig?.provider === provider.id
     ? getProviderConfigBlockReason(providerConfig)
     : null;
@@ -604,6 +626,21 @@ export function findCreateProviderReplacement({
   );
 }
 
+/** A provider that links existing entries but never stores a value Paperclip is given, such as 1Password. */
+export function isLinkOnlyProvider(provider: SecretProviderDescriptor | null | undefined): boolean {
+  return provider?.supportsManagedValues === false && provider.supportsExternalReferences !== false;
+}
+
+/**
+ * The form's mode once a vault is chosen: a link-only vault links an existing entry, and a vault that cannot link
+ * stores a value. Chosen together with the vault, so the form never falls back to another vault for the wrong mode.
+ */
+export function createModeForVault(provider: SecretProviderDescriptor | null | undefined, mode: CreateMode): CreateMode {
+  if (isLinkOnlyProvider(provider)) return "external";
+  if (mode === "external" && provider?.supportsExternalReferences === false) return "managed";
+  return mode;
+}
+
 export interface CreateVaultOption {
   value: string;
   provider: SecretProvider;
@@ -630,7 +667,9 @@ export function buildCreateVaultOptions(input: {
   const options: CreateVaultOption[] = [];
   const defaultLocalConfigId = getSelectableProviderConfig(input.providerConfigs, "local_encrypted")?.id ?? "";
   for (const provider of input.providers) {
-    const builtInBlockReason = getCreateProviderBlockReason(provider, input.mode, input.health, null);
+    // Choosing a link-only vault also chooses linking, so it is offered by what linking needs.
+    const mode = isLinkOnlyProvider(provider) ? "external" : input.mode;
+    const builtInBlockReason = getCreateProviderBlockReason(provider, mode, input.health, null);
     // Once a provider has a usable vault, new secrets for it always go to a
     // vault, so its built-in storage is not a choice the form can honor.
     const hasUsableVault = Boolean(getSelectableProviderConfig(input.providerConfigs, provider.id));
@@ -655,7 +694,7 @@ export function buildCreateVaultOptions(input: {
         label: `${config.displayName} · ${vaultKindLabel(input.providers, provider.id)}${config.id === defaultLocalConfigId ? " (default)" : ""}`,
         blockReason:
           getProviderConfigBlockReason(config) ??
-          getCreateProviderBlockReason(provider, input.mode, input.health, config),
+          getCreateProviderBlockReason(provider, mode, input.health, config),
       });
     }
   }
@@ -705,6 +744,8 @@ function buildProviderVaultConfig(form: ProviderVaultForm): Record<string, unkno
         mountPath: compact(form.mountPath),
         secretPathPrefix: compact(form.secretPathPrefix),
       };
+    case "onepassword":
+      return { vaultId: form.vaultId.trim() };
     default:
       return {};
   }
@@ -797,6 +838,9 @@ export function Secrets() {
     retry: (count, error) => !(error instanceof ApiError && (error.status === 401 || error.status === 403)) && count < 2,
   });
   const canSortForAgents = agentBindingPolicyQuery.isSuccess;
+  // Whether the person chose the vault themselves. The form's fallback never replaces that choice, even when the vault
+  // cannot be used: the form keeps it, says why and blocks submit until another vault is chosen.
+  const [createVaultChosen, setCreateVaultChosen] = useState(false);
   const [createForm, setCreateForm] = useState({
     name: "",
     key: "",
@@ -951,12 +995,17 @@ export function Secrets() {
     () => providerConfigs.find((config) => config.id === rotateProviderConfigId) ?? null,
     [providerConfigs, rotateProviderConfigId],
   );
-  const createProviderBlockReason = getCreateProviderBlockReason(
-    selectedCreateProvider,
-    createMode,
-    providerHealthQuery.data ?? null,
-    selectedCreateProviderConfig,
-  ) ?? getProviderConfigBlockReason(selectedCreateProviderConfig);
+  // A vault the person chose that has since been removed stays chosen, and the form says it is gone.
+  const createChosenVaultGone =
+    createVaultChosen && Boolean(createForm.providerConfigId) && !selectedCreateProviderConfig;
+  const createProviderBlockReason = createChosenVaultGone
+    ? "The vault you chose is no longer available."
+    : getCreateProviderBlockReason(
+      selectedCreateProvider,
+      createMode,
+      providerHealthQuery.data ?? null,
+      selectedCreateProviderConfig,
+    ) ?? getProviderConfigBlockReason(selectedCreateProviderConfig);
   const rotateProviderBlockReason = getProviderConfigBlockReason(selectedRotateProviderConfig);
   const awsManagedPathPreview = getAwsManagedPathPreview({
     provider: selectedCreateProvider,
@@ -983,12 +1032,33 @@ export function Secrets() {
     createForm.provider !== "local_encrypted" &&
     selectedCreateProvider?.supportsExternalReferences !== false &&
     !createProviderBlockReason;
+  // A usable link-only vault (1Password), offered for linking from a vault that cannot link.
+  const createLinkOnlyOption = createCanLink
+    ? null
+    : createVaultOptions.find((option) =>
+      !option.blockReason && isLinkOnlyProvider(providers.find((provider) => provider.id === option.provider))) ?? null;
+  function chooseCreateVault(option: CreateVaultOption) {
+    // The vault and its mode change together, before the form's fallback for a vault the mode cannot use runs.
+    setCreateVaultChosen(true);
+    setCreateMode((current) => createModeForVault(providers.find((provider) => provider.id === option.provider), current));
+    setCreateForm((current) => ({
+      ...current,
+      provider: option.provider,
+      providerConfigId: option.providerConfigId,
+    }));
+  }
+  // A 1Password link's name and key are built by the server from the field's ids, so the form asks for neither and
+  // offers no folder. The API still needs a name: the link sends the field's ids, which the server replaces with the
+  // name it builds from the ids it verified.
+  const createIdentityFromIds =
+    secretValueProvider === "company" && createMode === "external" && createForm.provider === "onepassword";
+  const createSecretName = createIdentityFromIds ? createForm.externalRef.trim() : createForm.name.trim();
   const createLeafName = createNamePrefix ? createForm.name.slice(createNamePrefix.length) : createForm.name;
   // What an agent given access now will read: the user secret's own key, or
   // the company secret's name as an environment variable.
   const createEnvKey =
-    secretValueProvider === "user" ? createForm.key.trim() : envKeyFromSecretName(secretLeafName(createForm.name));
-  const createNameError = !createLeafName.trim() ? "Give the secret a name." : null;
+    secretValueProvider === "user" ? createForm.key.trim() : envKeyFromSecretName(secretLeafName(createSecretName));
+  const createNameError = !createIdentityFromIds && !createLeafName.trim() ? "Give the secret a name." : null;
   const createValueError =
     secretValueProvider !== "company"
       ? null
@@ -998,14 +1068,18 @@ export function Secrets() {
           : "Paste the value to store."
         : createForm.externalRef.trim()
           ? null
-          : "Paste the secret's ARN or path.";
+          : createForm.provider === "onepassword"
+            ? "Paste the field's ids: op://<vaultId>/<itemId>/<fieldId>."
+            : "Paste the secret's ARN or path.";
   const createKeyError =
     secretValueProvider === "user" && !editingDefinition && !createForm.key.trim()
       ? "Add the environment variable name agents will read."
       : null;
   const createAccessError =
     createAgentIds.size > 0 && !ENV_KEY_PATTERN.test(createEnvKey)
-      ? "Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later."
+      ? createIdentityFromIds
+        ? "Agents can only read names made of letters, digits and underscores that don't start with a digit. Remove the agents, and give access from the secret once it is linked, under a name you choose."
+        : "Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later."
       : null;
   const createBlocked = Boolean(
     createNameError ||
@@ -1052,6 +1126,10 @@ export function Secrets() {
   const vaultRegionError =
     vaultForm.provider === "aws_secrets_manager" && !vaultForm.region.trim()
       ? "Enter the AWS region, such as us-east-1."
+      : null;
+  const vaultIdError =
+    vaultForm.provider === "onepassword" && !ONEPASSWORD_VAULT_ID_RE.test(vaultForm.vaultId.trim())
+      ? "Enter the 1Password vault's 26-character id. The server's operator maps this company to it."
       : null;
 
   const unifiedRows = useMemo<UnifiedSecretRow[]>(
@@ -1227,6 +1305,7 @@ export function Secrets() {
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
     setCreateAttempted(false);
+    setCreateVaultChosen(false);
   }
   function openCreateSecret() {
     const prefix = folderPath ? `${folderPath}/` : null;
@@ -1311,13 +1390,13 @@ export function Secrets() {
       }
 
       const input: CreateSecretInput = {
-        name: createForm.name.trim(),
+        name: createSecretName,
         provider: createForm.provider,
         providerConfigId: createForm.providerConfigId || null,
         managedMode: createMode === "external" ? "external_reference" : "paperclip_managed",
         description: createForm.description.trim() || null,
       };
-      if (createForm.key.trim()) input.key = createForm.key.trim();
+      if (createForm.key.trim() && !createIdentityFromIds) input.key = createForm.key.trim();
       if (canSortForAgents && createAgentSort) input.agentSort = createAgentSort;
       if (createMode === "managed") {
         input.value = createForm.value;
@@ -1652,7 +1731,8 @@ export function Secrets() {
       providerHealthQuery.data ?? null,
       providerConfigs.find((config) => config.id === createForm.providerConfigId) ?? null,
     );
-    if (!currentBlockReason) return;
+    // A vault the person chose stays chosen: the form says why it cannot be used instead of switching to another one.
+    if (!currentBlockReason || createVaultChosen) return;
     const replacement = findCreateProviderReplacement({
       providers,
       providerConfigs,
@@ -1667,10 +1747,11 @@ export function Secrets() {
         providerConfigId: getDefaultProviderConfigId(providerConfigs, replacement.id),
       }));
     }
-  }, [createForm.provider, createMode, createOpen, providerConfigs, providerHealthQuery.data, providers]);
+  }, [createForm.provider, createMode, createOpen, createVaultChosen, providerConfigs, providerHealthQuery.data, providers]);
 
   useEffect(() => {
-    if (!createOpen) return;
+    // The default vault fills only a choice the person has not made: a chosen vault that is gone stays chosen.
+    if (!createOpen || createVaultChosen) return;
     const current = providerConfigs.find((config) => config.id === createForm.providerConfigId);
     if (current?.provider === createForm.provider) return;
     const nextProviderConfigId = getDefaultProviderConfigId(providerConfigs, createForm.provider);
@@ -1679,7 +1760,7 @@ export function Secrets() {
       ...form,
       providerConfigId: nextProviderConfigId,
     }));
-  }, [createForm.provider, createForm.providerConfigId, createOpen, providerConfigs]);
+  }, [createForm.provider, createForm.providerConfigId, createOpen, createVaultChosen, providerConfigs]);
 
   useEffect(() => {
     if (!rotateOpen || !selectedSecret) return;
@@ -1744,6 +1825,12 @@ export function Secrets() {
       Boolean(secret.externalRef) &&
       Boolean(providers.find((provider) => provider.id === secret.provider)?.supportsExternalValueWrites)
     );
+  }
+
+  // A 1Password pointer keeps the field it was linked to and reads its latest value on every use: it has nothing to
+  // replace or re-point, and the server refuses both.
+  function secretCanRotate(secret: CompanySecret) {
+    return secret.provider !== "onepassword";
   }
 
   function rotateActionLabel(secret: CompanySecret) {
@@ -1817,10 +1904,12 @@ export function Secrets() {
           </DropdownMenuItem>
           {row.kind === "company" ? (
             <>
-              <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
-                <RefreshCw className="h-4 w-4" />
-                {rotateActionLabel(row.secret)}
-              </DropdownMenuItem>
+              {secretCanRotate(row.secret) ? (
+                <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
+                  <RefreshCw className="h-4 w-4" />
+                  {rotateActionLabel(row.secret)}
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={statusMutation.isPending}
@@ -2611,10 +2700,12 @@ export function Secrets() {
                   </Button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
-                    <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                    {rotateActionLabel(selectedSecret)}
-                  </Button>
+                  {secretCanRotate(selectedSecret) ? (
+                    <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
+                      <RefreshCw className="mr-1 h-3.5 w-3.5" />
+                      {rotateActionLabel(selectedSecret)}
+                    </Button>
+                  ) : null}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="ghost" size="icon-sm" aria-label={`More actions for ${selectedSecret.name}`}>
@@ -2881,6 +2972,19 @@ export function Secrets() {
               submitCreate();
             }}
           >
+            {createIdentityFromIds ? (
+            <div className="flex flex-col gap-1.5" data-testid="new-secret-name-from-ids">
+              <span className="text-sm font-medium">Name</span>
+              <p className="text-xs text-muted-foreground">
+                Paperclip names a 1Password secret from its vault, item and field ids, so it needs no name or folder here.
+                {createAgentIds.size > 0 && createEnvKey ? (
+                  <>
+                    {" "}Agents read it as <code className="font-mono text-foreground">{createEnvKey}</code>.
+                  </>
+                ) : null}
+              </p>
+            </div>
+            ) : (
             <div className="flex flex-col gap-1.5">
               <label className="text-sm font-medium" htmlFor="new-secret-name">Name</label>
               <div className="flex items-center gap-2">
@@ -2932,6 +3036,7 @@ export function Secrets() {
                 )}
               </p>
             </div>
+            )}
 
             {!editingDefinition ? (
               <div className="flex flex-col gap-1.5">
@@ -3027,6 +3132,14 @@ export function Secrets() {
                   >
                     Use a secret that already exists in {createVaultLabel} instead
                   </button>
+                ) : createLinkOnlyOption ? (
+                  <button
+                    type="button"
+                    className="self-start text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                    onClick={() => chooseCreateVault(createLinkOnlyOption)}
+                  >
+                    Link a field that already exists in {createLinkOnlyOption.label} instead
+                  </button>
                 ) : null}
               </div>
             ) : null}
@@ -3042,7 +3155,9 @@ export function Secrets() {
                   onChange={(event) =>
                     setCreateForm((current) => ({ ...current, externalRef: event.target.value }))
                   }
-                  placeholder="arn:aws:secretsmanager:us-east-1:…"
+                  placeholder={createForm.provider === "onepassword"
+                    ? "op://<vaultId>/<itemId>/<fieldId>"
+                    : "arn:aws:secretsmanager:us-east-1:…"}
                   autoComplete="off"
                   spellCheck={false}
                   className="font-mono"
@@ -3056,7 +3171,9 @@ export function Secrets() {
                 >
                   {createAttempted && createValueError
                     ? createValueError
-                    : "Paperclip reads the value from your vault when a run starts. Change the value there."}
+                    : createForm.provider === "onepassword"
+                      ? "Use ids only: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section. Paperclip names the secret from these ids and reads the value from 1Password each time it is used."
+                      : "Paperclip reads the value from your vault when a run starts. Change the value there."}
                 </p>
                 <button
                   type="button"
@@ -3088,7 +3205,10 @@ export function Secrets() {
               </div>
             ) : null}
 
-            {secretValueProvider === "company" && createVaultOptions.length > 1 ? (
+            {secretValueProvider === "company" &&
+            // The list also stays when the person's chosen vault has left it, so they can choose another.
+            (createVaultOptions.length > 1 ||
+              (createVaultChosen && !createVaultOptions.some((option) => option.value === createVaultValue))) ? (
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium" htmlFor="new-secret-vault">Stored in</label>
                 <select
@@ -3100,11 +3220,7 @@ export function Secrets() {
                   onChange={(event) => {
                     const option = createVaultOptions.find((candidate) => candidate.value === event.target.value);
                     if (!option) return;
-                    setCreateForm((current) => ({
-                      ...current,
-                      provider: option.provider,
-                      providerConfigId: option.providerConfigId,
-                    }));
+                    chooseCreateVault(option);
                   }}
                 >
                   {createVaultOptions.some((option) => option.value === createVaultValue) ? null : (
@@ -3253,6 +3369,14 @@ export function Secrets() {
                       placeholder="What it is for"
                     />
                   </div>
+                  {createIdentityFromIds ? (
+                    <div className="flex flex-col gap-1.5" data-testid="new-secret-key-from-ids">
+                      <span className="text-sm font-medium">Key</span>
+                      <p className="text-xs text-muted-foreground">
+                        Paperclip builds a 1Password secret's key from its vault, item and field ids.
+                      </p>
+                    </div>
+                  ) : (
                   <div className="flex flex-col gap-1.5">
                     <label className="text-sm font-medium" htmlFor="new-secret-key">
                       {secretValueProvider === "user" ? "Environment variable" : "Key"}
@@ -3285,6 +3409,7 @@ export function Secrets() {
                             : "A stable ID for the CLI and API. It follows the name unless you change it, and stays fixed after creation."}
                     </p>
                   </div>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -3330,7 +3455,9 @@ export function Secrets() {
             <DialogDescription>
               {vaultForm.provider === "aws_secrets_manager"
                 ? "Paperclip connects with the AWS role its server runs as. No access keys are stored."
-                : "Only settings are saved here. Credentials stay with Paperclip's server."}
+                : vaultForm.provider === "onepassword"
+                  ? "Paperclip reads with the 1Password service account its server holds; no token is saved here. Only the vault this company is mapped to on the server can be added, and its items are linked, never written."
+                  : "Only settings are saved here. Credentials stay with Paperclip's server."}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -3339,7 +3466,7 @@ export function Secrets() {
             onSubmit={(event) => {
               event.preventDefault();
               setVaultAttempted(true);
-              if (saveVaultMutation.isPending || vaultNameError || vaultRegionError) return;
+              if (saveVaultMutation.isPending || vaultNameError || vaultRegionError || vaultIdError) return;
               setVaultError(null);
               saveVaultMutation.mutate();
             }}
@@ -3377,6 +3504,24 @@ export function Secrets() {
                   />
                   {vaultAttempted && vaultRegionError ? (
                     <p className="text-xs text-destructive" role="alert">{vaultRegionError}</p>
+                  ) : null}
+                </div>
+              ) : null}
+              {vaultForm.provider === "onepassword" ? (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-medium" htmlFor="provider-vault-onepassword-id">1Password vault id</label>
+                  <Input
+                    id="provider-vault-onepassword-id"
+                    value={vaultForm.vaultId}
+                    onChange={(event) => setVaultForm((current) => ({ ...current, vaultId: event.target.value }))}
+                    placeholder="26 letters and digits"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="font-mono"
+                    aria-invalid={vaultAttempted && Boolean(vaultIdError)}
+                  />
+                  {vaultAttempted && vaultIdError ? (
+                    <p className="text-xs text-destructive" role="alert">{vaultIdError}</p>
                   ) : null}
                 </div>
               ) : null}
@@ -3944,6 +4089,7 @@ export function ProviderVaultsTab({
             onSetDefault={() => onSetDefault(config)}
             onHealthCheck={() => onHealthCheck(config)}
             onImportSecrets={() => onImportSecrets(config)}
+            canImportSecrets={providerListsRemoteSecrets(providers, config.provider)}
           />
         ))}
       </ul>
@@ -3964,6 +4110,7 @@ function ProviderVaultCard({
   onSetDefault,
   onHealthCheck,
   onImportSecrets,
+  canImportSecrets,
 }: {
   config: CompanySecretProviderConfig;
   providerName: string;
@@ -3978,6 +4125,8 @@ function ProviderVaultCard({
   onSetDefault: () => void;
   onHealthCheck: () => void;
   onImportSecrets: () => void;
+  /** Whether this vault's provider lists entries for import. */
+  canImportSecrets: boolean;
 }) {
   const blockReason = getProviderConfigBlockReason(config);
   const details = config.healthDetails;
@@ -4063,7 +4212,7 @@ function ProviderVaultCard({
           <DropdownMenuItem onSelect={onHealthCheck}>
             <RefreshCw className="h-4 w-4" /> Check connection
           </DropdownMenuItem>
-          {config.provider === "aws_secrets_manager" ? (
+          {canImportSecrets ? (
             <DropdownMenuItem
               onSelect={onImportSecrets}
               disabled={Boolean(blockReason)}
@@ -4134,6 +4283,11 @@ function ProviderVaultFields({
         <TextField label="Environment tag" value={form.environmentTag} onChange={(value) => setField("environmentTag", value)} placeholder="prod" />
       </div>
     );
+  }
+
+  if (form.provider === "onepassword") {
+    // The vault id is the only setting, shown beside the name. The token and the company mapping are server settings.
+    return null;
   }
 
   if (form.provider === "gcp_secret_manager") {

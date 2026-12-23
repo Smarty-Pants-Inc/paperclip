@@ -31,7 +31,10 @@ async function makeRepository(folder: string) {
   await git(folder, "init", "-q", "-b", "main");
   await fs.writeFile(path.join(folder, "a.txt"), "one\n");
   await git(folder, "add", ".");
-  await git(folder, "commit", "-qm", "one");
+  // Fixed dates keep this commit's objects out of .git/objects/aa, which the link cases replace.
+  await run("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-C", folder, "commit", "-qm", "one"], {
+    env: { ...plainEnv, GIT_AUTHOR_DATE: "@1797718399 +0000", GIT_COMMITTER_DATE: "@1797718399 +0000" },
+  });
 }
 
 beforeEach(async () => {
@@ -714,7 +717,9 @@ describe("a repository that a command reaches from a task", () => {
       Object.assign(LINK_CHECK_LIMITS, usual);
       spy.mockRestore();
     }
-  });
+    // Two passes over a million entries are CPU-bound: about 2 s on a free
+    // core, past the 5 s default when the runner gives it a third of one.
+  }, 30_000);
 
   it("has one limit for all its folders together, because they are read at the same time", async () => {
     const opendir = fs.opendir.bind(fs);

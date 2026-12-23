@@ -6,7 +6,8 @@ import { assertProfileEntryInputs } from "../../tool-profile-entry-validation.js
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, issues, projects, routines, toolApplications, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, issues, projects, routines, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -15,6 +16,7 @@ import {
   cleanupConnectionIntentPolicyAfterEntryDelete,
   connectionIntentProfileScope,
   deleteConnectionIntentPolicies,
+  REVERSIBLE_INTENT_POLICY_TYPES, // Fork: a reversible end keeps the approval rules.
   lockConnectionIntentPolicies,
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
@@ -134,10 +136,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
           ),
         )
         .orderBy(asc(toolCatalogEntries.toolName)),
-      db
-        .select({ id: toolApplications.id, name: toolApplications.name })
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, profile.companyId)),
+      readCachedCompanyToolApplications(db, profile.companyId),
       db
         .select({ id: toolConnections.id, name: toolConnections.name })
         .from(toolConnections)
@@ -547,6 +546,15 @@ export function createToolProfileService(db: Db, now: () => Date) {
             if (input.entries) {
               await replaceProfileEntries(existing.companyId, profileId, input.entries, tx);
             }
+            // Fork: use the locked, pre-edit identity even if this update also replaces the key or metadata.
+            const scope = connectionIntentProfileScope(current);
+            if (scope && (
+              (input.status ?? current.status) !== "active"
+              || (input.profileKey ?? current.profileKey) !== current.profileKey
+              || !connectionIntentProfileScope({ profileKey: current.profileKey, metadata: input.metadata ?? current.metadata })
+            )) {
+              await deleteConnectionIntentPolicies(tx, { companyId: current.companyId, ...scope, policyTypes: REVERSIBLE_INTENT_POLICY_TYPES });
+            } // Fork: the approval rules stay, so that a profile switched on again still asks.
             if (input.entries || input.defaultAction !== undefined) {
               await syncConnectionIntentPoliciesForProfile(
                 tx,
@@ -764,7 +772,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       const profile = await getProfileRow(profileId, undefined, tx);
       await assertProfileEntryInputs(tx, profile.companyId, [input]);
       await lockProfileEntryReferences(tx, profile.companyId, [input]);
-      await tx.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.id, profile.id)).for("no key update");
+      const [locked] = await tx.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, profile.companyId), eq(toolProfiles.id, profile.id))).for("no key update"); // Fork: sync exclusions against the locked grant.
       const [row] = await db
         .insert(toolProfileEntries)
         .values({
@@ -780,6 +788,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
           conditions: input.conditions ?? null,
         })
         .returning();
+      if (row.effect === "exclude") await syncConnectionIntentPoliciesForProfile(tx, row.companyId, locked, undefined, REVERSIBLE_INTENT_POLICY_TYPES); // Fork: an exclusion ends a tool's named allow.
       await db
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
@@ -819,7 +828,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       };
       await assertProfileEntryInputs(tx, existing.companyId, [next]);
       await lockProfileEntryReferences(tx, existing.companyId, [next]);
-      await tx.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
+      const [profile] = await tx.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, existing.companyId), eq(toolProfiles.id, existing.profileId))).for("no key update"); // Fork: use the locked grant for cleanup.
       const [row] = await db
         .update(toolProfileEntries)
         .set({
@@ -835,6 +844,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         })
         .where(eq(toolProfileEntries.id, entryId))
         .returning();
+      await syncConnectionIntentPoliciesForProfile(tx, existing.companyId, profile, undefined, REVERSIBLE_INTENT_POLICY_TYPES); // Fork: a changed selector or effect can end a tool's named allow.
       await db
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
@@ -923,6 +933,10 @@ export function createToolProfileService(db: Db, now: () => Date) {
         input.targetId,
         tx,
       );
+      // Fork: only the originating agent's binding owns the grant. Lock policies before agents, as in deleteProfile.
+      const scope = connectionIntentProfileScope(profile);
+      const revoking = scope && input.targetType === "agent" && input.targetId === scope.agentId;
+      if (revoking) await lockConnectionIntentPolicies(tx, profile.companyId, scope.connectionId, scope.agentId);
       const sourceAgentId = managementContext?.actor.type === "agent" ? managementContext.actor.agentId : null;
       await lockToolAssignmentAgents(tx, profile.companyId, [{ targetType: input.targetType, targetId: input.targetId }], sourceAgentId);
       if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db, sourceAgentId, profile.companyId, [input.targetId]);
@@ -939,6 +953,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         )
         .returning({ id: toolProfileBindings.id });
       if (rows.length > 0) {
+        if (revoking) await deleteConnectionIntentPolicies(tx, { companyId: profile.companyId, ...scope, policyTypes: REVERSIBLE_INTENT_POLICY_TYPES }); // Fork: atomic with unbind.
         await db
           .update(toolProfiles)
           .set({ updatedAt: new Date() })

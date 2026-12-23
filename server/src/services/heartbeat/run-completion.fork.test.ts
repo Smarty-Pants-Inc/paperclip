@@ -4,9 +4,10 @@ import { runFailureMessage } from "@paperclipai/shared";
 import { NativeTurnPromptExceedsCommandBoundError, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { nativeSessionFailureSourceCode, nativeSessionFailureDisposition } from "../native-runtime/native-session-executor.js";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as usageReceipts from "../usage-receipts.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -73,25 +74,21 @@ function callbacks(db: Db) {
 
 
 const support = await getEmbeddedPostgresTestSupport();
-describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)("heartbeat run completion boundary (fork guards)", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+describe.skipIf(!support.supported)("heartbeat run completion boundary (fork guards)", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
   beforeAll(async () => {
     // Keep the accounting transaction real without reading provider receipt files.
     vi.spyOn(usageReceipts, "indexPendingUsageReceipts").mockResolvedValue(new Map());
     vi.spyOn(usageReceipts, "recoverPendingRunUsageReceipts").mockResolvedValue([]);
-    const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
-    if (external) db = createDb(external);
-    else {
-      database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-completion");
-      db = createDb(database.connectionString);
-    }
+    // Only a database this suite starts and removes itself: never an external URL.
+    database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-completion");
+    db = createDb(database.connectionString);
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.restoreAllMocks(); });
-  beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
+  afterAll(async () => { await db?.$client.end(); await database.cleanup(); vi.restoreAllMocks(); });
 
-  async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
+  async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = `C${randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase()}`) {
     const [company] = await db.insert(companies).values({ name: "Completion", issuePrefix }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Completing agent", adapterType: "process" }).returning();
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id, source: "on_demand", status: "claimed" }).returning();
@@ -114,6 +111,31 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     return { run, agent, wake, deps, controller, input, completion, failure, setup };
   }
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
+
+  it.each(["matching", "absent", "mismatched"] as const)("scopes failRun coordinator classification to the run company (%s)", async scope => {
+    // A late failure reaches classification, but cannot overwrite a cancelled run.
+    const f = await fixture({ status: "cancelled" });
+    const { companyId, id: runId } = f.run;
+    const [issue] = await db.insert(issues).values({ companyId, title: "Coordinator scope" }).returning();
+    const [run] = await db.update(heartbeatRuns).set({
+      runtimeMode: "native", nativeIssueId: issue.id, nativePhase: "terminal_failure",
+    }).where(eq(heartbeatRuns.id, runId)).returning();
+    if (scope !== "absent") {
+      await db.insert(nativeRunFinalizations).values({
+        companyId, issueId: issue.id, runId, phase: "terminal_failure", failureCode: "native_session_interrupted",
+      });
+    }
+    // Keep the composite FK valid. Only the in-memory input has a different company.
+    if (scope === "mismatched") {
+      const [other] = await db.insert(companies).values({ name: "Other", issuePrefix: "OTH" }).returning();
+      run.companyId = other.id;
+    }
+    await f.completion.failRun({ ...f.failure(new Error("adapter failed")), run, issueId: issue.id });
+    expect(f.deps.setRunStatusIfRunning.mock.calls[0]?.[2]).toMatchObject({
+      errorCode: scope === "matching" ? "native_session_interrupted" : "adapter_failed",
+    });
+    expect((await read(runId)).status).toBe("cancelled");
+  });
 
   it.each(["execution", "setup"] as const)("keeps the named prompt refusal and way out on the %s failed-run page", async phase => {
     const cause: NativePromptRefusalCause = { kind: "newest_message", bytes: 600000, remedies: ["edit_message", "delete_own_message", "new_followup_task"] };

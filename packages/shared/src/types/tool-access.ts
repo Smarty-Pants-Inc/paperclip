@@ -176,6 +176,7 @@ export interface ToolApplication {
 }
 
 export interface ToolConnection {
+  contentDeletionDisabled?: boolean;
   agentInstructions?: import("../connection-instructions.js").ConnectionAgentInstructions | null;
   id: string;
   companyId: string;
@@ -555,6 +556,7 @@ export interface ToolConnectionContentDeletion {
 }
 
 export interface ToolConnectionStoredContent {
+  contentDeletionDisabled?: boolean;
   stored: ToolConnectionStoredContentCounts;
   deletion: ToolConnectionContentDeletion | null;
 }
@@ -1674,6 +1676,7 @@ export type ToolAccessReasonCode =
   | "requires_review_changed_tool"
   | "requires_approval_policy"
   | "deny_default"
+  | "low_trust_default_deny"
   | "deny_company_boundary"
   | "deny_disabled_connection"
   | "deny_connection_not_installed"

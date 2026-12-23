@@ -13,9 +13,10 @@ import {
   lateralSummaryResultColumns,
 } from "./run-list-lateral.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
+import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { taskSessionLinkReplaceable } from "../native-runtime/native-task-session-publication.js";
 import fs from "node:fs/promises";
 import {
   and,
@@ -31,6 +32,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -80,26 +82,21 @@ import {
   createRunSecretRedactionRegistry,
   type PreloadedRunRedactionRow,
 } from "../run-secret-redaction.js";
+import { buildHeartbeatRunBoardReadSql } from "../heartbeat-run-privacy.js";
+import {
+  readPreloadedHeartbeatRunReadDecisions,
+  readPreloadedHeartbeatRunRedactions,
+  setPreloadedHeartbeatRunReadDecision,
+  setPreloadedHeartbeatRunRedaction,
+  type ProjectedListExtras,
+} from "./run-list-preloaded.js";
 
-const preloadedRunRedactionsByRow = new WeakMap<object, PreloadedRunRedactionRow>();
+export { readPreloadedHeartbeatRunReadDecisions, readPreloadedHeartbeatRunRedactions };
 
 function supportsMaterializedDerivedPaging(db: Db): boolean {
   // Lightweight unit-test select stubs omit `$with`/`with` and assert direct
   // `.from(heartbeatRuns).limit(...)` chaining; full Drizzle databases expose both.
   return typeof db.$with === "function" && typeof db.with === "function";
-}
-
-export function readPreloadedHeartbeatRunRedactions(
-  runs: ReadonlyArray<{ id: string }>,
-): ReadonlyMap<string, PreloadedRunRedactionRow> | undefined {
-  if (runs.length === 0) return undefined;
-  const entries = new Map<string, PreloadedRunRedactionRow>();
-  for (const run of runs) {
-    const preloaded = preloadedRunRedactionsByRow.get(run);
-    if (!preloaded) return undefined;
-    entries.set(run.id, preloaded);
-  }
-  return entries;
 }
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
@@ -1972,14 +1969,31 @@ export function createHeartbeatRunState(db: Db) {
     sessionDisplayId: string | null;
     lastRunId: string | null;
     lastError: string | null;
+    expectedSession?: Pick<typeof agentTaskSessions.$inferSelect, "id" | "lastRunId">;
+    /** Write only over the stub this run's own turns created, never insert: a Reset Sessions or a newer run wins. */
+    ownedStubOf?: { runId: string; startedAt: Date | null };
   }) {
     return db.transaction(async (tx) => {
-      const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
+      const [issue] = isCanonicalUuid(input.taskKey)
+        ? await tx.select().from(issues).where(and(eq(issues.id, input.taskKey), eq(issues.companyId, input.companyId))).for("update")
+        : [];
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
-    const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
+    const sessionRow = tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey)));
+    const existing = await (input.ownedStubOf ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);
+    // The stub's turn source names its run (runner-goals.ts), as for the native task session publications.
+    const owner = input.ownedStubOf;
+    if (owner && (!existing || !issue || !existing.goalSourceId?.endsWith(`:${owner.runId}`)
+        || (issue.executionRunId && issue.executionRunId !== owner.runId)
+        || !await taskSessionLinkReplaceable(tx, existing.lastRunId, { companyId: input.companyId, agentId: input.agentId,
+          issueId: issue.id, runId: owner.runId, startedAt: owner.startedAt }))) return null;
+    // Failure completion may advance the session it read, not recreate it after
+    // Reset Sessions or take it back from a different run. Updates below target
+    // the original row id, so a concurrent delete also wins.
+    if (input.expectedSession && (existing?.id !== input.expectedSession.id ||
+        existing.lastRunId !== input.expectedSession.lastRunId)) return null;
     // Only `agentSessions.create` opens a plugin session row, and
     // `agentSessions.close` deletes it. A run that finalizes after the plugin
     // closed its session must not re-create the row.
@@ -2061,8 +2075,8 @@ export function createHeartbeatRunState(db: Db) {
     }
 
     return db.transaction(async (tx) => {
-      if (opts?.taskKey && opts.expectedRunId) {
-        const [issue] = await tx.select().from(issues).where(sql`${issues.id}::text = ${opts.taskKey}`).for("update");
+      if (opts?.taskKey && opts.expectedRunId && isCanonicalUuid(opts.taskKey)) {
+        const [issue] = await tx.select().from(issues).where(eq(issues.id, opts.taskKey)).for("update");
         if (isConversation(issue)) {
           const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opts.expectedRunId));
           if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;
@@ -2128,11 +2142,14 @@ export function createHeartbeatRunState(db: Db) {
       companyId: string,
       agentId?: string,
       limit?: number,
-      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean } = {},
+      options: { summary?: boolean; offset?: number; latestFailuresOnly?: boolean; boardReadCondition?: SQL<boolean> } = {},
     ) => {
       const safeForLegacyEncoding = await hasUnsafeTextProjectionDatabase();
       const summary = options.summary === true;
       const latestFailuresOnly = options.latestFailuresOnly === true;
+      const boardReadSql = options.boardReadCondition
+        ? buildHeartbeatRunBoardReadSql(options.boardReadCondition)
+        : null;
       const offset =
         typeof options.offset === "number" &&
         Number.isFinite(options.offset) &&
@@ -2148,7 +2165,7 @@ export function createHeartbeatRunState(db: Db) {
             eq(heartbeatRuns.agentId, agentId),
           )
         : eq(heartbeatRuns.companyId, companyId);
-      const selectColumns = summary
+      const baseSelectColumns = summary
         ? {
             ...heartbeatRunSummaryListColumns,
             ...heartbeatRunListContextColumns,
@@ -2167,7 +2184,7 @@ export function createHeartbeatRunState(db: Db) {
               ...heartbeatRunListResultColumns,
               ...heartbeatRunListRedactionColumn,
             };
-      const lateralSelectColumns = summary
+      const baseLateralSelectColumns = summary
         ? {
             ...heartbeatRunSummaryListColumns,
             costUsd: lateralCostUsdColumn,
@@ -2189,6 +2206,12 @@ export function createHeartbeatRunState(db: Db) {
               ...lateralListResultColumns,
               ...lateralRedactionColumn,
             };
+      const selectColumns = boardReadSql
+        ? { ...baseSelectColumns, _canRead: boardReadSql }
+        : baseSelectColumns;
+      const lateralSelectColumns = boardReadSql
+        ? { ...baseLateralSelectColumns, _canRead: boardReadSql }
+        : baseLateralSelectColumns;
       const contextLateral = buildContextSnapshotLateral(safeForLegacyEncoding);
       const resultLateral = buildResultJsonLateral(summary, safeForLegacyEncoding);
       const limitLiteral = sqlPositiveIntLiteral(boundedLimit);
@@ -2273,26 +2296,6 @@ export function createHeartbeatRunState(db: Db) {
         const limited = query.limit(boundedLimit);
         return offset ? await limited.offset(offset) : await limited;
       });
-      type ProjectedListExtras = {
-        contextSecretRedactions?: unknown;
-        resultSummary?: string | null;
-        resultResult?: string | null;
-        resultMessage?: string | null;
-        resultError?: string | null;
-        resultTotalCostUsd?: string | null;
-        resultCostUsd?: string | null;
-        resultCostUsdCamel?: string | null;
-        summaryResultSummary?: string | null;
-        summaryResultText?: string | null;
-        summaryResultBillingType?: string | null;
-        summaryResultCacheAdjustedCostUsd?: string | null;
-        summaryResultCostUsdExact?: string | null;
-        summaryResultCostUsd?: string | null;
-        summaryResultCostUsdSnake?: string | null;
-        summaryResultTotalCostUsd?: string | null;
-        summaryProviderAccountingUnavailable?: boolean | null;
-        summarySourceResolvedWatchdogFold?: Record<string, unknown> | null;
-      };
       const projectedRows = rows as Array<(typeof rows)[number] & ProjectedListExtras>;
 
       // Redact summary excerpts before truncating to the 120-char excerpt cap
@@ -2337,7 +2340,9 @@ export function createHeartbeatRunState(db: Db) {
 
       return projectedRows.map((row) => {
         const hasContextSecretRedactions = "contextSecretRedactions" in row;
+        const hasPreloadedCanRead = "_canRead" in row && typeof row._canRead === "boolean";
         const {
+          _canRead,
           contextIssueId,
           contextTaskId,
           contextTaskKey,
@@ -2409,10 +2414,13 @@ export function createHeartbeatRunState(db: Db) {
                 }),
         };
         if (hasContextSecretRedactions) {
-          preloadedRunRedactionsByRow.set(mapped, {
+          setPreloadedHeartbeatRunRedaction(mapped, {
             contextSnapshot: { paperclipSecretRedactions: contextSecretRedactions ?? null },
             credentialConnectionName: null,
           });
+        }
+        if (hasPreloadedCanRead) {
+          setPreloadedHeartbeatRunReadDecision(mapped, Boolean(_canRead));
         }
         return mapped;
       });
@@ -2425,6 +2433,8 @@ export function createHeartbeatRunState(db: Db) {
           typeof agents.$inferSelect,
           "id" | "companyId" | "adapterType"
         > | null;
+        /** Fork: which of these tasks the reader may not see. Their session and their run are left out of the answer. */
+        closedTasks?: (taskIds: Array<string | null | undefined>) => Promise<ReadonlySet<string>>;
       },
     ) => {
       const preloadedAgent =
@@ -2457,12 +2467,23 @@ export function createHeartbeatRunState(db: Db) {
         ]);
       }
 
+      // Fork: judged on the very session and run these fields come from.
+      const sessionTask = latestTaskSession?.taskKey ?? null;
+      const [lastRun] = opts?.closedTasks && ensured.lastRunId
+        ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, ensured.lastRunId), eq(heartbeatRuns.companyId, ensured.companyId)))
+        : [];
+      const closed = await opts?.closedTasks?.([sessionTask, lastRun?.issueId]);
+      const sessionClosed = !!sessionTask && closed?.has(sessionTask) === true;
+      const runClosed = !!lastRun?.issueId && closed?.has(lastRun.issueId) === true;
+      const sessionId = sessionClosed || runClosed ? null : ensured.sessionId;
       return {
         ...ensured,
         ...accountingTotals,
-        sessionDisplayId:
-          latestTaskSession?.sessionDisplayId ?? ensured.sessionId,
-        sessionParamsJson: latestTaskSession?.sessionParamsJson ?? null,
+        ...(runClosed ? { lastRunId: null, lastRunStatus: null, lastError: null, stateJson: {} } : {}),
+        sessionId,
+        sessionDisplayId: sessionClosed ? null : latestTaskSession?.sessionDisplayId ?? sessionId,
+        sessionParamsJson: sessionClosed ? null : latestTaskSession?.sessionParamsJson ?? null,
       };
     },
 

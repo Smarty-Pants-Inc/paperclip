@@ -38,6 +38,11 @@ const SENSITIVE_KEYS = new Set<string>([
   // the durable half: the path list in http-log-redaction.ts only ever covers
   // shapes someone has already seen leak.
   "credentialvalues",
+  // Company import and team install bodies carry `secretValues`: secret values keyed by the bundle's own input
+  // names (`OPENAI_API_KEY`, ...), which no leaf name in this set matches. Redact the envelope by name, as above.
+  "secretvalues",
+  // A join request's webhook authorization header value.
+  "webhookauthheader",
   // A company's instructions prefix is Board-owned policy text. A rejected save (an oversized paste, a validation
   // error) must not copy the draft into a failure log line.
   "instructionsprefix",
@@ -124,6 +129,17 @@ const SENSITIVE_KEYS = new Set<string>([
   "erroruri",
 ]);
 
+// Maps whose keys are caller-chosen names that help diagnose a failure, and whose values may be plain-string secrets:
+// an environment's `envVars`, an adapter config's `env`, an adapter's `defaultEnv` (a binding may be a plain string,
+// not only `{ type: "plain", value }`), and a join request's `responsesWebhookHeaders`. Keep the names (a
+// credential-shaped name is still redacted) and redact every string value.
+const VALUE_REDACTED_MAP_KEYS = new Set<string>([
+  "env",
+  "envvars",
+  "defaultenv",
+  "responseswebhookheaders",
+]);
+
 const MAX_DEPTH = 6;
 const REDACTED = "[REDACTED]";
 const URLISH_KEYS = new Set<string>([
@@ -203,6 +219,12 @@ export function redactSensitive(value: unknown, depth = 0): unknown {
     }
     if (typeof entry === "string" && isUrlishKey(key)) {
       out[key] = stripSecretBearingUrlParts(entry);
+      continue;
+    }
+    if (VALUE_REDACTED_MAP_KEYS.has(key.toLowerCase()) && entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+      const masked = Object.fromEntries(Object.entries(entry as Record<string, unknown>)
+        .map(([name, binding]) => [name, typeof binding === "string" ? REDACTED : binding]));
+      out[key] = redactSensitive(masked, depth + 1);
       continue;
     }
     out[key] = redactSensitive(entry, depth + 1);

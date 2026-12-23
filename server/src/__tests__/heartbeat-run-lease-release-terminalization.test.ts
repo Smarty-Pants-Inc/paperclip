@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   costEvents,
   agents,
   companies,
@@ -46,6 +47,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
+    await db.delete(activityLog);
     await db.delete(companies);
   });
 

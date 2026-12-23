@@ -18,7 +18,9 @@ export { materializeManagedProjectWorkspace } from "../managed-repository-checko
 import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
-import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import { AI_AUTH_ENV_KEYS, managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import type { SavedConversationIdentity } from "./conversation-keep-rule.fork.js";
+import { boundedLines } from "./settings-change-notice.fork.js";
 import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
 import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
@@ -798,6 +800,27 @@ export function isWorkspaceValidationFailure(
     typeof maybe.resultJson === "object" &&
     !Array.isArray(maybe.resultJson),
   );
+}
+
+/**
+ * Resolve the persisted run error code for a `WorkspaceValidationFailure`.
+ * Deterministic ownership or plugin capability rejections carry their own
+ * non-retryable codes instead of generic `workspace_validation_failed`.
+ */
+export function resolveWorkspaceValidationErrorCode(
+  failure: WorkspaceValidationFailureLike,
+): string {
+  const reason = readNonEmptyString(failure.resultJson.reason);
+  if (reason === "plugin_workspace_owner_mismatch") {
+    return "plugin_workspace_owner_mismatch";
+  }
+  if (
+    reason === "plugin_workspace_strategy_unsupported" ||
+    reason === "plugin_workspace_services_unsupported"
+  ) {
+    return "configuration_incomplete";
+  }
+  return failure.code;
 }
 
 export function isWorkspaceValidationFailedRun(
@@ -2137,6 +2160,11 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
 const SESSION_AI_CREDENTIAL_IDENTITY_KEY = "paperclipAiCredentialIdentity";
 
 const SESSION_CONFIGURED_MODEL_KEY = "__paperclipConfiguredModel";
+export const SESSION_OMITTED_CATALOG_KEY = "__paperclipOmittedCatalogDigest";
+
+export function sessionCatalogDigest(models: readonly unknown[]) {
+  return createHash("sha256").update(stableStringifyForFingerprint(models)).digest("hex");
+}
 
 const SESSION_CONFIG_FINGERPRINT_KEY = "__paperclipConfigFingerprint";
 
@@ -2148,9 +2176,23 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+/** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
+const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
+
+/** Fork: the lines of a settings notice a run could not deliver, owed to the next task turn. */
+const SESSION_SETTINGS_NOTICE_OWED_KEY = "__paperclipSettingsNoticeOwed";
+/** Fork: the trust level and model account the conversation ran under (conversation-keep-rule.fork.ts). */
+export const SESSION_CONVERSATION_IDENTITY_KEY = "__paperclipConversationIdentity";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_SETTINGS_NOTICE_OWED_KEY,
+  SESSION_CONVERSATION_IDENTITY_KEY,
+  "__paperclipConnectionSources",
+  "__paperclipConnectionSourceRunId",
+  SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
+  SESSION_OMITTED_CATALOG_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
@@ -2184,13 +2226,19 @@ const EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES = [
   "realization",
 ] as const;
 
-type EffectiveRunSessionConfigCategory =
+export type EffectiveRunSessionConfigCategory =
   (typeof EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES)[number];
 
 type EffectiveRunWorkspaceConfigCategory =
   (typeof EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES)[number];
 
 export type EffectiveRunSessionConfigMetadata = {
+  /** Server-only comparison evidence for Pi, independent of tool access and the session fingerprint. */
+  connectionSources?: Record<string, string>;
+  /** Before hashes were recorded, keep the original evidence cutoff across publications. */
+  connectionSourceRunId?: string;
+  /** Comparison only: the precise model list this writer left out of the fingerprint. */
+  omittedCatalogDigest?: string;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -2199,7 +2247,23 @@ export type EffectiveRunSessionConfigMetadata = {
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
+  /**
+   * Fork (pi_rpc): the carried categories a Compact now run kept but could not deliver. Never part of any fingerprint; saved with the row,
+   * and read back by the next run, which then tells the conversation (see attachPaperclipSessionMetadataToSessionParams).
+   */
+  noticeOwed?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /**
+   * The carried categories this run's turn is to tell the conversation about (a kept instructions edit, owed ones included). Never saved
+   * by a run that delivers them; a Compact now run saves them as owed, and so does a run that fails (see sessionConfigMetadataOwingNotice).
+   */
+  noticeCarried?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /** Fork: the settings notice's lines, by the same rule as noticeOwed and noticeCarried. */
+  settingsNoticeOwed?: readonly string[];
+  settingsNoticeCarried?: readonly string[];
+  /** Fork: saved with every Pi session; never part of a fingerprint. */
+  conversationIdentity?: SavedConversationIdentity;
 };
+export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
 type TaskSessionConfigFreshnessDecision = {
   reset: boolean;
@@ -2207,6 +2271,11 @@ type TaskSessionConfigFreshnessDecision = {
   changedCategories: EffectiveRunSessionConfigCategory[];
   /** Changed categories the caller allowed the saved session to carry forward. */
   keptChangedCategories: EffectiveRunSessionConfigCategory[];
+  /**
+   * When the session was kept only by comparing it with a compatibility candidate (see `candidateConfigMetadata`), the
+   * index of that candidate; otherwise absent.
+   */
+  keptCandidateIndex?: number;
   storedFingerprint: string | null;
   nextFingerprint: string | null;
 };
@@ -2394,12 +2463,14 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   let restored: T | null = null;
   let reuseFailure: string | null = null;
+  let reuseCause: unknown;
   try {
     restored = (await input.restoreExistingWorkspace?.()) ?? null;
   } catch (error) {
     if (isWorkspaceValidationFailure(error)) {
       throw error;
     }
+    reuseCause = error;
     reuseFailure = formatInheritedExecutionWorkspaceReuseFailure({
       reason: "inherited_workspace_reuse_failed",
       issueRef: input.issueRef,
@@ -2422,7 +2493,9 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
       });
   }
 
-  if (reuseFailure) throw new Error(reuseFailure);
+  if (reuseFailure) {
+    throw new Error(reuseFailure, reuseCause !== undefined ? { cause: reuseCause } : undefined);
+  }
   if (!restored) {
     throw new Error(
       "Expected restored execution workspace after reuse fallback handling",
@@ -2523,6 +2596,36 @@ export function readConfigFingerprintFromSessionParams(
       sessionParams[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY],
     ),
   };
+}
+
+/**
+ * Fork (pi_rpc): the carried categories an earlier Compact now run owed to this conversation. Its maintenance turn sends no text, so it
+ * could not tell the conversation what changed, yet it saved the row (and its native checkpoint) under the current configuration. The row
+ * therefore says so explicitly, and the next task turn tells the conversation, whichever way the configuration has moved since.
+ */
+export function sessionConfigMetadataOwingNotice(metadata: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigMetadata {
+  return { ...metadata, noticeOwed: metadata.noticeCarried, settingsNoticeOwed: metadata.settingsNoticeCarried };
+}
+
+export function readSettingsNoticeOwed(sessionParams: Record<string, unknown> | null | undefined): string[] {
+  const raw = sessionParams?.[SESSION_SETTINGS_NOTICE_OWED_KEY];
+  return Array.isArray(raw) ? boundedLines(raw) : [];
+}
+
+/** Fork: the categories in which a saved session differs, when it recorded every one of them under this version. */
+export function knownSessionConfigChanges(stored: ReturnType<typeof readConfigFingerprintFromSessionParams>,
+  next: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigCategory[] | null {
+  if (!stored || stored.version !== next.version
+    || !EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(category => readNonEmptyString(stored.categoryFingerprints[category]) !== null)) return null;
+  return EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.filter(category => stored.categoryFingerprints[category] !== next.categoryFingerprints[category]);
+}
+
+export function readSessionNoticeOwed(
+  sessionParams: Record<string, unknown> | null | undefined,
+): SessionNoticeOwedCategory[] {
+  const raw = sessionParams?.[SESSION_NOTICE_OWED_KEY];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((value): value is SessionNoticeOwedCategory => value === "instructions" || value === "connectionInstructions");
 }
 
 function describeEffectiveRunConfigCategories(
@@ -2888,10 +2991,32 @@ export function buildSessionConfigCategoryValues(input: {
   } satisfies Record<EffectiveRunSessionConfigCategory, unknown>;
 }
 
+// Fork: the managed launcher clears inherited credentials with blank values.
+// Freeze the original writer's keys (8b07c495). Extending the launch list
+// must not rotate sessions or change the fingerprint saved for rollback.
+const LEGACY_FINGERPRINTED_AI_AUTH_PLACEHOLDER_KEYS: ReadonlySet<string> = new Set([
+  "COPILOT_GITHUB_TOKEN",
+  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
+  "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
+  "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+  "HERMES_HOME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GROK_API_KEY",
+  "GROQ_API_KEY", "OPENCODE_API_KEY", "CODEX_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_AUTH_JSON",
+  "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PAPERCLIP_OPENCODE_PROVIDERS", "PAPERCLIP_PI_PROVIDERS",
+  "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "XAI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+]);
+
 export async function buildEffectiveRunSessionConfigMetadata(input: {
   adapterType: string;
   effectiveAdapterConfig: Record<string, unknown>;
   managedAiHome?: string;
+  /** Read compatibility only for sessions written by 6ab380dc. */
+  retainExpandedAuthPlaceholders?: boolean;
   managedInstructions?: { entryFile: string; contentHash: string | null } | null;
   retainManagedInstructionPaths?: boolean;
   agentRuntimeConfig: unknown;
@@ -2920,6 +3045,17 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     ...(input.managedInstructions.contentHash !== null ? { contentHash: input.managedInstructions.contentHash } : {}),
   } : await resolveInstructionsConfigFingerprintMetadata(input.effectiveAdapterConfig);
   const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
+  // Fork: change only the managed session comparison copy, never the runtime env.
+  if (input.managedAiHome) {
+    const env = { ...parseObject(effectiveAdapterConfig.env) };
+    for (const key of AI_AUTH_ENV_KEYS) {
+      if (env[key] !== "" || LEGACY_FINGERPRINTED_AI_AUTH_PLACEHOLDER_KEYS.has(key)) continue;
+      if (input.retainExpandedAuthPlaceholders &&
+          (key === "BOUNDLESS_API_KEY" || key === "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT")) continue;
+      delete env[key];
+    }
+    effectiveAdapterConfig.env = env;
+  }
   // Migration 0443 cleared the stored per_turn creation default from native
   // agents. Fingerprint an unset lifecycle as that stored value so clearing it
   // keeps saved task sessions and their provider history. An explicit change
@@ -3274,11 +3410,24 @@ export function attachPaperclipSessionMetadataToSessionParams(
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
   if (configMetadata) {
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
+    if (configMetadata.omittedCatalogDigest) next[SESSION_OMITTED_CATALOG_KEY] = configMetadata.omittedCatalogDigest;
+    else delete next[SESSION_OMITTED_CATALOG_KEY];
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
+    // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next.__paperclipConnectionSources;
+    delete next.__paperclipConnectionSourceRunId;
+    if (configMetadata.connectionSources) next.__paperclipConnectionSources = configMetadata.connectionSources;
+    else if (configMetadata.connectionSourceRunId) next.__paperclipConnectionSourceRunId = configMetadata.connectionSourceRunId;
+    delete next[SESSION_SETTINGS_NOTICE_OWED_KEY];
+    if (configMetadata.settingsNoticeOwed?.length) next[SESSION_SETTINGS_NOTICE_OWED_KEY] = [...configMetadata.settingsNoticeOwed];
+    delete next[SESSION_CONVERSATION_IDENTITY_KEY];
+    if (configMetadata.conversationIdentity) next[SESSION_CONVERSATION_IDENTITY_KEY] = configMetadata.conversationIdentity;
+    delete next[SESSION_NOTICE_OWED_KEY];
+    if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }
   return next;
 }
@@ -3333,6 +3482,14 @@ export function resolveTaskSessionConfigFreshness(input: {
    * recorded a fingerprint for every category, so the change is known exactly.
    */
   compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
+  /**
+   * Every compatibility candidate (the current inputs with an equivalence put back: the saved run's skill versions, an
+   * earlier hashing, a retained managed bundle path, in any combination). Used only with `compatibleChangedCategories`:
+   * when the current inputs differ from the saved session in more than the allowed categories, the session is still
+   * kept if some candidate differs from it in the allowed categories alone. A candidate that differs from the saved
+   * session in any other category never keeps it.
+   */
+  candidateConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3364,6 +3521,7 @@ export function resolveTaskSessionConfigFreshness(input: {
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   let keptChangedCategories: EffectiveRunSessionConfigCategory[] = [];
+  let keptCandidateIndex: number | undefined;
   if (input.configMetadata) {
     if (!storedConfig && !input.preserveLegacySessionWithoutConfigMetadata) {
       changedCategories = [...input.configMetadata.categories];
@@ -3400,9 +3558,29 @@ export function resolveTaskSessionConfigFreshness(input: {
       ) {
         keptChangedCategories = changedCategories;
       } else {
-        reasons.push(
-          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
-        );
+        // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill
+        // version bump: the candidate already carries the saved equivalence, so against it only the allowed category differs.
+        const replayed = allowed.length > 0 && storedEveryCategory
+          ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
+              index,
+              categories: candidate.version === storedConfig.version
+                ? changedEffectiveRunSessionConfigCategories({
+                    previous: storedConfig.categoryFingerprints,
+                    next: candidate.categoryFingerprints,
+                  })
+                : [],
+            })).find(({ categories }) => categories.length > 0
+              && categories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length
+              && categories.every((category) => allowed.includes(category)))
+          : undefined;
+        if (replayed) {
+          keptChangedCategories = replayed.categories;
+          keptCandidateIndex = replayed.index;
+        } else {
+          reasons.push(
+            `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+          );
+        }
       }
     }
   }
@@ -3414,6 +3592,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     reasons,
     changedCategories,
     keptChangedCategories,
+    ...(keptCandidateIndex !== undefined ? { keptCandidateIndex } : {}),
     storedFingerprint: storedConfig?.fingerprint ?? null,
     nextFingerprint: input.configMetadata?.fingerprint ?? null,
   };
@@ -3912,7 +4091,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const referencedOptions: ResolveRunReferencedProjectsOptions = {
       companyId: agent.companyId,
       actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key",
-        runId: readNonEmptyString(context.executionIdentityRunId),
+        runId: readNonEmptyString(context.executionIdentityRunId), linkThreadId: issueId,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
       issues: issueService(db), projects: projectService(db), access: authorizationService(db),
     };

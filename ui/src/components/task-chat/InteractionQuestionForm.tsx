@@ -42,6 +42,7 @@ export function InteractionQuestionForm({
       questionSet={formSet}
       initialResponse={initialResponse}
       implicitCustomAnswer={Boolean(inlineTask)}
+      noAcknowledgement={!interaction.payload.questionSet}
       inlineTextOption={inlineTask ? { questionId: startingPoint.id, optionId: taskOption.id, followUp: taskDescription } : undefined}
       {...presentation}
       draftView={draftView}

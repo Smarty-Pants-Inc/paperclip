@@ -12,6 +12,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { AgentStatusBadge } from "../components/StatusBadge";
 import { agentDisplayStatus } from "../lib/agent-status-presentation";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
@@ -24,7 +25,7 @@ import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Bot, Plus, List, GitBranch } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
+import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -201,6 +202,7 @@ export function Agents() {
 
   const {
     agentsQuery,
+    orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
     environmentsEnabled,
@@ -226,6 +228,8 @@ export function Agents() {
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  const orgTreeView = useQueryView(orgTreeQuery);
+  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -480,6 +484,14 @@ export function Agents() {
           No organizational hierarchy defined.
         </p>
       )}
+      {effectiveView === "org" && orgTreeView.kind === "error" && (
+        <QueryErrorState
+          error={orgTreeView.error}
+          action="load the org chart"
+          onRetry={orgTreeView.retry}
+          retrying={orgTreeView.isFetching}
+        />
+      )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>
           <ConfigureBuiltInAgentModal
@@ -641,15 +653,17 @@ function AgentMetaColumns({
   showEnvironment: boolean;
 }) {
   const model = getConfiguredModel(agent);
+  // Fork: print the model that answers; the saved name stays on hover.
+  const answer = modelAnswer(useModelAnswers(), model);
   const adapterLabel = getAdapterLabel(agent.adapterType);
   return (
     <>
       <div className="w-44 min-w-0 leading-tight">
         <div
           className="truncate font-mono text-xs text-muted-foreground"
-          title={model ?? undefined}
+          title={answer ? savedNameNote(answer) : model ?? undefined}
         >
-          {model ?? "—"}
+          {answer?.shown ?? model ?? "—"}
         </div>
         <div className="truncate font-mono text-(length:--text-micro) text-muted-foreground/70" title={adapterLabel}>
           {adapterLabel}

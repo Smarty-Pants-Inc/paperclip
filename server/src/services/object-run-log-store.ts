@@ -52,6 +52,7 @@ interface WriterState {
   admitting: Set<Promise<unknown>>;
   failure?: unknown;
   signal?: AbortSignal;
+  publishPastAbort?: boolean;
   releaseUploadDemand: () => void;
   sourcePrefixVerified: boolean;
   coverageEligible: boolean;
@@ -61,6 +62,8 @@ interface WriterState {
 export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunLogStore {
   const flushMs = options.flushMs ?? 1000;
   const segmentBytes = options.segmentBytes ?? MAX_SEGMENT_BYTES;
+  // Per handle: the execution that owns it opts in (RunLogBeginInput.publishAdmittedBytesPastAbort); a repair keeps upstream's cancellation.
+  const publicationSignal = (state: { signal?: AbortSignal; publishPastAbort?: boolean }) => state.publishPastAbort ? undefined : state.signal;
   if (
     !Number.isSafeInteger(flushMs) ||
     flushMs < 1 ||
@@ -146,11 +149,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       let release: (() => void) | undefined;
       let published = false;
       try {
-        release = await acquireObjectJournalUpload(state.signal);
+        release = await acquireObjectJournalUpload(publicationSignal(state));
         state.writer = await state.journal.append(
           state.writer,
           bytes,
-          state.signal,
+          publicationSignal(state),
           batch.reduce(
             (cursor, item) => Math.max(cursor, item.sequence),
             state.writer.head.sequence,
@@ -163,7 +166,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         if (state.sourcePrefixVerified) {
           try {
             state.writer = await state.journal.recordVerifiedSourcePrefix(
-              state.writer, state.writer.head.sourceCursor, state.signal,
+              state.writer, state.writer.head.sourceCursor, publicationSignal(state),
             );
           } catch (error) {
             if (!(error instanceof ObjectJournalSourcePrefixProofUnavailableError)) throw error;
@@ -315,6 +318,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         closed: false,
         admitting: new Set(),
         signal: input.signal,
+        publishPastAbort: input.publishAdmittedBytesPastAbort === true,
         releaseUploadDemand: trackObjectJournalWriter(),
         sourcePrefixVerified,
         coverageEligible: true,
@@ -377,7 +381,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         } finally {
           await state.publishingSpanBatches;
         }
-        state.writer = await state.journal.close(state.writer, state.signal);
+        state.writer = await state.journal.close(state.writer, publicationSignal(state));
         const bytes = state.writer.head.end;
         if (finalizeOptions?.computeDigest === false)
           return { bytes, sha256: null, compressed: false };
@@ -389,7 +393,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         let startsAtRecord = tailStart === 0;
         const hash = createHash("sha256");
         for (let start = 0; start < bytes; start += MAX_READ_BYTES) {
-          const chunk = await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, state.signal);
+          const chunk = await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, publicationSignal(state));
           hash.update(chunk);
           if (tail) {
             const end = start + chunk.length;

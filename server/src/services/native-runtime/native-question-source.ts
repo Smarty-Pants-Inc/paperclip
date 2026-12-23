@@ -3,16 +3,23 @@ import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } fro
 import { parseObject } from "../../adapters/utils.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 
-/** Freeze Pi card causality at creation, not at answer delivery. Cursor order is
+/** Freeze card causality at creation, not at answer delivery. Cursor order is
  * authoritative even when ACKs and the card share a millisecond timestamp. */
 export async function nativeQuestionSourceCommentId(db: Db, scope: {
-  companyId: string; issueId: string; runId: string; agentId: string;
+  companyId: string; issueId: string; runId: string; agentId: string; joinedReportOnly?: boolean;
 }, event?: { sourceEventId: string; turnId?: string }): Promise<string | null> {
   const [row] = await db.select({ run: heartbeatRuns, config: agents.adapterConfig }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
     .where(and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId),
       eq(heartbeatRuns.agentId, scope.agentId), eq(heartbeatRuns.nativeIssueId, scope.issueId)));
-  if (!row || row.run.runtimeMode !== "native" || row.config.provider !== "pi_rpc") return null;
+  if (!row || row.run.runtimeMode !== "native") return null;
+  const context = parseObject(row.run.contextSnapshot);
+  const opening = readFirstTurnQueuedInputReceipt(row.run);
+  // Outside Pi questions only an exact, single-person report opening can own the card.
+  // Never borrow a prior run's seal, another wake or a subsequent steer.
+  const reportOnly = scope.joinedReportOnly || row.config.provider !== "pi_rpc";
+  if (reportOnly && (context.wakeReason !== "chat_task_completed" || opening?.commentIds.length !== 1 ||
+      !Array.isArray(context.chatCompletionDeliveryIds) || !context.chatCompletionDeliveryIds.length)) return null;
   const eventScope = and(eq(heartbeatRunEvents.companyId, scope.companyId), eq(heartbeatRunEvents.runId, scope.runId));
   const [askingEvent] = event ? await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
     .where(and(eventScope, sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceEventId' = ${event.sourceEventId}`)).limit(1) : [];
@@ -23,11 +30,10 @@ export async function nativeQuestionSourceCommentId(db: Db, scope: {
     .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   const turnId = event?.turnId ?? parseObject(parseObject(latest?.payload).prpEvent).turnId;
   if (typeof turnId !== "string") return null;
-  const context = parseObject(row.run.contextSnapshot);
   const initial = [...new Set([
     ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []),
     ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : []),
-    ...(readFirstTurnQueuedInputReceipt(row.run)?.commentIds ?? []),
+    ...(opening?.commentIds ?? []),
   ].filter((id): id is string => typeof id === "string"))];
   const acks = Object.entries(parseObject(parseObject(row.run.resultJson).queuedSteeringAcknowledgements))
     .filter(([, value]) => { const receipt = parseObject(value); return receipt.status === "acknowledged"
@@ -47,6 +53,7 @@ export async function nativeQuestionSourceCommentId(db: Db, scope: {
     .find(comment => comment && isPerson(comment))?.userId ?? row.run.responsibleUserId;
   const samePerson = (id: string) => comments.some(comment => comment.id === id && isPerson(comment)
     && comment.userId === person && person);
+  if (reportOnly && (initial.length !== 1 || person !== row.run.responsibleUserId || acks.length)) return null;
   const acknowledged = acks.map(([id]) => id).filter(samePerson).at(-1);
   if (acknowledged) return acknowledged;
   const [firstTurn] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)

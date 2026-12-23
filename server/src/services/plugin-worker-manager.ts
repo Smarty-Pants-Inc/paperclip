@@ -1,5 +1,5 @@
 import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
-import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { withPluginActingUser, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -27,7 +27,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { beginIdleTrackedWork, readTaskDrain, trackIdleWork } from "./task-admission.js";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { SETTINGS_OPERATOR_MANAGED_ERROR_CODE, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   JSONRPC_VERSION,
   JSONRPC_ERROR_CODES,
@@ -48,10 +48,13 @@ import {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  hostCallPolicyRefusalErrorData,
   hostCallRefusalErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
+  JsonRpcError,
   JsonRpcId,
+  PluginHostCallPolicyRefusal,
   PluginInvocationContext,
   PluginInvocationScope,
   JsonRpcResponse,
@@ -70,9 +73,11 @@ import {
   validateLoginSessionHome,
   type LoginCommandKey,
 } from "./login-command.js";
-import { logger } from "../middleware/logger.js";
+import { logger, logPluginMessage } from "../middleware/logger.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
+import { newPrivateRootsDisabled } from "./new-private-root.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { traceparentFromContextToken } from "../instrumentation.js";
 
 // ---------------------------------------------------------------------------
@@ -81,6 +86,13 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+
+/**
+ * Policy refusals the host itself carries to a failed action or data call, whatever the worker's SDK knows: a worker
+ * built before a reason joined the SDK's closed set fails the call without naming it. Only the operator's hidden
+ * setting, which a server without that key never returns; `primary_agent_owner` keeps its path through the worker.
+ */
+const HOST_CARRIED_POLICY_REFUSALS: ReadonlySet<PluginHostCallPolicyRefusal> = new Set([SETTINGS_OPERATOR_MANAGED_ERROR_CODE]);
 
 /**
  * Upper bound for the *default* RPC timeout path (15 minutes). Explicit
@@ -567,6 +579,10 @@ interface ActiveInvocation {
   startupContextId?: string;
   providerSpanBudget: {remaining:number};
   scope: PluginInvocationScope;
+  /** Host-only: the signed-in person a board user's performAction serves (never sent to the worker). */
+  actingUserId?: string;
+  /** Host-only: the policy errors sent during this invocation, keyed by their exact host message. */
+  refusedHostCalls?: Map<string, JsonRpcError>;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -1320,7 +1336,13 @@ export function createPluginWorkerHandle(
     return null;
   }
 
-  function registerInvocation(scope: PluginInvocationScope, ttlMs?: number): PluginInvocationContext {
+  /** The signed-in person a board user's action is performed for; host calls made within it act for them. */
+  function deriveActingUserId(method: HostToWorkerMethodName | string, params: unknown): string | undefined {
+    if (method !== "performAction" || !isRecord(params) || !isRecord(params.actorContext)) return undefined;
+    return params.actorContext.type === "user" ? readNonEmptyString(params.actorContext.userId) ?? undefined : undefined;
+  }
+
+  function registerInvocation(scope: PluginInvocationScope, ttlMs?: number, actingUserId?: string): PluginInvocationContext {
     // Keep the owning operation's parent host-side; workspace/runtime operations
     // use the same per-invocation contract as measured provider startup.
     const activeStep = getActiveStepContext();
@@ -1332,7 +1354,7 @@ export function createPluginWorkerHandle(
       scope,
       ...(traceparent ? { traceparent } : {}),
     };
-    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256} };
+    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256}, ...(actingUserId ? { actingUserId } : {}) };
     if (ttlMs !== undefined) {
       entry.timer = setTimeout(() => {
         activeInvocations.delete(invocation.id);
@@ -1341,6 +1363,17 @@ export function createPluginWorkerHandle(
     }
     activeInvocations.set(invocation.id, entry);
     return invocation;
+  }
+
+  /**
+   * An older SDK propagates a rejected host call's RPC code and message but drops unknown refusal data.
+   * Restore it only for that exact error. The plugin may have caught the refusal and failed for another
+   * reason. Leave any data the worker did send (including a policy refusal) alone.
+   */
+  function withHostPolicyRefusal(method: string, invocation: PluginInvocationContext | null, error: JsonRpcError): JsonRpcError {
+    if (!invocation || error.data !== undefined || !["performAction", "getData", "executeTool", "handleApiRequest"].includes(method)) return error;
+    const refused = activeInvocations.get(invocation.id)?.refusedHostCalls?.get(error.message);
+    return refused && refused.code === error.code ? refused : error;
   }
 
   function clearInvocation(invocation: PluginInvocationContext | null): void {
@@ -2946,7 +2979,11 @@ export function createPluginWorkerHandle(
       });
       const source = context.invocationScope?.agentOrigin;
       const origin = source && context.invocationScope ? { ...source, companyId: context.invocationScope.companyId } : undefined;
-      const result = await withPluginInteractionOrigin(origin, () => handler(request.params, context));
+      const echoedInvocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+      const actingUserId = echoedInvocationId ? activeInvocations.get(echoedInvocationId)?.actingUserId : undefined;
+      const actingUser = actingUserId && context.invocationScope
+        ? { companyId: context.invocationScope.companyId, userId: actingUserId } : undefined;
+      const result = await withPluginInteractionOrigin(origin, () => withPluginActingUser(actingUser, () => handler(request.params, context)));
       sendMessage({
         jsonrpc: JSONRPC_VERSION,
         id: request.id,
@@ -2954,18 +2991,30 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      const policyData = hostCallPolicyRefusalErrorData(err);
+      const refusal = policyData?.refusal;
+      // A policy refusal is not a host fault, and its wording names whose agent or conversation it concerned.
+      if (refusal) log.warn({ method, refusal }, "host call refused");
+      else if ((method === "issues.create" || method === "issues.update") && newPrivateRootsDisabled()) {
+        log.error({ method, name: err instanceof Error ? err.name : "Error", code: postgresErrorCode(err) }, "host handler error");
+      } else log.error({ method, err: errorMessage }, "host handler error");
       try {
-        sendMessage(
-          createErrorResponse(
-            request.id,
-            errorCodeForWorkerHostError(err),
-            errorMessage,
-            // Only a closed refusal reason crosses the bridge, so a plugin can
-            // classify the refusal without reading Core's message text.
-            hostCallRefusalErrorData(err),
-          ),
+        const response = createErrorResponse(
+          request.id,
+          errorCodeForWorkerHostError(err),
+          errorMessage,
+          // Only a closed refusal reason crosses the bridge.
+          hostCallRefusalErrorData(err) ?? policyData,
         );
+        sendMessage(response);
+        if (refusal && HOST_CARRIED_POLICY_REFUSALS.has(refusal)) {
+          const invocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+          const invocation = invocationId ? activeInvocations.get(invocationId) : undefined;
+          if (invocation) {
+            invocation.refusedHostCalls ??= new Map();
+            invocation.refusedHostCalls.set(errorMessage, response.error);
+          }
+        }
       } catch {
         // Worker may have exited, ignore send error
       }
@@ -3001,15 +3050,7 @@ export function createPluginWorkerHandle(
         pluginTimestamp: new Date().toISOString(),
       };
 
-      if (level === "error") {
-        log.error(logFields, `[plugin] ${msg}`);
-      } else if (level === "warn") {
-        log.warn(logFields, `[plugin] ${msg}`);
-      } else if (level === "debug") {
-        log.debug(logFields, `[plugin] ${msg}`);
-      } else {
-        log.info(logFields, `[plugin] ${msg}`);
-      }
+      logPluginMessage(log, logFields, `[plugin] ${msg}`, level);
       return;
     }
 
@@ -3603,7 +3644,11 @@ export function createPluginWorkerHandle(
     startupContextId?: string,
     observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
   ): Promise<HostToWorkerMethods[M][1]> {
-    const dispatched = measureRunPhase("execution.plugin_dispatch", () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult));
+    const dispatched = measureRunPhase(
+      "execution.plugin_dispatch",
+      () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult),
+      { method },
+    );
     // Tracing wraps the RPC in a new promise. Guard the promise handed to the
     // caller as well, without swallowing its eventual rejection for that caller.
     void dispatched.catch(() => undefined);
@@ -3688,7 +3733,7 @@ export function createPluginWorkerHandle(
       }
       const timeout = resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs);
       const invocationScope = deriveInvocationScope(method, params);
-      const invocation = invocationScope ? registerInvocation(invocationScope) : null;
+      const invocation = invocationScope ? registerInvocation(invocationScope, undefined, deriveActingUserId(method, params)) : null;
       if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
       // Register the host-owned execute route only for an execute call that
       // carries a log sink. The company id comes from the host-derived
@@ -3731,7 +3776,7 @@ export function createPluginWorkerHandle(
           if (isJsonRpcSuccessResponse(response)) {
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
-            settle(reject, new JsonRpcCallError(response.error));
+            settle(reject, new JsonRpcCallError(withHostPolicyRefusal(method, invocation, response.error)));
           } else {
             settle(reject, new Error(`Unexpected response format for "${method}"`));
           }
@@ -3914,7 +3959,7 @@ export function createPluginWorkerHandle(
       // Notifications have no response to settle on, so the invocation scope
       // is GC'd by TTL. Call-path invocations are registered without a TTL and
       // cleared on settlement, so they survive arbitrarily long call timeouts.
-      const invocation = invocationScope ? registerInvocation(invocationScope, MAX_RPC_TIMEOUT_MS) : null;
+      const invocation = invocationScope ? registerInvocation(invocationScope, MAX_RPC_TIMEOUT_MS, deriveActingUserId(method, params)) : null;
       try {
         sendMessage({
           jsonrpc: JSONRPC_VERSION,

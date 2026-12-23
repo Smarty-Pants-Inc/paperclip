@@ -1774,7 +1774,7 @@ export function createSecretProposalsService(db: Db) {
    * The sort a company admin gives a company secret in the request that makes
    * it, applied once the secret is written: as `updateBindingPolicy`'s `sort`
    * for that one new secret, with no `expectedRevision`. Every company secret
-   * starts unsorted (migration 0576's trigger), so until this commits a
+   * starts unsorted (migration 0611's trigger), so until this commits a
    * binding of it waits for a person. Serialized with policy changes, and the
    * secret row is locked as there; the activity stays content-free.
    */

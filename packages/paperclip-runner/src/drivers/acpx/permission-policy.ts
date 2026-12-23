@@ -98,6 +98,22 @@ export function acpxRuntimePermissionPolicy(
   return { defaultAction: "escalate" };
 }
 
+const CLAUDE_READING_KINDS: ReadonlySet<unknown> = new Set(["read", "search", "fetch", "think"]);
+
+/**
+ * Fork: whether a Plan-mode (read-only) Claude run may do what it asks permission for. Claude's own plan mode asks before
+ * a tool that changes something, and `approve-all` would answer yes. Reading, and Paperclip's own tools, which check the
+ * task's mode themselves, go on; an edit, a command and every other tool does not. The Claude ACP adapter sets the kind from the tool, never from
+ * the model's text: a command's title is the model's own description, so the title counts only for a tool that has no kind.
+ */
+export function claudeReadOnlyPermissionAllowed(request: AcpxPermissionRequestLike, runnerOwnedMcpServerNames: ReadonlySet<string>): boolean {
+  const call = (request.raw as { toolCall?: { kind?: unknown; title?: unknown } } | undefined)?.toolCall;
+  if (CLAUDE_READING_KINDS.has(call?.kind)) return true;
+  const title = call?.title;
+  return call?.kind === "other" && typeof title === "string"
+    && [...runnerOwnedMcpServerNames].some(name => title.startsWith(`mcp__${name}__`));
+}
+
 /**
  * Decide the local part of an ACP permission request. `delegate` means the
  * caller must ask the coordinator and fail closed when no delegate exists.

@@ -95,6 +95,7 @@ import {
   DELIVERY_QUEUES,
 } from "./delivery-work-notifications.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
+import { isCopiedFastResponse } from "./fast-response-guardrails.js";
 import {
   fastResponsePrompt,
   fastResponseReceipt,
@@ -102,6 +103,7 @@ import {
   type FastResponseOutcome,
   type FastResponsePromptInput,
 } from "./fast-response-provider.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 type Request = typeof fastResponseRequests.$inferSelect;
 export type FastResponseSource = Pick<
@@ -508,6 +510,7 @@ export async function fastResponseSourceCurrent(
         eq(issueComments.origin, "comment"),
         isNull(issueComments.deletedAt),
         gt(issueComments.createdAt, source?.createdAt ?? request.acceptedAt),
+        sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
         request.agentId
           ? eq(issueComments.authorAgentId, request.agentId)
           : eq(issueComments.authorUserId, "board-concierge"),
@@ -1430,10 +1433,8 @@ export function fastResponseService(
     }
     const generatedText = outcome.text?.trim();
     // A receipt that consists entirely of a quoted literal can look like the agent's answer.
-    if (generatedText && [
-      `"${generatedText}"`, `“${generatedText}”`, `'${generatedText}'`, `‘${generatedText}’`, `\`${generatedText}\``,
-    ].some(literal => context.message.includes(literal))) {
-      outcome = { errorCode: "invalid_output", receipt: outcome.receipt };
+    if (generatedText && isCopiedFastResponse(context.message, generatedText)) {
+      outcome = { ...outcome, text: undefined, errorCode: "invalid_output" };
     }
 
     // Commit the visible receipt first: accounting settlement must not spend its display deadline.

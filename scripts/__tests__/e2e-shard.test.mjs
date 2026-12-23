@@ -35,7 +35,7 @@ const routingWorkflow = path.join(repoRoot, ".github", "workflows", "ci-routing.
 const ciTaskMatrixPath = path.join(repoRoot, ".github", "ci-task-matrix.json");
 const SHARD_COUNT = JSON.parse(readFileSync(ciTaskMatrixPath, "utf8")).e2e_shards.length;
 const TARGET_AWS_SHARD_COUNT = 16;
-const TARGET_HOSTED_SHARD_COUNT = 4;
+const TARGET_HOSTED_SHARD_COUNT = 5;
 
 function runShard(args, ciPlan = "") {
   const result = spawnSync(process.execPath, [script, ...args], {

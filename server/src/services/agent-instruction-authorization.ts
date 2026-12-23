@@ -135,6 +135,8 @@ export async function resolveInstructionActor(
     keyId: actor.keyId,
     keyScope,
     source: actor.source,
+    // Rebinding the run must not restore peer authority excluded by a file deletion.
+    ignoreOwnerPrimary: actor.ignoreOwnerPrimary,
     onBehalfOfUserId: responsibleUserId,
   };
 }

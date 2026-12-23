@@ -1,7 +1,10 @@
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { executionWorkspaces, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
+import { initialRecipe, recipeOwnsSource } from "./remote-workspace-initial-recipe.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
@@ -53,10 +56,24 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     remoteWorkspaceAbandonedEpochs: kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt)) };
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
+  await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
   const [saved] = await tx.update(executionWorkspaces).set({ providerRef: null, cwd: `/workspaces/${workspace.id}`, metadata,
     updatedAt: new Date() }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, input.companyId))).returning();
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",
     action: "workspace.remote_epoch_abandoned", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
     details: { abandonedEpoch: current.epoch, epoch: next.epoch, snapshotId: next.snapshotId } });
-  return { workspace: saved!, authority: next };
+  // The epoch transition is the once-only loss decision. The notice commits with it,
+  // before any replacement can try the recorded commits (which may no longer exist).
+  const recipe = current.snapshotId === null ? initialRecipe(workspace) : null;
+  const fromRecipe = !!recipe?.sealedAt && recipeOwnsSource(recipe, current);
+  if (fromRecipe) {
+    const [task] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, recipe.issueId)));
+    if (!task) throw new Error("remote_workspace_run_binding_changed");
+    const { issueService } = await import("./issues.js");
+    await issueService(tx as unknown as Db).addComment(task.id,
+      "The first turn's workspace edits were not saved. Recovery will use the original repository commits and rerun provisioning. "
+      + "If those commits are unavailable, recovery will stop rather than substitute newer files.", {},
+      { authorType: "system", presentation: systemNoticePresentation({ tone: "warning", title: "Workspace changes not saved" }) });
+  }
+  return { workspace: saved!, authority: next, fromRecipe };
 }

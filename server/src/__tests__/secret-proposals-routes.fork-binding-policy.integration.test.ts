@@ -353,7 +353,7 @@ describe("agent secret binding policy", () => {
     expect(response.status).toBe(200);
     return response.body as { mode: string; revision: string; unsortedSecrets?: Array<{ id: string }>; personApprovalSecrets: Array<{ id: string }> };
   };
-  /** A company secret no admin has sorted yet, as migration 0576 and its trigger leave it. */
+  /** A company secret no admin has sorted yet, as migration 0611 and its trigger leave it. */
   async function existedAtInstall(fixture: Fixture, secretId: string) {
     await db.insert(companySecretBindingUnsortedSecrets).values({ secretId, companyId: fixture.companyId }).onConflictDoNothing();
   }

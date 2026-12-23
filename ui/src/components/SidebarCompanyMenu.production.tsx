@@ -1,13 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   Check,
   ChevronsUpDown,
   GripVertical,
   LogOut,
-  Plus,
   RefreshCw,
-  UserPlus,
 } from "lucide-react";
 import {
   DndContext,
@@ -20,8 +19,8 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { hidesCompanyPage, type Company } from "@paperclipai/shared";
-import { Link, useLocation, useNavigate } from "@/lib/router";
+import type { Company } from "@paperclipai/shared";
+import { useLocation, useNavigate } from "@/lib/router";
 import { authApi } from "@/api/auth";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,9 +31,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useCompany } from "@/context/CompanyContext";
-import { useDialogActions } from "@/context/DialogContext";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCompanyOrder } from "@/hooks/useCompanyOrder";
 import { useSignOut } from "@/hooks/useSignOut";
 import { queryKeys } from "@/lib/queryKeys";
@@ -158,7 +154,6 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
   const [isEditingOrder, setIsEditingOrder] = useState(false);
   const { companies, selectedCompany, setSelectedCompanyId, companyListUnavailable, retryCompanies } =
     useCompany();
-  const { openOnboarding } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
   const navigate = useNavigate();
@@ -180,23 +175,16 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "company-menu");
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const { orderedCompanies, persistOrder } = useCompanyOrder({
     companies: sidebarCompanies,
     userId: currentUserId,
   });
 
-  // Keep invitation links hidden until the operator policy is known.
-  const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
-  const showInvitePeople =
-    hiddenSettingsLoaded &&
-    !hidesCompanyPage(hiddenSettings, "company.members") &&
-    !hidesCompanyPage(hiddenSettings, "company.invites");
   const switcherNoun = "company";
   const currentName = selectedCompany?.name ?? null;
-  // Managed hosts forbid local company creation. Their extension owns that action.
-  const companyCreationManaged = Boolean(useCloudInstance());
-
   const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 
   function handleOpenChange(nextOpen: boolean) {
@@ -226,16 +214,6 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
     }
   }
 
-  function addCompany() {
-    if (companyCreationManaged) return;
-    setOpen(false);
-    if (isMobile) setSidebarOpen(false);
-    // Skip the front-door "how would you like to get started?" choice and land
-    // directly on "Name your organization" — this entry point is unambiguously
-    // "create a new company" (PAP-431).
-    openOnboarding({ initialStep: 1 });
-  }
-
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
       const { active, over } = event;
@@ -250,6 +228,10 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
     },
     [orderedCompanies, persistOrder],
   );
+
+  if (holdSavedPaint) {
+    return <div className="h-9 min-w-0 flex-1" aria-hidden="true" />;
+  }
 
   return (
     <DropdownMenu open={open} onOpenChange={handleOpenChange}>
@@ -354,47 +336,8 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
             )
           ) : null}
         </div>
-        <div className="flex flex-col gap-0.5 border-t border-border px-2.5 pb-2.5 pt-2">
-          {!companyCreationManaged && (
-            <DropdownMenuItem
-              onClick={addCompany}
-              className={ORGANIZATION_ACTION_CLASS}
-              disabled={isEditingOrder}
-            >
-              <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
-                <Plus className="size-4" />
-              </span>
-              <span className="min-w-0 flex-1 truncate">Create organization</span>
-            </DropdownMenuItem>
-          )}
-          {showInvitePeople ? (
-            <DropdownMenuItem
-              asChild
-              disabled={isEditingOrder}
-              className={ORGANIZATION_ACTION_CLASS}
-            >
-              <Link
-                to="/company/settings/invites"
-                onClick={(event) => {
-                  if (isEditingOrder) {
-                    event.preventDefault();
-                    return;
-                  }
-                  closeNavigationChrome();
-                }}
-              >
-                <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
-                  <UserPlus className="size-4" />
-                </span>
-                <span className="min-w-0 flex-1 truncate">
-                  {currentName
-                    ? `Invite people to ${currentName}`
-                    : "Invite people"}
-                </span>
-              </Link>
-            </DropdownMenuItem>
-          ) : null}
-          {session?.session ? (
+        {session?.session ? (
+          <div className="flex flex-col gap-0.5 border-t border-border px-2.5 pb-2.5 pt-2">
             <DropdownMenuItem
               className={ORGANIZATION_ACTION_CLASS}
               onClick={() => signOutMutation.mutate()}
@@ -407,8 +350,8 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
                 {signOutMutation.isPending ? "Signing out..." : "Sign out"}
               </span>
             </DropdownMenuItem>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
   );

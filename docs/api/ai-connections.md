@@ -7,6 +7,45 @@ Company-scoped AI connection endpoints manage saved AI provider accounts, router
 pools, and ready AI provider plugins (`ai.providers.provide`) available to board
 users and agents in a company.
 
+## Operator-managed Gemini accounts
+
+For an active board member who manages connections. The agent API cannot call
+these operations. All results are `no-store`. See [Antigravity](../adapters/antigravity.md#operator-managed-host-let-agy-own-google-sign-in)
+for the required operator assignment and verified SSH provider pack.
+
+- `GET /api/companies/{companyId}/ai-connections/agy` lists eligible SSH
+  assignments: `osUser`, `agentId`, `agentName`, `environmentName` and
+  `connectionId`. A new assignment has `connectionId: null` and `environmentId`;
+  use the ordinary connection creation POST with that target, its one agent
+  and an `agyAccountEmail` label. The server resolves the approved executable.
+  Repeating that POST as the owner returns the same `connectionId` and `grantId`
+  without changing the account label or creating another grant.
+  An existing account includes `account` (the label, not a verified Google identity)
+  and is available only to its creator, when the grant audience is empty or
+  includes that creator, while installed on its assigned agent.
+  `terminalCommand` is the optional single-line `signInCommand` from the operator
+  assignment, or a direct SSH command for the assigned user when
+  `needsDirectAccess` is true. A malformed fallback address gives `null`.
+  The line is display-only. Do not put secrets in it. The creation POST does
+  not accept this field. The board does not accept Google codes for these accounts.
+- `GET /api/companies/{companyId}/ai-connections/{connectionId}/agy/status`
+  returns `{ signedIn, creditsOff }`, and `reason` when `signedIn` is `null`.
+  `signedIn` is true when `agy login --status` exits zero and false when it exits 1.
+  It is `null`, with `reason: "session_bus"`, if the Linux user bus is present
+  and status cannot be checked reliably, and `null`, with
+  `reason: "status_unanswered"`, if the check timed out or ended any other way.
+  `creditsOff` checks only the two saved
+  preferences, not a running session. Google’s CLI can omit its default `false`
+  at startup. A `false` result means the files do not confirm both settings,
+  not that the agent can spend credits. No CLI output or credentials are returned.
+- `POST /api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off`
+  takes `{}` and returns the same status after changing and checking both preferences.
+  Only `creditsOff: true` confirms both settings. An unavailable host or a failed
+  settings edit returns `422`; an inaccessible assignment returns `403`.
+  Activity records the request before dispatch and each acknowledged preference
+  save, linked by `attemptId`. An unconfirmed outcome can mean a partial write
+  or a lost reply. Check status before assuming either setting changed.
+
 ## List AI Connections
 
 ```

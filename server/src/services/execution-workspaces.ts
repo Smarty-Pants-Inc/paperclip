@@ -1506,18 +1506,53 @@ type WorkspaceOverviewIssueRow = WorkspaceOverviewLinkedIssue & {
   executionWorkspaceId: string;
 };
 
-async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
-  companyId: string; issueId: string; excludeRunId?: string;
-}) {
+function hasSettledBootstrapNoWorkReceipt(
+  finalization: typeof nativeRunFinalizations.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect,
+): boolean {
+  if (
+    run.runtimeMode !== "native"
+    || run.status !== "failed"
+    || run.finishedAt === null
+    || finalization.leaseOwner !== null
+    || finalization.resultId !== null
+    || run.processPid !== null
+    || run.processGroupId !== null
+    || hasWorkspaceRestoreFailure(run.resultJson)
+    || run.runnerProfileJson?.nativeWorkspaceSync != null
+    || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner != null
+  ) {
+    return false;
+  }
+  const recovery = parseObject(run.resultJson?.executionRecovery);
+  if (recovery.kind === "bootstrap" && recovery.providerWorkStarted === false) return true;
+  const failureDetail = parseObject(finalization.failureDetail);
+  return failureDetail.recoveryMode === "bootstrap_retry"
+    && failureDetail.providerSessionEstablished === false
+    && failureDetail.providerEventsExist === false
+    && failureDetail.checkpointExists === false;
+}
+
+async function inspectPendingTaskWorkspaceRecovery(
+  tx: DbTransaction,
+  input: { companyId: string; issueId: string; excludeRunId?: string },
+  options?: { allowSupersededBootstrapRetry?: boolean },
+): Promise<{ blocked: boolean; retireableBootstrapRunIds: string[] }> {
   const rows = await tx.select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
     .from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
     )).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
       input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined));
-  if (rows.length === 0) return false;
+  if (rows.length === 0) return { blocked: false, retireableBootstrapRunIds: [] };
+  const allowSupersededBootstrapRetry = options?.allowSupersededBootstrapRetry === true;
   if (rows.some(({ finalization, run }) => finalization.leaseOwner ||
-      !["committed", "terminal_failure"].includes(finalization.phase) ||
-      !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status))) return true;
+      !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status) ||
+      (!["committed", "terminal_failure"].includes(finalization.phase)
+        && !(allowSupersededBootstrapRetry
+          && finalization.phase === "retryable_failure"
+          && hasSettledBootstrapNoWorkReceipt(finalization, run))))) {
+    return { blocked: true, retireableBootstrapRunIds: [] };
+  }
   const runIds = rows.map(({ run }) => run.id);
   const [pendingLease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), inArray(environmentLeases.heartbeatRunId, runIds),
@@ -1528,7 +1563,7 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
       eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.cleanupStatus, "failed"),
       sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
   )).limit(1);
-  if (pendingLease) return true;
+  if (pendingLease) return { blocked: true, retireableBootstrapRunIds: [] };
   const operations = await tx.select({ runId: workspaceOperations.heartbeatRunId, status: workspaceOperations.status })
     .from(workspaceOperations).where(and(eq(workspaceOperations.companyId, input.companyId),
       inArray(workspaceOperations.heartbeatRunId, runIds), eq(workspaceOperations.phase, "workspace_finalize")))
@@ -1539,23 +1574,30 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
     if (operation.runId && !latest.has(operation.runId)) latest.set(operation.runId, operation.status);
   }
   const bootstrapRunIds = rows.filter(({ finalization, run }) => {
-    const recovery = parseObject(run.resultJson?.executionRecovery);
-    return run.runtimeMode === "native" && run.status === "failed" && run.finishedAt !== null
-      && finalization.phase === "terminal_failure" && finalization.resultId === null
-      && run.processPid === null && run.processGroupId === null
-      && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false
-      && !hasWorkspaceRestoreFailure(run.resultJson)
-      && run.runnerProfileJson?.nativeWorkspaceSync == null
-      && run.runnerProfileJson?.nativeWorkspaceFinalizationOwner == null
-      && latest.get(run.id) === "failed";
+    if (!hasSettledBootstrapNoWorkReceipt(finalization, run)) return false;
+    const status = latest.get(run.id);
+    if (finalization.phase === "terminal_failure") return status === "failed";
+    return allowSupersededBootstrapRetry && finalization.phase === "retryable_failure" && status !== "running";
   }).map(({ run }) => run.id);
   const providerEvidence = await nativeSessionProviderEvidence(tx, bootstrapRunIds);
   const noWorkFailures = new Set(bootstrapRunIds.filter(id => !providerEvidence.has(id)));
-  return rows.some(({ finalization, run }) => {
+  const blocked = rows.some(({ finalization, run }) => {
+    if (finalization.phase === "retryable_failure") return !noWorkFailures.has(run.id);
     const status = latest.get(run.id);
     if (status !== undefined) return status !== "succeeded" && !noWorkFailures.has(run.id);
     return finalization.phase === "terminal_failure" && finalization.resultId !== null;
   });
+  if (blocked) return { blocked: true, retireableBootstrapRunIds: [] };
+  const retireableBootstrapRunIds = rows
+    .filter(({ finalization, run }) => finalization.phase === "retryable_failure" && noWorkFailures.has(run.id))
+    .map(({ run }) => run.id);
+  return { blocked: false, retireableBootstrapRunIds };
+}
+
+async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
+  companyId: string; issueId: string; excludeRunId?: string;
+}) {
+  return (await inspectPendingTaskWorkspaceRecovery(tx, input)).blocked;
 }
 
 // Workspace bindings may replace workspace policy, but not the task's saved size.
@@ -1743,11 +1785,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function inspectTaskWorkspace(companyId: string, issueId: string, actor: AuthorizationActor) {
     const [task] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), await issueReadSqlCondition(db, actor)));
     if (!task) throw notFound("Task not found");
+    return inspectReadAuthorizedTaskWorkspace(task, actor);
+  }
+
+  async function inspectReadAuthorizedTaskWorkspace(task: typeof issues.$inferSelect, actor: AuthorizationActor) {
+    const companyId = task.companyId;
     const [workspace] = task.executionWorkspaceId ? await db.select().from(executionWorkspaces)
       .where(and(eq(executionWorkspaces.id, task.executionWorkspaceId), eq(executionWorkspaces.companyId, companyId), await executionWorkspaceReadSqlCondition(db, actor))) : [];
     if (task.executionWorkspaceId && !workspace) throw notFound("Workspace is unavailable or inaccessible");
     if (workspace) await assertExecutionWorkspaceRecordAccess(db, actor, companyId, workspace.id);
-    return { issueId, bindingRevision: task.workspaceBindingRevision, selection: task.workspaceSelection,
+    return { issueId: task.id, bindingRevision: task.workspaceBindingRevision, selection: task.workspaceSelection,
       pendingSelection: task.workspacePendingSelection, workspace: workspace ? toExecutionWorkspace(workspace) : null };
   }
 
@@ -1801,8 +1848,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         excludeRunId: input.runId,
       });
       if (holder) throw conflict("Previous task run must finish persistence before changing its workspace");
-      const unsettled = await hasPendingTaskWorkspaceRecovery(tx, { ...input, excludeRunId: input.runId });
-      if (unsettled) throw conflict("Previous task run still owns workspace recovery; finish recovery before changing its workspace");
+      const recovery = await inspectPendingTaskWorkspaceRecovery(
+        tx,
+        { ...input, excludeRunId: input.runId },
+        { allowSupersededBootstrapRetry: true },
+      );
+      if (recovery.blocked) throw conflict("Previous task run still owns workspace recovery; finish recovery before changing its workspace");
       const patch = await validateStoredSelectionForRun({ ...input, selection: pending.intent.selection }, tx);
       let assigneeAdapterOverrides = task.assigneeAdapterOverrides;
       if (pending.intent.source === "recovery") {
@@ -1824,10 +1875,36 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
         }
       }
+      const now = new Date();
+      if (recovery.retireableBootstrapRunIds.length > 0) {
+        await tx.update(nativeRunFinalizations).set({
+          phase: "terminal_failure",
+          nextAttemptAt: null,
+          leaseExpiresAt: null,
+          controlDeadlineAt: null,
+          recoveryState: "blocked",
+          updatedAt: now,
+        }).where(and(
+          eq(nativeRunFinalizations.companyId, input.companyId),
+          eq(nativeRunFinalizations.issueId, input.issueId),
+          inArray(nativeRunFinalizations.runId, recovery.retireableBootstrapRunIds),
+          eq(nativeRunFinalizations.phase, "retryable_failure"),
+          isNull(nativeRunFinalizations.leaseOwner),
+        ));
+        await tx.update(heartbeatRuns).set({
+          nativePhase: "terminal_failure",
+          nativePhaseUpdatedAt: now,
+          updatedAt: now,
+        }).where(and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          inArray(heartbeatRuns.id, recovery.retireableBootstrapRunIds),
+          eq(heartbeatRuns.status, "failed"),
+        ));
+      }
       await notifyStatusCardIssueChange(tx, task.companyId);
       await tx.update(issues).set({ ...patch, assigneeAdapterOverrides, workspaceSelection: pending.intent, workspacePendingSelection: null,
         executionWorkspaceSettings: keepTaskSandboxSize(patch.executionWorkspaceSettings, task.executionWorkspaceSettings),
-        workspaceBindingRevision: task.workspaceBindingRevision + 1, updatedAt: new Date() }).where(eq(issues.id, task.id));
+        workspaceBindingRevision: task.workspaceBindingRevision + 1, updatedAt: now }).where(eq(issues.id, task.id));
       return true;
     });
   }
@@ -2463,16 +2540,28 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function readPageActiveRunWorkspaces(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>) {
     if (workspaces.length === 0) return new Set<string>();
     const pairs = workspaces.map(workspace => ({ id: workspace.id, companyId: workspace.companyId, sourceIssueId: workspace.sourceIssueId }));
-    const rows = await db.execute<{ id: string }>(sql`SELECT workspace.id::text AS id
-      FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS workspace(id uuid, "companyId" uuid, "sourceIssueId" uuid)
-      WHERE EXISTS (
-        SELECT 1 FROM ${issues} linked
-        JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id
-          AND live_run.id IN (linked.checkout_run_id, linked.execution_run_id)
-          AND live_run.status IN ('queued', 'running')
-        WHERE linked.company_id = workspace."companyId"
-          AND (linked.execution_workspace_id = workspace.id OR linked.id = workspace."sourceIssueId")
-      )`);
+    // Read the two partial run-pointer indexes once for the page. Separate equality
+    // joins avoid comparing every live link to every workspace. Either link and
+    // either pointer can match, so deduplicate only the resulting workspace ids.
+    const rows = await db.execute<{ id: string }>(sql`WITH page AS (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS w(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+      ), candidates AS (
+        SELECT id, company_id, execution_workspace_id, checkout_run_id, execution_run_id
+        FROM ${issues}
+        WHERE company_id IN (SELECT "companyId" FROM page)
+          AND (checkout_run_id IS NOT NULL OR execution_run_id IS NOT NULL)
+      ), linked AS (
+        SELECT w.id AS workspace_id, i.company_id, i.checkout_run_id, i.execution_run_id
+        FROM page w JOIN candidates i ON i.company_id = w."companyId" AND i.execution_workspace_id = w.id
+        UNION ALL
+        SELECT w.id AS workspace_id, i.company_id, i.checkout_run_id, i.execution_run_id
+        FROM page w JOIN candidates i ON i.company_id = w."companyId" AND i.id = w."sourceIssueId"
+      )
+      SELECT DISTINCT linked.workspace_id::text AS id
+      FROM linked
+      CROSS JOIN LATERAL (VALUES (linked.checkout_run_id), (linked.execution_run_id)) AS ref(run_id)
+      JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id AND live_run.id = ref.run_id
+      WHERE live_run.status IN ('queued', 'running')`);
     return new Set(rows.map(row => row.id));
   }
 
@@ -3095,7 +3184,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assertTaskRepositoryPublicationAllowed: executionWorkspaceRepositoryService(db).assertPublicationAllowed,
     prepareConfiguredRepositoryCopy: executionWorkspaceRepositoryService(db).prepareConfiguredRepositoryCopy,
     assertTaskRepositoryRecoveryBinding: executionWorkspaceRepositoryService(db).assertRecoveryBinding,
-    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
+    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, inspectReadAuthorizedTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
     listOverview: async (
       companyId: string,
       filters: WorkspaceOverviewQuery,
@@ -3484,6 +3573,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
       return null;
     },
+
+    fromStoredRow: (row: ExecutionWorkspaceRow) => toExecutionWorkspace(row, []),
 
     getStoredById: async (companyId: string, id: string, options?: { includeRuntimeServices: boolean }) => {
       const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id));

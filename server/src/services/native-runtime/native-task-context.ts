@@ -54,23 +54,26 @@ export interface NativeTaskContextSnapshot {
   text: string;
   contextDigest: string;
   byteSize: number;
+  /** Internal only: a registration between pages invalidates the earlier projection. */
+  registryRevision?: string;
 }
 
 // Keep one snapshot per live authority. Larger contexts need scoped detail reads
 // instead of retaining an unbounded amount of task history in the server heap.
 export const NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024;
 
-export function prepareNativeTaskContextSnapshot(context: unknown): NativeTaskContextSnapshot {
+export function prepareNativeTaskContextSnapshot(context: unknown, registryRevision?: string): NativeTaskContextSnapshot {
   const text = JSON.stringify(context);
   const contextDigest = createHash("sha256").update(text).digest("hex");
-  return { text, contextDigest, byteSize: Buffer.byteLength(text) };
+  return { text, contextDigest, byteSize: Buffer.byteLength(text), registryRevision };
 }
 
 export function nativeTaskContextPage(context: unknown, input: Record<string, unknown>) {
   return pageNativeTaskContextSnapshot(prepareNativeTaskContextSnapshot(context), input);
 }
 
-export function pageNativeTaskContextSnapshot(snapshot: NativeTaskContextSnapshot, input: Record<string, unknown>) {
+export function pageNativeTaskContextSnapshot(snapshot: NativeTaskContextSnapshot, input: Record<string, unknown>,
+  registryRevision = snapshot.registryRevision) {
   const { text, contextDigest } = snapshot;
   if (snapshot.byteSize > NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES) return {
     outcome: "failed", code: "paperclip_runner_context_snapshot_too_large",
@@ -81,7 +84,7 @@ export function pageNativeTaskContextSnapshot(snapshot: NativeTaskContextSnapsho
       (Number(offset) > 0 && typeof input.contextDigest !== "string")) {
     return { outcome: "failed", code: "paperclip_runner_context_page_invalid" };
   }
-  if (input.contextDigest !== undefined && input.contextDigest !== contextDigest) {
+  if (registryRevision !== snapshot.registryRevision || (input.contextDigest !== undefined && input.contextDigest !== contextDigest)) {
     return { outcome: "failed", code: "paperclip_runner_context_changed",
       message: "Discard prior pages and restart at offset 0. Do not combine different context snapshots." };
   }

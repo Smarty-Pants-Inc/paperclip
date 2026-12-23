@@ -1,10 +1,13 @@
 import { createContext, useContext, useRef, useState, type CSSProperties } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Crown } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { accessApi } from "@/api/access";
+import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 
 /** Shared presentation for the application and the approved review stories. */
@@ -17,6 +20,22 @@ export interface PrimaryAgentPresentation {
   onRetry?: () => void;
   pendingAgentId?: string | null;
   onChange: (agentId: string) => void;
+  /** The signed-in person, to explain which agents they may choose (see primaryAgentChoiceRefusal). */
+  userId?: string | null;
+}
+
+/**
+ * Why the server would refuse this person choosing `agent` as their primary, or null. Mirrors the rule on
+ * PUT /companies/:companyId/primary-agent/me, which decides: a person picks only an agent they created, and only
+ * while they have none; after that only an instance admin sets or changes it. Instance admins pick any agent.
+ */
+export function primaryAgentChoiceRefusal(input: {
+  agent: Pick<Agent, "createdByUserId">; userId: string; primaryAgentId: string | null; mayChooseAnyAgent: boolean;
+}): string | null {
+  if (input.mayChooseAnyAgent) return null;
+  if (input.primaryAgentId) return "Only an instance admin can change your primary agent.";
+  if (input.agent.createdByUserId !== input.userId) return "You can choose only an agent you created.";
+  return null;
 }
 
 const PrimaryAgentContext = createContext<PrimaryAgentPresentation | null>(null);
@@ -64,16 +83,28 @@ export function PrimaryAgentCrownButton({ agent }: {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [tooltipOpen, setTooltipOpen] = useState(false);
   const quietTooltip = useRef(false);
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(primary?.userId),
+  });
   if (!primary || agent.status === "terminated" || agent.status === "pending_approval") return null;
   const selected = primary.primaryAgentId === agent.id;
   const previous = primary.primaryAgent?.id === primary.primaryAgentId ? primary.primaryAgent : null;
   const loading = primary.loading || Boolean(primary.primaryAgentId && !previous);
-  const busy = loading || Boolean(primary.pendingAgentId);
+  const checkingAccess = Boolean(primary.userId) && boardAccess.isPending;
+  const busy = loading || checkingAccess || Boolean(primary.pendingAgentId);
+  // The server decides; this only says why before a refusal. Unknown access (a failed read) leaves it to the server.
+  const refusal = primary.userId && boardAccess.data ? primaryAgentChoiceRefusal({
+    agent, userId: primary.userId, primaryAgentId: primary.primaryAgentId,
+    mayChooseAnyAgent: boardAccess.data.isInstanceAdmin || boardAccess.data.source === "local_implicit",
+  }) : null;
   const choose = (timing: CrownPop["timing"]) => {
     setPop({ timing, bubbles: crownBubbles() });
     primary.onChange(agent.id);
   };
   const request = () => {
+    if (refusal) return;
     if (!previous) return choose("now");
     setReplacing(previous);
     setConfirming(true);
@@ -115,12 +146,13 @@ export function PrimaryAgentCrownButton({ agent }: {
     <Tooltip {...tooltip}>
       <TooltipTrigger asChild>
         <Button ref={buttonRef} type="button" variant="ghost" size="icon-sm" aria-label="Set as my primary" disabled={busy} onClick={request}
+          aria-disabled={refusal ? true : undefined} aria-description={refusal ?? undefined}
           onPointerMove={wakeTooltip} onBlur={wakeTooltip}
-          className={cn(crownClass, "text-muted-foreground/50 hover:text-foreground")}>
+          className={cn(crownClass, refusal ? "cursor-not-allowed text-muted-foreground/30" : "text-muted-foreground/50 hover:text-foreground")}>
           <Crown aria-hidden="true" className="size-5" />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{loading ? "Loading your primary agent…" : "Set as my primary"}</TooltipContent>
+      <TooltipContent>{loading || checkingAccess ? "Loading your primary agent…" : refusal ?? "Set as my primary"}</TooltipContent>
     </Tooltip>
   );
 

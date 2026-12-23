@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { modelSettingLabel, useModelAnswers, withAnswerNames } from "@/lib/model-answers";
 import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
 import {
   normalizeSubmittedBrowserCode,
@@ -21,7 +22,7 @@ import {
   type ManagedAiHarnessOption,
 } from "./ai-connections/managed-harness";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible, parseManagedAiHarnessChoiceId, type AiConnectionList } from "@paperclipai/shared";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { testAgentSetup } from "@/lib/test-agent-setup";
@@ -43,7 +44,6 @@ import type {
   CompanySecret,
   EnvBinding,
   EnvSecretRefBinding,
-  Environment,
   SecretVersionSelector,
 } from "@paperclipai/shared";
 import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, supportedEnvironmentDriversForAdapter, isValidBrowserCode, ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/shared";
@@ -53,6 +53,7 @@ import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { describeError } from "@/api/errors";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { secretsApi } from "../api/secrets";
 import { assetsApi } from "../api/assets";
@@ -102,7 +103,7 @@ import {
 import { defaultCreateValues } from "./agent-config-defaults";
 import { getUIAdapter } from "../adapters";
 import { ClaudeLocalAdvancedFields } from "../adapters/claude-local/config-fields";
-import { MarkdownEditor } from "./MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "./LazyMarkdownEditor";
 import { ChoosePathButton } from "./PathInstructionsModal";
 import { ReportsToPicker } from "./ReportsToPicker";
 import {
@@ -143,6 +144,7 @@ import {
   type CreateConfigValues,
 } from "@paperclipai/adapter-utils";
 import { Badge } from "@/components/ui/badge";
+import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 
 /* ---- Props ---- */
@@ -437,6 +439,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Pending binding proposals targeting this agent (PAP-14731). Board-only route;
   // non-permitted viewers simply get an empty list.
   const editAgentId = !isCreate ? props.agent.id : null;
+  const nameFixed = useAgentNameFixed(!isCreate ? props.agent : null);
   const { data: pendingProposals = [] } = useQuery({
     queryKey: selectedCompanyId
       ? queryKeys.secrets.proposals(selectedCompanyId, "pending")
@@ -505,16 +508,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     isFetching: environmentsFetching,
     isError: environmentsError,
     refetch: refetchEnvironments,
-  } = useQuery<Environment[]>({
-    queryKey: selectedCompanyId ? queryKeys.environments.list(selectedCompanyId) : ["environments", "none"],
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
+  } = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
     // Load environments when the picker is enabled OR when execution is forced
     // onto Kubernetes (so we can resolve and default to the managed K8s env even
     // when the experimental environments picker is otherwise hidden).
-    enabled:
-      Boolean(selectedCompanyId) &&
-      (environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes"),
-  });
+    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes",
+  }));
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
   // which loaded environment is the managed Kubernetes sandbox.
@@ -1219,15 +1218,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
   const editedAgentId = isCreate ? undefined : props.agent.id;
-  const aiAccounts = useQuery({
-    queryKey: editedAgentId
-      ? ["ai-connections", selectedCompanyId, editedAgentId]
-      : ["ai-connections", selectedCompanyId],
-    queryFn: () => aiConnectionsApi.list(selectedCompanyId!, editedAgentId),
-    enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const aiAccounts = useQuery(aiConnectionsQueryOptions(selectedCompanyId, { agentId: editedAgentId }));
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
   const managedHarnesses = useMemo(() => {
     const listed = listManagedAiHarnesses(aiAccounts.data?.pluginProviders);
@@ -1492,10 +1483,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 queryKey: queryKeys.instance.settings,
                 queryFn: () => instanceSettingsApi.get(),
               }),
-              queryClient.ensureQueryData({
-                queryKey: queryKeys.environments.list(selectedCompanyId),
-                queryFn: () => environmentsApi.list(selectedCompanyId),
-              }),
+              queryClient.ensureQueryData(companyEnvironmentsQuery(selectedCompanyId)),
               queryClient.ensureQueryData({
                 queryKey: queryKeys.instance.experimentalSettings,
                 queryFn: () => instanceSettingsApi.getExperimental(),
@@ -1838,7 +1826,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       pendingConnectionModelSyncRef.current = null;
       return;
     }
-    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId)) : undefined);
     const resolution = resolveModelForAiConnectionChange({
       binding,
       harness: selectedHarness,
@@ -2104,13 +2092,15 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             : <div className="px-4 py-2 text-xs font-medium text-muted-foreground">Identity</div>
           }
           <div data-agent-tile={panels ? "" : undefined} className={cn(cards ? cardBody : "px-4 pb-3 space-y-3")}>
-            <Field label="Name" hint={help.name}>
+            <Field label="Name" hint={nameFixed ? AGENT_NAME_FIXED_REASON : help.name}>
               <DraftInput
                 value={eff("identity", "name", props.agent.name)}
                 onCommit={(v) => mark("identity", "name", v)}
                 immediate
-                className={inputClass}
+                className={cn(inputClass, nameFixed && "cursor-not-allowed opacity-70")}
                 placeholder="Agent name"
+                disabled={nameFixed}
+                aria-label={nameFixed ? `Name. ${AGENT_NAME_FIXED_REASON}` : undefined}
               />
             </Field>
             <Field label="Title" hint={help.title}>
@@ -2390,7 +2380,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     const activeBinding = leavingManagedHarness
                       ? undefined
                       : aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
-                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId)) : undefined);
                     const modelResolution = activeBinding
                       ? resolveModelForAiConnectionChange({
                           binding: activeBinding,
@@ -2452,7 +2442,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             legacy={!(runnerProvider === "pi_rpc" && props.agent.pauseReason === "setup")}
             onChange={binding => {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
-              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]);
+              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId));
               const resolution = resolveModelForAiConnectionChange({
                 binding,
                 harness: selectedHarness,
@@ -4832,7 +4822,7 @@ function ExperimentalBadge() {
 export type ModelGroupEntry = { group: string; label: string; note?: string };
 
 export function ModelDropdown({
-  models,
+  models: savedModels,
   value,
   onChange,
   open,
@@ -4879,6 +4869,9 @@ export function ModelDropdown({
    * the variant (for example a thinking level) and an optional note. */
   groupModel?: (model: AdapterModel) => ModelGroupEntry | null;
 }) {
+  // Fork: the choices name the model that answers and, beside it, the saved name.
+  const modelAnswers = useModelAnswers();
+  const models = useMemo(() => withAnswerNames(modelAnswers, savedModels), [modelAnswers, savedModels]);
   const [modelSearch, setModelSearch] = useState("");
   const [enteringCustomModel, setEnteringCustomModel] = useState(false);
   const [detectingModel, setDetectingModel] = useState(false);
@@ -4978,7 +4971,7 @@ export function ModelDropdown({
           <option value="" disabled={!allowDefault}>
             {allowDefault ? (defaultLabel ?? "Default") : loadingModels ? "Loading models…" : required ? "Select model (required)" : "Select model"}
           </option>
-          {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? id}</option>)}
+          {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? modelSettingLabel(modelAnswers, id) ?? id}</option>)}
           {groupedModels.map(({ provider, heading, entries }) => groupByProvider || heading ? (
             <optgroup key={provider} label={heading ?? provider}>
               {entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
@@ -5004,7 +4997,7 @@ export function ModelDropdown({
     <Field label="Model" hint={help.model}>
       <SelectPopover aria-label="Model" value={value}
         displayValue={<span className={cn("truncate", !value && "text-muted-foreground")}>
-          {selected?.label ?? (value || (allowDefault ? (defaultLabel ?? "Default") : required ? "Select model (required)" : "Select model"))}
+          {selected?.label ?? modelSettingLabel(modelAnswers, value) ?? (value || (allowDefault ? (defaultLabel ?? "Default") : required ? "Select model (required)" : "Select model"))}
         </span>}
         open={open}
         onOpenChange={(nextOpen) => {
@@ -5080,7 +5073,7 @@ export function ModelDropdown({
               }}
             >
               <span className="block w-full text-left truncate font-mono text-xs" title={value}>
-                {models.find((m) => m.id === value)?.label ?? value}
+                {models.find((m) => m.id === value)?.label ?? modelSettingLabel(modelAnswers, value) ?? value}
               </span>
               <Badge variant="outline" className={`ml-auto text-(length:--text-nano) px-1.5 ${uiStyle("bg-green-500/15 text-green-400 border-green-500/20", "bg-success-surface text-success border-success/30")}`}>
                 current

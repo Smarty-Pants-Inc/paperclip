@@ -1265,6 +1265,14 @@ export interface IssueQueuedCommentQueue {
   revision: string;
   protocol: IssueQueuedCommentProtocol;
   steeringDisposition: IssueQueuedCommentSteeringDisposition;
+  /**
+   * Ours: whether a text-only chat Send with Steer chosen now would be sent into the live reply; offer Steer only when
+   * true. A Send with files is never steered (steering carries text only), so do not offer Steer while files are
+   * attached. Decided by the Send's own checks (delivery holds such as the daily limit, a carried several-message
+   * opening, the first reply the run owes, a queued /new, the live session's steering capability). Present on the
+   * queue read (GET /issues/:id/queued-comments) of a chat.
+   */
+  sendWouldSteer?: boolean;
   entries: IssueQueuedCommentEntry[];
   /** Current admission condition for a saved user continuation. */
   executionWait?: { reason: string; message: string } | null;
@@ -1275,6 +1283,11 @@ export interface IssueQueuedCommentQueue {
    * Steer or Interrupt. Omitted when there are none.
    */
   firstTurnCommentIds?: string[];
+  /**
+   * Fork: in a chat, every message that still waits for the agent, in the order they go out. Present only when more wait
+   * than `entries` lists: a head that goes out alone (after Interrupt) or is held hides the ones behind it.
+   */
+  waitingCommentIds?: string[];
 }
 
 interface IssueCommentMetadataRowBase {
@@ -1336,6 +1349,8 @@ export interface IssueCommentMetadata {
   version: 1;
   resubmittedCommentIds?: string[];
   onboardingWelcomeAgentId?: string;
+  /** "plain": the body is a person's literal text from the plain chat composer, shown exactly as typed. Absent: Markdown. */
+  bodyFormat?: "plain";
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
@@ -1346,6 +1361,19 @@ export interface IssueCommentMetadata {
   recoveryResponsibility?: "system" | "user";
   /** Generated file-preparation receipt; presentation only, never authorization. */
   attachmentPreparation?: { attachmentId: string };
+  /** Ours: a person's explicit Steer of this chat message, saved when a delivery hold deferred it (the run it names). */
+  chatExplicitSteer?: { runId: string };
+  /** Server-only: a message from the person's own primary agent in another company (an agent's word, never a person's). */
+  primaryAgentLink?: {
+    linkId: string;
+    messageId: string;
+    inReplyToMessageId: string | null;
+    direction: "inbound" | "outbound";
+    /** Outbound only: where the message stands on this server. */
+    state?: "not_confirmed" | "delivered" | "refused" | "cancelled" | "undelivered";
+    /** Outbound only: the machine code the message ended with. */
+    reason?: string | null;
+  };
   /** Inbound channel attribution; never an authorization input. */
   sourceChannel?: ChatProvider;
   /** Semantic classification, independent of the generic system-notice presentation. */
@@ -1548,6 +1576,15 @@ export interface AskUserQuestionsPayload {
   questionSet?: PaperclipQuestionSetPayload;
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key.
+  /**
+   * Stored-only stamp for questions whose customAnswer was disabled before
+   * storage. Only normalizeAskUserQuestionsPayloadForStorage writes it.
+   */
+  disabledCustomAnswerStamp?: {
+    stamp: "paperclip.ask_user_questions.v1.disabled-custom-answer";
+    questionIds: string[];
+  };
 }
 
 export interface AskUserQuestionsAnswer {

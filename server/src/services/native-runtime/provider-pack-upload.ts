@@ -7,6 +7,7 @@ import { requiredProviderAssetNames } from "./provider-pack-compatibility.js";
 import type { PackProvider, ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { resolveProviderPackUploadSource } from "./retained-provider-pack-source.js";
 import { providerPackExtractionProbe } from "./provider-pack-extraction.js";
+import { retryFailedProviderPackExtraction, stalePackDeleteFailed } from "./provider-pack-extraction-retry.fork.js";
 import { providerPackLayersArgument } from "./provider-pack-layers.js";
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -89,13 +90,15 @@ export async function uploadVerifiedProviderPack(input: {
     logger.warn({ pack: posix.basename(input.targetPath) }, "Skipping unsafe provider pack target");
     throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
   }
+  // Fork: tar fails when a woken sandbox's restored disk takes its place meanwhile, so the whole replacement gets another try.
+  await retryFailedProviderPackExtraction({ targetPath: input.targetPath, signal: input.signal, replace: async () => {
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
     command: "sh", args: ["-c", `rm -rf -- ${quote(input.targetPath)}`],
     // Smarty seam: a multi-gigabyte old pack on a busy sandbox can outlast 10 s (the reason for e1e16dd3, reverted).
     cwd: input.cwd, bypassSession: true, timeoutMs: 120_000,
   }));
   if (cleared.exitCode !== 0 || cleared.timedOut) {
-    throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
+    throw stalePackDeleteFailed(cleared); // Fork: with the command's own answer
   }
   await measure("provider_pack.upload", async () => {
     if (archive && input.runner.syncIn && await stageProviderPackArchive({
@@ -108,5 +111,6 @@ export async function uploadVerifiedProviderPack(input: {
     // Directory fallback streams via syncIn without buffering the full pack in memory.
     await input.stageDirectory(source.root);
   });
+  } });
   await measure("provider_pack.verify_uploaded", input.verifyUploaded);
 }

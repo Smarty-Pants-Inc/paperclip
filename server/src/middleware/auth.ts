@@ -1,5 +1,6 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { onPrimaryAgentLinkMembershipChanged } from "../services/primary-agent-links.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
@@ -26,7 +27,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
-import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
+import { callersLinkThread, loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
@@ -311,6 +312,13 @@ const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
+/** Fork: a key names its run in a header. The link thread that run works on, when it is this agent's run in this company; otherwise none. */
+async function linkThreadOfRun(db: Db, input: { companyId: string; agentId: string; runId: string | undefined }): Promise<string | null> {
+  if (!input.runId || !isUuidLike(input.runId)) return null;
+  const [run] = await loadAgentRunAuthentication(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId });
+  return callersLinkThread(run);
+}
+
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
   const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
@@ -496,7 +504,16 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const [agentRecord, [identityRun]] = await Promise.all([
+        loadAgentAuthentication(db, claims.sub),
+        runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+          runId: claims.run_id,
+          companyId: claims.company_id,
+          agentId: claims.sub,
+        }),
+      ]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -516,8 +533,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (normalizedRunIdHeader && runHeaderMismatch) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -536,11 +552,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
@@ -602,6 +613,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,
         onBehalfOfMemberships,
+        linkThreadId: callersLinkThread(identityRun),
         source: "agent_jwt",
       };
       next();
@@ -655,6 +667,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         userId: responsibleUserId,
       }),
       runId: runIdHeader || undefined,
+      linkThreadId: await linkThreadOfRun(db, { companyId: key.companyId, agentId: key.agentId, runId: runIdHeader }),
       source: "agent_key",
     };
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {
@@ -836,6 +849,10 @@ async function resolveCloudTenantActorOnce(
         if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
           await notifyChatCompanyAuthorityChange(tx, { companyId });
           await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
+        }
+        // Reactivation advances the person's link history; it never clears a stored end.
+        if (existing && existing.status !== "active") {
+          await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
         }
         return tx
           .insert(companyMemberships)
@@ -1087,11 +1104,8 @@ async function repairCloudTenantCompanyName(
  * Claims the tenant company row for this stack.
  *
  * The prefix derives from the company name, exactly as it does for a
- * self-hosted company. Each attempt is a standalone INSERT, so a failed
- * attempt is its own implicit transaction and cannot poison a surrounding
- * one. `onConflictDoNothing` only absorbs the `companies.id` conflict — a
- * prefix that another company already holds still raises `23505`, so the loop
- * moves on to the next suffix.
+ * self-hosted company. Each prefix attempt gets its own transaction so
+ * concurrent requests cannot see a new company before its skills exist.
  */
 async function insertCloudTenantCompany(
   db: Db,
@@ -1100,9 +1114,8 @@ async function insertCloudTenantCompany(
   const base = deriveIssuePrefixBase(input.companyName);
   for (let attempt = 1; attempt <= MAX_ISSUE_PREFIX_ATTEMPTS; attempt += 1) {
     try {
-      await db
-        .insert(companies)
-        .values({
+      await db.transaction(async tx => {
+        const [created] = await tx.insert(companies).values({
           id: input.companyId,
           name: input.companyName,
           description: null,
@@ -1110,10 +1123,12 @@ async function insertCloudTenantCompany(
           issuePrefix: `${base}${issuePrefixSuffixForAttempt(attempt)}`,
           agentSecretBindingPolicy: "automatic",
           updatedAt: input.now,
-        })
-        .onConflictDoNothing({
-          target: companies.id,
-        });
+        }).onConflictDoNothing({ target: companies.id }).returning({ id: companies.id });
+        if (created?.id) {
+          const { initializeCompanySkills } = await import("../services/company-skills.js");
+          await initializeCompanySkills(tx, created.id);
+        }
+      });
       return;
     } catch (error) {
       if (!isIssuePrefixConflict(error)) throw error;

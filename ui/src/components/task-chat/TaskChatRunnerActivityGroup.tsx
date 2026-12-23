@@ -10,7 +10,7 @@ import {
   Gauge,
   ShieldX,
 } from "lucide-react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
@@ -35,7 +35,7 @@ import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { useInlineReasoning } from "./reasoning-display";
 import { latestReasoningHeadline } from "./reasoning-summary";
-import { retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
+import { readableSubject, retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
@@ -219,17 +219,35 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
   };
 }
 
+/** Ours: the same activity as the one line of a folded group says it, in words. The opened list and "Full" keep what was sent. */
+function inWords(item: Activity): Activity {
+  if (item.kind === "tool") {
+    return { ...item, rawName: item.appToolName ?? item.rawName ?? item.name,
+      target: item.targetIsArguments ? undefined : readableSubject(item.target) };
+  }
+  if (item.kind !== "protocol" || item.surface !== "provider_activity" || item.family !== "tool_execution") return item;
+  const name = item.details.find((entry) => entry.label === "Name")?.value;
+  return { ...item, summary: item.summary === name ? undefined : readableSubject(item.summary), details: item.details.flatMap((entry) => {
+    if (entry.label === "Name") return [{ ...entry, value: item.appToolName ?? entry.value }];
+    if (entry.label === "Subject" && item.subjectIsArguments) return [];
+    return ["Subject", "Target", "Progress"].includes(entry.label) && !readableSubject(entry.value) ? [] : [entry];
+  }) };
+}
+
 function ActivityContent({
-  item,
+  item: source,
   active,
+  folded = false,
 }: {
   item: Activity;
   active: boolean;
+  folded?: boolean;
 }) {
+  const item = folded ? inWords(source) : source;
   if (item.kind === "tool" && item.taskRefId) {
-    return <TaskReferenceActivityContent item={item} taskRefId={item.taskRefId} active={active} />;
+    return <TaskReferenceActivityContent item={item} taskRefId={item.taskRefId} active={active} folded={folded} />;
   }
-  return <ActivityRowContent item={item} active={active} />;
+  return <ActivityRowContent item={item} active={active} folded={folded} />;
 }
 
 /** A tool row about one task names it by identifier, resolved from its UUID. */
@@ -237,23 +255,27 @@ function TaskReferenceActivityContent({
   item,
   taskRefId,
   active,
+  folded,
 }: {
   item: Activity;
   taskRefId: string;
   active: boolean;
+  folded: boolean;
 }) {
   const taskLabel = useTaskReferenceLabel(taskRefId);
-  return <ActivityRowContent item={item} active={active} taskLabel={taskLabel} />;
+  return <ActivityRowContent item={item} active={active} taskLabel={taskLabel} folded={folded} />;
 }
 
 function ActivityRowContent({
   item,
   active,
   taskLabel,
+  folded,
 }: {
   item: Activity;
   active: boolean;
   taskLabel?: string;
+  folded: boolean;
 }) {
   const presented = presentation(item, active, taskLabel);
   const shimmer = useTaskChatShimmer(item.id);
@@ -261,7 +283,9 @@ function ActivityRowContent({
   if (!presented) return null;
   // The pinned line owns the live verb and motion; retain the icon and subject.
   const row = dockRunId && presented.running ? { ...presented, running: false,
-    label: presented.target ? "" : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
+    // Ours: on the folded line a file, command or search text ("Reading" and its subject) speaks for itself; other words stay.
+    label: folded && presented.label.includes(" ") ? presented.label : presented.target ? ""
+      : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
   const exitCode = "exitCode" in row ? row.exitCode : null;
@@ -355,7 +379,7 @@ function RollingActivity({
   item: Activity;
   active: boolean;
 }) {
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = usePrefersReducedMotion();
   const [frame, setFrame] = useState({
     current: item,
     previous: null as Activity | null,
@@ -383,7 +407,7 @@ function RollingActivity({
             )
           }
         >
-          <ActivityContent item={frame.previous} active={false} />
+          <ActivityContent item={frame.previous} active={false} folded />
         </span>
       ) : null}
       <span
@@ -393,7 +417,7 @@ function RollingActivity({
           frame.previous && !reducedMotion && "runner-activity-roll-in",
         )}
       >
-        <ActivityContent item={item} active={active} />
+        <ActivityContent item={item} active={active} folded />
       </span>
     </span>
   );
@@ -624,7 +648,9 @@ export function TaskChatRunnerActivityGroup(props: {
   if (!inline) return <FoldedActivityGroup {...foldedProps} item={item} />;
   // Keep the inline tree's shape when the first reasoning line arrives: same wrapper, same key as flush() gives.
   if (!item.items.some(activity => activity.kind === "thinking" && activity.lines.some(line => line.trim()))) {
-    const id = `${item.id}:${item.items[0]?.id ?? "commentary"}`;
+    // The first group keeps one id for the phase's life: an id from its first tool would change when that tool
+    // arrives, and the group (with the text being read) would be mounted again.
+    const id = `${item.id}:commentary`;
     return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id }} /></div>;
   }
   const rows: ReactNode[] = [];
@@ -632,7 +658,7 @@ export function TaskChatRunnerActivityGroup(props: {
   let interstitial = item.interstitial;
   const flush = () => {
     if (!pending.length && !interstitial) return;
-    const id = `${item.id}:${pending[0]?.id ?? "commentary"}`;
+    const id = rows.length === 0 ? `${item.id}:commentary` : `${item.id}:${pending[0]?.id ?? "commentary"}`;
     rows.push(<FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id, interstitial, items: pending,
       active: item.active && pending.at(-1) === item.items.at(-1) }} />);
     pending = [];

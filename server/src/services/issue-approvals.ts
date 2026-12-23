@@ -10,6 +10,15 @@ interface LinkActor {
   userId?: string | null;
 }
 
+export async function hasPendingLinkedApproval(db: Db, companyId: string, issueId: string) {
+  const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
+    .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+    .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+      eq(approvals.companyId, companyId), inArray(approvals.status, ["pending", "revision_requested"])))
+    .limit(1);
+  return Boolean(approval);
+}
+
 export function issueApprovalService(db: Db) {
   async function getIssueScope(issueId: string) {
     return db
@@ -80,41 +89,55 @@ export function issueApprovalService(db: Db) {
       }));
     },
 
-    listIssuesForApproval: async (approvalId: string) => {
+    listIssuesForApproval: async (approvalId: string, options?: { companyId?: string }) => {
+      const selectIssues = (companyId?: string) => db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          goalId: issues.goalId,
+          parentId: issues.parentId,
+          title: issues.title,
+          description: issues.description,
+          status: issues.status,
+          priority: issues.priority,
+          assigneeAgentId: issues.assigneeAgentId,
+          createdByAgentId: issues.createdByAgentId,
+          createdByUserId: issues.createdByUserId,
+          issueNumber: issues.issueNumber,
+          identifier: issues.identifier,
+          requestDepth: issues.requestDepth,
+          billingCode: issues.billingCode,
+          startedAt: issues.startedAt,
+          completedAt: issues.completedAt,
+          cancelledAt: issues.cancelledAt,
+          createdAt: issues.createdAt,
+          updatedAt: issues.updatedAt,
+        })
+        .from(issueApprovals)
+        .innerJoin(issues, eq(issueApprovals.issueId, issues.id))
+        .where(
+          companyId !== undefined
+            ? and(
+                eq(issueApprovals.approvalId, approvalId),
+                eq(issueApprovals.companyId, companyId),
+                eq(issues.companyId, companyId),
+              )
+            : eq(issueApprovals.approvalId, approvalId),
+        )
+        .orderBy(desc(issueApprovals.createdAt));
+
+      if (options?.companyId !== undefined) {
+        return selectIssues(options.companyId);
+      }
+
       const [approval, linkedIssues] = await Promise.all([
         getApprovalScope(approvalId),
-        db
-          .select({
-            id: issues.id,
-            companyId: issues.companyId,
-            projectId: issues.projectId,
-            goalId: issues.goalId,
-            parentId: issues.parentId,
-            title: issues.title,
-            description: issues.description,
-            status: issues.status,
-            priority: issues.priority,
-            assigneeAgentId: issues.assigneeAgentId,
-            createdByAgentId: issues.createdByAgentId,
-            createdByUserId: issues.createdByUserId,
-            issueNumber: issues.issueNumber,
-            identifier: issues.identifier,
-            requestDepth: issues.requestDepth,
-            billingCode: issues.billingCode,
-            startedAt: issues.startedAt,
-            completedAt: issues.completedAt,
-            cancelledAt: issues.cancelledAt,
-            createdAt: issues.createdAt,
-            updatedAt: issues.updatedAt,
-          })
-          .from(issueApprovals)
-          .innerJoin(issues, eq(issueApprovals.issueId, issues.id))
-          .where(eq(issueApprovals.approvalId, approvalId))
-          .orderBy(desc(issueApprovals.createdAt)),
+        selectIssues(),
       ]);
       if (!approval) throw notFound("Approval not found");
 
-      return linkedIssues;
+      return linkedIssues.filter((issue) => issue.companyId === approval.companyId);
     },
 
     link: async (issueId: string, approvalId: string, actor?: LinkActor) => {

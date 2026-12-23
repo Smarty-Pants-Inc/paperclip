@@ -153,6 +153,8 @@ export function createPluginRunnerTaskOwner(input: {
   configuredEnvironment?: Readonly<Record<string, string>>;
   adoptIdentity?: DurableRecoveryIdentity;
   mapReattachmentError?: (error: unknown) => unknown;
+  /** Fork: a dial the sandbox provider's edge turned away, for the run log. */
+  onDialRefused?: Parameters<typeof connectRunnerPrpIngress>[0]["onDialRefused"];
 }) {
   const taskId = input.taskId;
   if (!taskId) throw new Error("Plugin Runner physical task unavailable");
@@ -261,16 +263,22 @@ export function createPluginRunnerTaskOwner(input: {
       throw new Error("Update the environment plugin to support the GitHub credential broker v1");
     }
     const preparationDigest = input.launchDigestVersion === 1 ? runnerLaunchPreparationDigest(requirements) : undefined;
-    const result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
-      ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
-      ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
-      projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
-      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
-        ? { resumeFrom: input.resumeFrom } : {}),
-      ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
-      ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
-        ? { priorIdentity: preparedIdentity } : {}),
-    }));
+    let result: PluginEnvironmentTaskResult;
+    try {
+      result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
+        ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
+        ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
+        projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
+        ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
+          ? { resumeFrom: input.resumeFrom } : {}),
+        ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
+        ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
+          ? { priorIdentity: preparedIdentity } : {}),
+      }));
+    } catch (error) {
+      if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
+      throw error;
+    }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
     if (result.kind !== "prepared") throw new Error("Plugin Runner preparation unavailable");
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
@@ -543,6 +551,8 @@ export function createPluginRunnerTaskOwner(input: {
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
+            runnerJustLaunched: !input.adoptIdentity, // Fork
+            onDialRefused: refusal => input.onDialRefused?.(refusal), // the current run's, after a warm rebind
             onStateChange: state => {
               if (state === "authenticated") {
                 authenticatedOnce = true;

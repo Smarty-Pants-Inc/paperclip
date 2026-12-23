@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -5,13 +6,15 @@ import { Check, Loader2, Settings2, X } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { useParams } from "@/lib/router";
 import { attentionApi } from "../api/attention";
-import { agentsApi } from "../api/agents";
-import { authApi } from "../api/auth";
+import { accountSessionQueryOptions } from "../api/companies-query";
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { useInboxDismissals } from "../hooks/useInboxBadge";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { decisionQueuesListQueryOptions } from "../lib/decision-queues-query";
 import { queryKeys } from "../lib/queryKeys";
 import { attentionObligationEvidence, foldAttentionObligations } from "../lib/attention-obligations";
 import {
@@ -40,7 +43,7 @@ import {
 } from "../lib/attention";
 import { cn } from "../lib/utils";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { AttentionQueueRow } from "../components/AttentionQueueRow";
 import { DecisionsToolbar } from "../components/DecisionsToolbar";
@@ -63,6 +66,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popove
  * is surfaced.
  */
 export function DecisionQueuePage() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "decision-queue");
+  if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading decisions…</div>;
+  return <DecisionQueuePageContent />;
+}
+
+function DecisionQueuePageContent() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
@@ -76,7 +86,10 @@ export function DecisionQueuePage() {
 
   // Toolbar preferences (persisted to localStorage, shared with the desk).
   const [groupBy, setGroupBy] = useState<AttentionGroupBy>(() => loadAttentionGroupBy());
-  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => loadAttentionSortOrder());
+  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => {
+    const saved = loadAttentionSortOrder();
+    return saved === "priority" ? "newest" : saved;
+  });
   const [filters, setFilters] = useState<AttentionFilterState>(() => defaultAttentionFilterState);
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(() => new Set());
   const [agingOpen, setAgingOpen] = useState(false);
@@ -90,11 +103,7 @@ export function DecisionQueuePage() {
     [dateRange, customRange],
   );
 
-  const { data: queues } = useQuery({
-    queryKey: queryKeys.decisionQueues.list(selectedCompanyId!),
-    queryFn: () => decisionQueuesApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: queues } = useQuery(decisionQueuesListQueryOptions(selectedCompanyId));
   const queue = useMemo(() => queues?.find((q) => q.key === queueKey) ?? null, [queues, queueKey]);
 
   const feedQuery = useQuery({
@@ -107,20 +116,20 @@ export function DecisionQueuePage() {
     ],
     queryFn: () => attentionApi.list(selectedCompanyId!, { queue: queueKey, all: true, ...activityBounds }),
     enabled: !!selectedCompanyId && !!queueKey,
-    refetchOnWindowFocus: true,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
+  usePageContentReady(!selectedCompanyId || !queueKey || isQueryViewSettled(feedView.kind), null, {
+    enabled: Boolean(selectedCompanyId && queueKey),
+  });
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
-  const { data: session } = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-  });
+  const { data: session } = useQuery(accountSessionQueryOptions);
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
 
   const agentMap = useMemo(() => {

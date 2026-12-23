@@ -16,38 +16,21 @@ import { PreviousServerStopConfirmation } from "./WorkspaceExportRecovery";
 import { issuesApi } from "../api/issues";
 import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
 import { RECOVERY_TAKING_LONGER, recoveryWindowEnds, useRecoveryWindowPassed } from "./RecoveryWindow";
+import {
+  isConversationRecovery,
+  isExecutionRetryRefused,
+  isObservedPersonStop,
+  isObservedRunRefused,
+  isStoppedAcceptedConfirmation,
+} from "./execution-blocker-policy";
+
+export { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "./execution-blocker-policy";
 
 const recoveryStepText: Record<NonNullable<TaskInterruptionPresentation["recoveryStep"]>, string> = {
   checking_previous_run: "Checking that the previous attempt stopped",
   saving_previous_files: "Saving files from the previous attempt",
   finishing_recovery: "Finishing recovery of saved work",
 };
-
-/** A startup cancellation fence alone also covers budget stops, not just person Stop. */
-export function isPersonStoppedRun(run: { errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined) {
-  const cancellation = run?.resultJson?.cancellation as { source?: string; initiator?: { type?: string } } | undefined;
-  return Boolean(run?.resultJson?.personStop ||
-    (cancellation?.source === "operator" && cancellation.initiator?.type === "user"));
-}
-
-type ObservedRun = { agentId?: string | null; errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined;
-
-/** The task's verdict says when it observed a person's own Stop; the run's record, read separately, may not show it yet. */
-const isObservedPersonStop = (presentation: TaskInterruptionPresentation | null | undefined, run: ObservedRun) =>
-  presentation?.observedRunPersonStopped === true || isPersonStoppedRun(run);
-
-const STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON = "stopped_accepted_confirmation";
-
-const isStoppedAcceptedConfirmation = (presentation: TaskInterruptionPresentation | null | undefined) =>
-  presentation?.canRetry === true && presentation.retryWait?.reason === STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON;
-
-/** The page notice and the inline Retry both ask this: a person's own Stop is never a Retry unless the server
- * explicitly offers Retry for a stranded accepted confirmation card, and the server refuses a Retry of a run whose
- * agent no longer has the task. */
-export function isObservedRunRefused(presentation: TaskInterruptionPresentation | null | undefined, run: ObservedRun, assigneeAgentId?: string | null) {
-  return (!isStoppedAcceptedConfirmation(presentation) && isObservedPersonStop(presentation, run))
-    || !!run?.agentId && !!assigneeAgentId && run.agentId !== assigneeAgentId;
-}
 
 /** Only the persisted no-result receipt can own this failure's explanation. */
 export function nativeFailureNoticeRunId(comment: IssueChatComment) {
@@ -57,17 +40,6 @@ export function nativeFailureNoticeRunId(comment: IssueChatComment) {
     comment.metadata?.recoveryResponsibility !== "system" &&
     [comment.metadata?.sourceRunId, comment.createdByRunId, comment.runId, comment.derivedCreatedByRunId].every(id => !id || id === runId)
     ? runId : null;
-}
-
-/** C31 blocks Retry of the refused run, not every older attempt. At C31 v11
- * the cause attributes a contributor to the selected composition; it does not
- * prove that part alone exceeds the bound. Task Retry changes protected source
- * origins; Agent Chat selects the older request's IDs. Queue/command composition
- * is checked independently. Every kind is therefore UNKNOWN for an older run
- * from this receipt alone: keep base behaviour, including ordinary canRetry=false. */
-export function isExecutionRetryRefused(presentation?: TaskInterruptionPresentation | null, errorCode?: string | null, resultJson?: Record<string, unknown> | null) {
-  const permanentRefusal = "native_turn_prompt_exceeds_command_bound";
-  return resultJson?.nativeTurnPromptRefusalCause != null || errorCode === permanentRefusal || presentation?.failure?.code === permanentRefusal;
 }
 
 // Page-side vocabulary at C31 v11 (d21f281a), native-turn-budget.ts:31-57.
@@ -162,19 +134,6 @@ function RefusalRemedyActions({ remedies, controls }: { remedies: NativePromptRe
     </div>
     {error && <span role="alert" className="text-destructive">{error}</span>}
   </div>;
-}
-
-/** Ordinary working/resolved projections are not recovery ownership. */
-export function isConversationRecovery(presentation: TaskInterruptionPresentation | null | undefined, observedStatus?: string) {
-  return presentation?.responsibility === "system" && ["working", "retry_scheduled", "failed"].includes(presentation.state)
-    && observedStatus !== "person_stopped" && !presentation.projectAccess && !presentation.setupFailure && !presentation.workspaceFailure && !presentation.runtimeSecretFailure
-    // A configuration limit names what the person must change; its own card says it.
-    && !presentation.configurationLimitFailure
-    && presentation.retryWait?.reason !== "dependency_blocked"
-    && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
-    && presentation.retryAction !== "move_forward"
-    && (presentation.state !== "working" || Boolean(presentation.recoveryStep)
-      || ["failed", "cancelled", "timed_out", "interrupted", "scheduled_retry"].includes(observedStatus ?? ""));
 }
 
 /** A budget hard stop holds saved work. Only a task that already ran has an
@@ -278,7 +237,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
@@ -292,6 +251,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   /** Saved, unanswered chat with no live work or actionable interruption projection. */
   savedMessageBlocked?: boolean;
   conversationMode?: boolean;
+  /** Fork: the task has no execution hold and no open recovery record, wherever the page shows either. */
+  nothingHeld?: boolean;
   observedResultJson?: Record<string, unknown> | null;
   observedErrorCode?: string | null;
   /** The caller reads the observed run's record, and its copy does not yet show the ending the verdict names. */
@@ -400,7 +361,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       </div>
     </div>);
   }
-  if (personStopped && heldMessageCount > 0) {
+  // A required file repair names what must happen first; the saved messages stay in its line below.
+  if (personStopped && heldMessageCount > 0 && !workspaceRepairRequired) {
     // Do not turn a recovery hold into a promise of automatic progress, or echo
     // advice to send another message while the person's messages are held.
     const retryAllowed = canRetry && blocker?.canRetry === true && presentation?.canRetry !== false;
@@ -425,7 +387,14 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // carries the Stop mark: a caller that reads that record holds the offer, drawn
   // disabled, until its copy shows the ending the verdict names. The server
   // refuses a Retry of a run whose agent no longer has the task.
-  const recoveryRetryAllowed = canRetry && presentation?.canRetry === true && !isObservedRunRefused(presentation, observedRun, assigneeAgentId);
+  const retryRunAllowed = canRetry && presentation?.canRetry === true && !isObservedRunRefused(presentation, observedRun, assigneeAgentId);
+  // Fork: in a chat that nothing holds any more, a message starts an ordinary turn, so the message is the way on. Retry
+  // stays, named second, only when the attempt the server names really failed; a turn cancelled before it started has
+  // nothing to run again. A failure of the provider keeps its own words: at a limit, another message fails as well.
+  const messageStartsTurn = conversationMode && nothingHeld && !queuedMessageWait && retryRunAllowed && presentation?.state === "failed" && !presentation.retryWait &&
+    !presentation.providerFailure;
+  const attemptFailed = ["failed", "timed_out", "interrupted"].includes(presentation?.observedRunStatus ?? observedStatus ?? "");
+  const recoveryRetryAllowed = retryRunAllowed && (!messageStartsTurn || attemptFailed);
   const cannotContinue = blocker?.canContinue === false && blocker.canRetry === false && !messageContinues;
   const newSession = !retryRefused && !messageContinues && !cannotContinue && conversationMode && presentation?.state === "failed" && !(canRetry && presentation.canRetry)
     ? <> Send <code>/new</code> to start a fresh session, then send your message again.</> : null;
@@ -437,6 +406,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const hourlyBackoff = presentation?.state === "retry_scheduled" && presentation.retryScheduledReason === "hourly_backoff";
   const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
+    : messageStartsTurn
+      ? attemptFailed ? "The last reply failed. Send a message to continue, or press Retry to try that reply again." : "Send a message to continue."
     : recoveryRetryAllowed
       ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
       : messageContinues
@@ -466,7 +437,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       || blocker?.workspaceRecovery?.status === "queued" || blocker?.workspaceRecovery?.status === "recovering"
       || isWaitingCopy(specificReason) || optimistic && !decisive);
     const retryRequired = recoveryRetryAllowed && (!recovering || decisive);
-    const personActionRequired = !recovering;
+    // Fork: with nothing held and nothing failed to run again, the line is a pointer, not an alarm.
+    const personActionRequired = !recovering && !(messageStartsTurn && !attemptFailed);
     const retryTime = !optimistic ? formatTaskChatTimestamp(presentation.nextRetryAt) : undefined;
     const calmText = retryTime
       ? hourlyBackoff ? formatRetryIn(presentation.nextRetryAt) : `Trying again at ${retryTime}`
@@ -536,14 +508,15 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     && (repairProviderFailure.category === "model_unavailable"
       || (repairProviderFailure.category === "invalid_request" && thinkingRefusal.test(repairProviderFailure.message)))
     ? repairProviderFailure.message.replace(thinkingRefusal, "").split("; model set '", 1)[0] : "";
-  if (workspaceRepairRequired) return statusCopy([`${visibleRepairText}${repairInstruction}`, repairSelectionReason].filter(Boolean).join(" "),
+  const stoppedSavedInput = personStopped && heldMessageCount > 0 ? savedPersonInput : "";
+  if (workspaceRepairRequired) return statusCopy([`${visibleRepairText}${repairInstruction}${stoppedSavedInput}`, repairSelectionReason].filter(Boolean).join(" "),
     <div className={cn(!repairRecovering && "pt-4", className)}>
       <div role="status" aria-label="Task status"
         className={cn("flex items-center gap-3 text-sm", repairRecovering
           ? "text-muted-foreground" : "rounded-lg bg-destructive/10 p-4 text-foreground")}>
         {repairRecovering ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}{repairSelectionReason && <span className="block break-words">{repairSelectionReason}</span>}</span>
+        <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}{stoppedSavedInput}{repairSelectionReason && <span className="block break-words">{repairSelectionReason}</span>}</span>
         {repairCanRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>

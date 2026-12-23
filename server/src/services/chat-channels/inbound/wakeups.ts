@@ -2,6 +2,7 @@ import { EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON 
 import { notifyChatInboundWakeNotices } from "../../chat-inbound-wake-notice-notifications.js";
 import { DELIVERY_PROCESSING_STALE_MS } from "./delivery-ledger.js";
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
+import type { ChatConversationWithoutGuidance } from "../conversation-columns.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { enqueueFastResponse } from "../../fast-responses.js";
@@ -36,7 +37,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     input: {
       endpoint: EndpointRow;
       deliveryId: string;
-      conversation: typeof chatConversations.$inferSelect;
+      conversation: ChatConversationWithoutGuidance;
       commentId: string;
       principalId: string;
       actorUserId: string | null;
@@ -372,10 +373,15 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         });
         return true;
       }
-      const context = await db.transaction(authorizeClaimedWake).catch(async error => {
+      // The work-start check takes the endpoint row with NOWAIT. A concurrent
+      // writer of that row holds it only briefly, so retry the rolled-back
+      // check the way acceptance does instead of deferring the accepted wake
+      // by a full delivery backoff.
+      const authorizeWorkStart = () => retryChatControlAdmission(() => db.transaction(authorizeClaimedWake));
+      const context = await authorizeWorkStart().catch(async error => {
         if (!(error instanceof GitHubWakeLabelRefreshRequired)) throw error;
         githubLabels = await readCurrentGitHubWakeLabels(db, fetchImpl, error.target);
-        return db.transaction(authorizeClaimedWake);
+        return authorizeWorkStart();
       });
       if (context.delivery.state !== "processed")
         throw new Error("chat_inbound_wakeup_acceptance_not_committed");
@@ -478,6 +484,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
         sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+        // A receipt a run gave back is admitted on its own, in its saved order (below): it never rides on another's batch.
+        sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' is null`,
         gte(agentWakeupRequests.createdAt, new Date(Date.now() - CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS)),
         eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed"),
         action.conversationId ? eq(chatActions.conversationId, action.conversationId) : isNull(chatActions.conversationId),
@@ -496,6 +504,22 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     ));
     if (!receipt || receipt.runId) return;
+    // Messages a person's Stop handed back together go back to their own receipts (person-stop-before-turn.ts), and are
+    // admitted in their saved order: while an earlier one from the same Stop still waits, a later one waits too. Its
+    // turn comes when the earlier one's run releases the task, or at a later sweep.
+    const releasedFrom = receipt.payload?.steeredWakeReleasedFromRun;
+    if (typeof releasedFrom === "string") {
+      const [earlier] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+        sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${releasedFrom}`,
+        // Dispatch order (wake-queue/dispatch-order.ts): a chat receipt keeps its saved time and id.
+        sql`(${agentWakeupRequests.requestedAt}, ${agentWakeupRequests.id}) < (select later.requested_at, later.id
+          from agent_wakeup_requests later where later.id = ${receipt.id}::uuid and later.company_id = ${scope.companyId}::uuid)`)).limit(1);
+      if (earlier) return;
+    }
     const sweep = scope.recoverySweep === true;
     if (["preparing", "issued", "processing"].includes(source.status)) return sweep ? { retry: "source_pending" } : undefined;
     if (source.status !== "processed" || source.payload.agentId !== scope.agentId ||
@@ -503,16 +527,23 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     if (await recoverGitHubSteeredWake(db, source)) return;
     let closed = false;
     if (sweep) {
-      const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+        cancelledAt: issues.cancelledAt }).from(issues)
         .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
       if (!task) return { settle: "task_missing" };
       if (task.assigneeAgentId !== scope.agentId) return { settle: "task_reassigned" };
       if (task.status === "backlog") return { retry: "task_backlog" };
       closed = task.status === "done" || task.status === "cancelled";
       if (closed && receipt.createdAt.getTime() < Date.now() - CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS) return { settle: "task_closed" };
+      // A message saved before the person cancelled the task does not reopen it: the cancel came later. Outside the
+      // sweep nothing reopens, and the work-start authorization refuses a cancelled task. A done task still reopens
+      // for a message saved before the done.
+      if (task.status === "cancelled" && task.cancelledAt !== null
+        && receipt.createdAt.getTime() <= task.cancelledAt.getTime()) return { settle: "task_closed" };
     }
     const candidates: Awaited<ReturnType<typeof recentClosedTaskChatWakes>> = [];
-    if (closed) {
+    // Nor does it take others into its own batch: it would carry their requests under its own (the batch's latest).
+    if (closed && typeof releasedFrom !== "string") {
       for (const candidate of await recentClosedTaskChatWakes(scope, source)) {
         if (candidate.receipt.id !== receipt.id && !(await recoverGitHubSteeredWake(db, candidate.action))) candidates.push(candidate);
       }
@@ -581,6 +612,18 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       ...(riders.length ? { wakeCommentIds: batch.map(entry => String(entry.action.payload.commentId)) } : {}),
       attachmentOmissionReasons: action.payload.attachmentOmissionReasons as Record<string, number> | undefined,
       durableChatRequest: request, rethrowOnError: true });
+  }, async (companyId, requestId) => {
+    // Fork: authorize the saved source before reading the pull. Release all
+    // locks for the provider call; the eventual admission rechecks authority.
+    const [action] = await db.select().from(chatActions).where(and(eq(chatActions.companyId, companyId),
+      eq(chatActions.id, requestId), eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed")));
+    if (!action) return null;
+    const { delivery, endpoint } = await db.transaction(tx => authorizeInboundWorkStart(tx, action));
+    if (endpoint.provider !== "github" || delivery.state !== "processed" || !isGitHubAutomaticDelivery(delivery)) return null;
+    const { context } = delivery.normalizedEvent.githubAutomatic as { context: import("@paperclipai/shared").GitHubReviewEventContext };
+    const { githubChatReviewService } = await import("../../chat-github-reviews.js");
+    return githubChatReviewService(db, fetchImpl).heldReviewHead({ companyId, endpointId: endpoint.id,
+      repositoryId: context.repositoryId, repository: context.repository, number: context.pullNumber });
   });
   return { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner };
 }

@@ -31,6 +31,7 @@ import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailable
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
@@ -66,7 +67,9 @@ import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
 import {
   resolveEnvironmentExecutionTarget,
   resolveEnvironmentExecutionTransport,
+  type PreResolvedSandboxTargetConfig,
 } from "./environment-execution-target.js";
+import { parseEnvironmentDriverConfig } from "./environment-config.js";
 import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
@@ -167,6 +170,24 @@ export interface EnvironmentAcquisitionResult {
   activityLogPromise?: Promise<void>;
   pluginTaskDescription?: PluginTaskDescription;
   sandboxLeaseAcquisition?: SandboxLeaseAcquisition;
+  /** Secret-free sandbox target config validated during lease acquisition. */
+  preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
+}
+
+function toPreResolvedSandboxTargetConfig(
+  environment: Pick<Environment, "driver" | "config">,
+): PreResolvedSandboxTargetConfig | undefined {
+  if (environment.driver !== "sandbox") return undefined;
+  const parsed = parseEnvironmentDriverConfig(environment);
+  if (parsed.driver !== "sandbox") return undefined;
+  return {
+    provider: parsed.config.provider,
+    timeoutMs: "timeoutMs" in parsed.config ? parsed.config.timeoutMs : null,
+    runnerLifecycleMode: parsed.config.runnerLifecycleMode,
+    runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+    reuseLease: parsed.config.reuseLease,
+    streamRunLogs: parsed.config.streamRunLogs,
+  };
 }
 
 export interface EnvironmentRealizationResult {
@@ -315,25 +336,41 @@ export function environmentRunOrchestrator(
   }): Promise<Environment> {
     const environmentId = input.selectedEnvironmentId || input.localEnvironmentId;
 
-    const environment =
-      environmentId === input.localEnvironmentId
-        ? await environmentsSvc.ensureLocalEnvironment(input.companyId)
-        : await environmentsSvc.getById(environmentId);
+    if (environmentId === input.localEnvironmentId) {
+      const environment = await environmentsSvc.ensureLocalEnvironment(input.companyId);
+      if (!environment) {
+        throw new EnvironmentRunError("environment_not_found", `Environment "${environmentId}" not found.`, {
+          environmentId,
+        });
+      }
+      if (environment.status !== "active") {
+        throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
+          environmentId: environment.id,
+          driver: environment.driver,
+        });
+      }
+      await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
+      return environment;
+    }
 
+    const [environmentResult, bindingResult] = await Promise.allSettled([
+      environmentsSvc.getById(environmentId),
+      assertEnvironmentCompanyBinding(db, environmentId, input.companyId),
+    ]);
+    if (environmentResult.status === "rejected") throw environmentResult.reason;
+    const environment = environmentResult.value;
     if (!environment) {
       throw new EnvironmentRunError("environment_not_found", `Environment "${environmentId}" not found.`, {
         environmentId,
       });
     }
-
     if (environment.status !== "active") {
       throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
         environmentId: environment.id,
         driver: environment.driver,
       });
     }
-
-    await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
+    if (bindingResult.status === "rejected") throw bindingResult.reason;
     return environment;
   }
 
@@ -401,6 +438,7 @@ export function environmentRunOrchestrator(
       // by the runtime; it keeps that time and is not classified again.
       const transient = findReusableSandboxResumeError(err) || findPluginWorkerUnavailableError(err)
         || findEnvironmentProviderUnavailableError(err)
+        || findPluginRunnerTaskCleanupPendingError(err)
         ? null : readTransientLeaseAcquisitionFailure(err, { id: input.heartbeatRunId, companyId: input.companyId });
       throw new EnvironmentRunError(
         "lease_acquire_failed",
@@ -577,7 +615,9 @@ export function environmentRunOrchestrator(
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
     reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string;
       /** A retired Runner's exit is owed: on an absence reply, ask the provider whether this allocation terminated. */
-      observeTermination?: true }
+      observeTermination?: true;
+      /** Fork: the run took this allocation, then waited before it brought anything in or started anything there. */
+      stillNew?: true }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
@@ -719,7 +759,8 @@ export function environmentRunOrchestrator(
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
-        sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
+        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
@@ -755,10 +796,12 @@ export function environmentRunOrchestrator(
     } else {
       [, executionTransport] = await allSettledOrThrow([activityLogPromise, resolveTransportPromise] as const);
     }
+    const preResolvedSandboxConfig = toPreResolvedSandboxTargetConfig(environment);
     return {
       environment, lease: leaseRecord.lease, leaseContext: leaseRecord.leaseContext, executionTransport,
       ...(input.deferActivityLog ? { activityLogPromise } : {}),
       ...(sandboxLeaseAcquisition ? { sandboxLeaseAcquisition } : {}),
+      ...(preResolvedSandboxConfig ? { preResolvedSandboxConfig } : {}),
     };
   }
 
@@ -812,6 +855,8 @@ export function environmentRunOrchestrator(
     effectiveExecutionWorkspaceMode: string | null;
     persistedExecutionWorkspace: ExecutionWorkspace | null;
     runnerTaskProjectIds?: readonly string[];
+    preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
+    deferInitialSave?: boolean;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
     /**
@@ -845,37 +890,53 @@ export function environmentRunOrchestrator(
       }
       const target = withAcquisitionReceipt(await measureRunPhase("environment.realize.remote_target", () => resolveEnvironmentExecutionTarget({
         db, companyId, adapterType, environment, leaseId: lease.id, leaseMetadata: lease.metadata,
-        lease, environmentRuntime, duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
+        lease, environmentRuntime,
+        ...(input.preResolvedSandboxConfig ? { preResolvedSandboxConfig: input.preResolvedSandboxConfig } : {}),
+        duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));
       if (!target || target.kind !== "remote" || (target.transport === "sandbox" && (!target.runner || target.runnerTask))) {
         throw new EnvironmentRunError("transport_resolution_failed", "Remote workspace storage requires a remote file transport");
       }
+      const buildWorkspaceRealization = (targetLease: EnvironmentLease, remoteRoot: string) => ({
+        version: 1, mode: "in_place", authoritativeRoot: remoteRoot,
+        pathAliases: [], outboundRestorePaths: [], provider: targetLease.provider,
+        environmentId: environment.id, leaseId: targetLease.id, providerLeaseId: targetLease.providerLeaseId,
+        additional: (remoteAuthority.source.repositories ?? []).filter(repository => repository.readOnly)
+          .map(repository => ({ path: remoteWorkspaceRepositoryPath(remoteRoot, repository),
+            projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
+            repoUrl: repository.repoUrl, repoRef: repository.ref })),
+      });
       const prepared = await measureRunPhase("environment.realize.remote_prepare", () => prepareRemoteWorkspace({
-        db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, lease, target,
+        db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
+        deferInitialSave: input.deferInitialSave,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,
+        buildLeaseMetadata: ({ lease: lockedLease, remoteRoot }) => ({
+          workspaceRealization: buildWorkspaceRealization(lockedLease, remoteRoot),
+        }),
       }));
       lease = prepared.lease;
-      const workspaceRealization = {
-        version: 1, mode: "in_place", authoritativeRoot: prepared.remoteRoot,
-        pathAliases: [], outboundRestorePaths: [], provider: lease.provider,
-        environmentId: environment.id, leaseId: lease.id, providerLeaseId: lease.providerLeaseId,
-        additional: (remoteAuthority.source.repositories ?? []).filter(repository => repository.readOnly)
-          .map(repository => ({ path: remoteWorkspaceRepositoryPath(prepared.remoteRoot, repository),
-            projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
-            repoUrl: repository.repoUrl, repoRef: repository.ref })),
-      };
-      const [updatedLease, refreshedWorkspace] = await measureRunPhase("environment.realize.remote_persist", () => allSettledOrThrow([
-        environmentsSvc.updateLeaseMetadata(lease.id, withLeaseReadState({
-          ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
-        }, readLeaseState(lease))),
-        executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id),
-      ]));
-      if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
-      lease = updatedLease;
-      persistedExecutionWorkspace = refreshedWorkspace;
+      const workspaceRealization = buildWorkspaceRealization(lease, prepared.remoteRoot);
+      const leaseAlreadyPersisted = lease.metadata?.remoteCwd === prepared.remoteRoot
+        && lease.metadata?.workspaceRealization !== undefined;
+      if (!leaseAlreadyPersisted) {
+        const [updatedLease, refreshedWorkspace] = await measureRunPhase("environment.realize.remote_persist", () => allSettledOrThrow([
+          environmentsSvc.updateLeaseMetadata(lease.id, withLeaseReadState({
+            ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
+          }, readLeaseState(lease))),
+          executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id),
+        ]));
+        if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
+        lease = updatedLease;
+        persistedExecutionWorkspace = refreshedWorkspace;
+      } else {
+        persistedExecutionWorkspace = typeof executionWorkspacesSvc.fromStoredRow === "function"
+          ? executionWorkspacesSvc.fromStoredRow(prepared.workspace)
+          : await measureRunPhase("environment.realize.remote_persist", () =>
+            executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id));
+      }
       if (!persistedExecutionWorkspace) throw new Error("Remote workspace disappeared during preparation");
       input.executionWorkspace.cwd = prepared.remoteRoot;
       const executionTarget: AdapterExecutionTarget = {
@@ -1076,6 +1137,7 @@ export function environmentRunOrchestrator(
         lease,
         environmentRuntime,
         ...(supportsTasksResult !== undefined ? { supportsTasks: supportsTasksResult } : {}),
+        ...(input.preResolvedSandboxConfig ? { preResolvedSandboxConfig: input.preResolvedSandboxConfig } : {}),
         signal: input.signal,
         duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));

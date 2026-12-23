@@ -3,13 +3,13 @@ import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Ellipsis, Pencil, X } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { bindAccount } from "@/lib/account-scope";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
-import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
+import { agentDefaultModel, bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
@@ -17,7 +17,7 @@ import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
-import { queryKeys } from "@/lib/queryKeys";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { Identity } from "@/components/Identity";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AgentStatusBadge } from "@/components/StatusBadge";
@@ -114,12 +114,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   const { columns: visibleColumns, toggleColumn, resetColumns } = useAgentRosterColumnPreferences(companyId);
   const visibleColumnSet = useMemo(() => new Set<AgentRosterColumnId>(visibleColumns), [visibleColumns]);
   const showCreatedBy = visibleColumnSet.has("createdBy");
-  const accounts = useQuery({ queryKey: ["ai-connections", companyId], queryFn: () => aiConnectionsApi.list(companyId) });
-  const userDirectory = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
-    enabled: showCreatedBy,
-  });
+  const accounts = useQuery(aiConnectionsQueryOptions(companyId));
+  const userDirectory = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled: showCreatedBy }));
   const userDirectoryView = useQueryView(userDirectory);
   const userDirectoryFailed = showCreatedBy && userDirectoryView.kind === "error" && userDirectory.data === undefined;
   const userProfiles = useMemo(
@@ -128,6 +124,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   );
   const directoryLoaded = userDirectory.data !== undefined;
   const visible = visibleAgents;
+  const modelAnswers = useModelAnswers();
   const rosterIndex = useMemo(() => buildAgentRosterIndex(agents, accounts.data), [agents, accounts.data]);
   const selectable = visible.filter(a => !bulkAgentDisabledReason(a, cloud, harnessPolicy));
   const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, cloud, harnessPolicy)), [agents, selected, cloud, harnessPolicy]);
@@ -206,6 +203,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
       </tr></thead>
       <tbody>{visible.map(agent => {
         const metadata = rosterIndex.byAgentId.get(agent.id)!;
+        // Fork: print the model that answers; the saved name stays on hover.
+        const answer = metadata.model.value.startsWith("model:") ? modelAnswer(modelAnswers, agentDefaultModel(agent)) : undefined;
         const creator = showCreatedBy
           ? resolveAgentCreatorProfile(agent.createdByUserId, userProfiles, directoryLoaded)
           : null;
@@ -215,7 +214,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         {renderChat && <td>{renderChat(agent)}</td>}
         {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agentDisplayStatus(agent)} />}</td>}
         {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
-        {visibleColumnSet.has("model") && <td className="text-xs">{metadata.model.label}</td>}
+        {visibleColumnSet.has("model") && <td className="text-xs" title={answer && savedNameNote(answer)}>{answer?.shown ?? metadata.model.label}</td>}
         {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
         {showCreatedBy && (
           <td className="text-xs">

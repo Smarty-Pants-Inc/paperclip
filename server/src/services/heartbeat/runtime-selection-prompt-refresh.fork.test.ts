@@ -73,7 +73,7 @@ describe.skipIf(!support.supported)("runtime selection of a kept Pi session acro
   }
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
 
-  it.each([true, false])("keeps the saved checkpoint and records the refresh on the run (previous release's prompt: %s)", async previousRelease => {
+  it.each([[true, false], [false, false], [true, true]])("keeps the saved checkpoint and records the refresh (old prompt: %s, changed MCP: %s)", async (previousRelease, changedTools) => {
     const { input, run, agent, issue } = await fixture();
     const sessionId = randomUUID();
     const prior = await selectHeartbeatRuntime(db, input);
@@ -82,6 +82,7 @@ describe.skipIf(!support.supported)("runtime selection of a kept Pi session acro
     const { aggregateDigest: _digest, ...parts } = prior.nativeExecution.runtimeContext;
     const text = `${parts.prompt.text}\nAn instruction the previous release had and this one does not.`;
     const savedParts = previousRelease ? { ...parts, prompt: { revision: "paperclip-execution.v8", text, digest: createHash("sha256").update(text).digest("hex") } } : parts;
+    if (changedTools) savedParts.mcp = { ...parts.mcp, digest: "d".repeat(64) };
     const priorInput = { ...prior.nativeExecution, session: { ...prior.nativeExecution.session, normalizedSessionId: sessionId },
       runtimeContext: { ...savedParts, aggregateDigest: canonicalNativeRuntimeContextDigest(savedParts) } };
     const priorProfile = (await read(run.id)).runnerProfileJson;

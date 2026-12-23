@@ -1,6 +1,6 @@
 import { notifyAgentRecovery, notifyCompanyRecovery, notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { serverRunLimit } from "./heartbeat/run-slot-admission.js";
+import { serverRunLimit } from "./heartbeat/server-run-limit.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 export type QueuedRunAgentScope = { companyId: string; agentId?: string };
@@ -14,6 +14,7 @@ export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDi
     await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch, JSON.stringify(hint));
     return;
   }
+  // Coalesce company-wide scans; a freed server slot can wake any company.
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
     scope && unlimited ? JSON.stringify({ companyId: scope.companyId }) : "*");
 }
@@ -25,7 +26,7 @@ export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDi
  * waits for the broad wake that a freed slot sends.
  */
 export async function notifyQueuedRunCommitted(transaction: object, scope: { companyId: string; agentId: string }) {
-  if (!crossProcessWorkEnabled()) return;
+  if (!crossProcessWorkEnabled()) return notifyQueuedRunDispatch(transaction, scope);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
     JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId }));
 }
@@ -36,13 +37,13 @@ export async function notifyRunDispatch(transaction: object, scope?: RunDispatch
   await notifyDispatchQueues(transaction, scope);
 }
 
-export async function notifyAgentConfigurationDispatch(transaction: object, scope: { companyId: string }) {
-  await notifyCompanyRecovery(transaction, scope.companyId);
-  await notifyDispatchQueues(transaction, scope);
+export async function notifyAgentConfigurationDispatch(transaction: object, scope: QueuedRunAgentScope) {
+  await notifyCompanyRecovery(transaction, scope.companyId, scope.agentId ? { agentId: scope.agentId } : undefined);
+  await notifyDispatchQueues(transaction, { companyId: scope.companyId });
 }
 
 /** An agent status change re-checks that agent's tasks, not the whole company. */
-export async function notifyAgentStatusDispatch(transaction: object, scope: { companyId: string; agentId: string }) {
+export async function notifyAgentStatusDispatch(transaction: object, scope: { companyId: string; agentId: string; becameInvokable?: boolean }) {
   await notifyAgentRecovery(transaction, scope);
   await notifyDispatchQueues(transaction, scope);
 }

@@ -15,6 +15,7 @@ import {
   type ProviderPackIdentity,
 } from "./provider-pack-compatibility.js";
 import { providerPackExtractionProbe } from "./provider-pack-extraction.js";
+import { providerPackExtractionFailed } from "./provider-pack-extraction-retry.fork.js";
 
 type Archive = { sha256: string; bytes: number };
 type FileLayer = Archive & { path: string; mode: number; archive: Archive };
@@ -305,7 +306,7 @@ export async function stageProviderPackLayers(input: {
         ...installCommands,
       ].join(" ")], bypassSession: true, timeoutMs: 120_000,
     }));
-    if (result.exitCode !== 0 || result.timedOut) throw Error("runner_remote_provider_archive_extract_failed");
+    if (result.exitCode !== 0 || result.timedOut) throw providerPackExtractionFailed(result); // Fork: with the command's own answer
     return true;
   } finally {
     await rm(temporary, { recursive: true, force: true });

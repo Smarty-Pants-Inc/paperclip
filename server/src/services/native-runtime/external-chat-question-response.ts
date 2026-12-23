@@ -30,6 +30,7 @@ import { voiceSessionStore, type VoiceTransaction, currentVoiceCredentialFingerp
 import { nativeSha256 } from "./canonical.js";
 import { EXTERNAL_CHAT_ANSWER_ADMISSION_KEYS, resolveQuestionResponseRetryAdmission } from "./external-chat-question-response-retry.js";
 import { INTERACTION_CONTINUATION_INFRA_RETRY_REASON } from "../../modules/run-dispatch/index.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE } from "../provider-input-redaction.js";
 
 export const EXTERNAL_CHAT_QUESTION_RESPONSE_KEY =
   "paperclipExternalChatQuestionResponse";
@@ -416,7 +417,13 @@ async function resolveQuestionResponseChain(
         delivery.targetRunId === admission.id) ||
       (delivery.status === "delivering" &&
         delivery.targetRunId === null &&
-        delivery.deliveryMode === null)
+        delivery.deliveryMode === null) ||
+      // Ours: a delivery this run failed because the answer's question or choice id holds a registered value. The run
+      // leaves that answer out (withheld-answers.ts) and the person is told; the continuation it carries still resolves,
+      // so the run starts without the answer (runtime selection leaves it out) instead of failing at setup.
+      (delivery.status === "failed" &&
+        delivery.lastErrorCode === PROVIDER_INPUT_ID_HOLDS_VALUE &&
+        delivery.targetRunId === admission.id)
     )
   )
     return null;

@@ -70,6 +70,8 @@ export interface MaintenanceRuntimeSecrets {
   PAPERCLIP_SECRETS_MASTER_KEY: string;
 }
 export interface MaintenanceServerOptions {
+  /** Opt into separate request and run-owner processes on the same test database. */
+  serverRole?: "api" | "controller";
   runtimeSecrets?: Readonly<MaintenanceRuntimeSecrets>;
   childEntry?: URL;
   childPreload?: URL;
@@ -125,6 +127,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
   let stopProxy = async () => {};
   let stopChild = async () => {};
   let stopLog = async () => {};
+  let forcedKill = false;
   let stopping: Promise<void> | undefined;
   function stop() {
     return stopping ??= (async () => {
@@ -183,6 +186,11 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         ...(configuration?.automaticBackups ? { PAPERCLIP_DB_BACKUP_IDLE_CHECKPOINT_ENABLED: configuration.automaticBackups.idleCheckpoint ? "1" : "0" } : {}),
         ...(configuration?.telemetryOrigin ? { PAPERCLIP_TELEMETRY_ENDPOINT: configuration.telemetryOrigin } : {}),
         ...(configuration?.otelOrigin ? { OTEL_EXPORTER_OTLP_ENDPOINT: configuration.otelOrigin, OTEL_EXPORTER_OTLP_PROTOCOL: "http/json" } : {}),
+        ...(options.serverRole ? {
+          PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: options.serverRole,
+          // The protocol observer opens one direct backend connection per client.
+          PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS: new URL(proxy.url).host,
+        } : {}),
         HEARTBEAT_SCHEDULER_ENABLED: String(options.enabled ?? true),
         PAPERCLIP_MAINTENANCE_FAKE_CLOCK: String(options.clock ?? false),
         ...(options.nativeHarnessBackupExpiration ? { PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED: "true" } : {}),
@@ -248,11 +256,15 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
     }
     stopChild = async () => {
       try {
-        if (!serverReady && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        if (!serverReady && child.exitCode === null && child.signalCode === null) {
+          forcedKill = true;
+          child.kill("SIGKILL");
+        }
         else if (child.exitCode === null && child.signalCode === null && child.connected) await request("shutdown");
         await withDeadline(exited, 30_000, () => "Maintenance child did not exit after shutdown");
       } finally {
         if (child.exitCode === null && child.signalCode === null) {
+          forcedKill = true;
           child.kill("SIGKILL");
           await withDeadline(exited, 5_000, () => "Maintenance child did not exit after cancellation");
         }
@@ -260,7 +272,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
     };
     const port = await withDeadline(ready, 90_000, () => `Maintenance boot timed out: ${output.slice(-12_000)}`);
     return {
-      proxy, directory, retainedDirectory, port, stop, pid: child.pid, get childGuard() { return childGuard; },
+      proxy, directory, retainedDirectory, port, stop, pid: child.pid, get exitCode() { return child.exitCode; }, get signalCode() { return child.signalCode; }, get forcedKill() { return forcedKill; }, get childGuard() { return childGuard; },
       async api<T>(method: string, route: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
         if (options.clock) await request("realtime");
         try {

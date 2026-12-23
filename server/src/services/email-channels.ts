@@ -87,6 +87,8 @@ export type EmailActor = {
   userId?: string;
   agentId?: string;
   runId?: string;
+  /** Fork: for a read, the link thread the caller's run works on (AuthorizationActor). A send leaves it out: its digest holds the actor. */
+  linkThreadId?: string | null;
   localImplicit?: boolean;
 };
 export type EmailCredentialActor = EmailActor & {
@@ -442,6 +444,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         agentId: actor.agentId,
         companyId,
         runId: actor.runId,
+        linkThreadId: actor.linkThreadId, // Fork: the caller's own, so a run that is over counts for nothing.
       },
       action: "issue:read",
       resource: { type: "issue", companyId, issueId },

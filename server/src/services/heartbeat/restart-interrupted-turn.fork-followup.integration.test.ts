@@ -6,8 +6,8 @@ import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase,
+  activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases,
+  heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { createQueuedCommentQueue } from "../../modules/wake-queue/index.js";
@@ -26,9 +26,9 @@ import { buildPaperclipWakePayload } from "./run-preparation.js";
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 beforeAll(async () => {
-  postgres = await startEmbeddedPostgresTestDatabase("interrupted-followup-", { localOnly: true });
+  postgres = await startEmbeddedPostgresTestDatabase("interrupted-followup-");
   db = createDb(postgres.connectionString);
-}, 30_000);
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
 
 async function recoveryFromJournal(pendingTurn: boolean) {

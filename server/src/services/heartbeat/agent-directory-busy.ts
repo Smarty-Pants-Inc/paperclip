@@ -11,9 +11,11 @@ export const AGENT_DIRECTORY_BUSY_RETRY_MIN_MS = 5_000;
 export const AGENT_DIRECTORY_BUSY_RETRY_JITTER_MS = 10_000;
 
 export class AgentDirectoryPreparationDeferral extends Error {
-  readonly code = AGENT_DIRECTORY_BUSY_ERROR_CODE;
-  constructor(cause: AgentDirectoryOperationBusyError) {
-    super("Another run of this agent is still using its files", { cause });
+  readonly code: typeof AGENT_DIRECTORY_BUSY_ERROR_CODE | "predecessor_close_pending";
+  constructor(cause: AgentDirectoryOperationBusyError | "predecessor_close_pending") {
+    super(cause === "predecessor_close_pending" ? "The previous run is still saving its session"
+      : "Another run of this agent is still using its files", { cause });
+    this.code = cause === "predecessor_close_pending" ? cause : AGENT_DIRECTORY_BUSY_ERROR_CODE;
     this.name = "AgentDirectoryPreparationDeferral";
   }
 }
@@ -53,10 +55,10 @@ export async function deferRunForBusyAgentDirectory(db: Db, input: {
   random?: () => number;
 }): Promise<AgentDirectoryDeferralOutcome> {
   if (!(input.error instanceof AgentDirectoryPreparationDeferral)) return "not_applicable";
-  const retryAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs(input.random));
+  let retryAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs(input.random));
   const outcome = await deferNativeRunForBusyAgentDirectory(db, {
     companyId: input.run.companyId, runId: input.run.id, leaseOwner: input.leaseOwner ?? input.restartRecovery?.leaseOwner,
-    retryAt, maxDeferrals: AGENT_DIRECTORY_BUSY_MAX_DEFERRALS,
+    retryAt, maxDeferrals: AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, onDeferred: dueAt => { retryAt = dueAt; },
   });
   if (outcome !== "deferred") return outcome;
   await input.record(retryAt).catch(() => undefined);

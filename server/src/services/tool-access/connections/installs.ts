@@ -1,3 +1,4 @@
+import { assertAgyInstalls } from "../../agy-sign-in.js";
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { connectionActorUserId } from "../actor.js";
@@ -18,6 +19,27 @@ type InstallDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
 };
+
+export async function readConnectionInstallRows(
+  db: Db,
+  companyId: string,
+  connectionId: string,
+): Promise<ToolConnectionInstall[]> {
+  const rows = await db
+    .select()
+    .from(toolConnectionInstalls)
+    .where(
+      and(
+        eq(toolConnectionInstalls.companyId, companyId),
+        eq(toolConnectionInstalls.connectionId, connectionId),
+      ),
+    )
+    .orderBy(
+      asc(toolConnectionInstalls.targetType),
+      asc(toolConnectionInstalls.targetId),
+    );
+  return rows.map(toConnectionInstall);
+}
 
 export function createConnectionInstalls(db: Db, { now, getConnectionRow, assertOptionalAgent }: InstallDependencies) {
   async function appProfileForConnection(
@@ -94,20 +116,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       && (companyId === undefined || existingConnection.companyId === companyId)
         ? existingConnection
         : await getConnectionRow(connectionId, companyId);
-    const rows = await db
-      .select()
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, connection.companyId),
-          eq(toolConnectionInstalls.connectionId, connection.id),
-        ),
-      )
-      .orderBy(
-        asc(toolConnectionInstalls.targetType),
-        asc(toolConnectionInstalls.targetId),
-      );
-    return rows.map(toConnectionInstall);
+    return readConnectionInstallRows(db, connection.companyId, connection.id);
   }
 
   async function resolveInstalledConnectionsForAgent(
@@ -276,6 +285,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           install,
         ]),
       );
+      assertAgyInstalls(connection, input.installs);
       for (const install of requested.values()) {
         if (install.targetType === "company") {
           if (install.targetId !== connection.companyId)
@@ -524,7 +534,6 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             (install) =>
               install.targetType === "company" && install.targetId === connection.companyId,
           );
-          if (hasCompanyInstall) return;
           const existingAgentIds = new Set(
             existing
               .filter((install) => install.targetType === "agent")
@@ -533,7 +542,8 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           const additions = uniqueAgentIds
             .filter((agentId) => !existingAgentIds.has(agentId))
             .map((agentId) => ({ targetType: "agent" as const, targetId: agentId }));
-          if (additions.length === 0) return;
+          if (connection.connectionPurpose === "ai") assertAgyInstalls(connection, [...existing, ...additions]);
+          if (hasCompanyInstall || additions.length === 0) return;
           const sourceAgentId =
             actor?.managementContext?.actor.type === "agent"
               ? actor.managementContext.actor.agentId

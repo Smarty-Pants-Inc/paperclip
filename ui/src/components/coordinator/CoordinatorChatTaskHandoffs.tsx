@@ -43,10 +43,10 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
   const queryClient = useQueryClient();
   const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
-  const handoffsEnabled = enabled && !!issueId && !isAgentChatDraftId(issueId) && !!userId && conversationMode;
+  const handoffsEnabled = enabled && !!issueId && !isAgentChatDraftId(issueId) && !!canonicalIssueId && !!userId && conversationMode;
   const query = useInfiniteQuery({
     queryKey: ["issues", "chat-handoffs", canonicalIssueId, userId],
-    enabled: handoffsEnabled && !!canonicalIssueId,
+    enabled: handoffsEnabled,
     staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     initialPageParam: null as string | null,

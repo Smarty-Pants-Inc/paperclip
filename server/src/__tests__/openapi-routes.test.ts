@@ -14,7 +14,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROUTES_DIR = path.resolve(__dirname, "../routes");
 
 const apiPrefixes: Record<string, string> = {
-  "smoke-lab.ts": "/api",
   "access.ts": "/api",
   "activity.ts": "/api",
   "adapters.ts": "/api",
@@ -44,7 +43,6 @@ const apiPrefixes: Record<string, string> = {
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
   "email.ts": "/api",
-  "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
@@ -95,6 +93,7 @@ const apiPrefixes: Record<string, string> = {
   "plugins.ts": "/api",
   "projects.ts": "/api",
   "primary-agent.ts": "/api",
+  "primary-agent-listing.ts": "/api",
   "public-mcp.ts": "/api",
   "project-tools.ts": "/api",
   "resource-memberships.ts": "/api",
@@ -1464,7 +1463,7 @@ describe("openapi routes", () => {
       expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
       expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
       expect(operation.responses["200"].content["application/json"].schema.required).toEqual([
-        "companyId", "userId", "primaryAgentId", "initialized",
+        "companyId", "userId", "primaryAgentId", "initialized", "listed",
       ]);
     }
     expect(path.put.requestBody.content["application/json"].schema).toMatchObject({

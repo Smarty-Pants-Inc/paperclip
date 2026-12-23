@@ -1570,7 +1570,7 @@ require('node:module').syncBuiltinESMExports();`);
     const abandonedUploads = pending!.metadata!.uploads as Array<{ objectKey: string }>;
     expect(abandonedUploads).toHaveLength(1);
     expect((await storage.headObject(ids.company, abandonedUploads[0]!.objectKey)).exists).toBe(true);
-    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage,
+    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on",
       now: () => new Date(Date.now() + 8 * 86_400_000) });
     await retention.tick();
     expect((await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, pending!.id)))[0]?.status)
@@ -1712,7 +1712,7 @@ require('node:module').syncBuiltinESMExports();`);
       expect(final.generation).toBe(3);
       const staging = path.join(prepared.remoteRoot, ".paperclip-runtime", "workspace-snapshots");
       expect(await fs.readdir(staging)).toContain(olderOperation!.id);
-      const retention = remoteWorkspaceSnapshotRetentionService(db, { storage,
+      const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on",
         now: () => new Date(Date.now() + 8 * 86_400_000) });
       const tick = vi.spyOn(retention, "tick");
       coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
@@ -1772,7 +1772,7 @@ require('node:module').syncBuiltinESMExports();`);
     const [held] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, old!.sourceOperationId));
     expect(held).toMatchObject({ status: "succeeded", metadata: { exportCleanup: { state: "pending" } } });
     if (marker === "untracked") expect(held!.metadata?.saveWork).toMatchObject({ activeIds: [], unknown: true });
-    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => new Date(Date.now() + 8 * 86_400_000) });
+    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", now: () => new Date(Date.now() + 8 * 86_400_000) });
     await retention.tick();
     expect((await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, old!.id)))[0]?.status).toBe("superseded");
     expect(await fs.readdir(path.join(prepared.remoteRoot, ".paperclip-runtime", "workspace-snapshots"))).toContain(old!.sourceOperationId);

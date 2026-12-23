@@ -2,6 +2,8 @@ import type { Request } from "express";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { loadRunSourceIssue } from "./issue-creation-source.js";
+import { assertNamedPrivacy, newPrivateRootsDisabled } from "./new-private-root.js";
 import { channels, issueComments } from "@paperclipai/db";
 import {
   canonicalizeJsonSchema,
@@ -76,6 +78,7 @@ export function validateIssueKvLabelsOrThrow(
 }
 
 export interface PreparedCanonicalChannelWrite {
+  hasPrivateAncestor: boolean;
   existingChannel: typeof channels.$inferSelect | null;
   materialize: (opts?: {
     publications?: ActivityPublication[];
@@ -112,11 +115,12 @@ export async function prepareCanonicalChannelForWrite(
     await assertChannelAccess(dbOrTx, existing, headlessActor);
     return {
       existingChannel: existing,
+      hasPrivateAncestor: false,
       materialize: async () => existing,
     };
   }
 
-  const { normalizedPath, existingChannel } =
+  const { normalizedPath, existingChannel, hasPrivateAncestor } =
     await assertChannelPathWritePreconditions(
       dbOrTx,
       companyId,
@@ -126,12 +130,14 @@ export async function prepareCanonicalChannelForWrite(
   if (existingChannel) {
     return {
       existingChannel,
+      hasPrivateAncestor,
       materialize: async () => existingChannel,
     };
   }
 
   return {
     existingChannel: null,
+    hasPrivateAncestor,
     materialize: (opts = {}) =>
       ensureChannel(
         dbOrTx,
@@ -307,6 +313,10 @@ export async function resolveStructuredIssueCreateFields(
   companyId: string,
   input: {
     rawChannel: string | null | undefined;
+    visibility?: string;
+    parentId?: string | null;
+    projectId?: string | null;
+    runId?: string | null;
     kvLabels: Record<string, unknown> | undefined;
     resultSchemaRef: string | null | undefined;
     schemaBlocks: readonly SchemaBlock[] | undefined;
@@ -340,12 +350,14 @@ export async function resolveStructuredIssueCreateFields(
         )
       : undefined;
   const channelPublications: ActivityPublication[] = [];
-  const resolvedChannel =
-    input.rawChannel != null
-      ? await resolveCanonicalChannelForWrite(db, req, companyId, input.rawChannel, {
-          publications: channelPublications,
-        })
-      : null;
+  const prepared = input.rawChannel != null
+    ? await prepareCanonicalChannelForWrite(db, req, companyId, input.rawChannel) : null;
+  if (prepared && !prepared.existingChannel && !prepared.hasPrivateAncestor && input.visibility === "private" && newPrivateRootsDisabled()) {
+    // Decide as the task's own create will: by the named parent, or by the creating run's task when none is named.
+    const parentId = input.parentId ?? (await loadRunSourceIssue(db, companyId, input.runId))?.id;
+    await assertNamedPrivacy(db, companyId, { parentId, projectId: input.projectId });
+  }
+  const resolvedChannel = await prepared?.materialize({ publications: channelPublications });
 
   return {
     channelPublications,

@@ -85,7 +85,14 @@ When a controller is registered, the comparison uses its current live cursor.
 The local marker written for external checkpoint storage does not replace that
 authority.
 
-An hourly background sweep expires the copy once the session can only resume by
+Durable object storage is separate from these local copies. When expiration is
+on, the startup pass reports durable backup candidates from database records
+only. It counts previously retired records under `skipped.already_retired` and
+never retries their deletion. No age or status proves that all turns were saved
+elsewhere. The report does not release artifact references, remove task links,
+fence a session, or reclaim storage. Checkpoint and local expiry are separate.
+
+An hourly background sweep expires the local copy once the session can only resume by
 reopening closed work. It checks at most 200 sessions and expires at most 50 per
 batch, starting two minutes after readiness. A copy expires when all of these hold:
 

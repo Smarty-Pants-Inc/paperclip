@@ -87,6 +87,8 @@ export type {
 } from "@paperclipai/paperclip-runner";
 export type DurablePrpControlPlane =
   import("@paperclipai/paperclip-runner").DurablePrpControlPlane;
+export type PrpAuthStage = import("@paperclipai/paperclip-runner").PrpAuthStage;
+export type PrpAuthProgress = import("@paperclipai/paperclip-runner").PrpAuthProgress;
 export type PaperclipSemanticDispatcher =
   import("@paperclipai/paperclip-runner").PaperclipSemanticDispatcher;
 
@@ -121,6 +123,8 @@ export const acpxProfileSupportsHostParking = runner.acpxProfileSupportsHostPark
 export const runnerHarnessSupportsHostParking = runner.runnerHarnessSupportsHostParking;
 export const runnerProviderSupportsHostParking = runner.runnerProviderSupportsHostParking;
 export type AcpxHostParkingProfileInput = import("@paperclipai/paperclip-runner").AcpxHostParkingProfileInput;
+export const rejectedInitialCatalogCommand = runner.rejectedInitialCatalogCommand;
+export const selectRunnerDirectTools = runner.selectRunnerDirectTools;
 export const runnerCodexDynamicToolsFit = runner.runnerCodexDynamicToolsFit;
 export const nativeRunAttachReservedBytes = runner.nativeRunAttachReservedBytes;
 export const admitToolInputSchema = runner.admitToolInputSchema;
@@ -149,6 +153,7 @@ export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentPr
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
+export const interruptedToolCallbackOutcome = runner.interruptedToolCallbackOutcome;
 export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
 export const toolCallbackRunningInThisProcess = runner.toolCallbackRunningInThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
@@ -224,6 +229,7 @@ export const QUALIFIED_ACPX_PROFILES = runner.QUALIFIED_ACPX_PROFILES;
 export const QUALIFIED_ACPX_VERSION = runner.QUALIFIED_ACPX_VERSION;
 export const CURSOR_DISTRIBUTION_PINS = runner.CURSOR_DISTRIBUTION_PINS;
 export const ANTIGRAVITY_DISTRIBUTION_PINS = runner.ANTIGRAVITY_DISTRIBUTION_PINS;
+export const runAgyAccountCommand = runner.runAgyAccountCommand;
 export const KIMI_DISTRIBUTION_CLOSURE_SHA256 = runner.KIMI_DISTRIBUTION_CLOSURE_SHA256;
 export const COPILOT_CLOSURE_SHA256 = runner.COPILOT_CLOSURE_SHA256;
 export const SANDBOX_DISK_FULL_FAILURE_CODE = runner.SANDBOX_DISK_FULL_FAILURE_CODE;
@@ -236,12 +242,15 @@ export const parseProviderPerformanceSpans = runner.parseProviderPerformanceSpan
 export const validatePrpStructuredRunResult =
   runner.validatePrpStructuredRunResult;
 
+export const NativeFinalizationMissingError = runner.NativeFinalizationMissingError;
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
+export const NATIVE_ADOPTED_RUNNER_EXITED_CODE = runner.NATIVE_ADOPTED_RUNNER_EXITED_CODE;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
 export const NativeProviderProcessCrashedError = runner.NativeProviderProcessCrashedError;
+export const NativeTurnStartRefusedError = runner.NativeTurnStartRefusedError;
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;
 export const nativeRestartInterruptedTurnId = runner.nativeRestartInterruptedTurnId;
 export const nativeRestartContinuationInFlight = runner.nativeRestartContinuationInFlight;

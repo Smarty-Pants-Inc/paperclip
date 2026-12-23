@@ -36,6 +36,7 @@ export const companies = pgTable(
     // user's "For you" list (Raise limit / Keep paused) while the Company view
     // keeps showing it. Placement only; it grants no authority.
     budgetOwnerUserId: text("budget_owner_user_id"),
+    serviceAccountUserIds: text("service_account_user_ids").array().notNull().default(sql`'{}'::text[]`),
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),
@@ -55,7 +56,7 @@ export const companies = pgTable(
     // Whether an agent's binding of a company secret onto itself or a report
     // applies at once (`automatic`) or waits for a person (`approval`).
     // Only company admins read or change it (routes/secrets.ts).
-    // Every company that existed when migration 0576 ran, and every company
+    // Every company that existed when migration 0611 ran, and every company
     // Paperclip creates (companies.ts, headless-identity.ts, auth.ts), is
     // `automatic`. The column default is `approval`, so a writer that does not
     // know the policy (an older release, a copied or raw row) leaves the
@@ -64,6 +65,10 @@ export const companies = pgTable(
       .$type<AgentSecretBindingPolicyMode>()
       .notNull()
       .default("approval"),
+    // Whether each person's primary agent here may message that person's primary agents in their other
+    // companies. On by default, for every company. Only a signed-in owner or instance admin changes it,
+    // through its own route; the general settings update never does.
+    primaryAgentsCrossCompanyEnabled: boolean("primary_agents_cross_company_enabled").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

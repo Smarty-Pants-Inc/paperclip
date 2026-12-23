@@ -72,6 +72,8 @@ export interface CoalescedChannelPostInput {
   resolvedResultSchemaRef: string | null;
   originId?: string | null;
   requestHash?: string | null;
+  /** Runs before any write with the agent the post would be assigned to; throws to refuse this post. */
+  assertMayAssignAgent?: (agentId: string) => Promise<void>;
 }
 
 export interface CoalescedChannelPostResult {
@@ -124,6 +126,7 @@ async function prevalidateChannelPostItem(
     assigneeAgentId: item.assigneeAgentIdInput,
     for: item.forInput,
   });
+  if (assigneeAgentId) await item.assertMayAssignAgent?.(assigneeAgentId);
 
   return {
     entry,

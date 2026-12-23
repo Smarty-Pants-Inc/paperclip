@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
-import { conflict } from "../../../errors.js";
+import { conflict, forbidden } from "../../../errors.js";
+import { currentNameAuthority } from "../../../lib/request-attribution.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
+import { agentHasActivePrimaryOwner, agentNameIsLive } from "../../../lib/primary-owner.js";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
@@ -35,6 +37,7 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
   options = await effects.lockConfigurationInteractions(tx, id, data, options);
   const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("no key update");
   if (!current) return null;
+  await assertPrimaryNameKept(tx, current, data.name);
   if (options?.expectedConfigurationRevision && options.expectedConfigurationRevision !== agentConfigurationRevision(current)) {
     throw conflict("Agent configuration changed while you were editing. Reload the saved configuration and apply your changes again.");
   }
@@ -95,4 +98,18 @@ function assertConfigurationFields(data: AgentConfigurationPatch) {
   if (Object.keys(data).some(field => !AGENT_CONFIGURATION_FIELDS.some(allowed => allowed === field))) {
     throw new AgentLifecycleConflict("Unsupported configuration field; use the command that owns this field, such as a lifecycle command");
   }
+}
+
+/**
+ * A person's primary agent keeps its name once it is live: the check runs under the agent row lock taken above
+ * (choosing a primary takes the same lock), so no rename can slip past a concurrent choice. Signed-in admins
+ * are subject to the same check. A hire waiting for approval or still in setup has no live name yet.
+ */
+async function assertPrimaryNameKept(tx: Db, current: typeof agents.$inferSelect, nextName: string | undefined) {
+  if (typeof nextName !== "string" || nextName === current.name) return;
+  if (!agentNameIsLive(current)) return;
+  const authority = currentNameAuthority();
+  if (authority.anyPrimary) return;
+  // An owner exception (local board or onboarding) never overrides another active owner's choice.
+  if (await agentHasActivePrimaryOwner(tx, current.companyId, current.id, authority.ownerUserId ?? undefined)) throw forbidden("This Smarty's name is fixed.");
 }

@@ -41,7 +41,10 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     listCompanyOrgAgentRows,
     listCompanyAgentEligibilityRows,
     getById,
+    getRestrictedById,
     getScopeById,
+    getRuntimeScopeById,
+    getSkillConfigById,
     getIdentityById,
   } = agentRecordQueries(db);
   const updateAgent = (...args: Parameters<ReturnType<typeof createAgentLifecycle>["updateConfiguration"]>) =>
@@ -136,7 +139,10 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     },
 
     getById,
+    getRestrictedById,
     getScopeById,
+    getRuntimeScopeById,
+    getSkillConfigById,
     getIdentityById,
 
     updatePermissions: async (id: string, permissions: Record<string, unknown> & { canCreateAgents: boolean }, options?: { actorAgentId?: string | null }) => {

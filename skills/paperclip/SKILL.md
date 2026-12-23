@@ -148,7 +148,7 @@ Use comments incrementally:
 
 Read enough ancestor/comment context to understand _why_ the task exists and what changed. Do not reflexively reload the whole thread on every heartbeat.
 
-Tasks and comments may also include `kvLabels` (key-value metadata), `channelPath` (when filed in an accessible channel), `schemaBlocks` (validated `<name>@<version>` JSON blocks), and `resultSchemaRef` (a required completion schema). For atomic compare-and-swap label updates, use `PATCH /api/issues/{issueId}/kv-labels` (`{ "set": { "k": "v" }, "unset": ["old"], "if": { "k": null } }`).
+Tasks and comments may also include `kvLabels` (key-value metadata), `channelPath` (when filed in an accessible channel), `schemaBlocks` (validated `<name>@<version>` JSON blocks), and `resultSchemaRef` (a required completion schema). For atomic compare-and-swap label updates, use `PATCH /api/issues/{issueId}/kv-labels` (`{ "set": { "k": "v" }, "unset": ["old"], "if": { "k": null } }`). For the native `create_task` tool, send labels in the creation call as an array of entries, for example `"kvLabels": [{"key":"stage","value":"implement"}]`. The REST issue creation API and task read responses represent labels as a map, for example `"kvLabels": {"stage":"implement"}`.
 
 **Execution-policy review/approval wakes.** If the issue is `in_review` with `executionState`, inspect `currentStageType`, `currentParticipant`, `returnAssignee`, and `lastDecisionOutcome`.
 
@@ -433,6 +433,12 @@ Key shared semantics:
 - **Idempotency.** Use a deterministic `idempotencyKey` such as `confirmation:${issueId}:plan:${revisionId}` or `checkbox:${issueId}:${decisionKey}:${revisionId}` so retries do not stack duplicate cards.
 - **Source issue posture.** After creating a pending interaction, move the source issue to `in_review` with a comment that names the response you are waiting for and who can give it (anyone by default, or the restriction you asked for). When a `request_confirmation` or `request_checkbox_confirmation` is the issue review request, include its returned id as `reviewInteractionId` in that PATCH. This explicit binding lets policy-eligible agents submit the review verdict without granting the same authority to unrelated pending confirmations. The pending interaction is the explicit waiting path.
 - **Link every artifact needed to decide.** `ask_user_questions` fields (`description`, `prompt`, `helpText`, and option `label`/`description`) render rich Markdown with clickable links, Paperclip Record hover previews, issue auto-links, and inline image thumbnails (`![alt](url)`). For `request_confirmation` and `request_checkbox_confirmation`, put links in `prompt` or `detailsMarkdown` and embed inline image previews (`![alt](url)`) in `detailsMarkdown` (confirmation `prompt` fields keep media as text references). Always link the exact Paperclip Records (`[Title](/<PREFIX>/records/item/<recordId>)` from the record tool's returned `href`), documents, issues, PRs, or URLs the human needs to inspect before choosing — never reference an artifact by name alone (e.g. "Wave 1 copy") without linking it.
+- **Authoring `request_decision_view` HTML.** Read `references/decision-view-design-guide.md` before writing decision-view HTML, and always follow the **5 Hard Rules**:
+  1. Never duplicate Paperclip's chrome (no outer `<h1>`/`<h2>` title, no subtitle repeating `prompt`, no summary banner duplicating the footer, and no Submit/Cancel buttons).
+  2. Hierarchy through typography & spacing, not nested boxes (max 1 border depth; use hairline `.pv-list`/`.pv-row` and quiet `.pv-meta`, never card-in-card or ALL-CAPS SaaS labels).
+  3. Match the real medium (tweets as tweets with `/280` `.pv-mono`, emails as emails, diffs as `.pv-diff`, visual picks as `.pv-grid-3` gallery cards, triage as dense rows, specs as editorial outlines).
+  4. Make tweaks effortless (borderless `.pv-prose`, compact `.pv-seg` toggles, `.pv-chip` modifiers, `.pv-slider` instead of raw browser range chrome, `.pv-mono` for all numbers/IDs).
+  5. Always use the pre-injected `.pv-*` micro-kit and `var(--pv-*)` / `var(--color-*)` tokens (never hardcode `#111`/`#fff` backgrounds or text colors so light and dark mode both work).
 
 ### Standalone Decisions
 
@@ -801,7 +807,7 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |
 
-Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`.
+Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`. **Other people's primary agents (only for a person's primary agent).** `GET /api/companies/:companyId/primary-agents` lists each other person with their agent (`agentId`) and, when you may read it, their chat with it (`conversationIssueId`). Read that chat with `GET /api/issues/{conversationIssueId}/comments`, and the agent's tasks with the issues list and `assigneeAgentId`. Write to the agent with `POST /api/companies/:companyId/primary-agents/{userId}/messages` (`body`, `idempotencyKey`): the message stands in that person's chat as yours and wakes their agent. When another primary agent writes to you, answer it with the same call, to the person it works for: what you write in your own person's chat is not brought to it. From a private task the call is refused ("Restricted task content"): don't say it another way. Tell your person, who decides whether and where it may be said. To give the agent work, create a task with that `agentId` as the assignee.
 
 ## Searching Issues
 

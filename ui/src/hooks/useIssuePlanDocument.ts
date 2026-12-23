@@ -324,7 +324,15 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!shouldDeferWhileMetadataFetching) return () => {};
-      return queryClient.getQueryCache().subscribe(onStoreChange);
+      // A mounted null can go stale without a render. Follow only the metadata
+      // reads that can change the wait, including reads under an issue alias.
+      return queryClient.getQueryCache().subscribe(event => {
+        if (event.type !== "updated" && event.type !== "removed") return;
+        const [scope, kind, , view] = event.query.queryKey;
+        if (scope !== "issues") return;
+        if ((kind === "documents" && (!view || view === "list")) ||
+            (kind === "detail" && (!view || view === "core"))) onStoreChange();
+      });
     },
     [queryClient, shouldDeferWhileMetadataFetching],
   );

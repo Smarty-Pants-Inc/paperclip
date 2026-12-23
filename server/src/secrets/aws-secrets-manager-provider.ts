@@ -267,6 +267,7 @@ function configuredAwsSecretsManagerDescriptor() {
     supportsManagedValues: true,
     supportsExternalReferences: true,
     supportsExternalValueWrites: true,
+    listsRemoteSecrets: true,
     configured: canLoadAwsSecretsManagerConfig(),
   };
 }

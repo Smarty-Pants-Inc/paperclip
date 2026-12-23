@@ -28,7 +28,7 @@ it("previews without claiming, then retires only the allowed company's encrypted
     const manifestDigest = createHash("sha256").update(bytes).digest("hex");
     const now = new Date();
     const due = new Date(now.getTime() - 60_000);
-    const save = async (companyId: string, status: "superseded" | "delete_requested") => {
+    const save = async (companyId: string, status: "superseded" | "delete_requested" | "uploaded") => {
       const workspaceId = randomUUID();
       const { id: snapshotId } = await beginWorkspaceSnapshot(db, {
         companyId, workspaceId, operationId: randomUUID(), generation: 1, epoch: 1,
@@ -40,7 +40,7 @@ it("previews without claiming, then retires only the allowed company's encrypted
     };
     const keep = await save(randomUUID(), "superseded");
     const pending = await save(randomUUID(), "delete_requested");
-    const remove = await save(randomUUID(), "superseded");
+    const remove = await save(randomUUID(), "uploaded");
     const records = () => db.select().from(snapshots).orderBy(snapshots.id);
     const initial = await records();
     const worker = () => remoteWorkspaceSnapshotRetentionService(db, {
@@ -73,6 +73,10 @@ it("previews without claiming, then retires only the allowed company's encrypted
     expect((await storage.headObject(remove.companyId, remove.objectKey)).exists).toBe(true);
 
     vi.stubEnv(mode, undefined);
+    expect(await canRegister()).toBe(false);
+    expect((await worker().tick()).checked).toBe(0);
+    expect(await records()).toEqual(initial);
+    vi.stubEnv(mode, "on");
     const live = worker();
     expect(await live.tick()).toMatchObject({ checked: 1, deleted: 1, failed: 0 });
     expect(await live.nextDeadlineAt()).toBeNull();
@@ -85,13 +89,14 @@ it("previews without claiming, then retires only the allowed company's encrypted
     await loadWorkspaceSnapshotArchive({ storage, reference: reference!, targetPath });
     expect(await readFile(targetPath)).toEqual(bytes);
 
-    // No settings: the next worker claims both the overdue version and the prior retry.
+    // Lifting exclusions cannot turn either legacy claim into proof of replacement.
     vi.stubEnv(exclusions, undefined);
     expect(await canRegister()).toBe(true);
-    expect(await worker().tick()).toMatchObject({ checked: 2, deleted: 2, failed: 0 });
-    expect((await records()).every(row => row.status === "deleted")).toBe(true);
-    expect((await storage.headObject(keep.companyId, keep.objectKey)).exists).toBe(false);
-    expect((await storage.headObject(pending.companyId, pending.objectKey)).exists).toBe(false);
+    expect(await worker().tick()).toMatchObject({ checked: 2, deleted: 0, failed: 0 });
+    for (const saved of [keep, pending]) {
+      expect((await records()).find(row => row.id === saved.snapshotId)).toMatchObject({ status: "committed", deleteAfter: null });
+      expect((await storage.headObject(saved.companyId, saved.objectKey)).exists).toBe(true);
+    }
   } finally {
     vi.unstubAllEnvs();
     await postgres.cleanup();

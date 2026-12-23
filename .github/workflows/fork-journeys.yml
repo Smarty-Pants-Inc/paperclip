@@ -1,0 +1,200 @@
+name: Fork journeys
+
+# The fork's own browser specs (tests/e2e/*.fork.journey.ts, tests/e2e/fork-journeys.playwright.config.ts).
+# They sit outside upstream's e2e partition, so the pull-request and merge-queue CI (pr.yml and
+# merge-queue-checks.yml call upstream's pr-trusted.yml) does not run them; this workflow does, on the
+# same pull-request events as pr.yml's CI job and on every merge group. Fix-line CI runs them on push.
+on:
+  pull_request:
+    # 'labeled' only for the CI labels (full-ci, profile-ci, upstream-merge; see the plan job). Any other label gets a
+    # concurrency group of its own, so it cancels nothing, and its plan says not due, so it runs no journeys.
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  merge_group: null
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A label other than full-ci, profile-ci or upstream-merge gets a group of its own (run id), so it cancels nothing.
+  group: "fork-journeys-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'profile-ci' && github.event.label.name != 'upstream-merge') && format('-label-{0}', github.run_id) || '' }}"
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: fork journeys plan
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - name: Decide whether the journeys are due
+        id: due
+        # Due on every merge group and dispatch; on a pull request, under pr.yml's CI-job condition (kept verbatim):
+        # marked ready for review, a full-ci or profile-ci label, or a ci-base/ci-tip baseline draft.
+        env:
+          DUE: >-
+            ${{ github.event_name != 'pull_request' || (
+            !startsWith(github.head_ref, 'mergify/merge-queue/') &&
+            (((startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+            startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
+            ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+            (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
+            github.event.label.name == 'upstream-merge')) ||
+            (!github.event.pull_request.draft &&
+            (github.event.action == 'ready_for_review' ||
+            (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
+            ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge'))))) }}
+        run: echo "due=$DUE" >> "$GITHUB_OUTPUT"
+
+  journeys:
+    name: fork journeys (${{ matrix.label }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.due == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "1/4", run: parallel, args: "--project fork-parallel --shard=1/4" }
+          - { label: "2/4", run: parallel, args: "--project fork-parallel --shard=2/4" }
+          - { label: "3/4", run: parallel, args: "--project fork-parallel --shard=3/4" }
+          - { label: "4/4", run: parallel, args: "--project fork-parallel --shard=4/4" }
+          - { label: "serial", run: serial, args: "--project fork-serial --workers=1" }
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js for pnpm bootstrap
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Check preinstalled pnpm
+        id: pnpm_preinstalled
+        run: |
+          expected="$(node -e 'const m = /^pnpm@([^+\s]+)(?:\+.*)?$/.exec(JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).packageManager || ""); process.stdout.write(m ? m[1] : "");')"
+          if [ -x "$HOME/setup-pnpm/node_modules/.bin/pnpm" ] && [ -n "$expected" ] && [ "$("$HOME/setup-pnpm/node_modules/.bin/pnpm" --version 2>/dev/null || true)" = "$expected" ]; then
+            echo "PNPM_HOME=$HOME/setup-pnpm/node_modules/.bin" >> "$GITHUB_ENV"
+            echo "$HOME/setup-pnpm/node_modules/.bin" >> "$GITHUB_PATH"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        if: steps.pnpm_preinstalled.outputs.hit != 'true'
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        env:
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+          NPM_CONFIG_UPDATE_NOTIFIER: "false"
+        with:
+          version: 9.15.4
+
+      # Share the checked-in lockfile key with master. PR merge refs must not
+      # save full copies of the store or evict the post-merge build caches.
+      - name: Restore materialized dependencies and shared builds
+        if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
+        uses: ./.github/actions/setup-ci-dependencies
+
+      - name: Locate pnpm store
+        if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+        id: pnpm_store
+        run: |
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+          echo "arch=$(node -p 'process.arch')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore pnpm store (read only)
+        if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm_store.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-
+
+      - name: Install dependencies
+        if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+        # Manifest-changing and stacked PRs can hold a pnpm-lock.yaml that is
+        # stale for the merge tree. Resolve it inline instead of waiting on a
+        # policy-job artifact: that dependency put the policy job's queue and
+        # runtime (~60s) on every lane's critical path, and policy still
+        # validates resolution as a required check in parallel.
+        run: |
+          if ! pnpm install --frozen-lockfile; then
+            echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
+            pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+            pnpm install --frozen-lockfile
+          fi
+
+      - name: Verify runner Chrome
+        # GitHub's Ubuntu runner image already ships Google Chrome, so use that
+        # directly for the headless e2e lane instead of downloading Playwright
+        # browser bundles inside the 30 minute job budget.
+        run: google-chrome --version
+
+      - name: Generate Paperclip config
+        run: |
+          mkdir -p ~/.paperclip/instances/default
+          cat > ~/.paperclip/instances/default/config.json << 'CONF'
+          {
+            "$meta": { "version": 1, "updatedAt": "2026-01-01T00:00:00.000Z", "source": "onboard" },
+            "database": { "mode": "embedded-postgres" },
+            "logging": { "mode": "file" },
+            "server": { "deploymentMode": "local_trusted", "host": "127.0.0.1", "port": 3100 },
+            "auth": { "baseUrlMode": "auto" },
+            "storage": { "provider": "local_disk" },
+            "secrets": { "provider": "local_encrypted", "strictMode": false }
+          }
+          CONF
+
+      # Reuse master's exact UI build on non-UI PRs so all 8 E2E shards skip
+      # rebuilding Vite (~35s each). Exact key only (no restore-keys): a UI
+      # change misses and Playwright builds server/ui-dist inline.
+      - name: Restore prebuilt UI assets (read only)
+        id: e2e_ui_dist
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server/ui-dist
+          key: e2e-ui-dist-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig*.json', 'ui/package.json', 'ui/index.html', 'ui/vite.config.*', 'ui/tsconfig*.json', 'ui/src/**', 'ui/public/**', 'packages/shared/package.json', 'packages/shared/src/**', 'packages/adapter-utils/package.json', 'packages/adapter-utils/src/**', 'packages/adapters/*/package.json', 'packages/adapters/*/src/**', 'packages/plugins/sdk/package.json', 'packages/plugins/sdk/src/**', 'announcements/examples/animated/**') }}
+
+      - name: Run fork journeys
+        env:
+          PAPERCLIP_E2E_SKIP_LLM: "true"
+          PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
+          PAPERCLIP_E2E_SKIP_UI_BUILD: ${{ steps.e2e_ui_dist.outputs.cache-hit == 'true' && '1' || '' }}
+          FORK_JOURNEYS_RUN: ${{ matrix.run }}
+        # matrix.args is an intentional argument list.
+        run: npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts ${{ matrix.args }} --pass-with-no-tests
+
+      - name: Upload Playwright report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: fork-journeys-report-${{ strategy.job-index }}
+          path: |
+            tests/e2e/playwright-report-fork-*/
+            tests/e2e/test-results-fork-*/
+          retention-days: 14
+
+  fork-journeys:
+    name: fork journeys
+    # Runs only when the journeys are due, and then passes only when every journey job passed. When they are not due
+    # (a draft, or a push the back-to-draft rule sends back for review) it is skipped like pr.yml's CI job, and a skipped
+    # check is not a success for the merge rules.
+    needs: [plan, journeys]
+    if: ${{ always() && needs.plan.outputs.due == 'true' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    steps:
+      - name: Every journey job passed
+        env:
+          RESULT: ${{ needs.journeys.result }}
+        run: |
+          echo "journeys: $RESULT"
+          [[ "$RESULT" == "success" ]]

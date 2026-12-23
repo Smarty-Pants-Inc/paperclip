@@ -28,6 +28,8 @@ export type ToastActor = {
   appearance?: AgentAppearance | null;
 };
 
+export type ToastActorPosition = "left" | "top-right";
+
 export interface ToastInput {
   id?: string;
   dedupe?: boolean;
@@ -39,6 +41,7 @@ export interface ToastInput {
   ttlMs?: number;
   action?: ToastAction;
   actor?: ToastActor;
+  actorPosition?: ToastActorPosition;
 }
 
 export interface ToastItem {
@@ -50,6 +53,7 @@ export interface ToastItem {
   ttlMs: number;
   action?: ToastAction;
   actor?: ToastActor;
+  actorPosition?: ToastActorPosition;
   createdAt: number;
 }
 
@@ -157,6 +161,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           ttlMs,
           action: input.action,
           actor: input.actor,
+          actorPosition: input.actorPosition,
           createdAt: now,
         };
 

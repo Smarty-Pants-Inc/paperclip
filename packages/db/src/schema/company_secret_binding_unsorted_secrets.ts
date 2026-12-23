@@ -4,7 +4,7 @@ import { companySecrets } from "./company_secrets.js";
 
 /**
  * Company secrets that no company admin has sorted yet. Every company-scope
- * secret starts here: migration 0576 adds every secret that existed at the
+ * secret starts here: migration 0611 adds every secret that existed at the
  * install, and its trigger adds every one written later, by any path. An
  * agent's binding proposal for one of them waits for a person,
  * whatever the company's policy says, until a company admin sorts it once: as

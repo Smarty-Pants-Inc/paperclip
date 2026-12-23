@@ -722,7 +722,7 @@ export function setupEnvironmentCustomImageTerminalWebSocketServer(
 
   server.on("upgrade", (req, socket, head) => {
     const reqWithContext = req as IncomingMessageWithTerminalContext;
-    if (!req.url) return;
+    if (!req.url || reqWithContext.paperclipWebSocketHandled) return;
 
     const url = new URL(req.url, "http://localhost");
     const path = parseTerminalPath(url.pathname);

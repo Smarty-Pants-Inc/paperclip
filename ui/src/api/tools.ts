@@ -77,6 +77,7 @@ import type {
   ToolAppMetadataPreflightResult,
 } from "@paperclipai/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
+import { providerToolIconsApi } from "./provider-tool-icons";
 
 /**
  * Tools & Access API client (Phase 6, PAP-10389).
@@ -497,7 +498,7 @@ export const toolsApi = {
   deleteStoredContent: (connectionId: string) =>
     api.post<{ deletion: ToolConnectionContentDeletion }>(`/tool-connections/${connectionId}/stored-content/deletion`, {}),
   getStoredContentDeletion: (connectionId: string) =>
-    api.get<{ deletion: ToolConnectionContentDeletion | null }>(`/tool-connections/${connectionId}/stored-content/deletion`),
+    api.get<Pick<ToolConnectionStoredContent, "deletion" | "contentDeletionDisabled">>(`/tool-connections/${connectionId}/stored-content/deletion`),
   checkConnectionHealth: (connectionId: string) =>
     api.post<ToolConnectionHealthCheckResult>(`/tool-connections/${connectionId}/health-check`, {}),
   reconnectConnection: (connectionId: string, credentialValues: Record<string, string>) =>
@@ -507,7 +508,7 @@ export const toolsApi = {
   refreshCatalog: (connectionId: string) =>
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
   listProviderToolIcons: (companyId: string) =>
-    api.get<ProviderToolIconsResponse>(`/companies/${companyId}/tool-icons`),
+    providerToolIconsApi.list(companyId),
   listCatalog: (connectionId: string, options?: RequestOptions) =>
     options
       ? api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`, options)

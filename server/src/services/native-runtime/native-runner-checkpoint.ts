@@ -1,19 +1,28 @@
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
-import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
+import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
+import { DATABASE_WORK_CHANNEL, withDatabaseWorkStatement } from "@paperclipai/db/work-signals";
+import { liveRunRecoveryHints, notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
-import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import { copyLocalEncryptedCipherKey, createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import {
+  CHECKPOINT_CRYPTO_WORKER_LIMIT,
+  decryptCheckpointPartsOffThread,
+  encryptCheckpointPartsOffThread,
+} from "./native-runner-checkpoint-crypto-pool.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
-import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
-import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { measureNativeCloseWait } from "./native-close-timing.js";
 
 type Binding = { companyId: string; issueId: string; runId: string };
 export { nativeRunnerCheckpointError, type NativeRunnerCheckpointErrorCode };
@@ -27,8 +36,36 @@ const MIN_CHECKPOINT_DEFLATE_BYTES = 128;
 const MAX_CHECKPOINT_PART_PLAINTEXT_BYTES = 32 * 1024 * 1024;
 const CHECKPOINT_COMPRESS_CONCURRENCY = 4;
 const CHECKPOINT_DECOMPRESS_CONCURRENCY = 8;
+const CHECKPOINT_WORKER_MAX_PARTS_PER_BATCH = 16;
+const CHECKPOINT_WORKER_MAX_CHARS_PER_BATCH = 2 * 1024 * 1024;
 const deflateRawAsync = promisify(deflateRaw);
 const inflateRawAsync = promisify(inflateRaw);
+
+function partitionCheckpointWork<T>(items: readonly T[], sizeOf: (item: T) => number): T[][] {
+  if (items.length <= 1) return items.length === 1 ? [[items[0]!]] : [];
+  const maxParts = Math.min(
+    CHECKPOINT_WORKER_MAX_PARTS_PER_BATCH,
+    Math.max(1, Math.ceil(items.length / CHECKPOINT_CRYPTO_WORKER_LIMIT)),
+  );
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentChars = 0;
+  for (const item of items) {
+    const itemChars = sizeOf(item);
+    if (
+      current.length > 0
+      && (current.length >= maxParts || currentChars + itemChars > CHECKPOINT_WORKER_MAX_CHARS_PER_BATCH)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(item);
+    currentChars += itemChars;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
 
 function hasDeflateMagic(raw: Buffer): boolean {
   return raw.length > CHECKPOINT_DEFLATE_MAGIC.length
@@ -96,7 +133,29 @@ function validateDecryptedEnvelope(binding: Binding, part: string, envelopeJson:
 export async function encryptNativeRunnerCheckpointParts(binding: Binding, records: ReadonlyMap<string, string>) {
   if (!records.size) return [];
   const cipher = createLocalEncryptedCipher("write");
+  const key = copyLocalEncryptedCipherKey(cipher);
   const entries = [...records];
+  if (key) {
+    const batches = partitionCheckpointWork(
+      entries.map(([part, contents]) => ({ part, contents })),
+      item => item.contents.length,
+    );
+    try {
+      const results = await mapWithConcurrency(
+        batches,
+        CHECKPOINT_CRYPTO_WORKER_LIMIT,
+        parts => encryptCheckpointPartsOffThread({
+          key,
+          binding,
+          parts,
+          minDeflateBytes: MIN_CHECKPOINT_DEFLATE_BYTES,
+        }),
+      );
+      return results.flat();
+    } finally {
+      key.fill(0);
+    }
+  }
   return mapWithConcurrency(entries, CHECKPOINT_COMPRESS_CONCURRENCY, async ([part, contents]) => {
     const encoded = await encodeCheckpointEnvelopeBytes(
       JSON.stringify({ companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part, contents }),
@@ -138,6 +197,22 @@ export async function decryptNativeRunnerCheckpointPart(
   part: string,
   material: Record<string, unknown>,
 ): Promise<string> {
+  const key = copyLocalEncryptedCipherKey(cipher);
+  if (key) {
+    let job: ReturnType<typeof decryptCheckpointPartsOffThread>;
+    try {
+      job = decryptCheckpointPartsOffThread({
+        key,
+        binding,
+        parts: [{ part, material }],
+        maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+      });
+    } finally {
+      key.fill(0);
+    }
+    const [entry] = await job;
+    return entry![1];
+  }
   const envelopeJson = await decodeCheckpointEnvelopeBytes(cipher.decryptBytes(material));
   return validateDecryptedEnvelope(binding, part, envelopeJson);
 }
@@ -147,6 +222,29 @@ export async function decryptNativeRunnerCheckpointParts(
   binding: Binding,
   rows: ReadonlyArray<{ readonly part: string; readonly material: Record<string, unknown> }>,
 ): Promise<Map<string, string>> {
+  if (rows.length === 0) return new Map();
+  const key = copyLocalEncryptedCipherKey(cipher);
+  if (key) {
+    const batches = partitionCheckpointWork(
+      rows,
+      row => (typeof row.material?.ciphertext === "string" ? row.material.ciphertext.length : 0),
+    );
+    try {
+      const results = await mapWithConcurrency(
+        batches,
+        CHECKPOINT_CRYPTO_WORKER_LIMIT,
+        parts => decryptCheckpointPartsOffThread({
+          key,
+          binding,
+          parts,
+          maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+        }),
+      );
+      return new Map(results.flat());
+    } finally {
+      key.fill(0);
+    }
+  }
   const entries = await mapWithConcurrency(rows, CHECKPOINT_DECOMPRESS_CONCURRENCY, async row => [
     row.part,
     await decryptNativeRunnerCheckpointPart(cipher, binding, row.part, row.material),
@@ -184,17 +282,21 @@ export function nativeRunnerCheckpointOwnerLock(tx: CheckpointTransaction, owner
 export async function lockNativeRunnerCheckpointOwner(
   tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner,
 ) {
-  // A locking CTE acquires ownership before the outer projection samples
-  // wall time. Sampling in the locking SELECT can precede its lock wait.
-  // Keep both steps in one statement without another database round trip.
-  const locked = nativeRunnerCheckpointOwnerLock(tx, owner);
-  const [row] = await tx.with(locked).select({ leaseOwner: locked.leaseOwner,
-    leaseExpiresAt: locked.leaseExpiresAt, resultId: locked.resultId, phase: locked.phase, now: sql<Date>`clock_timestamp()`,
-    xid: sql<string>`pg_current_xact_id()::text` }).from(locked);
-  if (!row) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
-  const { xid, ...owned } = row;
-  primeDatabaseWorkTransactionId(tx, xid);
-  return owned;
+  return measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+    lock: "native_run_finalizations", operation: "checkpoint_owner",
+  }, async () => {
+    // A locking CTE acquires ownership before the outer projection samples
+    // wall time. Sampling in the locking SELECT can precede its lock wait.
+    // Keep both steps in one statement without another database round trip.
+    const locked = nativeRunnerCheckpointOwnerLock(tx, owner);
+    const [row] = await tx.with(locked).select({ leaseOwner: locked.leaseOwner,
+      leaseExpiresAt: locked.leaseExpiresAt, resultId: locked.resultId, phase: locked.phase, now: sql<Date>`clock_timestamp()`,
+      xid: sql<string>`pg_current_xact_id()::text` }).from(locked);
+    if (!row) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
+    const { xid, ...owned } = row;
+    primeDatabaseWorkTransactionId(tx, xid);
+    return owned;
+  });
 }
 
 export async function validateNativeRunnerCheckpointOwner(
@@ -268,15 +370,25 @@ async function runnerOriginatedWork(tx: CheckpointTransaction, owner: NativeRunn
 class SuccessorCoordinatorCreated extends Error {}
 
 async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string) {
-  const coordinatorRow = (db: CheckpointTransaction) => db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+  const coordinatorRow = (db: CheckpointTransaction) => db.select({
+    controllerBootId: nativeRunFinalizations.controllerBootId,
+    controllerGeneration: nativeRunFinalizations.controllerGeneration,
+    recoveryHistory: nativeRunFinalizations.recoveryHistory,
+  }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.runId, successorRunId), eq(nativeRunFinalizations.companyId, owner.companyId)));
   for (let pass = 0; ; pass++) {
     try {
       return await tx.transaction(async locking => {
-        const [coordinator] = await coordinatorRow(locking).for("share");
-        const [run] = await locking.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId))).for("share");
-        if (run && !coordinator && pass < 2 && (await coordinatorRow(locking)).length) throw new SuccessorCoordinatorCreated();
+        const [coordinator] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "native_run_finalizations", operation: "successor_coordinator", pass,
+        }, () => coordinatorRow(locking).for("share"));
+        const [run] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "heartbeat_runs", operation: "successor_run", pass,
+        }, () => locking.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId))).for("share"));
+        if (run && !coordinator && pass < 2 && (await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "native_run_finalizations", operation: "successor_coordinator_recheck", pass,
+        }, () => coordinatorRow(locking))).length) throw new SuccessorCoordinatorCreated();
         return { coordinator, run };
       });
     } catch (error) {
@@ -288,15 +400,30 @@ async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerC
 async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string) {
   const { coordinator, run } = await lockSuccessorRows(tx, owner, successorRunId);
   if (!run) return [];
-  const resumeClaim = sql`${nativeRunFinalizations.recoveryHistory}->-1`;
+  // Restart recovery can observe the live claimant without replacing it. Look through
+  // only those observations, never through a later ownership decision.
+  const claim = coordinator?.controllerBootId ? currentSameRunResumeClaim(coordinator) : null;
+  const history = coordinator?.recoveryHistory ?? [];
+  const claimIndex = history.findLastIndex(entry => entry?.disposition !== "awaiting_evidence");
+  const claimWait = sql`${nativeRunFinalizations.recoveryHistory}->${claimIndex}::int->'evidence'->'waitingForOwner'`;
   const waitsOnlyForOwner = (waiting: SQL) => sql`(coalesce(${waiting}, 'null'::jsonb) = 'null'::jsonb
     or (${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId}))`;
   const noProcess = and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt));
   const preparing = and(isNull(nativeRunFinalizations.runId), eq(heartbeatRuns.runtimeMode, "legacy"),
     eq(heartbeatRuns.issueId, owner.issueId), eq(heartbeatRuns.executionStage, "preparing"), isNotNull(heartbeatRuns.controllerBootId),
     gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`), noProcess);
+  const namesOwner = (waiting: SQL) => sql`(${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId})`;
+  // A same-run retry past its first provider attempt that did no provider work of its own carries this owner's session
+  // untouched; unleased and waiting on exactly this owner (its run and boot), it is this owner's successor too.
+  const untouchedRetryPastFirstAttempt = and(sql`${nativeRunFinalizations.attempt} > 0`,
+    eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.leaseOwner),
+    inArray(nativeRunFinalizations.failureCode, [NATIVE_RESUME_PREPARATION_FAILED, NATIVE_AGENT_DIRECTORY_BUSY_WAIT]),
+    namesOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`),
+    notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES])))));
   const admitted = and(eq(nativeRunFinalizations.companyId, owner.companyId), eq(nativeRunFinalizations.issueId, owner.issueId),
-    eq(nativeRunFinalizations.attempt, 0), isNull(nativeRunFinalizations.resultId),
+    or(eq(nativeRunFinalizations.attempt, 0), untouchedRetryPastFirstAttempt), isNull(nativeRunFinalizations.resultId),
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, owner.issueId),
     sql`${heartbeatRuns.nativeSessionId} = (select source.native_session_id from heartbeat_runs source
       where source.id = ${owner.runId} and source.company_id = ${owner.companyId})`,
@@ -308,11 +435,19 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
       and(eq(nativeRunFinalizations.phase, "retryable_failure"),
         eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT), isNull(nativeRunFinalizations.leaseOwner),
         waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
-      and(eq(nativeRunFinalizations.phase, "observed"), isNotNull(nativeRunFinalizations.leaseOwner),
+      // A same-run retry handed back after its preparation failed, or deferred by a busy agent directory, before
+      // provider work: it has not started either.
+      and(eq(nativeRunFinalizations.phase, "retryable_failure"),
+        inArray(nativeRunFinalizations.failureCode, [NATIVE_RESUME_PREPARATION_FAILED, NATIVE_AGENT_DIRECTORY_BUSY_WAIT]),
+        isNull(nativeRunFinalizations.leaseOwner),
+        waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
+      untouchedRetryPastFirstAttempt,
+      claim && history[claimIndex] === claim ? and(
+        eq(nativeRunFinalizations.phase, "observed"), isNotNull(nativeRunFinalizations.leaseOwner),
         gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-        sql`${resumeClaim}->>'disposition' = ${SAME_RUN_RESUME_DISPOSITION}`,
-        sql`${resumeClaim}->>'controllerBootId' = ${nativeRunFinalizations.controllerBootId}`,
-        waitsOnlyForOwner(sql`${resumeClaim}->'evidence'->'waitingForOwner'`)),
+        // A claim behind an observation must explicitly name this owner.
+        claimIndex === history.length - 1 ? waitsOnlyForOwner(claimWait) : namesOwner(claimWait),
+      ) : undefined,
     ));
   return tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
     .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
@@ -331,12 +466,15 @@ export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransactio
   await validateNativeRunnerCheckpointOwner(tx, owner, locked, newWork);
 }
 
-const ROUTINE_CHECKPOINT_SAVE_SQL = `
+// Fork: a routine save changes neither the boot nor the generation, so it locks the coordinator
+// FOR NO KEY UPDATE. That still waits for a takeover or renewal and keeps saves in order, but
+// not for an owned event append of the same run, which only pins the row FOR KEY SHARE.
+const checkpointSaveSql = (delivery: boolean) => `
   with locked_owner as (
     select lease_expires_at from native_run_finalizations
     where company_id = $1::uuid and issue_id = $2::uuid and run_id = $3::uuid and controller_boot_id = $4::text
-      and controller_generation = $5::integer and lease_owner = $6::text
-    for update
+      and controller_generation = $5::integer and lease_owner = $6::text${delivery ? " and pg_backend_pid()::text = $9::text" : ""}
+    for no key update
   ), owner as (
     select 1 from locked_owner where lease_expires_at > clock_timestamp()
   ), written as (
@@ -348,28 +486,60 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
   )
   select (select count(*)::int from owner) as owned, (select count(*)::int from written) as written`;
 
+const ROUTINE_CHECKPOINT_SAVE_SQL = checkpointSaveSql(false);
+// Only delivery changes moved off the header path. Keep their scoped recovery
+// hints in the same commit, and never notify for a rejected owner or an event save.
+const DELIVERY_CHECKPOINT_SAVE_SQL = checkpointSaveSql(true) + `,
+    pg_backend_pid()::text <> $9::text as backend_mismatch`;
+const NOTIFY_DELIVERY_CHECKPOINT_SAVE_SQL = DELIVERY_CHECKPOINT_SAVE_SQL + `,
+    (select count(*) from (
+      select pg_notify($10::text, payload)
+      from jsonb_array_elements_text($11::jsonb) as notification(payload)
+      where exists (select from written)
+    ) sent) as notified`;
+
 export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner) {
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
+  let deliveryNeedsTransaction = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
     const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
-    if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+    // A request fence wraps standalone queries in a transaction. Use the
+    // normal XID-bearing writer there, not the autocommit delivery fence.
+    if (!leaseExpiredOrSettled && (!checkpoint.deliveryChanged || (!deliveryNeedsTransaction && !hasDatabaseRequestFence()))
+      && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
-      const [saved] = await persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
-        owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
-        JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))]);
+      const args = [owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation),
+        owner.leaseOwner, owner.runId, JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))];
+      type Saved = { owned: number; written: number; backend_mismatch?: boolean }[];
+      // Bind against the original physical backend. A prepared-statement
+      // retry could move the write to another query with a different PID.
+      const save = (payloads: string[], backendPid: { toString(): string }) => persistenceDb.$client.unsafe<Saved>(
+        payloads.length ? NOTIFY_DELIVERY_CHECKPOINT_SAVE_SQL : DELIVERY_CHECKPOINT_SAVE_SQL,
+        payloads.length ? [...args, backendPid, DATABASE_WORK_CHANNEL, JSON.stringify(payloads)] : [...args, backendPid],
+        { prepare: false });
+      const [saved] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        lock: "native_run_finalizations", operation: "routine_checkpoint_save",
+      }, () => checkpoint.deliveryChanged
+        ? withDatabaseWorkStatement(persistenceDb, liveRunRecoveryHints({ companyId: owner.companyId, runId: owner.runId }), save)
+        : persistenceDb.$client.unsafe<Saved>(ROUTINE_CHECKPOINT_SAVE_SQL, args));
       if (saved?.owned === 1 && saved.written === changed.length) {
         previousWork = new Set(checkpoint.workCommandIds);
         return;
       }
-      leaseExpiredOrSettled = true;
+      // A pooler can mask the backend PID without changing ownership.
+      // Only delivery needs that identity. Recheck the lease under lock below.
+      if (checkpoint.deliveryChanged && saved?.backend_mismatch) deliveryNeedsTransaction = true;
+      else leaseExpiredOrSettled = true;
     }
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {
-        await lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]);
+        await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "native_run_finalizations", operation: "source_recovery_coordinators",
+        }, () => lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]));
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
       const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
@@ -475,9 +645,11 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
       }
       await validateNativeRunnerCheckpointOwner(tx, owner, locked, hasNewWork);
       if (checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header")) {
-        const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+        const [header] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "native_runner_checkpoints", operation: "checkpoint_header",
+        }, () => tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
-          eq(nativeRunnerCheckpoints.part, "header"))).for("share").limit(1);
+          eq(nativeRunnerCheckpoints.part, "header"))).for("share").limit(1));
         if (header && readNativeCheckpointRetirement(header.material, owner)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
       }
       if (checkpoint.predecessor) {
@@ -553,6 +725,13 @@ export async function registerNativeRunnerCheckpoint(input: {
       const writer = boundWriters.get(snapshot.runId);
       if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
+    }, {
+      // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
+      loadRecord: async (runId, part) => {
+        const writer = boundWriters.get(runId);
+        if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
+        return loadNativeRunnerCheckpointPart(input.db, { companyId: writer.owner.companyId, issueId: writer.owner.issueId, runId }, part);
+      },
     });
     authorities.set(input.authority, writers);
   }
@@ -571,6 +750,15 @@ export async function registerNativeRunnerCheckpoint(input: {
     } });
   }
   await input.authority.flushCheckpoint();
+}
+
+/** One stored record of a run's checkpoint, decrypted; null when the run holds none under that part. */
+export async function loadNativeRunnerCheckpointPart(db: Pick<Db, "select">, binding: Binding, part: string): Promise<string | null> {
+  const [row] = await db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
+    eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, part))).limit(1);
+  if (!row) return null;
+  return decryptNativeRunnerCheckpointPart(createLocalEncryptedCipher("read"), binding, part, row.material);
 }
 
 /** Exact-run bounded metadata read; never loads command/event payload records. */
@@ -618,6 +806,8 @@ export async function loadNativeUnclaimedBootstrapCheckpoint(
 export async function nativeRunnerNeverAuthenticated(
   db: Pick<Db, "select">, binding: Binding,
   identity: Pick<DurableRecoveryIdentity, "runId" | "normalizedSessionId" | "runnerInstanceId">,
+  // Fork: a retired attachment has no prepare/open pair.
+  opening: "prepare" | "attach" = "prepare",
 ): Promise<boolean> {
   try {
     if (binding.runId !== identity.runId) return false;
@@ -625,12 +815,12 @@ export async function nativeRunnerNeverAuthenticated(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
       eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 4);
     const extraParts = rows.some(row => row.part === "run-attach-template") ? 1 : 0;
-    if (rows.length < 4 + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
+    if (rows.length < (opening === "attach" ? 3 : 4) + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
       || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
         > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
     const cipher = createLocalEncryptedCipher("read");
     const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
-    return inspectUnauthenticatedBootstrapCheckpoint(records, identity);
+    return inspectUnauthenticatedBootstrapCheckpoint(records, identity, opening);
   } catch { return false; }
 }
 

@@ -104,6 +104,7 @@ import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import type { NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/index.js";
 import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-workspace.js";
+import { ownBoxStillNew } from "../native-runtime/obsolete-box-owner.fork.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import type { environmentRunOrchestrator, PredecessorStopPlan } from "../environment-run-orchestrator.js";
 import type { PredecessorStopArbitration } from "../environment-runtime.js";
@@ -121,6 +122,8 @@ import type {
   ExecutionWorkspaceEnvironmentResolution,
 } from "../execution-workspace-policy.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { preparedContextSnapshot } from "../withheld-answers.js";
+import type { ProviderExcerpts } from "../provider-input-redaction.js";
 
 type WorkspaceResolver = ReturnType<typeof createHeartbeatWorkspaceResolver>;
 type WorkspaceMetadataInput = Parameters<typeof buildEffectiveRunWorkspaceConfigMetadata>[0];
@@ -145,6 +148,7 @@ export interface HeartbeatWorkspacePreparationInput {
     issueId: string | null;
     wasIssueAssignee: boolean;
     context: Record<string, unknown>;
+    providerExcerpts?: ProviderExcerpts;
     responsibleUserId: string | null;
     previousSessionParams: Record<string, unknown> | null;
     freshWorkspace?: import("../fresh-workspace-continuation.js").ContinuationReadiness | null;
@@ -946,7 +950,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedWorkspaceId
+      : detachedWorkspaceId || retiredRemoteWorkspace
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
@@ -1942,7 +1946,8 @@ async function prepareHeartbeatWorkspaceLocked(
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.task.providerExcerpts })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -2033,7 +2038,9 @@ async function prepareHeartbeatWorkspaceLocked(
       const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
         if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
         try {
-          return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: retainedSandbox });
+          // Fork: a box this run took and never used before it waited for its session's owner is still a new one.
+          const stillNew = await ownBoxStillNew(db, { companyId: run.companyId, runId: run.id, leaseId: retainedSandbox.leaseId });
+          return await envOrchestrator.acquireForRun({ ...input, reattachRemoteLease: { ...retainedSandbox, ...(stillNew ? { stillNew: true as const } : {}) } });
         } catch (error) {
           // Only proof that the retained sandbox is gone permits ordinary
           // acquisition. A live lease with another scope keeps the failure.
@@ -2152,6 +2159,7 @@ async function prepareHeartbeatWorkspaceLocked(
         environment: selectedEnvironment,
         lease: activeEnvironmentLease.lease,
         sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+        ...(acquiredEnvironment.preResolvedSandboxConfig ? { preResolvedSandboxConfig: acquiredEnvironment.preResolvedSandboxConfig } : {}),
         adapterType: agent.adapterType,
         companyId: agent.companyId,
         issueId: issueId ?? null,
@@ -2160,6 +2168,9 @@ async function prepareHeartbeatWorkspaceLocked(
         effectiveExecutionWorkspaceMode,
         persistedExecutionWorkspace,
         runnerTaskProjectIds: resolvedWorkspace.runnerTaskProjectIds,
+        // A fresh Runner task still has the default legacy marker until runtime selection, after realization.
+        deferInitialSave: remoteAuthority && agent.adapterType === "paperclip_runner" && selectedEnvironment.driver === "sandbox"
+          && (!run.runtimeModeResolvedAt || run.runtimeMode === "native") && !runOptions.nativeRestartRecovery && !detachedCrossStorageReview,
         ...(input.signal ? { signal: input.signal } : {}),
         assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
         duplexObservabilityRecorder,

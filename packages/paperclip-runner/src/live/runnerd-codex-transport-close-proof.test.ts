@@ -302,6 +302,9 @@ it.each([
     }
 
     const diagnostics: string[] = [];
+    let signalConnected!: () => void, signalFailure!: () => void;
+    const connected = new Promise<void>(resolve => { signalConnected = resolve; });
+    const failureRecorded = new Promise<void>(resolve => { signalFailure = resolve; });
     second = createCapabilityRunnerdCodexTransport({
       runnerBinary: defaultCapabilityRunnerdBinary(),
       codexCommand: fakeCodex,
@@ -312,16 +315,23 @@ it.each([
       prpIdentity: identity,
       resumeDynamicTools: [],
       resumeProviderSession: { driverSessionId: opened.id, providerSessionId: opened.sessionId },
-      recoverSemanticToolInput: async () => {
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline) {
-          const state = JSON.parse(await readFile(runnerStatePath, "utf8")) as { lifecycle?: string };
-          if (state.lifecycle === "ready") break;
-          await pause(20);
+      // The runner has answered the recovery probe. Hold startup here until the transport
+      // records the failure: the runner's on-disk ready state cannot order these two tasks.
+      measureOperation: async (phase, work) => {
+        if (phase === "runner.transport.provider_identity") {
+          signalConnected();
+          await failureRecorded;
         }
+        return work();
+      },
+      recoverSemanticToolInput: async () => {
+        await connected;
         throw new Error("Durable PRP command journal bound exceeded: command_journal_full.");
       },
-      onDiagnostic: message => diagnostics.push(message),
+      onDiagnostic: message => {
+        diagnostics.push(message);
+        if (message.includes("command_journal_full")) signalFailure();
+      },
     });
     second.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
 
