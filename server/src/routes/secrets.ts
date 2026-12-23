@@ -984,6 +984,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         details: { name: created.name, provider: created.provider },
       });
     }
+    // For a link made again this is the secret that already links the field: it
+    // gets a first sort only, and a sort that differs from its own is refused.
     if (agentSort !== undefined) {
       const sorter = userSecretDefinitionActivityActor(req);
       await proposals.sortNewSecret(companyId, created.id, agentSort, { ...sorter, userId: req.actor.userId ?? null });

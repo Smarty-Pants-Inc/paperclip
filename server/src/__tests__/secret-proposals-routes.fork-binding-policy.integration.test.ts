@@ -1,5 +1,5 @@
 // test-budget:allow-standalone-db: the agent secret binding policy is fork-only; its cases stay out of the upstream secret-proposals-routes file.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,8 +18,10 @@ import {
   companySecretBindingUnsortedSecrets,
   companySecretBindings,
   companySecretProposals,
+  companySecretProviderConfigs,
   companySecretVersions,
   companySecrets,
+  companySkills,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -96,6 +98,7 @@ describe("agent secret binding policy", () => {
     await db.delete(toolApplications).where(inArray(toolApplications.companyId, ids));
     await db.delete(companySecretVersions).where(inArray(companySecretVersions.secretId, secretIds));
     await db.delete(companySecrets).where(inArray(companySecrets.companyId, ids));
+    await db.delete(companySecretProviderConfigs).where(inArray(companySecretProviderConfigs.companyId, ids));
     await db.delete(issues).where(inArray(issues.companyId, ids));
     await db.delete(agentTaskSessions).where(inArray(agentTaskSessions.companyId, ids));
     await db.delete(userCompanyPreferences).where(inArray(userCompanyPreferences.companyId, ids));
@@ -103,6 +106,7 @@ describe("agent secret binding policy", () => {
     await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, ids));
     await db.delete(agentConfigRevisions).where(inArray(agentConfigRevisions.companyId, ids));
     await db.delete(agents).where(inArray(agents.companyId, ids));
+    await db.delete(companySkills).where(inArray(companySkills.companyId, ids));
     await db.delete(companies).where(inArray(companies.id, ids));
   }
 
@@ -285,15 +289,15 @@ describe("agent secret binding policy", () => {
   }
   const acceptCard = (fixture: Fixture, cardId: string) => request(threadApp(fixture))
     .post(`/api/issues/${fixture.issueId}/interactions/${cardId}/accept`).send({});
-  /** The backends waiting for a lock that `pid`'s transaction holds, read from the server's lock table; no timer. */
-  const blockedBy = async (pid: number) => {
+  /** The backends (at least `waiters`) waiting for a lock that `pid`'s transaction holds, read from the server's lock table; no timer. */
+  const blockedBy = async (pid: number, waiters = 1) => {
     for (let check = 0; check < 100_000; check += 1) {
       const rows = await db.execute<{ pid: number }>(sql`
         select pid from pg_stat_activity where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
       `);
-      if (rows.length > 0) return rows.map((row) => row.pid);
+      if (rows.length >= waiters) return rows.map((row) => row.pid);
     }
-    throw new Error(`No backend waited for backend ${pid}`);
+    throw new Error(`Fewer than ${waiters} backends waited for backend ${pid}`);
   };
   const actions = async (fixture: Fixture) => (await db.select().from(activityLog)
     .where(eq(activityLog.companyId, fixture.companyId))).map((row) => row.action);
@@ -1608,6 +1612,161 @@ describe("agent secret binding policy", () => {
     expect(policy.personApprovalSecrets).toEqual([expect.objectContaining({ id: made.body.id })]);
     const response = await propose(fixture, { secretId: made.body.id, targetAgentId: fixture.reportId, configPath: "env.CLIENT_KEY" });
     expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, interactionId: expect.any(String) });
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  const ONEPASSWORD_ENV = [
+    "PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN", "PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS", "PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS",
+  ] as const;
+  /**
+   * A 1Password field the company linked earlier, with no sort, and the create
+   * route's link of the same field again. The field is already linked, so the
+   * route answers with that secret before any call to 1Password; the token is
+   * a string no 1Password account accepts.
+   */
+  async function withLinkedField(fixture: Fixture, run: (linked: {
+    secretId: string; linkAgain: (role: "admin" | "member", agentSort?: string) => request.Test;
+  }) => Promise<void>) {
+    const saved = ONEPASSWORD_ENV.map((name) => [name, process.env[name]] as const);
+    const vaultId = "v".repeat(26);
+    const externalRef = `op://${vaultId}/${"i".repeat(26)}/credential`;
+    process.env.PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN = "binding-policy-fixture-token";
+    process.env.PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS = `${fixture.companyId}:${vaultId}`;
+    process.env.PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS = "r".repeat(26);
+    try {
+      const vault = await request(boardApp(fixture, "admin")).post(`/api/companies/${fixture.companyId}/secret-provider-configs`)
+        .send({ provider: "onepassword", displayName: "Vault", status: "ready", config: { vaultId } });
+      expect(vault.status).toBe(201);
+      // The rows a link writes: named and keyed from the field's ids.
+      const digest = createHash("sha256").update(externalRef).digest("hex");
+      const [secret] = await db.insert(companySecrets).values({
+        companyId: fixture.companyId, scope: "company", provider: "onepassword", providerConfigId: vault.body.id, status: "active",
+        managedMode: "external_reference", externalRef, name: externalRef, key: `op.linked.${digest.slice(0, 12)}`, latestVersion: 1,
+      }).returning();
+      await db.insert(companySecretVersions).values({
+        secretId: secret!.id, version: 1, status: "current", valueSha256: digest, fingerprintSha256: digest,
+        material: { scheme: "onepassword_reference_v1", provider: "onepassword", reference: externalRef },
+      });
+      await run({
+        secretId: secret!.id,
+        linkAgain: (role, agentSort) => request(boardApp(fixture, role)).post(`/api/companies/${fixture.companyId}/secrets`).send({
+          name: "Linked again", provider: "onepassword", providerConfigId: vault.body.id, managedMode: "external_reference", externalRef,
+          ...(agentSort ? { agentSort } : {}),
+        }),
+      });
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+  const policyChanges = async (fixture: Fixture) => (await actions(fixture))
+    .filter((action) => action === "company.agent_secret_binding_policy_updated").length;
+
+  it("sorts a 1Password field linked again only when no admin has sorted it yet, and changes nothing when the same sort is sent again", async () => {
+    const fixture = await seed();
+    await withLinkedField(fixture, async ({ secretId, linkAgain }) => {
+      // A link made again with no sort, and one whose sort a member sends, leave it unsorted.
+      expect((await linkAgain("admin")).body).toMatchObject({ id: secretId });
+      expect((await linkAgain("member", "fine_for_agents")).status).toBe(403);
+      expect((await readPolicy(fixture)).unsortedSecrets).toEqual([expect.objectContaining({ id: secretId })]);
+
+      const sorted = await linkAgain("admin", "fine_for_agents");
+      expect(sorted.status).toBe(201);
+      expect(sorted.body).toMatchObject({ id: secretId });
+      const policy = await readPolicy(fixture);
+      expect(policy).toMatchObject({ unsortedSecrets: [], personApprovalSecrets: [] });
+      expect(await policyChanges(fixture)).toBe(1);
+
+      const again = await linkAgain("admin", "fine_for_agents");
+      expect(again.status).toBe(201);
+      expect(again.body).toMatchObject({ id: secretId });
+      expect(await readPolicy(fixture)).toEqual(policy);
+      expect(await policyChanges(fixture)).toBe(1);
+
+      const bound = await propose(fixture, { secretId, targetAgentId: fixture.reportId, configPath: "env.LINKED_KEY" });
+      expect(bound.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic", interactionId: null });
+    });
+  });
+
+  it("refuses a sort that differs from the one a linked field has (409), saying where an admin changes it, and never takes off a client-data mark", async () => {
+    const fixture = await seed();
+    await withLinkedField(fixture, async ({ secretId, linkAgain }) => {
+      expect((await linkAgain("admin", "client_data")).status).toBe(201);
+      const marked = await readPolicy(fixture);
+      expect(marked).toMatchObject({ unsortedSecrets: [], personApprovalSecrets: [expect.objectContaining({ id: secretId })] });
+
+      const refused = await linkAgain("admin", "fine_for_agents");
+      expect(refused.status).toBe(409);
+      expect(refused.body).toMatchObject({
+        error: expect.stringContaining("Settings, Secrets, Requests"),
+        details: { code: "secret_already_sorted", secretId, sortedAs: "client_data" },
+      });
+      expect(await readPolicy(fixture)).toEqual(marked);
+      expect(await policyChanges(fixture)).toBe(1);
+      const asked = await propose(fixture, { secretId, targetAgentId: fixture.reportId, configPath: "env.LINKED_KEY" });
+      expect(asked.body).toMatchObject({ status: "pending", resolvedByPolicy: null, interactionId: expect.any(String) });
+      expect(await agentEnv(fixture.reportId)).toEqual({});
+
+      // An admin takes the mark off in the policy: it is then fine for agents, and a link does not mark it again.
+      const unmarked = await request(boardApp(fixture, "admin")).put(`/api/companies/${fixture.companyId}/agent-secret-binding-policy`)
+        .send({ expectedRevision: marked.revision, personApprovalSecretIds: [] });
+      expect(unmarked.status).toBe(200);
+      const other = await linkAgain("admin", "client_data");
+      expect(other.status).toBe(409);
+      expect(other.body.details).toMatchObject({ code: "secret_already_sorted", sortedAs: "fine_for_agents" });
+      expect(await readPolicy(fixture)).toMatchObject({ unsortedSecrets: [], personApprovalSecrets: [] });
+    });
+  });
+
+  it("keeps the first of two different sorts sent at once for the same linked field, and refuses the other", async () => {
+    const fixture = await seed();
+    await withLinkedField(fixture, async ({ secretId, linkAgain }) => {
+      // Both requests stop at the company's policy lock, which this transaction holds, before either sorts.
+      const holderPid = Promise.withResolvers<number>();
+      const releaseHolder = Promise.withResolvers<void>();
+      const holder = db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('agent_secret_binding_policy'), hashtext(${fixture.companyId}))`);
+        const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        holderPid.resolve(backend!.pid);
+        await releaseHolder.promise;
+      });
+      const sorts = ["fine_for_agents", "client_data"] as const;
+      const replies = Promise.all(sorts.map((sort) => linkAgain("admin", sort).then((reply) => reply)));
+      try {
+        await blockedBy(await holderPid.promise, 2);
+      } finally {
+        releaseHolder.resolve();
+        await holder;
+      }
+      const statuses = (await replies).map((reply) => reply.status);
+      expect([...statuses].sort()).toEqual([201, 409]);
+      const kept = sorts[statuses.indexOf(201)];
+      const policy = await readPolicy(fixture);
+      expect(policy.unsortedSecrets).toEqual([]);
+      expect(policy.personApprovalSecrets.map((secret) => secret.id)).toEqual(kept === "client_data" ? [secretId] : []);
+      expect(await policyChanges(fixture)).toBe(1);
+    });
+  });
+
+  it("leaves a secret imported from a provider vault unsorted, for an admin to sort", async () => {
+    const fixture = await seed();
+    const vault = await request(boardApp(fixture, "admin")).post(`/api/companies/${fixture.companyId}/secret-provider-configs`)
+      .send({ provider: "aws_secrets_manager", displayName: "AWS", status: "ready", config: { region: "us-east-1" } });
+    expect(vault.status).toBe(201);
+    // Linking an AWS reference stores the reference only; nothing is read from AWS.
+    const imported = await request(boardApp(fixture, "admin")).post(`/api/companies/${fixture.companyId}/secrets/remote-import`).send({
+      providerConfigId: vault.body.id,
+      secrets: [{ externalRef: "arn:aws:secretsmanager:us-east-1:123456789012:secret:imported-key", name: "imported/key", key: "IMPORTED_KEY" }],
+    });
+    expect(imported.status).toBe(200);
+    const [row] = await db.select().from(companySecrets).where(and(
+      eq(companySecrets.companyId, fixture.companyId), eq(companySecrets.name, "imported/key"),
+    ));
+    expect((await readPolicy(fixture)).unsortedSecrets).toEqual([expect.objectContaining({ id: row!.id })]);
+    const asked = await propose(fixture, { secretId: row!.id, targetAgentId: fixture.reportId, configPath: "env.IMPORTED_KEY" });
+    expect(asked.body).toMatchObject({ status: "pending", resolvedByPolicy: null, interactionId: expect.any(String) });
     expect(await agentEnv(fixture.reportId)).toEqual({});
   });
 

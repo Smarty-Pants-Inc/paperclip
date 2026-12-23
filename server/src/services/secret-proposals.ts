@@ -1773,10 +1773,16 @@ export function createSecretProposalsService(db: Db) {
   /**
    * The sort a company admin gives a company secret in the request that makes
    * it, applied once the secret is written: as `updateBindingPolicy`'s `sort`
-   * for that one new secret, with no `expectedRevision`. Every company secret
+   * for that one secret, with no `expectedRevision`. Every company secret
    * starts unsorted (migration 0611's trigger), so until this commits a
    * binding of it waits for a person. Serialized with policy changes, and the
    * secret row is locked as there; the activity stays content-free.
+   *
+   * The secret may be older than the request: linking a 1Password field again
+   * returns the secret that already links it, and another admin may sort a new
+   * one first. So this only ever gives a first sort. The sort the secret
+   * already has is left as it is, with nothing written; a different one is
+   * refused (409), so no such request takes off a client-data mark.
    */
   async function sortNewSecret(companyId: string, secretId: string, as: AgentSecretSortChoice, actor: {
     actorType: "user" | "system"; actorId: string; userId: string | null;
@@ -1785,17 +1791,35 @@ export function createSecretProposalsService(db: Db) {
     await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('agent_secret_binding_policy'), hashtext(${companyId}))`);
-      const [waiting] = await txDb.select({ id: companySecrets.id }).from(companySecrets)
-        .innerJoin(companySecretBindingUnsortedSecrets, eq(companySecretBindingUnsortedSecrets.secretId, companySecrets.id))
+      const [secret] = await txDb.select({ id: companySecrets.id }).from(companySecrets)
         .where(and(
           eq(companySecrets.id, secretId),
           eq(companySecrets.companyId, companyId),
-          eq(companySecretBindingUnsortedSecrets.companyId, companyId),
           eq(companySecrets.scope, "company"),
           ne(companySecrets.status, "deleted"),
         ))
         .for("no key update");
-      if (!waiting) throw unprocessable(`Not a secret of this company waiting to be sorted: ${secretId}`);
+      if (!secret) throw unprocessable(`Not a live company secret of this company: ${secretId}`);
+      const [marked] = await txDb.select({ id: companySecretBindingApprovalRequirements.secretId })
+        .from(companySecretBindingApprovalRequirements)
+        .where(and(
+          eq(companySecretBindingApprovalRequirements.companyId, companyId),
+          eq(companySecretBindingApprovalRequirements.secretId, secretId),
+        ));
+      const [unsorted] = await txDb.select({ id: companySecretBindingUnsortedSecrets.secretId })
+        .from(companySecretBindingUnsortedSecrets)
+        .where(and(
+          eq(companySecretBindingUnsortedSecrets.companyId, companyId),
+          eq(companySecretBindingUnsortedSecrets.secretId, secretId),
+        ));
+      const sortedAs: AgentSecretSortChoice | null = marked ? "client_data" : unsorted ? null : "fine_for_agents";
+      if (sortedAs === as) return;
+      if (sortedAs) {
+        throw conflict(
+          `This secret is already sorted as ${sortedAs === "client_data" ? "holding a client's or another party's data" : "fine for agents"}, and that was not changed. A company admin changes it in Settings, Secrets, Requests.`,
+          { code: "secret_already_sorted", secretId, sortedAs },
+        );
+      }
       if (as === "client_data") {
         await txDb.insert(companySecretBindingApprovalRequirements)
           .values({ secretId, companyId, createdByUserId: actor.userId })

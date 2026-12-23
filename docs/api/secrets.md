@@ -226,6 +226,11 @@ issue. API clients must not create a second interaction. The card contains only
 non-secret metadata: the source label, target agent, new config path,
 justification, and expiry.
 
+A card whose binding waited for its target cannot be accepted while the target
+still has an open conversation or an unfinished run: accepting it is refused
+(`409`, code `secret_binding_target_busy`), and the card and its proposal stay
+pending.
+
 Selecting **Create binding** accepts the card and then triggers a separate,
 freshly authorized binding write. Card acceptance is not execution. Read
 `result.secretProposal.status` for the actual outcome:
@@ -269,6 +274,14 @@ the same request, with `"agentSort": "fine_for_agents"` or
 `agentSort` is refused (`403`) and nothing is created. Without it the secret
 starts unsorted: an agent's binding of it waits for a person until a company
 admin sorts it in the policy.
+
+Linking a 1Password field that the company already links returns the secret
+that links it, so `agentSort` can then name an older secret. It only ever gives
+a first sort: it sorts that secret when no admin has sorted it yet, and changes
+nothing when it repeats the sort the secret has. A different sort is refused
+(`409`, code `secret_already_sorted`, with `sortedAs`) and changes nothing, so
+it never takes off a `client_data` mark. An admin changes a sort in Settings,
+Secrets, Requests.
 
 To link a provider-owned secret without copying the value into Paperclip, create
 an external-reference secret:
@@ -497,6 +510,10 @@ is verified with one read and linked once per field: a field already linked is
 reported as skipped with an `exact_reference` conflict, and a blank field is
 refused. Selected `name` and
 `key` values are ignored for 1Password.
+
+Import takes no `agentSort`. Every imported secret starts unsorted, so an
+agent's binding of it waits for a person until a company admin sorts it in the
+agent secret binding policy (Settings, Secrets, Requests).
 
 ### Preview Remote Import Candidates
 
