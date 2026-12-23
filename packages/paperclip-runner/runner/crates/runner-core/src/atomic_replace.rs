@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::durable::{open_private_regular_file, DurableRunnerError};
+use crate::durable::{private_regular_file, DurableRunnerError};
 
 static EXDEV_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -202,6 +202,102 @@ impl LastContents {
     }
 }
 
+/// Fork: a state folder in which no other Runner is saving. Without it a second Runner could save between a look at the file and
+/// the rename over it, and its work would be gone. The lock is on the folder itself: there is no file for it that the server or
+/// a copy of the folder would find. The look and the rename go through this same folder, whatever disk its path shows by then; when
+/// that is another one, [`save_on_a_returning_disk`] saves again. The lock goes with its process. A disk that has no such lock, and
+/// an earlier Runner, are as before.
+struct Folder(#[cfg(unix)] fs::File, #[cfg(not(unix))] std::path::PathBuf);
+
+#[cfg(unix)]
+impl Folder {
+    fn alone(directory: &Path) -> io::Result<Self> {
+        use rustix::{fs::FlockOperation, io::Errno};
+        let started = Instant::now();
+        loop {
+            let folder = Self(fs::File::open(directory)?);
+            let lock = rustix::fs::flock(&folder.0, FlockOperation::NonBlockingLockExclusive);
+            if !matches!(lock, Err(Errno::WOULDBLOCK | Errno::INTR)) {
+                return Ok(folder);
+            }
+            if started.elapsed() >= EXDEV_RETRY_BUDGET {
+                return Err(io::Error::other(
+                    "another Runner is saving in this folder and does not end",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(&self, name: &std::ffi::OsStr) -> io::Result<fs::File> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = rustix::fs::openat(&self.0, name, flags, Mode::empty())?;
+        private_regular_file(file.into())
+    }
+
+    fn rename(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> io::Result<()> {
+        Ok(rustix::fs::renameat(&self.0, from, &self.0, to)?)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // Not left to the close: a process that is just being started can hold a copy for a moment.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(not(unix))]
+impl Folder {
+    fn alone(directory: &Path) -> io::Result<Self> {
+        Ok(Self(directory.to_path_buf()))
+    }
+
+    fn open(&self, name: &std::ffi::OsStr) -> io::Result<fs::File> {
+        crate::durable::open_private_regular_file(&self.0.join(name))
+    }
+
+    fn rename(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> io::Result<()> {
+        fs::rename(self.0.join(from), self.0.join(to))
+    }
+}
+
+/// Fork: like [`rename_replace_retrying_exdev`], for a file that another Runner can replace too. Before every try `may` can ask for
+/// what is there, and nobody else saves between its answer and the rename. The folder is free while a rejected rename waits.
+pub(crate) fn look_and_replace(
+    temporary: &Path,
+    target: &Path,
+    mut may: impl FnMut(&dyn Fn() -> io::Result<Option<StateDigest>>) -> io::Result<()>,
+) -> io::Result<()> {
+    let started = Instant::now();
+    rename_replace_retrying_exdev_with(
+        temporary,
+        target,
+        EXDEV_RETRY_BUDGET,
+        |source, destination| {
+            let folder = Folder::alone(destination.parent().unwrap_or(destination))?;
+            let name = destination.file_name().unwrap_or_default();
+            may(&|| found(folder.open(name)))?;
+            folder.rename(source.file_name().unwrap_or_default(), name)
+        },
+        std::thread::sleep,
+        || started.elapsed(),
+    )
+}
+
+fn found(file: io::Result<fs::File>) -> io::Result<Option<StateDigest>> {
+    let mut bytes = Vec::new();
+    match file {
+        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        // A disk that took the place of the other one for good has no file yet; that is nobody's.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(state_digest(&bytes)))
+}
+
 /// Fork: the only contents that a repeated save may replace: what this Runner read or wrote last, and what it is saving now, which
 /// its first try can have left there. No lock keeps another Runner out of the directory, and while a save waits for its disk
 /// another one can take the session over and save what it has done.
@@ -211,19 +307,8 @@ pub(crate) struct OwnContents {
 }
 
 impl OwnContents {
-    fn found(&self, file: &Path) -> io::Result<Option<StateDigest>> {
-        let mut bytes = Vec::new();
-        match open_private_regular_file(file) {
-            Ok(mut file) => file.read_to_end(&mut bytes)?,
-            // A disk that took the place of the other one for good has no file yet; that is nobody's.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        Ok(Some(state_digest(&bytes)))
-    }
-
-    fn may_replace(&self, file: &Path) -> io::Result<()> {
-        match self.found(file)? {
+    fn may_replace(&self, found: Option<StateDigest>) -> io::Result<()> {
+        match found {
             Some(found)
                 if found != self.saving
                     && !self.before.contents.contains(&found)
@@ -239,7 +324,7 @@ impl OwnContents {
     }
 
     fn is_saved(&self, file: &Path) -> bool {
-        self.found(file)
+        found(crate::durable::open_private_regular_file(file))
             .is_ok_and(|found| found == Some(self.saving))
     }
 
@@ -251,26 +336,19 @@ impl OwnContents {
         ask: bool,
     ) -> io::Result<()> {
         let mut ask = ask || self.before.met_another.load(Ordering::Relaxed);
-        let started = Instant::now();
-        rename_replace_retrying_exdev_with(
-            temporary,
-            target,
-            EXDEV_RETRY_BUDGET,
-            |source, destination| {
-                if std::mem::replace(&mut ask, true) {
-                    self.may_replace(destination)?;
-                }
-                // A rename never leaves the disk of its source.
-                let disk = fs::metadata(source).ok().as_ref().and_then(disk_of);
-                fs::rename(source, destination)?;
-                if let Some(disk) = disk {
-                    self.before.disks().insert(disk, self.saving);
-                }
-                Ok(())
-            },
-            std::thread::sleep,
-            || started.elapsed(),
-        )
+        let mut disk = None;
+        look_and_replace(temporary, target, |found| {
+            if std::mem::replace(&mut ask, true) {
+                self.may_replace(found()?)?;
+            }
+            // A rename never leaves the disk of its source.
+            disk = fs::metadata(temporary).ok().as_ref().and_then(disk_of);
+            Ok(())
+        })?;
+        if let Some(disk) = disk {
+            self.before.disks().insert(disk, self.saving);
+        }
+        Ok(())
     }
 }
 
@@ -503,7 +581,9 @@ mod tests {
         let other = fixture.directory.join("other");
         fs::write(&other, b"another writer's").unwrap();
         private(&other);
-        let refused = own.may_replace(&other).unwrap_err();
+        let refused = own
+            .may_replace(Some(state_digest(&fs::read(&other).unwrap())))
+            .unwrap_err();
         assert!(refused.to_string().contains("another writer"), "{refused}");
         fs::remove_file(&other).unwrap();
         private(&fixture.target);

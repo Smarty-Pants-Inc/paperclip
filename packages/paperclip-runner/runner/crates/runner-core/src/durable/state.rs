@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::atomic_replace::{
-    read_on_its_disk, save_on_a_returning_disk, state_digest, LastContents, OwnContents,
-    StateDigest,
+    look_and_replace, read_on_its_disk, save_on_a_returning_disk, state_digest, LastContents,
+    OwnContents, StateDigest,
 };
 use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
@@ -1321,7 +1321,7 @@ impl DurableStateStore {
             return;
         }
         state.record_diagnostic(format!("runner stopped after an error: {error}"));
-        let _ = self.replace(&state, Some(&owned));
+        let _ = self.replace(&state, &owned);
     }
 
     fn owns(&self, content: StateDigest) {
@@ -1335,7 +1335,7 @@ impl DurableStateStore {
     #[cfg(test)]
     pub(crate) fn save_over_owned(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
         let owned = (*lock_digest(&self.owned)).expect("the store read or wrote a state");
-        self.replace(state, Some(&owned))
+        self.replace(state, &owned)
     }
 
     fn read_if_owned(&self, owned: &StateDigest) -> Option<Vec<u8>> {
@@ -1359,7 +1359,7 @@ impl DurableStateStore {
         };
         // Fork: a disk that goes away and comes back does not end the Runner, see there.
         save_on_a_returning_disk(&self.path, &own, |ask| {
-            self.write(&bytes, None, |temporary| {
+            self.write(&bytes, |temporary| {
                 own.rename_replace(temporary, &self.path, ask)
             })
         })
@@ -1377,22 +1377,25 @@ impl DurableStateStore {
         Ok(bytes)
     }
 
-    /// With `only_over`, replaces the saved state only while it still has that
-    /// content.
+    /// Replaces the saved state only while it still has the content `only_over`.
     fn replace(
         &self,
         state: &DurableState,
-        only_over: Option<&StateDigest>,
+        only_over: &StateDigest,
     ) -> Result<(), DurableRunnerError> {
-        self.write(&Self::encode(state)?, only_over, |temporary| {
-            crate::atomic_replace::rename_replace_retrying_exdev(temporary, &self.path)
+        self.write(&Self::encode(state)?, |temporary| {
+            look_and_replace(temporary, &self.path, |found| match found() {
+                Ok(Some(content)) if content == *only_over => Ok(()),
+                _ => Err(io::Error::other(
+                    "durable state now belongs to another writer",
+                )),
+            })
         })
     }
 
     fn write(
         &self,
         bytes: &[u8],
-        only_over: Option<&StateDigest>,
         rename: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(), DurableRunnerError> {
         let (temporary, mut file) = create_private_temporary_file(&self.path)?;
@@ -1403,11 +1406,6 @@ impl DurableStateStore {
                     DurableRunnerError::invalid(format!("failed to commit durable state: {error}"))
                 })?;
             drop(file);
-            if only_over.is_some_and(|owned| self.read_if_owned(owned).is_none()) {
-                return Err(DurableRunnerError::invalid(
-                    "durable state now belongs to another writer",
-                ));
-            }
             rename(&temporary).map_err(|error| {
                 DurableRunnerError::invalid(format!(
                     "failed to atomically replace durable state: {error}"
@@ -1714,7 +1712,11 @@ pub(crate) fn open_private_regular_file(path: &Path) -> io::Result<File> {
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(no_follow_flag());
-    let file = options.open(path)?;
+    private_regular_file(options.open(path)?)
+}
+
+/// Fork: for a file that was opened through its folder.
+pub(crate) fn private_regular_file(file: File) -> io::Result<File> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
