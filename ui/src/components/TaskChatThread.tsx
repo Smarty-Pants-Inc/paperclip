@@ -3387,10 +3387,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           .map(comment => toMs(conversationMode && comment!.followUpRequested && comment!.consumedByRunId &&
             !comment!.steeredIntoRunId && comment!.conversationAnchorAt ? comment!.conversationAnchorAt : comment!.createdAt))
           .filter(Number.isFinite);
-        const cap = Math.min(...sent) - 1;
+        // A person message sent while this run was working (a queued follow-up, or a question in
+        // the gap before its reply was saved) caps it too, whether or not the run it opens is on the
+        // page yet. A message this run answers never does: its own inputs, a steer it heard or is
+        // queued to hear, and an input it recorded hearing are drawn inside it, not after it.
+        const meta = linkedRunMetaById.get(run.id);
+        const startedMs = toMs(meta?.startedAt ?? meta?.createdAt ?? run.createdAt);
+        const ownInputs = openingInputsByRun.get(run.id)?.questionIds;
+        // A card's answer (drawn as the person's "interaction-response:" message) can be the run's own
+        // input even when the page has not loaded the fact that delivered it; it never counts.
+        const sentDuring = Number.isFinite(startedMs) ? projectedComments.filter(comment => comment.authorType === "user" &&
+          !comment.deletedAt && !comment.id.startsWith("interaction-response:") && !ownInputs?.has(comment.id) &&
+          comment.steeredIntoRunId !== run.id &&
+          comment.queueTargetRunId !== run.id && inputRunIds.get(comment.id) !== run.id &&
+          toMs(comment.createdAt) > startedMs).map(comment => toMs(comment.createdAt)).filter(Number.isFinite) : [];
+        const cap = Math.min(...sent, ...sentDuring) - 1;
         // A note this run saved after that message (any save but its last) means its final came later too.
         const noteSavedAfter = [...savedMsByRun.get(run.id) ?? []].sort((a, b) => a - b).slice(0, -1).some(at => at >= cap);
-        if (sent.length && !noteSavedAfter) nextRunInputMsByRun.set(run.id, cap);
+        if ((sent.length || sentDuring.length) && !noteSavedAfter) nextRunInputMsByRun.set(run.id, cap);
       }
     }
     const beforeNextRunInput = (runId: string, ms: number) => Math.min(ms, nextRunInputMsByRun.get(runId) ?? Infinity);
@@ -4717,6 +4731,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     currentUserId,
     userLabelMap,
     returnedCommentIds,
+    inputRunIds,
   ]);
 
   // Hand off once the settled turn or its reply comment is in the thread; a
