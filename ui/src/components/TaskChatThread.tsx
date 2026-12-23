@@ -3560,7 +3560,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       previousExecutionWaitKey = null;
       const compactionMarkers = settledCompactionMarkers(entries, source.id);
-      for (const marker of compactionMarkers) {
+      // A live run's divider joins the thread once its end is known, in the render that ends its status
+      // line. Drawn at the receipt, it grows a pinned thread and the status line leaving shrinks it a
+      // moment later, so the thread bobs. A turn that draws the divider among its own rows is unaffected.
+      const compactionThreadRowReady = !openSegments || isTerminalRunStatus(source.status) ||
+        entries.some(entry => entry.kind === "run_terminal") ||
+        (meta?.execution ?? (source.id === liveRun?.id ? liveRun?.execution : undefined))?.phase === "finishing";
+      if (compactionThreadRowReady) for (const marker of compactionMarkers) {
         entriesWithFailures.push({ id: marker.id, ms: toMs(marker.createdAtIso), order: 3, item: marker });
       }
       // A run that posted a card yielded to that card. Its wake summary
