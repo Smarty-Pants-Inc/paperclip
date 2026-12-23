@@ -24215,7 +24215,7 @@ describe("runnerd provider runtime wiring", () => {
     await writeFile(join(remoteSession, "runner/runner-state.json"), JSON.stringify(runnerState));
     await writeFile(join(remoteSession, "runner/codex-provider-state.json"), JSON.stringify({
       schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared", threadId: "retained-provider-thread",
-      providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" },
+      providerSessionId: null, activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server" }, ...(readFailure ? { padding: "x".repeat(600_000) } : {}), // over 512 KiB: a failure reaches the sync-out
     }));
     // A retained failover backup makes a missing live state a hard failure.
     const backupRoot = join(options.stateDirectory!, "failover-backups/current");
@@ -24269,6 +24269,8 @@ describe("runnerd provider runtime wiring", () => {
       await expect(lstat(join(remoteSession, "runner/runner-state.json"))).rejects.toMatchObject({ code: "ENOENT" });
       expect(JSON.parse(await readFile(archivedPath, "utf8"))).toEqual(runnerState);
       expect(syncIn).not.toHaveBeenCalled();
+      // The small provider state came back inside the inspection command: no separate sync-out.
+      expect(providerReads).toBe(0);
       // The replacement Runner stops before it writes runner-state.json. Close
       // checkpointing must inspect live state, never the retired archive.
       const controller = new DurablePrpControlPlane({ stateDirectory: join(options.stateDirectory!, "control-plane"),
