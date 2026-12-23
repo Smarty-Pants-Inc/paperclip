@@ -296,6 +296,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** Uploads replace the folder, as the add-on's do: what was in the target is gone. Without it they are laid over it. */
+    uploadsReplaceFolder?: boolean;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
     inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
     /** When a box last started again by itself, by the provider's clock. Every process in it was gone then; its disk stayed. */
@@ -332,6 +334,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
+        if (direction === "in" && file.kind === "directory" && provider.uploadsReplaceFolder) await rm(target, { recursive: true, force: true });
         await cp(source, target, { recursive: file.kind === "directory", verbatimSymlinks: true,
           filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
         if (file.mode) await chmod(target, file.mode);
@@ -375,7 +378,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   }
   /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
   async function writeResult() {
-    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId))
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, task))
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
@@ -534,13 +537,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       contextSnapshot: { issueId, taskId: issueId } });
     return drain();
   };
+  let task: string = issueId;
   const say = async (body: string, context: Record<string, unknown> = {}, wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => Promise<unknown> = heartbeat.wakeup) => {
     // The person's words reopen the finished task, as the board's own route does.
-    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body }).returning();
+    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, task));
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: task, authorType: "user", authorUserId: owner, body }).returning();
     await wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId: task, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: task, taskId: task, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
     return comment!;
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
@@ -553,6 +557,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
+    /** Another task of the same agent: from now on a person writes there. */
+    workOn: (other: string) => { task = other; },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** The next turn begins and goes on without an end, until its Runner is gone. */
