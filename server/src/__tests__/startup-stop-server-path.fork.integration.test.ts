@@ -82,10 +82,16 @@ async function stopThenComment(server: Server, kind: Case) {
     { body: "Only April, please." });
   const thirdId = (await nextRun(taskId, afterStop)).runId;
   const third = await finished(taskId, thirdId);
+  // Reply publication can finish after the run. Wait for the reply, not
+  // a specific count: two replies must fail even on the first read.
+  const replies = await until("the next run's answer", async () => {
+    const comments = await avery<Array<{ createdByRunId: string | null; authorAgentId: string | null }>>(
+      "read replies", "GET", `/api/issues/${taskId}/comments`);
+    const answers = comments.filter(row => row.createdByRunId === thirdId && row.authorAgentId === agentId);
+    return answers.length ? answers : null;
+  });
+  expect(replies).toHaveLength(1);
   expect((await runsOf(taskId)).filter(row => !afterStop.has(row.runId))).toHaveLength(1);
-  const comments = await avery<Array<{ createdByRunId: string | null; authorAgentId: string | null }>>(
-    "read replies", "GET", `/api/issues/${taskId}/comments`);
-  expect(comments.filter(row => row.createdByRunId === thirdId && row.authorAgentId === agentId)).toHaveLength(1);
   return {
     kind,
     stopped: { atStop, status: stopped.status, startupCancellation: Boolean(result.startupCancellation),
