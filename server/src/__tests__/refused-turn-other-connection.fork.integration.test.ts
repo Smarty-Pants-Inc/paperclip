@@ -5,7 +5,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, connectionGrants, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -187,6 +187,39 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     await t.run();
     await expectHeld(t, kind === "a connection that was switched off" ? /it was not used: this agent cannot use its AI connection now\./
       : /it was not used: its AI connection is not one that this company shares\./);
+  }, 120_000);
+
+  it("the connection is withdrawn after the conversation went on over it: no further turn runs, on this account or on the other", async () => {
+    const { t, claude } = await begin();
+    await t.run();
+    expect(models(t).at(-1)).toBe(OPUS);
+    t.gate.refuses = undefined;
+    await t.db.update(connectionGrants).set({ status: "revoked", revokedAt: new Date() }).where(eq(connectionGrants.connectionId, claude.id));
+    const next = await t.run();
+    expect(next.turn).toBeNull();
+    expect(next.row.status).toBe("failed");
+    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
+  }, 120_000);
+
+  it("another person writes before the next model has begun: the first person's conversation is not taken over for them", async () => {
+    const { t, openai } = await begin(), other = randomUUID(), name = `ends_${randomUUID().replaceAll("-", "")}`;
+    await t.db.insert(authUsers).values({ id: other, name: "Other", email: `other-${other.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    // The server ends after its decision, before the turn on the other connection has started.
+    await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin raise exception 'the server ended'; end $$`));
+    t.gate.duringTurn = async () => {
+      if (t.turns.length !== 3) return;
+      await t.db.execute(sql.raw(`create trigger ${name} before insert on agent_wakeup_requests for each row when (NEW.requested_by_actor_id like 'native-status-wake-dispatch:%') execute function ${name}()`));
+    };
+    try { await t.run(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
+    expect(models(t)).toEqual([SOL, SOL, SOL]);
+    expect((await task(t)).assigneeAdapterOverrides).toMatchObject({ adapterConfig: { model: OPUS } });
+    t.gate.refuses = undefined;
+    const theirs = (await t.message("Please go on.", other))!;
+    expect(theirs.row.responsibleUserId).toBe(other);
+    expect(theirs.turn).toMatchObject({ how: "opened", value: openai.key });
+    expect(await conversation(t)).toHaveLength(2);
+    expect(models(t)[3]).toBe(SOL);
   }, 120_000);
 
   it("the saved list takes only a connection that the company shares, and the size of its model", async () => {

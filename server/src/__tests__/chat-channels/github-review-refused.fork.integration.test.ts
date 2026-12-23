@@ -34,6 +34,11 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
   const goingOn = (f: Fixture, status: "running" | "failed", source: string, resultJson: Record<string, unknown> = {}) => db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
     status, runtimeMode: "native", resultJson, contextSnapshot: { issueId: f.session.issueId, taskId: f.session.issueId, nativeStatusRetry: { cause: "native_run_failed", sourceRunId: source } } }).returning();
 
+  /** The continuation as the status committer saves it with its decision about that run. */
+  const owed = async (f: Fixture, sourceRunId: string) => (await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.assignedAgentId, source: "automation", triggerDetail: "system",
+    reason: "issue_status_changed", status: "queued", requestedByActorType: "system", requestedByActorId: "native-status-committer", idempotencyKey: `native-status:${randomUUID()}:retry`,
+    payload: { issueId: f.session.issueId, retryCause: "native_run_failed", _paperclipWakeContext: { nativeStatusRetry: { cause: "native_run_failed", sourceRunId } } } }).returning())[0];
+
   it("says that the model refused the review", async () => {
     const f = await reviewCheckWorkerFixture();
     await db.update(heartbeatRuns).set({ resultJson: REFUSED }).where(eq(heartbeatRuns.id, f.run.id));
@@ -62,15 +67,39 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
     expect(titles(f).at(-1)).toEqual(["completed", "The model refused this review"]);
   }, 60_000);
 
+  it("other work on the same task is not the review: neither its refusal nor its failure changes what the check says", async () => {
+    const later = (f: Fixture, reason: Record<string, unknown>, status: "failed" | "running" = "failed") => db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status, runtimeMode: "native",
+      resultJson: reason, createdAt: new Date(Date.now() + 60_000), contextSnapshot: { issueId: f.session.issueId, taskId: f.session.issueId, wakeReason: "issue_commented" } });
+    const failed = await reviewCheckWorkerFixture();
+    await later(failed, REFUSED);
+    await follow(failed, reaches => reaches("error"));
+    expect(titles(failed)).toEqual([["completed", "Review execution did not complete"]]);
+    const refused = await reviewCheckWorkerFixture();
+    await db.update(heartbeatRuns).set({ resultJson: WENT_ON }).where(eq(heartbeatRuns.id, refused.run.id));
+    await goingOn(refused, "failed", refused.run.id, REFUSED);
+    await later(refused, {});
+    await follow(refused, reaches => reaches("error"));
+    expect(titles(refused)).toEqual([["completed", "The model refused this review"]]);
+  }, 60_000);
+
+  it("a turn that is owed to other work on the task does not keep the check open", async () => {
+    const f = await reviewCheckWorkerFixture();
+    const [other] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "failed", runtimeMode: "native", resultJson: WENT_ON,
+      contextSnapshot: { issueId: f.session.issueId, taskId: f.session.issueId, wakeReason: "issue_commented" } }).returning();
+    await owed(f, other!.id);
+    await follow(f, reaches => reaches("error"));
+    expect(titles(f)).toEqual([["completed", "Review execution did not complete"]]);
+  }, 60_000);
+
   it("stays open while the next run is owed and not yet made", async () => {
     const f = await reviewCheckWorkerFixture();
     await db.update(heartbeatRuns).set({ resultJson: WENT_ON }).where(eq(heartbeatRuns.id, f.run.id));
-    const [owed] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.assignedAgentId, source: "automation", triggerDetail: "system", reason: "issue_status_changed", status: "queued",
-      requestedByActorType: "system", requestedByActorId: "native-status-committer", idempotencyKey: `native-status:${randomUUID()}:retry`, payload: { issueId: f.session.issueId, retryCause: "native_run_failed" } }).returning();
+    const [second] = await goingOn(f, "failed", f.run.id, WENT_ON);
+    const wake = await owed(f, second!.id);
     await follow(f, async reaches => {
       await reaches("queued");
       expect(titles(f)).toEqual([["in_progress", "Queued for agent"]]);
-      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, owed!.id));
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, wake!.id));
       await reaches("error");
     });
   }, 60_000);

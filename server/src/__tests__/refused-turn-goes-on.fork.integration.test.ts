@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { agentApiKeys, agents, agentTaskSessions, chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -16,6 +16,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { attentionService } from "../services/attention.js";
 import { policyRefusalBlocksAgentComment } from "../services/issue-comment-wakeup.js";
 import { issueService } from "../services/issues.js";
+import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -559,12 +560,12 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await server.drainActiveRunExecutions();
     };
     /** The server ends after the decision, before the turn that follows it has started. */
-    const cutOff = async (t: Seeded) => {
+    const cutOff = async (t: Seeded, turns = [OPUS, OPUS]) => {
       const name = `ends_${randomUUID().replaceAll("-", "")}`;
       await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin raise exception 'the server ended'; end $$`));
       await t.db.execute(sql.raw(`create trigger ${name} before insert on agent_wakeup_requests for each row when (NEW.requested_by_actor_id like 'native-status-wake-dispatch:%') execute function ${name}()`));
       try { await t.run(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
-      expect(models(t)).toEqual([OPUS, OPUS]);
+      expect(models(t)).toEqual(turns);
     };
     const refusedAfterCalls = async (entries?: readonly Record<string, unknown>[]) => {
       const t = await begin(OPUS, [OPUS], entries);
@@ -596,6 +597,19 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await expectToldOnce(t, [OPUS, OPUS, SONNET], "Please count the mangoes.");
       await expectOneConversation(t);
     }, 120_000);
+
+    it.each([["before any work, and a list without an entry for it", undefined, [{ from: OPUS, to: SONNET }]], ["after some work, and no list", "I looked at the files.", []]] as const)(
+      "a person's message takes the turn between two flags %s: the second is the second, and the task is held", async (_name, speaksFirst, entries) => {
+        const t = await begin(SOL, [SOL], entries);
+        t.gate.speaksFirst = speaksFirst;
+        await cutOff(t, [SOL, SOL]);
+        t.gate.speaksFirst = undefined;
+        await t.message("Please count the mangoes.");
+        await drain(t);
+        expect(models(t)).toEqual([SOL, SOL, SOL]);
+        expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+        expect((await t.runs()).at(-1)!.resultJson?.finalizationReasonCode).toBe("provider_policy_refusal");
+      }, 120_000);
 
     it("a person presses Retry after the server ended there: also in the new conversation that this Retry begins", async () => {
       const t = await refusedAfterCalls();
@@ -691,6 +705,26 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await endOfBlocker(t, other, peer);
       expect(models(t)).toHaveLength(turns);
       expect(await cards(t)).toContainEqual(expect.stringMatching(/^What this task waited for is done/));
+    }, 120_000);
+
+    it("the end of a blocker as the server's own saved wake: it ends with the hold, and does not start the task after a person has begun a fresh session", async () => {
+      const { t, peer, other, reset } = await heldWithBlocker();
+      await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
+      // As the decision of the blocker's own last run saves it.
+      const wake = await t.db.transaction(tx => enqueueWake({ tx: tx as unknown as typeof t.db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId, reason: "issue_blockers_resolved", idempotencyKey: `issue_blockers_resolved:${t.issueId}:${other}`,
+        payload: { resolvedBlockerIssueId: other }, contextSnapshot: { resolvedBlockerIssueId: other } }));
+      const saved = async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake)))[0]!;
+      await t.heartbeat.dispatchPendingNativeStatusWakeups();
+      await settle(t);
+      expect(await saved()).toMatchObject({ status: "skipped", runId: null, finishedAt: expect.any(Date) });
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringMatching(/^What this task waited for is done/) } });
+      const held = await cards(t);
+      await reset();
+      t.gate.refuses = undefined;
+      expect(await t.heartbeat.dispatchPendingNativeStatusWakeups()).toMatchObject({ scanned: 0 });
+      await settle(t);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(await cards(t)).toEqual(held);
     }, 120_000);
 
     it("an agent's comment starts the task", async () => {

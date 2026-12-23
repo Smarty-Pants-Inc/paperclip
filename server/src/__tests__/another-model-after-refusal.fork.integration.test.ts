@@ -11,6 +11,8 @@ import { activityLog, agents, agentWakeupRequests, companies, heartbeatRuns, iss
 import express from "express";
 import request from "supertest";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
+import { issueRoutes } from "../routes/issues.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { logActivity } from "../services/activity-log.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { modelPolicyDigest } from "../services/model-policy.js";
@@ -380,7 +382,7 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     const t = await seed({ bindAgent: false, model: FIRST }), other = randomUUID();
     await t.db.insert(companies).values({ id: other, name: "Other", issuePrefix: `O${other.slice(0, 5).toUpperCase()}` });
     const app = (admin: boolean) => express().use(express.json(), (req, _res, next) => { req.actor = { type: "board", userId: t.owner, source: "session", isInstanceAdmin: admin,
-      companyIds: [t.companyId], memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] }; next(); }).use("/api", instanceSettingsRoutes(t.db));
+      companyIds: [t.companyId], memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] }; next(); }).use("/api", instanceSettingsRoutes(t.db), issueRoutes(t.db, {} as never, {})).use(errorHandler);
     const url = "/api/instance/settings/general", entry = { from: FIRST, to: SECOND };
     await request(app(false)).patch(url).send({ modelAfterRefusal: { [t.companyId]: [entry] } }).expect(403);
     // An agent of another company, or a wrong id, is refused when it is saved.
@@ -389,11 +391,26 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     expect(saved.body.modelAfterRefusal).toEqual({ [other]: [entry] });
     expect((await request(app(true)).get(url).expect(200)).body).toHaveProperty("modelAfterRefusal");
     expect((await request(app(false)).get(url).expect(200)).body).not.toHaveProperty("modelAfterRefusal");
+    // The settings as a whole, as the page of an agent reads them.
+    const whole = async (admin: boolean) => (await request(app(admin)).get("/api/instance/settings").expect(200)).body as { general: Record<string, unknown> };
+    expect((await whole(true)).general.modelAfterRefusal).toEqual({ [other]: [entry] });
+    const { modelAfterRefusal: _list, ...rest } = (await whole(true)).general;
+    expect((await whole(false)).general).toEqual(rest);
     const history = async (companyId: string) => JSON.stringify((await t.db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.action, "instance.settings.general_updated")))).map(row => row.details));
     expect(await history(other)).toContain(SECOND);
     expect(await history(t.companyId)).not.toContain(SECOND);
     expect(await history(t.companyId)).not.toContain(other);
+    // A vote that saves the choice to share feedback writes into every company's history: that choice alone.
+    const [answer] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: t.agentId, body: "Done." }).returning();
+    await request(app(false)).post(`/api/issues/${t.issueId}/feedback-votes`).send({ targetType: "issue_comment", targetId: answer!.id, vote: "up", allowSharing: false }).expect(201);
+    for (const companyId of [t.companyId, other]) {
+      const [saved] = await t.db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "instance.settings.general_updated"),
+        sql`${activityLog.details}->>'source' = 'issue_feedback_vote'`));
+      expect(saved?.details).toEqual({ general: { feedbackDataSharingPreference: "not_allowed" }, changedKeys: ["feedbackDataSharingPreference"], source: "issue_feedback_vote" });
+    }
+    expect((await instanceSettingsService(t.db).getGeneral()).modelAfterRefusal).toEqual({ [other]: [entry] });
+    await instanceSettingsService(t.db).updateGeneral({ feedbackDataSharingPreference: "prompt" });
     await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [other]: [] } });
     await request(app(true)).patch(url).send({ modelAfterRefusal: { [t.companyId]: { models: [entry], reviewers: { agents: [t.agentId] } } } }).expect(200);
   }, 60_000);
