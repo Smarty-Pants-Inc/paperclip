@@ -19465,6 +19465,8 @@ async function executePaperclipNativeSessionAttempt(
         || error instanceof NativeCancellationPendingRecoveryError
         || error instanceof NativeFinalizationMissingError
         || error.message === "native_finalization_missing: session returned no semantic result"
+        // Fork: the Runner never said that the stopped turn has ended.
+        || error.message === "native_stopped_turn_unanswered"
         || error.message.startsWith("native_provider_output_without_result:")
         || error.message === "Plugin Runner preparation cancelled"
         || error.message === "Plugin Runner startup cancelled"
