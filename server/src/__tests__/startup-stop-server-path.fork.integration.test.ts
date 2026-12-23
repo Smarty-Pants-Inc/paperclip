@@ -77,6 +77,21 @@ child.on("exit", (code) => process.exit(code ?? 0));
 
 /** A signed-in person's own cookies. Each call names a fixed label; a failure reports only that label and the HTTP
  * status, never the path (which can hold an invite token), a cookie or the answer's body. */
+let serverLogPath = "";
+/** The server's own last lines, for a 500 that names no cause. It answers first and writes the error after that, so this reads
+ * until the refused request stands in the log and nothing more is being written; the polling reads are left out. */
+async function serverLogTail(): Promise<string> {
+  const read = () => { try { return readFileSync(serverLogPath, "utf8"); } catch { return ""; } };
+  const end = Date.now() + 5_000;
+  let text = read(), before = "";
+  while (Date.now() < end && (text !== before || !/\b(?:GET|POST|PUT|PATCH|DELETE) \S+ 500\b/.test(text))) {
+    before = text;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    text = read();
+  }
+  return `\nserver.log ends:\n${text.split("\n").filter(line => !/INFO: GET \S+ (?:200|304)\s*$/.test(line)).slice(-80).join("\n")}`;
+}
+
 function client(base: string, name: string) {
   const cookies = new Map<string, string>();
   return async function req<T = any>(label: string, method: string, url: string, body?: unknown): Promise<T> {
@@ -94,7 +109,7 @@ function client(base: string, name: string) {
       cookies.set(setting!.slice(0, index), setting!.slice(index + 1));
     }
     const text = await res.text().catch(() => null);
-    if (!res.ok || text === null) throw new Error(`${name} ${label} -> ${res.status}`);
+    if (!res.ok || text === null) throw new Error(`${name} ${label} -> ${res.status}${res.status >= 500 ? await serverLogTail() : ""}`);
     try {
       return (text ? JSON.parse(text) : null) as T;
     } catch {
@@ -131,7 +146,7 @@ async function startServer() {
     HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir), CODEX_HOME: codexHome,
     OPENAI_API_KEY: "made-up-fixture-key", PAPERCLIP_RUNNER_BINARY: defaultCapabilityRunnerdBinary(),
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}` };
-  const serverLog = path.join(work, "server.log");
+  const serverLog = serverLogPath = path.join(work, "server.log");
   const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"],
     { cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")], env });
   // Recorded from the spawn on, so teardown never waits for an exit that already happened (a server that failed to start).
