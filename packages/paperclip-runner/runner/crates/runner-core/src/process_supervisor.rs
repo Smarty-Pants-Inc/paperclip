@@ -989,7 +989,11 @@ pub struct SupervisedProcess {
     #[cfg(unix)]
     output_ready: UnixStream,
     stdout_closed: Cell<bool>,
+    stderr_closed: Cell<bool>,
     stdout_failed: Cell<bool>,
+    output_disconnected: Cell<bool>,
+    /// Diagnostic only: the process's ends in the order this supervisor saw them.
+    close_order: RefCell<Vec<&'static str>>,
     /// Diagnostic only: the provider's most recent stderr lines (bounded).
     recent_stderr: RefCell<VecDeque<String>>,
     process_group_id: u32,
@@ -1249,7 +1253,10 @@ impl SupervisedProcess {
             #[cfg(unix)]
             output_ready,
             stdout_closed: Cell::new(false),
+            stderr_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
+            output_disconnected: Cell::new(false),
+            close_order: RefCell::new(Vec::new()),
             recent_stderr: RefCell::new(VecDeque::new()),
             process_group_id,
             shutdown_grace,
@@ -1320,8 +1327,12 @@ impl SupervisedProcess {
             .map_or_else(|| self.output.recv_timeout(timeout), Ok);
         match &result {
             Ok(output) => self.observe_output(output),
-            Err(RecvTimeoutError::Disconnected) if !self.stdout_closed.get() => {
-                self.stdout_failed.set(true);
+            Err(RecvTimeoutError::Disconnected) => {
+                self.output_disconnected.set(true);
+                self.note_close("outputChannelDisconnected");
+                if !self.stdout_closed.get() {
+                    self.stdout_failed.set(true);
+                }
             }
             _ => {}
         }
@@ -1330,8 +1341,18 @@ impl SupervisedProcess {
 
     fn observe_output(&self, output: &ProcessOutput) {
         match output {
-            ProcessOutput::StdoutClosed => self.stdout_closed.set(true),
-            ProcessOutput::StdoutError(_) => self.stdout_failed.set(true),
+            ProcessOutput::StdoutClosed => {
+                self.stdout_closed.set(true);
+                self.note_close("stdoutEof");
+            }
+            ProcessOutput::StderrClosed => {
+                self.stderr_closed.set(true);
+                self.note_close("stderrEof");
+            }
+            ProcessOutput::StdoutError(_) => {
+                self.stdout_failed.set(true);
+                self.note_close("stdoutError");
+            }
             _ => {}
         }
     }
@@ -1342,6 +1363,31 @@ impl SupervisedProcess {
 
     pub(crate) fn stdout_failed(&self) -> bool {
         self.stdout_failed.get()
+    }
+
+    pub(crate) fn stdout_reader_saw_eof(&self) -> bool {
+        self.stdout_closed.get()
+    }
+
+    pub(crate) fn stderr_reader_saw_eof(&self) -> bool {
+        self.stderr_closed.get()
+    }
+
+    pub(crate) fn output_channel_disconnected(&self) -> bool {
+        self.output_disconnected.get()
+    }
+
+    /// The process's ends (`stdoutEof`, `stderrEof`, `stdoutError`,
+    /// `outputChannelDisconnected`), each once, in the order this supervisor saw them.
+    pub(crate) fn close_order(&self) -> Vec<&'static str> {
+        self.close_order.borrow().clone()
+    }
+
+    fn note_close(&self, end: &'static str) {
+        let mut order = self.close_order.borrow_mut();
+        if !order.contains(&end) {
+            order.push(end);
+        }
     }
 
     pub(crate) fn shutdown_grace(&self) -> Duration {
@@ -1402,8 +1448,12 @@ impl SupervisedProcess {
             .map_or_else(|| self.output.try_recv(), Ok);
         match &result {
             Ok(output) => self.observe_output(output),
-            Err(mpsc::TryRecvError::Disconnected) if !self.stdout_closed.get() => {
-                self.stdout_failed.set(true);
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.output_disconnected.set(true);
+                self.note_close("outputChannelDisconnected");
+                if !self.stdout_closed.get() {
+                    self.stdout_failed.set(true);
+                }
             }
             _ => {}
         }

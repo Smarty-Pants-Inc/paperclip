@@ -240,6 +240,12 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  * users are not limited, and existing deeper trees stay valid.
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
+/**
+ * Parent links to follow from a target when checking whether a comment or
+ * update falls under the run's source task. This covers agent-created children
+ * and leaves room for deeper trees created on the board.
+ */
+export const CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT = 3;
 
 export const SUMMARY_SLOT_SCOPE_KINDS = [
   "project",
@@ -434,6 +440,8 @@ export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
 export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
+/** The private thread of one person's primary agent link half: its origin id is the half's id. */
+export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -451,6 +459,7 @@ export const ISSUE_ORIGIN_KINDS = [
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -1163,6 +1172,8 @@ export const RUN_STARTUP_STAGES = [
   "getting_ready",
   "starting_environment",
   "preparing_workspace",
+  // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
+  "saving_last_turn",
   "restoring_session",
   "connecting_tools",
   "starting_agent",
@@ -1265,8 +1276,6 @@ export const PERMISSION_KEYS = [
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
   "tasks:retry",
-  // Fork: decide board approvals as the granting person; only a board user grants it (see agent-permission-grants.ts).
-  "approvals:decide",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
@@ -1994,5 +2003,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "UNKNOWN",
   /** The person may not do this: Core refused a host call the action or data handler made for them. */
   "ACCESS_DENIED",
+  /** A hidden operator setting refused the action. */
+  "settings_operator_managed",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

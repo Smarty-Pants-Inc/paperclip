@@ -3,6 +3,7 @@ import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedComme
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
@@ -59,10 +60,13 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
  */
 async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, commentId: string, state: "pending" | "either" = "either") {
   const rows = await tx.execute(sql`select card.id::text as id, card.status = 'pending' as pending,
-      coalesce(card.source_comment_id::text = ${commentId}::text, false) as covers
+      coalesce(card.source_comment_id::text = ${commentId}::text, false) as covers,
+      card.payload, card.idempotency_key as "idempotencyKey", card.continuation_policy as "continuationPolicy"
     ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`, commentId: sql`${commentId}::text`, state })}
-    order by (card.status = 'pending'), card.created_at, card.id limit 1 for update of card`);
-  const row = rows[0] as { id: string; pending: boolean; covers: boolean } | undefined;
+    order by (card.status = 'pending'), card.created_at, card.id for update of card`);
+  // Ours: an answered card whose answer starts no run brings nobody back to the input, so it takes nothing up.
+  const row = (rows as unknown as Array<{ id: string; pending: boolean; covers: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
+    .find(card => card.pending || !answerStartsNoRun(card));
   return row ? { id: row.id, pending: row.pending === true, covers: row.covers === true } : null;
 }
 

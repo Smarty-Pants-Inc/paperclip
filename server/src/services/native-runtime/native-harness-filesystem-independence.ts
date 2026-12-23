@@ -540,7 +540,7 @@ function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: 
       || digest(web.skills) !== digest(webSkills(facts))) return false;
     let profiles = webProfile(facts);
     const manifests = new Map(web.skills.map(skill => [skill.bundleDigest, skill.manifestDigest]));
-    // C99 (smarty-dev#4605): a pi_rpc receipt written before the runner directory left the session's tool stores out
+    // C99: a pi_rpc receipt written before the runner directory left the session's tool stores out
     // of its save is checked against the profile it was written under (the same directories, no exclusions).
     const beforePiExclusions = resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "pi_rpc"
       ? profiles.map(profile => profile.name === "runner" ? { ...profile, excludeEntries: [] } : profile) : null;

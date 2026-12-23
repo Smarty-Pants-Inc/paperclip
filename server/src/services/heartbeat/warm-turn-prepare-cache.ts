@@ -137,6 +137,8 @@ export function computeWarmTurnPrepareInputDigest(input: {
   useIsolatedTaskDirectory: boolean;
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
+  /** The project this start prepares for: its task can move while it prepares, and an entry holds one project's guidance. */
+  projectId: string | null;
   projectEnv: unknown;
   routineId?: string | null;
   routineEnv?: unknown;

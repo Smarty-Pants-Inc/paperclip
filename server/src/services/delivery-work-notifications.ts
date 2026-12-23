@@ -123,6 +123,7 @@ export const DELIVERY_QUEUES = {
   chatGitHubReviewProjection: "chat-github-review-projection",
   chatGitHubReviewChecks: "chat-github-review-checks",
   chatGitHubReleases: "chat-github-releases",
+  chatGitHubReviewSweep: "chat-github-review-sweep",
   chatGitHubTerminalResponses: "chat-github-terminal-responses",
   chatGitHubAcknowledgements: "chat-github-acknowledgements",
   chatFailedRunRetries: "chat-failed-run-retries",
@@ -183,6 +184,7 @@ export const DELIVERY_QUEUES = {
   claimLeaseExpiry: "claim-lease-expiry",
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",
+  primaryAgentLinkMessages: "primary-agent-link-messages",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
