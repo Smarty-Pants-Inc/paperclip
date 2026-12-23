@@ -232,8 +232,6 @@ type InteractionActor = {
   agentId?: string | null;
   runId?: string | null;
   userId?: string | null;
-  /** Fork: the kind of sign-in that decides under the person's name (message-credential.ts); none when the caller knows only the id. */
-  credential?: string | null;
   systemId?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy

@@ -59,6 +59,7 @@ import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { signedBy } from "../services/message-credential.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -2664,6 +2665,73 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(outcomes).toEqual(ways.map(([name, , , expected]) =>
       [name, expected === "his" ? ANSWERED : { card: LIMITED, approval: LIMITED }, ANSWERED]));
   }, 180_000);
+
+  it("A38b: P's own dismissal and his accept of a tool's action end nothing; a connected assistant's over the gateway does, and so does a decision whose actor was copied on the way", async () => {
+    const desk = await ticketDesk();
+    // The page's routes as the server mounts them: the accept of a tool's action goes on to the gateway.
+    const page = (actor: unknown) => routeApp(ctx.db, actor as never, primaryConversationWriteGate as never,
+      ((db: typeof ctx.db) => issueRoutes(db, {} as never, { approveToolActionRequest: input => gatewayFor(db).approveActionRequest(input) })) as never);
+    const assistantOf = (w: World) => ({ ...w.asP, source: "mcp_oauth" });
+    /** A call of an app's tool that asks first, made by SP in its turn in P's chat, as the gateway holds it. */
+    async function askedFirst(w: World, sp: Awaited<ReturnType<typeof nextTurn>>) {
+      const connected = await request(app(w.asP)).post(`/api/companies/${w.companyId}/tools/apps/connect`).send({ link: desk.url, name: "Ticket desk" });
+      expect(connected.status, connected.text).toBe(201);
+      const ids = (connected.body.catalog as Array<{ id: string }>).map(entry => entry.id);
+      const finished = await request(app(w.asP)).post(`/api/companies/${w.companyId}/tools/apps/${connected.body.connectionId}/finish`)
+        .send({ enabledCatalogEntryIds: ids, askFirstCatalogEntryIds: ids, access: "all_agents" });
+      expect(finished.status, finished.text).toBe(200);
+      const { body: { token } } = await request(sp.http).post("/api/tool-gateway/sessions").send({ issueId: w.pChat });
+      const tools = await request(sp.http).get("/api/tool-gateway/tools").set("x-paperclip-tool-gateway-token", token);
+      const tool = (tools.body as Array<{ name: string }>).map(entry => entry.name).find(name => name.endsWith(":file-ticket"));
+      const called = await request(sp.http).post("/api/tool-gateway/tools/call").set("x-paperclip-tool-gateway-token", token).send({ tool, parameters: {} });
+      expect(called.body.reasonCode, called.text).toBe("approval_required");
+      const [review] = await ctx.db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, w.companyId));
+      return review!;
+    }
+    const decidedTool = async (id: string) => (await ctx.db.select({ by: toolActionRequests.decidedByUserId }).from(toolActionRequests).where(eq(toolActionRequests.id, id)))[0]!.by;
+    const own = (w: World, sp: { runId: string }) => card(w, { issueId: w.pChat, kind: "ask_user_questions", createdByAgentId: w.SP, sourceRunId: sp.runId, payload: QUESTION });
+    const answers = { answers: [{ questionId: "color", optionIds: ["green"] }] } as never;
+    type Way = (w: World, sp: Awaited<ReturnType<typeof nextTurn>>) => Promise<unknown>;
+    const onThePage = (actorOf: (w: World) => unknown): Way => async (w, sp) => {
+      const review = await askedFirst(w, sp);
+      const res = await accept(page(actorOf(w)), w.pChat, review.interactionId!);
+      return [res.status, await decidedTool(review.id) === w.P];
+    };
+    const overTheGateway = (actorOf: (w: World) => unknown): Way => async (w, sp) => {
+      const review = await askedFirst(w, sp);
+      const res = await request(app(actorOf(w))).post(`/api/tool-gateway/action-requests/${review.id}/approve`).send({ companyId: w.companyId });
+      return [res.status, await decidedTool(review.id) === w.P];
+    };
+    const inTheService = (actorOf: (w: World) => { userId: string }): Way => async (w, sp) => {
+      const { id } = await own(w, sp);
+      await issueThreadInteractionService(ctx.db).answerQuestions({ id: w.pChat, companyId: w.companyId }, id, answers, actorOf(w));
+      return [200, await status(id) === "answered"];
+    };
+    const signed = (w: World) => signedBy(w.asP as never, { userId: w.P });
+    const ways: Array<[string, Way, "session" | "session:changed"]> = [
+      ["P dismisses his card on the page", async (w, sp) => {
+        const { id } = await own(w, sp);
+        const res = await request(page(w.asP)).post(`/api/issues/${w.pChat}/interactions/${id}/dismiss`).send({});
+        return [res.status, Boolean(res.body.dismissedAt)];
+      }, "session"],
+      ["P accepts the tool's action on the page", onThePage(w => w.asP), "session"],
+      ["P accepts it over the gateway's route", overTheGateway(w => w.asP), "session"],
+      ["an assistant accepts it over the gateway's route", overTheGateway(assistantOf), "session:changed"],
+      ["an actor with its sign-in", inTheService(signed), "session"],
+      ["a copy of that actor", inTheService(w => ({ ...signed(w) })), "session:changed"],
+    ];
+    try {
+      const outcomes: unknown[] = [];
+      for (const [name, decide] of ways) {
+        const w = await world();
+        const sp = await nextTurn(w);
+        outcomes.push([name, await decide(w, sp), await marksIn(w.pChat)]);
+      }
+      expect(outcomes).toEqual(ways.map(([name, , mark]) => [name, [200, true], [mark]]));
+    } finally {
+      await desk.close();
+    }
+  }, 120_000);
 
   /** The marks of a person's messages in a chat, and P's support login, which works under P's name. */
   const marksIn = async (chatId: string) => (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments)

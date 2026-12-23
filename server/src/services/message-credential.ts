@@ -124,15 +124,29 @@ export async function beforeChatChange(
   if (actor.type === "board" && !credentialMayAnswer(messageCredentialOf(actor))) await endMarks(db, [chat.companyId], sql`chat.id = ${chat.id}::uuid`);
 }
 
+const signIns = new WeakMap<object, MessageCredential>();
+
+/**
+ * The actor of a decision, with the sign-in of the request behind it. It travels beside the object and not in it: no log, record
+ * or answer that takes the actor says how the person signed in. A copy of the object has no sign-in, and so may not answer.
+ */
+export function signedBy<T extends object>(request: Parameters<typeof messageCredentialOf>[0], actor: T): T {
+  const credential = messageCredentialOf(request);
+  if (credential) signIns.set(actor, credential);
+  return actor;
+}
+
 /**
  * Before a card is decided under a person's name: the turn that runs can take the answer, or read the outcome and its reason,
- * as the person's. It is theirs only with a sign-in that may answer (`credential`). A caller that knows no more than the
- * person's id (a voice call, a chat channel, a plugin) names none. An agent's own answer ends no mark.
+ * as the person's. It is theirs only with a sign-in that may answer: the one its actor was signed by, unless the caller names
+ * it. A caller that knows no more than the person's id (a voice call, a chat channel, a plugin) has none. An agent's own
+ * answer ends no mark.
  */
 export async function beforeCardDecision(
   db: Db,
-  actor: { userId?: string | null; agentId?: string | null; credential?: string | null },
+  actor: { userId?: string | null; agentId?: string | null },
   chat: { id: string; companyId: string },
+  credential: string | null | undefined = signIns.get(actor),
 ): Promise<void> {
-  if (actor.userId && !actor.agentId && !credentialMayAnswer(actor.credential)) await endMarks(db, [chat.companyId], sql`chat.id = ${chat.id}::uuid`);
+  if (actor.userId && !actor.agentId && !credentialMayAnswer(credential)) await endMarks(db, [chat.companyId], sql`chat.id = ${chat.id}::uuid`);
 }

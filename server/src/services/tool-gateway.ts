@@ -15108,8 +15108,8 @@ export function createToolGatewayService(
       issueId?: string;
       interactionId?: string;
       actionRequestId: string;
-      /** `supportSession`: a Paperclip support session, which never runs Google Workspace calls. `credential`: the kind of sign-in that decides. */
-      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean; credential?: string | null };
+      /** `supportSession`: a Paperclip support session, which never runs Google Workspace calls. */
+      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
     }) {
       if (input.actor.agentId)
         throw new ToolGatewayHttpError(
@@ -15415,7 +15415,7 @@ export function createToolGatewayService(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
-      actor: { agentId?: string | null; userId?: string | null; credential?: string | null };
+      actor: { agentId?: string | null; userId?: string | null };
     }) {
       if (!input.actor.agentId) {
         const [actionRequest] = await db

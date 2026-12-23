@@ -29,7 +29,7 @@ import { listStalledDependencies } from "../services/recovery/blocker-stall-wake
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
-import { beforeChatChange, messageCredentialOf, withoutSenderCredential } from "../services/message-credential.js";
+import { beforeChatChange, messageCredentialOf, signedBy, withoutSenderCredential } from "../services/message-credential.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -4070,7 +4070,7 @@ export function issueRoutes(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
-      actor: { agentId?: string | null; userId?: string | null; credential?: string | null };
+      actor: { agentId?: string | null; userId?: string | null };
     }) => Promise<unknown>;
     approveToolActionRequest?: (input: {
       rememberAction?: boolean;
@@ -4078,7 +4078,7 @@ export function issueRoutes(
       issueId: string;
       interactionId: string;
       actionRequestId: string;
-      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean; credential?: string | null };
+      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
     }) => Promise<unknown>;
     approveSecretProposal?: (input: {
       companyId: string;
@@ -21339,12 +21339,11 @@ export function issueRoutes(
           interactionId: current.id,
           actionRequestId: current.payload.toolAction.actionRequestId,
           rememberAction: req.body.rememberAction === true,
-          actor: {
+          actor: signedBy(req.actor, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
-            credential: messageCredentialOf(req.actor),
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
-          },
+          }),
         });
         res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
@@ -21399,16 +21398,16 @@ export function issueRoutes(
         },
       }));
       const { interaction, createdIssues, continuationIssue } =
-        await interactionSvc.acceptInteraction(issue, interactionId, req.body, {
+        await interactionSvc.acceptInteraction(issue, interactionId, req.body, signedBy(req.actor, {
           authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
+          userId: actor.actorType === "user" ? actor.actorId : null,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           suggestedTaskEffectsAuthorized,
           ...(ownerResolution?.actorFields ?? {}),
-        }, ...activity.mutationOptions);
+        }), ...activity.mutationOptions);
       const toolAction =
         interaction.payload && typeof interaction.payload === "object"
           ? (
@@ -21437,12 +21436,11 @@ export function issueRoutes(
           issueId: issue.id,
           interactionId: interaction.id,
           actionRequestId: toolAction.actionRequestId,
-          actor: {
+          actor: signedBy(req.actor, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
-            credential: messageCredentialOf(req.actor),
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
-          },
+          }),
         });
         const approval = readObject(approvalResult);
         const executionStatus = readToolActionExecutionStatus(approval.status);
@@ -21691,11 +21689,10 @@ export function issueRoutes(
           interactionId: current.id,
           actionRequestId: current.payload.toolAction.actionRequestId,
           reason: req.body.reason,
-          actor: {
+          actor: signedBy(req.actor, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
-            credential: messageCredentialOf(req.actor),
-          },
+          }),
         });
         res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
@@ -21747,14 +21744,14 @@ export function issueRoutes(
         issue,
         interactionId,
         req.body,
-        {
+        signedBy(req.actor, {
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
+          userId: actor.actorType === "user" ? actor.actorId : null,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
-        },
+        }),
         ...activity.mutationOptions,
       );
 
@@ -21845,14 +21842,14 @@ export function issueRoutes(
         issue,
         interactionId,
         req.body,
-        {
+        signedBy(req.actor, {
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
+          userId: actor.actorType === "user" ? actor.actorId : null,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
-        },
+        }),
         ...activity.mutationOptions,
       );
 
@@ -21960,14 +21957,14 @@ export function issueRoutes(
           issue,
           interactionId,
           req.body,
-          {
+          signedBy(req.actor, {
             agentId: actor.agentId,
             runId: actor.runId,
-            userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
+            userId: actor.actorType === "user" ? actor.actorId : null,
             resolverPolicyRestriction:
               resolutionAuthorization.resolverPolicyRestriction,
             ...(ownerResolution?.actorFields ?? {}),
-          },
+          }),
           ...activity.mutationOptions,
         );
 
@@ -22063,14 +22060,14 @@ export function issueRoutes(
         issue,
         interactionId,
         req.body,
-        {
+        signedBy(req.actor, {
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
+          userId: actor.actorType === "user" ? actor.actorId : null,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
-        },
+        }),
         ...activity.mutationOptions,
       );
 
@@ -22142,7 +22139,7 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const interaction = await issueThreadInteractionService(db).dismissInteraction(
         issue, req.params.interactionId as string,
-        { userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined },
+        signedBy(req.actor, { userId: actor.actorType === "user" ? actor.actorId : null }),
         async (tx) => enqueueOwnQuestionDismissalWake(tx, {
           companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
         }),
@@ -22188,11 +22185,11 @@ export function issueRoutes(
       );
       const interaction = await issueThreadInteractionService(
         db,
-      ).skipInteraction(issue, interactionId, req.body, {
+      ).skipInteraction(issue, interactionId, req.body, signedBy(req.actor, {
         agentId: actor.agentId,
         runId: actor.runId,
-        userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
-      });
+        userId: actor.actorType === "user" ? actor.actorId : null,
+      }));
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -22273,10 +22270,10 @@ export function issueRoutes(
         issue,
         interactionId,
         req.body,
-        {
+        signedBy(req.actor, {
           agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
-        },
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        }),
         {
           afterResolveInTransaction: async (tx, resolved) => {
             if (resolved.kind !== "ask_user_questions") return;

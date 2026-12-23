@@ -32,8 +32,7 @@ export async function commitToolActionReview(
     decision: "approved" | "rejected";
     rememberAction?: boolean;
     reason?: string;
-    /** `credential`: the kind of sign-in that decides (message-credential.ts); none when the caller knows only the id. */
-    actor: { agentId?: string | null; userId?: string | null; credential?: string | null };
+    actor: { agentId?: string | null; userId?: string | null };
   },
 ) {
   if (input.actor.agentId || !input.actor.userId)

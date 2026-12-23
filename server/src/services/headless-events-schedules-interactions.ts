@@ -760,7 +760,7 @@ async function resolveInteractionOnIssue(
       issue,
       actor,
     );
-    await beforeCardDecision(tx as unknown as Db, { userId: actor.userId, agentId: actor.agentId, credential: opts.credential }, issue);
+    await beforeCardDecision(tx as unknown as Db, { userId: actor.userId, agentId: actor.agentId }, issue, opts.credential);
 
     let interaction: typeof issueThreadInteractions.$inferSelect | undefined;
     if (input.interactionId) {

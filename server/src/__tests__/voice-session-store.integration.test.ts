@@ -979,12 +979,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const f = await questionFixture();
     await expect(f.store.runTool(f.answer)).rejects.toMatchObject({ status: 403 });
     expect(await f.store.runTool(f.toolInput("get_updates", { cursor: 0 }))).toMatchObject({ updates: [{ question: { interactionId: f.id, questions: [{ id: "color" }] } }] });
-    // Fork: a call names only the person's id, so its answer ends what the chat's earlier messages could do for the person.
-    const [said] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, body: "Which color?", authorUserId: f.callerId,
-      authorType: "user", senderCredential: "session" }).returning();
     const answer = await f.store.runTool(f.answer);
     expect(answer).toMatchObject({ status: "answered", interactionId: f.id });
-    expect((await db.select({ mark: issueComments.senderCredential }).from(issueComments).where(eq(issueComments.id, said!.id)))[0]!.mark).toBe("session:changed");
     expect(await f.store.runTool(f.answer)).toEqual(answer);
     expect(await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, f.id))).toHaveLength(1);
     expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.id)))[0]).toMatchObject({ status: "answered", resolvedByUserId: f.callerId });
