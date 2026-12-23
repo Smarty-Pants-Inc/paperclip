@@ -266,7 +266,6 @@ async function scanRunLogForPatterns(
   remainingIndexes: Set<number>,
   redactor: RunTextRedactor | null,
   budget: SearchLogBudget,
-  recordedBytes: number | undefined,
 ): Promise<{
   matched: Map<number, string | undefined>;
   truncated: boolean;
@@ -296,7 +295,7 @@ async function scanRunLogForPatterns(
     let chunk: { content: string; nextOffset?: number };
     try {
       chunk = await readWithDeadline(
-        logStore.read({ store, logRef }, { offset, limitBytes: readLimit, signal: controller.signal, recordedBytes }),
+        logStore.read({ store, logRef }, { offset, limitBytes: readLimit, signal: controller.signal }),
         remainingMs,
         controller,
       );
@@ -767,7 +766,6 @@ export async function searchCustomerSuccessRuns(
       }
       const scanned = await scanRunLogForPatterns(
         logStore, run.logStore, run.logRef, patterns, caseSensitive, remaining, redactor, runBudget,
-        run.logBytes ?? undefined,
       );
       if (scanned.truncated) truncated = true;
       for (const [patternIdx, excerpt] of scanned.matched) {

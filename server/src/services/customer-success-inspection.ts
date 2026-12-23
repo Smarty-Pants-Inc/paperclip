@@ -506,7 +506,6 @@ export async function readCustomerSuccessResource(
           {
             offset: q.range?.start ?? q.offset ?? 0,
             limitBytes: q.range ? q.range.end - q.range.start + 1 : 256000,
-            recordedBytes: typeof run.logBytes === "number" ? run.logBytes : undefined,
           },
         );
         return createRunSecretRedactionRegistry(tx).redactForRun(
