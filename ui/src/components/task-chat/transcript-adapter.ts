@@ -2655,11 +2655,9 @@ export function buildTurnSummary(
     }
   }
   const durationMs = opts.durationMs ?? transcriptSpanMs(entries);
-  // A successful answer reads the same duration in every view. Stop and failure keep their own label.
-  const succeeded = !opts.failed && !opts.personStopped;
+  // A reply reads the same duration in every view, also after a Stop or a failure: whole seconds, never rounded up.
   return {
-    durationLabel: durationMs == null ? undefined
-      : succeeded && durationMs > 0 ? formatAnswerDuration(durationMs) ?? undefined : formatDurationLabel(durationMs),
+    durationLabel: durationMs != null && durationMs > 0 ? formatAnswerDuration(durationMs) ?? undefined : undefined,
     toolCount: toolIds.size,
     added,
     removed,
