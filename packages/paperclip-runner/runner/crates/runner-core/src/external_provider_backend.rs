@@ -84,6 +84,9 @@ pub type DotCommandExecutor = ExternalCommandExecutor;
 const MAX_STATE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 4096;
 const MAX_EVENTS: usize = 8192;
+/// The longest `answer` that `finish` takes beside its report, in bytes of UTF-8.
+/// The offer says the number, so that a helper sends only what this runner takes.
+const MAX_ANSWER_BYTES: usize = 196 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -319,10 +322,23 @@ impl State {
             }
             _ => return Err(invalid("Dot action is unsupported")),
         };
+        // `finish` alone takes one field that it can also do without.
+        let answer = op.input.get("answer").filter(|_| op.action == "finish");
         if op.input.as_object().is_none_or(|input| {
-            input.len() != allowed.len() || allowed.iter().any(|key| !input.contains_key(*key))
+            input.len() != allowed.len() + usize::from(answer.is_some())
+                || allowed.iter().any(|key| !input.contains_key(*key))
         }) {
             return Err(invalid("Dot action input must match its closed contract"));
+        }
+        // Refused here, before a receipt is saved: the turn stays open.
+        if answer.is_some_and(|answer| {
+            answer
+                .as_str()
+                .is_none_or(|text| text.is_empty() || text.len() > MAX_ANSWER_BYTES)
+        }) {
+            return Err(invalid(format!(
+                "finish answer must be text of 1 to {MAX_ANSWER_BYTES} bytes of UTF-8"
+            )));
         }
         if !bounded_id(&op.request_id)
             || op.binding_id != self.descriptor.binding_id
@@ -729,7 +745,7 @@ impl ExternalCommandExecutor {
                         "status": "completed",
                         "channel": "final",
                         "providerPhase": "final_answer",
-                        "text": result["summary"]
+                        "text": op.input.get("answer").unwrap_or(&result["summary"])
                     }),
                 )?;
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
@@ -922,7 +938,8 @@ impl ExternalCommandExecutor {
                 let assignment = json!({"binding":s.binding(),"text":text,
                     "instructions":s.descriptor.instructions,"acceptByUnixMs":s.descriptor.accept_by_unix_ms,
                     "expiresAtUnixMs":s.descriptor.expires_at_unix_ms,"completionContract":s.completion_contract,
-                    "tools":s.tools.authorized_tools().collect::<Vec<_>>()});
+                    "tools":s.tools.authorized_tools().collect::<Vec<_>>(),
+                    "runnerAnswerMaxBytes":MAX_ANSWER_BYTES});
                 validate_external_assignment_payload(&assignment, self.config.max_frame_bytes)?;
                 s.tools.prepare_turn().map_err(|e| invalid(e.to_string()))?;
                 s.lifecycle = "offered".to_owned();

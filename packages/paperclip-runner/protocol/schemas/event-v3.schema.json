@@ -397,6 +397,10 @@
                       "type": "object"
                     },
                     "maxItems": 512
+                  },
+                  "runnerAnswerMaxBytes": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "additionalProperties": false,

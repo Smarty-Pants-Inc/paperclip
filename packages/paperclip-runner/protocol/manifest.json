@@ -35,7 +35,7 @@
     {
       "path": "schemas/command-v3.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v3/command.schema.json",
-      "sha256": "0757002c91143e89b12efd46d80c981a00a739109adf22992038398c4f84e7c7"
+      "sha256": "0d5d8dc4c631f0de8d1b0307022998aef8601ba640aa3d675733a4729bffbe31"
     },
     {
       "path": "schemas/command.schema.json",
@@ -60,7 +60,7 @@
     {
       "path": "schemas/event-v3.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v3/event.schema.json",
-      "sha256": "d661ba8facbbec1389509f17bb6322958d100af98838b98a654e0a7cba15053f"
+      "sha256": "27448d42994a5854381d2bdc64c339dceb49450614202574cfb4364a8773ad18"
     },
     {
       "path": "schemas/event.schema.json",
