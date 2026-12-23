@@ -964,6 +964,24 @@ child.on('exit', code => process.exit(code ?? 0));
       }
     });
 
+  scenario("a coordinator that another writer holds for long does not keep the stopped run's task from its release", async () => {
+    const t = await task();
+    const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
+    await t.quiet(run, 31);
+    await t.workers();
+    await t.quiet(run, 2);
+    await t.db.transaction(async tx => {
+      await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, t.companyId), eq(nativeRunFinalizations.runId, run))).for("update");
+      t.working.push(t.workers());
+      await waitForCondition("the cancelled run released its task", async () =>
+        (await t.read(run)).status === "cancelled" && (await t.issue()).executionRunId !== run, 30_000);
+    });
+    await Promise.all(t.working);
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
+  });
+
   scenario("a setting of the agent that changed while its task was held does not cost the conversation", async () => {
     const t = await task();
     await heldTask(t);

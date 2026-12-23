@@ -450,7 +450,12 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     }
     if (Object.keys(released).length) await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} ||
       ${JSON.stringify({ steeredWakeReleases: released })}::jsonb` }).where(runScope(companyId, runId));
-  }), 5, { shouldRetry: error => postgresErrorCode(error) === "55P03" });
+  }), 5, { shouldRetry: error => postgresErrorCode(error) === "55P03" }).catch((error: unknown) => {
+    // Another writer keeps the coordinator. Neither this run's release nor another task's owed run may fail for that: the
+    // hold promises nothing yet, and the end of the run's executor, or the next message, settles it.
+    if (postgresErrorCode(error) !== "55P03") throw error;
+    logger.warn({ runId, errorName: stallErrorName(error) }, "stalled run: its coordinator is busy, so its hold is settled later");
+  });
 }
 
 /** The run ended by itself, or by someone else's Stop, before the stall's stop was done. The hold that this stop wrote
