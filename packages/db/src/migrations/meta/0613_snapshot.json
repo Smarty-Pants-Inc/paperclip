@@ -1,6 +1,6 @@
 {
-  "id": "4d087188-7987-442e-bb2a-1bdf503dba38",
-  "prevId": "fde9e37b-42fa-4682-be03-8d8113248118",
+  "id": "6fc733d1-5dc9-41e5-9d87-e0ee7e29025a",
+  "prevId": "ba05d10f-6e01-44ba-9e77-b876ea026827",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -44325,6 +44325,28 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" IN ('scheduled_retry', 'queued') AND \"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_retry_of_idx": {
+          "name": "heartbeat_runs_company_retry_of_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "retry_of_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
