@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
@@ -72,7 +72,8 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
       savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
-  return rows.filter(row => {
+  const backedOff: string[] = [];
+  const saving = rows.filter(row => {
     const recovery = readSystemRecovery(row);
     if (!recovery) return false;
     const check = row.checkKind === "exact_recovery_pending" && typeof row.checkAt === "number" && Number.isSafeInteger(row.checkAt)
@@ -88,7 +89,8 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       // It neither extends the save budget nor gets the exact-recovery start window.
       if (row.checkKind === "backoff") {
         const due = typeof row.checkAt === "string" && /^\d+$/.test(row.checkAt) ? Number(row.checkAt) : row.checkAt;
-        return typeof due === "number" && Number.isSafeInteger(due) && due > nowMs;
+        if (typeof due === "number" && Number.isSafeInteger(due) && due > nowMs) backedOff.push(row.runId);
+        return false;
       }
       // The save ended. Give only its due continuation the ordinary start window, measured from due time.
       return check !== null && check <= nowMs && nowMs - check < SAVED_WORK_RECOVERY_START_BOUND_MS;
@@ -98,6 +100,23 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
     return savedWorkRecoveryPending({ ...row, state: recovery.state, nextAttemptAt: recovery.nextAttemptAt,
       activeAt: typeof row.activeAt === "number" && Number.isFinite(row.activeAt) ? row.activeAt : null }, now);
   }).map(row => row.issueId);
+  return backedOff.length ? [...saving, ...await failureOwnedBlocks(db, companyId, backedOff)] : saving;
+}
+
+/** Fork: the scheduled check continues a task only while the run's failure still owns its Blocked status. A person or another
+ * decision can block the task anew meanwhile. That block is not the check's to lift, so it must show. The check asks the same. */
+async function failureOwnedBlocks(db: Db, companyId: string, runIds: string[]) {
+  const { failureOwnsBlock } = await import("./fresh-continuation-eligibility.js");
+  const { evidence } = issueRecoveryActions;
+  const rows = await db.select({ run: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt },
+    issue: { id: issues.id, status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId,
+      blockedTransitionAt: issues.blockedTransitionAt }, hold: issueRecoveryActions,
+  }).from(issueRecoveryActions).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds),
+      or(sql`${evidence}->>'runId' = ${heartbeatRuns.id}::text`, sql`${evidence}->>'sourceRunId' = ${heartbeatRuns.id}::text`)))
+    .where(eq(issueRecoveryActions.companyId, companyId));
+  return rows.filter(row => failureOwnsBlock(rows.filter(other => other.issue.id === row.issue.id && other.run.id === row.run.id)
+    .map(other => other.hold), row.issue, row.run)).map(row => row.issue.id);
 }
 
 // The summary projection and the direct probe need only existence. The graph

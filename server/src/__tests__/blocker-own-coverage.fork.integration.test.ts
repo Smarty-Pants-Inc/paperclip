@@ -675,7 +675,10 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "system",
       evidence: { systemRecovery: { state: "complete" } } });
-    await h.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, freshContinuationCheck: marker } })
+    // As the disposition pass leaves it: the hold names the Blocked status that its run's failure set.
+    const [issue] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+    await h.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, freshContinuationCheck: marker,
+      nativeFailureBlock: { runId: hold!.evidence.runId, statusVersion: Number(issue!.statusVersion) } } })
       .where(eq(issueRecoveryActions.id, hold!.id));
     return hold!;
   }
@@ -711,19 +714,27 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await expectNoBlockerCard(issueId, app, api);
   });
 
-  it("shows the blocker card once when the scheduled fresh-continuation check runs and cannot continue", async () => {
-    const { issueId, app, api, companyId } = await fileRecovery("complete");
+  it.each(["the board", "another agent"])("shows a block that a person set anew, for %s, while the first failure's check is still scheduled", async (owner) => {
+    const { issueId, app, api, companyId, reviewerId } = await fileRecovery("complete");
     const now = Date.now();
     const nextCheckAt = now + 3_000_000;
     await scheduleFreshCheck(issueId, { kind: "backoff", checks: 1, checkedAt: now, nextCheckAt });
     await expectNoBlockerCard(issueId, app, api);
+
+    await request(app).patch(`/api/issues/${issueId}`).send({ status: "backlog" }).expect(200);
+    await request(app).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: { owner: owner === "the board" ? "board" : { agentId: reviewerId }, action: "Wait for sign-off." } }).expect(200);
+    // The card about the block itself, once. A block on the board also has its own card, as on any other task.
+    const seen = async () => ({ state: (await request(app).get(`/api/issues/${issueId}`).expect(200)).body.blockerAttention.state,
+      cards: (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body.items
+        .filter((item: { dedupKey: string }) => item.dedupKey === `blocker:${issueId}`).length });
+    expect.soft(await seen()).toEqual({ state: "needs_attention", cards: 1 });
 
     const result = await continueHeldExecutions(h.db, new Date(nextCheckAt));
     expect(result).toMatchObject({ checked: 1, continued: 0 });
     const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     expect(hold!.evidence.freshContinuationCheck).toMatchObject({ kind: "person_owned",
       reason: "blocked_by_another_decision", nextCheckAt: nextCheckAt + 60 * 60_000 });
-    await expectOneBlockerCard(issueId, app, api);
+    expect.soft(await seen()).toEqual({ state: "needs_attention", cards: 1 });
     expect((await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))))
       .toHaveLength(1);
     expect(companyId).toBeTruthy();
