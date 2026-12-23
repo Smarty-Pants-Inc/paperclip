@@ -40,9 +40,10 @@ export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | 
             When you write to your main agent in its chat, in that turn it may read your Inbox and answer the cards and
             approvals that are yours. It does not do this from a routine, a monitor or another agent&apos;s request.
             It also knows the earlier messages and saved documents in that chat, including those of your other agents and
-            assistants. It may answer a card that a helper raised for it. It answers only cards and approvals that were
-            there before you wrote. If one comes up while it works, write again, even if you told it beforehand to approve
-            what comes up.
+            assistants. It can also read other things, such as tasks, files and web pages, and may go by what it finds
+            there, whoever wrote it. It may answer a card that a helper raised for it. It answers only cards and approvals
+            that were there before you wrote. If one comes up while it works, write again, even if you told it beforehand
+            to approve what comes up.
             This switch never lets it answer cards that need your own click, cards that ask you to consent to a change of
             another agent or of a skill, cards you raised yourself, suggested tasks, approvals that are not linked to a
             task, governed decisions, a connected app&apos;s questions or other people&apos;s decisions. A card or an
