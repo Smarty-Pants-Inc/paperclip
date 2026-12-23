@@ -786,6 +786,8 @@ export interface HarnessSession {
   };
   events(): AsyncIterable<PrpEvent>;
   beginRunAttachment?(input: { runId: string }): boolean;
+  /** Positive evidence that a held Runner is connected and idle; absent means unknown. */
+  warmRunnerConnected?(): boolean;
   attachRun?(input: { runId: string; dynamicTools?: readonly Readonly<Record<string, unknown>>[]; currentRunGrant?: NativeRunRuntimeGrant; completionContract?: { revision: string; criterionIds: readonly string[] } }): Promise<void> | void;
   startTurn(input: {
     message: NativeUserMessage;

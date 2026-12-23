@@ -436,6 +436,12 @@ import {
 } from "./native-runtime/index.js";
 
 import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
+import { liveWarmNativeSessionCandidate, liveWarmNativeSessionOnLease } from "./native-runtime/native-session-executor.js";
+import {
+  changedNativeConfigurationStampParts,
+  readNativeConfigurationStamp,
+  type PreparedIssueKey,
+} from "./native-runtime/warm-configuration-stamp.js";
 import {
   configuredEnvironmentProjection,
   configuredSecretEnvironment,
@@ -536,6 +542,7 @@ import {
   buildExecutionWorkspaceAdapterConfig,
   parseIssueAssigneeAdapterOverrides,
   gateProjectExecutionWorkspacePolicy,
+  issueExecutionWorkspaceModeForPersistedWorkspace,
   parseIssueExecutionWorkspaceSettings,
   resolveExecutionWorkspaceMode,
   selectEnvironmentExecutionWorkspaceSettings,
@@ -919,6 +926,49 @@ export function resolveHeartbeatSchedulingSuppression(
     return { suppressed: true, reason: "task_drain" };
   }
   return { suppressed: false, reason: null };
+}
+
+/** The issue values a live-reply fence expects after this run: what preparation
+ * read, except the columns this run itself wrote, verified against what it wrote. Null when any column moved
+ * for another reason: the entry then keeps no stamp and the next message takes the full path. */
+async function expectedIssueAfterOwnWrites(db: Db, input: {
+  companyId: string; issueId: string; prepared: Partial<Record<PreparedIssueKey, unknown>>;
+  ownWorkspaceId: string | null; ownWorkspaceMode: string | null; ownResponsibleUserId: string | null;
+}): Promise<{ values: Partial<Record<PreparedIssueKey, unknown>>; ownWrites: boolean } | null> {
+  const [after] = await db.select({
+    assigneeAdapterOverrides: issues.assigneeAdapterOverrides, executionWorkspaceSettings: issues.executionWorkspaceSettings,
+    executionPolicy: issues.executionPolicy, workspaceSelection: issues.workspaceSelection,
+    executionWorkspacePreference: issues.executionWorkspacePreference, executionWorkspaceId: issues.executionWorkspaceId,
+    projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId, assigneeAgentId: issues.assigneeAgentId,
+    conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration, responsibleUserId: issues.responsibleUserId,
+    workMode: issues.workMode, originKind: issues.originKind, originId: issues.originId, originRunId: issues.originRunId,
+  }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+  if (!after) return null;
+  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const prepared = input.prepared;
+  // This run's first workspace binding writes the id and, with it, exactly the preference "reuse_existing"
+  // and the settings' mode derived from the bound workspace (workspace-preparation.ts bindIssueToPersisted...).
+  const ownBinding = (prepared.executionWorkspaceId ?? null) === null && input.ownWorkspaceId !== null
+    && after.executionWorkspaceId === input.ownWorkspaceId;
+  const ownMode = issueExecutionWorkspaceModeForPersistedWorkspace(input.ownWorkspaceMode) ?? "agent_default";
+  const values: Partial<Record<PreparedIssueKey, unknown>> = { ...prepared };
+  let ownWrites = false;
+  for (const key of Object.keys(after) as Array<keyof typeof after>) {
+    if (!Object.hasOwn(prepared, key) || same(prepared[key], after[key])) continue;
+    const settingsModeOnly = key === "executionWorkspaceSettings" && parseObject(after[key]).mode === ownMode && same(
+      { ...parseObject(prepared[key]), mode: null }, { ...parseObject(after[key]), mode: null });
+    const own = ownBinding && (key === "executionWorkspaceId"
+        || (key === "executionWorkspacePreference" && after[key] === "reuse_existing") || settingsModeOnly)
+      || (key === "responsibleUserId" && (prepared[key] ?? null) === null && input.ownResponsibleUserId !== null
+        && after[key] === input.ownResponsibleUserId);
+    if (!own) return null;
+    values[key] = after[key];
+    ownWrites = true;
+  }
+  // The issue part may differ from admission only when every column it covers is compared here.
+  if (ownWrites && (Object.keys(after) as Array<keyof typeof after>).some(key => !Object.hasOwn(values, key))) return null;
+  return { values, ownWrites };
 }
 
 export function heartbeatService(
@@ -2255,6 +2305,9 @@ export function heartbeatService(
     let runScratch: HeartbeatRunScratch | null = null;
     let githubLauncherLocation:
       Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
+    // A warm return's read-only launcher probe, run off the critical path. Dispatch settles it (and
+    // re-stages on a miss) before anything can run the launchers; every exit drains it before release.
+    let githubLaunchersPending: { probed: Promise<boolean>; restage: () => Promise<void> } | undefined;
     let nativeSessionResumeScheduled = false;
     let restartClaimLapsed = false;
     // Set when a failed re-attach preparation handed this same run back to
@@ -2363,6 +2416,36 @@ export function heartbeatService(
     let providerTraceFinalized = false;
     let readFailureReportSecrets: () => string[] = () => [];
     let identityRedactor = createAgentIdentityRedactor();
+
+    // Live reply: this run's configuration stamp, read before any configuration read so a
+    // change during preparation is never recorded as the state it prepared under. When this process holds
+    // the conversation's open session, the same read gates its lease and prior run and decides the live path.
+    const liveIssueId = runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery ? null
+      : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    const liveCandidate = liveIssueId
+      ? liveWarmNativeSessionCandidate({ companyId: run.companyId, agentId: run.agentId, issueId: liveIssueId }) : null;
+    const readStamp = (gated: boolean) => liveIssueId ? readNativeConfigurationStamp(db, {
+      companyId: run.companyId, agentId: run.agentId, issueId: liveIssueId,
+      ...(gated && liveCandidate?.leaseId ? { leaseId: liveCandidate.leaseId, priorRunId: liveCandidate.priorRunId } : {}),
+    }).catch((err) => {
+      logger.warn({ err, runId: run.id }, "live reply configuration stamp read failed; full path");
+      return null;
+    }) : Promise.resolve(null);
+    let admissionStamp = await readStamp(liveCandidate !== null);
+    const liveWarm = liveCandidate && admissionStamp !== null && admissionStamp === liveCandidate.configurationStamp
+      ? liveCandidate : null;
+    if (liveCandidate && !liveWarm) {
+      // A failed live gate (lease or prior run) must not cost this full-path run its own stamp.
+      if (admissionStamp === null) admissionStamp = await readStamp(false);
+      logger.info({ runId: run.id, issueId: liveIssueId, priorRunId: liveCandidate.priorRunId,
+        changed: admissionStamp === null ? "gate" : changedNativeConfigurationStampParts(liveCandidate.configurationStamp, admissionStamp) },
+      "live reply: full path");
+    } else if (liveWarm) {
+      logger.info({ runId: run.id, issueId: liveIssueId, priorRunId: liveWarm.priorRunId, leaseId: liveWarm.leaseId },
+        "live reply: open session is live");
+    }
+    // The issue values this preparation resolved, as read (before model correction or normalization).
+    let preparedIssue: Partial<Record<PreparedIssueKey, unknown>> | undefined;
 
     try {
       const loadedAgent = await timePreparation("agent_read", () => getAgent(run.agentId));
@@ -2704,6 +2787,25 @@ export function heartbeatService(
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);
+      // The configuration fence compares these raw values; issueContext is read for the last time above.
+      if (issueContext) preparedIssue = {
+        assigneeAdapterOverrides: issueContext.assigneeAdapterOverrides ?? null,
+        executionWorkspaceSettings: issueContext.executionWorkspaceSettings,
+        executionPolicy: issueContext.executionPolicy,
+        executionWorkspacePreference: issueContext.executionWorkspacePreference,
+        executionWorkspaceId: issueContext.executionWorkspaceId,
+        projectId: issueContext.projectId,
+        projectWorkspaceId: issueContext.projectWorkspaceId,
+        assigneeAgentId: issueContext.assigneeAgentId,
+        conversationAgentId: issueContext.conversationAgentId,
+        conversationUserId: issueContext.conversationUserId,
+        conversationSessionGeneration: issueContext.conversationSessionGeneration,
+        responsibleUserId: issueContext.responsibleUserId,
+        workMode: issueContext.workMode,
+        originKind: issueContext.originKind,
+        originId: issueContext.originId,
+        originRunId: issueContext.originRunId,
+      };
       const modelCorrection = issueId && context.wakeReason === "task_retry"
         ? await timePreparation("issue_context", () => readRunPiChatModelCorrection(db, { run, issueId }))
         : null;
@@ -2734,6 +2836,7 @@ export function heartbeatService(
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
       const [taskWorkspaceIntentRow] = issueId && !externalProvider ? await timePreparation("workspace_context", () => db.select({ intent: issues.workspaceSelection }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))) : [];
+      if (preparedIssue && taskWorkspaceIntentRow) preparedIssue.workspaceSelection = taskWorkspaceIntentRow.intent;
       const contextProjectId = readNonEmptyString(context.projectId);
       const executionWorkspaceId = issueContext?.executionWorkspaceId;
       const boundSourceWorkspace = !externalProvider && executionWorkspaceId
@@ -3219,6 +3322,15 @@ export function heartbeatService(
       let preparedSession = await prepareSession();
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
+        // The live session's retained lease (S1): acquisition hands it over instead of re-proving the box.
+        ...(liveWarm?.leaseId && liveWarm.providerLeaseId && liveWarm.environmentId ? { liveWarmLease: {
+          leaseId: liveWarm.leaseId, providerLeaseId: liveWarm.providerLeaseId, environmentId: liveWarm.environmentId,
+          remoteCwd: liveWarm.remoteCwd, priorRunId: liveWarm.priorRunId,
+          // Re-proved at the handoff and before each resume retry, never admission's answer alone.
+          isLive: ((environmentId: string, providerLeaseId: string, priorRunId: string) =>
+            () => liveWarmNativeSessionOnLease({ environmentId, providerLeaseId, priorRunId }))(
+            liveWarm.environmentId, liveWarm.providerLeaseId, liveWarm.priorRunId),
+        } } : {}),
         task: {
           issueRef,
           issueId,
@@ -3616,7 +3728,15 @@ export function heartbeatService(
             responsibleUserId: responsibleUserId ?? "",
             scope: "github_credentials",
           })?.token ?? "",
+          // Native only: dispatch joins the verification before the provider session can run anything.
+          deferWarmVerification: agent.adapterType === "paperclip_runner",
         }));
+        if (githubLaunchers.deferred) {
+          // Timed through its own settlement; preparation continues meanwhile.
+          const probed = timePreparation("github_launchers", githubLaunchers.deferred.probe);
+          void probed.catch(() => undefined);
+          githubLaunchersPending = { probed, restage: githubLaunchers.deferred.restage };
+        }
         githubLauncherLocation = githubLaunchers.cleanupLocation;
         runtimeConfig = { ...runtimeConfig, env: githubLaunchers.env };
         secretKeys.add("PAPERCLIP_GITHUB_BROKER_TOKEN");
@@ -4026,8 +4146,35 @@ export function heartbeatService(
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
+        // The retained launchers' probe settles before dispatch, so nothing can run them unverified. A miss
+        // re-stages here, while this run still owns the box; a refusal fails the run as a launcher failure did.
+        if (githubLaunchersPending) {
+          const pending = githubLaunchersPending;
+          if (!(await pending.probed)) await timePreparation("github_launchers", pending.restage);
+          githubLaunchersPending = undefined;
+        }
+        // The configuration fence, run by the executor at this run's successful warm release. The expected
+        // issue values are the ones preparation read, plus only this run's verified own writes: its first
+        // workspace binding and its responsible-person initialization. The stamp is kept only when every
+        // issue column still holds those values, the saved task session names this run (its own publication),
+        // and every other part equals the admission read.
+        const fencedIssueId = liveIssueId, fenceAdmission = admissionStamp, fencePrepared = preparedIssue;
+        const ownWorkspaceId = persistedExecutionWorkspace?.id ?? null, ownWorkspaceMode = persistedExecutionWorkspace?.mode ?? null;
+        const ownResponsibleUserId = responsibleUserId;
+        const liveReply = fencedIssueId && fenceAdmission !== null && fencePrepared ? {
+          resolveConfigurationStamp: async () => {
+            const expected = await expectedIssueAfterOwnWrites(db, { companyId: run.companyId, issueId: fencedIssueId,
+              prepared: fencePrepared, ownWorkspaceId, ownWorkspaceMode, ownResponsibleUserId });
+            if (!expected) return null;
+            const fence = await readNativeConfigurationStamp(db, { companyId: run.companyId, agentId: run.agentId,
+              issueId: fencedIssueId, preparedIssue: expected.values, priorRunId: run.id });
+            const allowed = expected.ownWrites ? ["taskSession", "issue"] : ["taskSession"];
+            return fence !== null && changedNativeConfigurationStampParts(fenceAdmission, fence)
+              .every(part => allowed.includes(part)) ? fence : null;
+          },
+        } : undefined;
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
-          run, agent, options,
+          run, agent, options, liveReply,
           task: {
             issueRef,
             issueContext,
@@ -4566,6 +4713,8 @@ export function heartbeatService(
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       let latestRun: Awaited<ReturnType<typeof getRun>> | null = null;
       try {
+        // An exit before dispatch (Stop, pause or an error) never releases the box under an unsettled probe.
+        if (githubLaunchersPending) await githubLaunchersPending.probed.catch(() => false);
         await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => {
           retirementCleanupFailed = true;
           logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed");

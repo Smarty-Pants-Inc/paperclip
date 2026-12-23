@@ -2183,6 +2183,42 @@ async function tryInstallGitHubLauncherTemplates(input: {
   catch { throw new Error("Prepared GitHub operation launcher install returned invalid status"); }
 }
 
+type RetainedAnonymousLauncherInput = {
+  runId: string; target: AdapterExecutionTarget | null | undefined; env: Record<string, string>;
+  broker?: { url: string; token: string }; anonymous?: boolean; warmProcess?: { check: string };
+};
+
+/** This process's receipt for the same retained anonymous launchers (the warm hit's precondition). */
+function retainedAnonymousLauncherReceipt(input: RetainedAnonymousLauncherInput) {
+  const remote = input.target?.kind === "remote" ? input.target : null;
+  if (!remote || !input.anonymous || input.broker || remote.transport !== "sandbox" || remote.runnerTask || !input.warmProcess) return null;
+  const prior = anonymousLauncherReceipts.get(input.warmProcess);
+  return prior && prior.directory === githubOperationLauncherDirectory(input)
+    && prior.configuredPath === sanitizeRemoteExecutionEnv(input.env).PATH ? { remote, prior } : null;
+}
+
+/**
+ * The environment prepareGitHubOperationLaunchers returns on a verified warm hit, read without running
+ * the verification: null unless this process holds a receipt for the same retained anonymous launchers.
+ * It proves nothing about the box. A caller that uses it must settle verifyRetainedAnonymousLaunchers
+ * (or, when that is false, prepareGitHubOperationLaunchers with an equal result) before anything can run
+ * the launchers.
+ */
+export function retainedAnonymousLauncherEnvironment(input: RetainedAnonymousLauncherInput): Record<string, string> | null {
+  const receipt = retainedAnonymousLauncherReceipt(input);
+  return receipt ? { ...input.env, ...receipt.prior.env } : null;
+}
+
+/** The warm hit's verification alone: one read-only command (same process generation, same launcher
+ * files). True only when it verifies; it never stages, so it may overlap other preparation. */
+export async function verifyRetainedAnonymousLaunchers(input: RetainedAnonymousLauncherInput): Promise<boolean> {
+  const receipt = retainedAnonymousLauncherReceipt(input);
+  if (!receipt) return false;
+  const hit = await adapterExecutionTargetCommandRunner(receipt.remote).execute({ command: "sh", args: ["-c", receipt.prior.check],
+    cwd: receipt.remote.remoteCwd, timeoutMs: 15_000 }).catch(() => null);
+  return hit?.exitCode === 0 && !hit.timedOut && hit.stdout === "verified";
+}
+
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
@@ -2190,6 +2226,8 @@ export async function prepareGitHubOperationLaunchers(input: {
   anonymous?: boolean;
   /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
   warmProcess?: { check: string };
+  /** The caller's verifyRetainedAnonymousLaunchers already returned false: stage without repeating it. */
+  skipWarmProbe?: boolean;
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
@@ -2198,7 +2236,7 @@ export async function prepareGitHubOperationLaunchers(input: {
   const owner = retainable ? input.warmProcess : undefined;
   const configuredPath = retainable ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
   const prior = owner && anonymousLauncherReceipts.get(owner);
-  if (remote && prior && prior.directory === directory && prior.configuredPath === configuredPath) {
+  if (remote && prior && !input.skipWarmProbe && prior.directory === directory && prior.configuredPath === configuredPath) {
     const hit = await adapterExecutionTargetCommandRunner(remote).execute({ command: "sh", args: ["-c", prior.check],
       cwd: remote.remoteCwd, timeoutMs: 15_000 }).catch(() => null);
     if (hit?.exitCode === 0 && !hit.timedOut && hit.stdout === "verified") return { ...input.env, ...prior.env };

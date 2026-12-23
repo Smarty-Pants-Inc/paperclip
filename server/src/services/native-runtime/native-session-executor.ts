@@ -915,7 +915,38 @@ type WarmNativeSession = {
   afterIdleClose?: () => void;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastActivityAt: string;
+  /** Change-time invalidation (configuration, model, skill, secret or instruction change):
+   * the next message to this conversation takes the full start path, never the live branch. */
+  stale?: string;
+  /** The configuration stamp read at the admission of the run that last held this entry
+   * (warm-configuration-stamp.ts). The live branch requires an exact match at its own admission. */
+  configurationStamp?: string;
+  /** The environment lease row and sandbox directory of the run that last held this entry (live lease reuse). */
+  leaseId?: string;
+  remoteCwd?: string;
 };
+
+/** The live-branch fields a run's registration writes on its warm entry. Never clears `stale`. The stamp
+ * starts empty: only this run's own configuration fence (resolveConfigurationStamp, at its successful
+ * warm release) may set it. */
+function liveWarmEntryFields(target: AdapterExecutionTarget | null | undefined):
+  Pick<WarmNativeSession, "configurationStamp" | "leaseId" | "remoteCwd"> {
+  const remote = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask ? target : null;
+  return { configurationStamp: undefined, leaseId: remote?.leaseId ?? undefined, remoteCwd: remote?.remoteCwd };
+}
+
+/** Set the entry's stamp once this run's configuration fence resolves, only while the entry is still
+ * this registration's generation. Started at the successful warm release, after the turn published its
+ * task session; off the turn's path. A failure or a null fence leaves no stamp. */
+function stampWarmEntryAfterFence(sessionId: string, entry: WarmNativeSession, resolve: (() => Promise<string | null>) | undefined) {
+  if (!resolve) return;
+  const ownerToken = entry.ownerToken, runId = entry.runId;
+  void resolve().then(stamp => {
+    if (stamp !== null && warmNativeSessions.get(sessionId) === entry && entry.ownerToken === ownerToken && entry.runId === runId) {
+      entry.configurationStamp = stamp;
+    }
+  }, error => logger.warn({ err: error, runId }, "warm entry configuration fence failed; the next message takes the full path"));
+}
 
 const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
@@ -1185,6 +1216,75 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+
+/** Change-time invalidation: later messages to the matching conversations take the full start path.
+ * Holds even when no run is running; an entry stays stale until it is closed or replaced. */
+export function markWarmNativeSessionsStale(scope: { companyId: string; agentId?: string; issueId?: string }, reason: string): number {
+  let marked = 0;
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.companyId !== scope.companyId || (scope.agentId !== undefined && entry.agentId !== scope.agentId)
+      || (scope.issueId !== undefined && entry.issueId !== scope.issueId)) continue;
+    entry.stale ??= reason;
+    marked += 1;
+  }
+  return marked;
+}
+
+/** The conversation's open session when this process holds it idle, current and unclaimed, and its
+ * configuration stamp equals the one read at this message's admission; otherwise null.
+ * Only a hint for the live branch: the executor's own warm-entry claim remains the authority.
+ * `sessionId` is the warm scope key, not the normalized session id: never bind a run to it. */
+export type LiveWarmNativeSession = { sessionId: string; priorRunId: string; environmentId: string | null;
+  leaseId: string | null; providerLeaseId: string | null; remoteCwd: string | null };
+export function liveWarmNativeSession(scope: { companyId: string; agentId: string; issueId: string }, configurationStamp: string):
+  LiveWarmNativeSession | null {
+  const candidate = liveWarmNativeSessionCandidate(scope);
+  return candidate && candidate.configurationStamp === configurationStamp ? candidate : null;
+}
+
+/** Idle, unclaimed, current and not closing: the state a live reply may hand over. */
+function liveWarmEntryIdle(sessionId: string, entry: WarmNativeSession): boolean {
+  return !(entry.busy || entry.released || entry.stale !== undefined || entry.controllerDetachedForRestart
+    || entry.closeOnReleaseReason !== undefined || entry.retirementUnproven || entry.forbidUnsettledStop
+    || entry.preparingRunId !== undefined || entry.idleTimer === null || entry.checkpointInFlight !== undefined
+    || closingWarmNativeSessions.has(sessionId) || executingRunnerdSessionScopes.has(sessionId)
+    // A replacement with another session key reserves the owner scope and the physical ingress
+    // before it retires this entry: such an entry is not unclaimed.
+    || executingNativeOwnerScopes.has(entry.ownerScope)
+    || (entry.ingressOwner !== undefined
+      && executingNativeIngressAllocations.has(nativeWarmIngressAllocation(entry.ingressOwner.ingress))));
+}
+
+/** Re-proof at the live lease handoff (and before each resume retry): this process's warm entry that the
+ * prior run registered on this box is still idle, and its transport positively reports one authenticated
+ * Runner connection with nothing closing. Synchronous; false, or a session that cannot report,
+ * sends acquisition to the ordinary resume. */
+export function liveWarmNativeSessionOnLease(input: { environmentId: string; providerLeaseId: string; priorRunId: string }): boolean {
+  for (const [sessionId, entry] of warmNativeSessions) {
+    if (entry.runId !== input.priorRunId || entry.providerLeaseId !== input.providerLeaseId
+      || entry.environmentId !== input.environmentId) continue;
+    const connected = (entry.session as { warmRunnerConnected?: () => boolean }).warmRunnerConnected;
+    return liveWarmEntryIdle(sessionId, entry) && nativeSessionDiagnostics(entry.session)?.transportClosedItself() !== true
+      && typeof connected === "function" && connected.call(entry.session) === true;
+  }
+  return false;
+}
+
+/** The same idle, unclaimed, single owner as liveWarmNativeSession, with the stamp it was prepared under,
+ * before any stamp comparison: the admission read uses its lease and prior run as gates, then compares. */
+export function liveWarmNativeSessionCandidate(scope: { companyId: string; agentId: string; issueId: string }):
+  (LiveWarmNativeSession & { configurationStamp: string }) | null {
+  let live: (LiveWarmNativeSession & { configurationStamp: string }) | null = null;
+  for (const [sessionId, entry] of warmNativeSessions) {
+    if (entry.companyId !== scope.companyId || entry.agentId !== scope.agentId || entry.issueId !== scope.issueId) continue;
+    // More than one owner for one conversation is ambiguous: take the full path.
+    if (live) return null;
+    if (entry.configurationStamp === undefined || !liveWarmEntryIdle(sessionId, entry)) return null;
+    live = { sessionId, priorRunId: entry.runId, environmentId: entry.environmentId, leaseId: entry.leaseId ?? null,
+      providerLeaseId: entry.providerLeaseId ?? null, remoteCwd: entry.remoteCwd ?? null, configurationStamp: entry.configurationStamp };
+  }
+  return live;
+}
 // Launch/recovery identifies the OS process; session publication binds that receipt to the
 // authenticated Runner. A controller restart or replacement session never inherits a hint.
 const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();
@@ -12304,6 +12404,11 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   runnerInstanceId: string;
   /** Trusted task identity from the heartbeat orchestration. */
   conversationMode?: boolean;
+  /** This run's configuration fence (warm-configuration-stamp.ts): the stamp read again after the turn,
+   * non-null only when it matches the admission read (apart from this run's own task-session publication)
+   * and the values preparation resolved. Started at the successful warm release; the entry keeps the stamp
+   * only if it is still this registration's. */
+  resolveConfigurationStamp?: () => Promise<string | null>;
   /** Configured total turn bound; zero/unset is unlimited. */
   turnTimeoutMs?: number;
   leaseOwner?: string;
@@ -15351,6 +15456,7 @@ async function executePaperclipNativeSessionAttempt(
                     lastActivityAt: new Date().toISOString(),
                   });
                 const owner = warmNativeSessions.get(warmSessionId);
+                if (owner) Object.assign(owner, liveWarmEntryFields(input.runnerExecutionTarget));
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
                   collectStopped: input.instructionWorkingCopy.collectStopped,
@@ -16771,9 +16877,17 @@ async function executePaperclipNativeSessionAttempt(
             }
           }
         };
-      } else await timeController("warm_release", () => releaseWarmNativeSession(
-        warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, !retainSession,
-      ));
+      } else {
+        // The live-reply fence runs once the turn has settled and published its task session,
+        // so a first reply after a new chat or /new can match; it stamps only this registration's entry.
+        const releasedEntry = retainSession ? warmNativeSessions.get(warmSessionId) : undefined;
+        await timeController("warm_release", () => releaseWarmNativeSession(
+          warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, !retainSession,
+        ));
+        if (releasedEntry?.ownerToken === warmSessionOwnerToken && warmNativeSessions.get(warmSessionId) === releasedEntry) {
+          stampWarmEntryAfterFence(warmSessionId, releasedEntry, input.resolveConfigurationStamp);
+        }
+      }
       if (collectInstructions && !collectedByOwner) {
         await timeController("instruction_collection", collectStoppedWhileOwner(instructionCopy!.collectStopped));
       }
