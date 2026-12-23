@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, chatConversations, chatEndpoints, heartbeatRunEvents, heartbeatRuns, issueComments, issues, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, chatConversations, chatEndpoints, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -15,6 +15,8 @@ import { issueRoutes } from "../routes/issues.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { attentionService } from "../services/attention.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { policyRefusalBlocksAgentComment } from "../services/issue-comment-wakeup.js";
 import { issueService } from "../services/issues.js";
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
@@ -652,6 +654,50 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect(await lines(t)).toEqual(["OpenAI refused this text twice. The work goes on with Claude Opus 5.5."]);
       await expectOneConversation(t);
     }, 120_000);
+
+    /** A refused turn whose continuation fails before its own turn, as at a hand-over that did not come in time. The server's own
+     * recovery makes the next run. */
+    const failsAtItsStart = async (t: Seeded) => {
+      const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+      await t.db.update(agents).set({ runtimeConfig: { ...agent!.runtimeConfig, heartbeat: { ...agent!.runtimeConfig.heartbeat as object, maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
+      const [other] = await t.db.insert(issues).values({ companyId: t.companyId, projectId: t.projectId, title: "Other work", status: "in_progress", assigneeAgentId: t.agentId, responsibleUserId: t.owner }).returning();
+      const busy = randomUUID(), ofRun = (id: string) => eq(heartbeatRuns.id, id);
+      // Other work takes the agent's place, so that the continuation is still waiting when it fails.
+      t.gate.duringTurn = async () => { t.gate.duringTurn = undefined;
+        await t.db.insert(heartbeatRuns).values({ id: busy, companyId: t.companyId, agentId: t.agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } }); };
+      await t.run();
+      await t.heartbeat.dispatchPendingNativeStatusWakeups();
+      const lost = (await t.runs()).at(-1)!, code = "native_warm_owner_handover_timeout", stamp = new Date();
+      expect(lost).toMatchObject({ status: "queued", contextSnapshot: { issueId: t.issueId, nativeStatusWakeIntentId: expect.any(String) } });
+      await t.db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", nativeIssueId: t.issueId, nativePhase: "terminal_failure", startedAt: stamp, finishedAt: stamp, errorCode: code, error: code }).where(ofRun(lost.id));
+      await t.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: stamp }).where(eq(agentWakeupRequests.id, lost.wakeupRequestId!));
+      await t.db.insert(nativeRunFinalizations).values({ runId: lost.id, companyId: t.companyId, issueId: t.issueId, phase: "terminal_failure", failureCode: code, recoveryState: "blocked" });
+      await t.db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, t.issueId));
+      const recovery = await ensureFreshContinuation(t.db, { companyId: t.companyId, runId: lost.id, trigger: "recovery_refused" });
+      expect(recovery, JSON.stringify(recovery)).toMatchObject({ kind: "continued" });
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(ofRun(busy));
+      for (let round = 0; round < 3; round++) { await t.heartbeat.resumeQueuedRuns(); await t.heartbeat.drainActiveRunExecutions(); await deliverReconciledExecutions(t.db, t.heartbeat.wakeup); }
+      const recovered = (await t.runs()).find(run => run.retryOfRunId === lost.id)!;
+      expect(recovered.contextSnapshot?.nativeStatusWakeIntentId).toBeUndefined();
+      return recovered;
+    };
+
+    it.each([["the change of model was written before it", OPUS, undefined, [OPUS, OPUS], [SONNET], "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5."],
+      ["it comes between OpenAI's first flag and the second", SOL, "I looked at the files.", [SOL, SOL], [SOL, OPUS], "OpenAI refused this text twice. The work goes on with Claude Opus 5.5."]] as const)(
+      "the continuation fails at its start and the server's own recovery makes the next run, %s: one change of model, and no refused model is asked again", async (_name, first, speaksFirst, before, after, line) => {
+        const t = await begin(first, [first]);
+        t.gate.speaksFirst = speaksFirst;
+        const recovered = await failsAtItsStart(t);
+        expect(models(t)).toEqual([...before, ...after]);
+        expect(t.turns[before.length]!.runId).toBe(recovered.id);
+        expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+        expect(await lines(t)).toEqual([line]);
+        expect((await task(t)).status).not.toBe("blocked");
+        // One conversation: every turn went on in the first one's. The run that failed never had one.
+        expect(t.turns.slice(1).every(turn => turn.how === "recovered")).toBe(true);
+        expect(new Set((await t.runs()).filter(run => t.turns.some(turn => turn.runId === run.id)).map(run => run.nativeSessionId)).size).toBe(1);
+      }, 120_000);
 
     it("a person presses Retry after the server ended there: also in the new conversation that this Retry begins", async () => {
       const t = await refusedAfterCalls();
