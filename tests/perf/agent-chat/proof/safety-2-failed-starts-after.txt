@@ -1,0 +1,269 @@
+Failed starts of the test server: how long each run takes, and what it leaves running or listening.
+Commit: 4d15a405249437b7977e74d3f199dcf0c2dcc0a6
+Test: 6a7fb218bcf55203eea51ebec38b7024b3bbaf5d587866befd7c56bd1bd2122f  tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+Linux; Playwright 1.62.1; Google Chrome for Testing 151.0.7922.34
+Run as a non-root user. Absolute checkout prefixes, temporary folder names, the test runner's own flags and trailing spaces omitted.
+Network and processes: a new network and process namespace for each run; interfaces: lo dummy0
+Default route: dummy0 (dummy interface, no peer)
+Routes: 2
+Node: 24.22.1
+
+Summary:
+1. The server exits early: ended by itself after 0.7 s, exit 1; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+2. tsx is missing: ended by itself after 0.8 s, exit 1; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+3. The server never gets ready, at the test's own limit of 20 minutes: ended by itself after 1200.5 s, exit 1; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+4. The server program starts and does nothing, with a limit of 30 seconds: ended by itself after 30.2 s, exit 1; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+5. The limit ends the test while a browser run is going, with a limit of 26 seconds: ended by itself after 26.8 s, exit 1; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+
+== 1. The server exits early ==
+How: PATH is an empty folder, so tsx finds no node and stops at once. The run gets 60 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:57:40Z
+✖ agent chat startup browser spec (594.913913ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 681.338463
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:98:1
+✖ agent chat startup browser spec (594.913913ms)
+  Error: The local_trusted server stopped before it was ready
+      at file://tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:78:30
+RESULT: ended by itself after 0.7 s, exit 1
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:57:41Z
+
+== 2. tsx is missing ==
+How: server/node_modules/.bin/tsx is moved away. The run gets 60 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:57:41Z
+✖ agent chat startup browser spec (651.333878ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 742.813264
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:98:1
+✖ agent chat startup browser spec (651.333878ms)
+  Error: spawn server/node_modules/.bin/tsx ENOENT
+      at ChildProcess._handle.onexit (node:internal/child_process:316:19)
+      at onErrorNT (node:internal/child_process:554:16)
+      at process.processTicksAndRejections (node:internal/process/task_queues:90:21) {
+    errno: -2,
+    code: 'ENOENT',
+    syscall: 'spawn server/node_modules/.bin/tsx',
+    path: 'server/node_modules/.bin/tsx',
+    spawnargs: [ 'src/index.ts' ]
+  }
+RESULT: ended by itself after 0.8 s, exit 1
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:57:42Z
+
+== 3. The server never gets ready, at the test's own limit of 20 minutes ==
+How: The first node on PATH is a two-line script: PORT=45999 exec <the real node> "$@". The real server runs, on a port the test does not ask. The run gets 1290 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:58:39Z
+✖ agent chat startup browser spec (1200326.02132ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 0
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1200426.179029
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:98:1
+✖ agent chat startup browser spec (1200326.02132ms)
+  'test timed out after 1200000ms'
+RESULT: ended by itself after 1200.5 s, exit 1
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T02:18:39Z
+
+== 4. The server program starts and does nothing, with a limit of 30 seconds ==
+How: The first node on PATH is a two-line script: exec sleep 100000. The test file is a copy with only its limit changed: sed "s/timeout: 1_200_000/timeout: 30_000/". The run gets 60 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/short-limit.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:57:42Z
+✖ agent chat startup browser spec (30074.488507ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 0
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 30156.089528
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:98:1
+✖ agent chat startup browser spec (30074.488507ms)
+  'test timed out after 30000ms'
+RESULT: ended by itself after 30.2 s, exit 1
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:58:12Z
+
+== 5. The limit ends the test while a browser run is going, with a limit of 26 seconds ==
+How: The test file is a copy with only its limit changed: sed "s/timeout: 1_200_000/timeout: 26_000/". The run gets 120 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/short-limit.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:58:12Z
+▶ agent chat startup browser spec
+  ✔ the browser spec refuses ?host= before any write (3391.226652ms)
+  ✔ without a saved chat the browser spec needs a database before any write (1845.143115ms)
+  ✔ the browser spec refuses a name that does not end in _test before any write (2389.676063ms)
+  ✔ the browser spec refuses another host before any write (1722.660856ms)
+  ✔ the browser spec refuses a malformed address before any write (1568.277241ms)
+  ✖ the browser spec seeds without printing a database notice (3495.972226ms)
+  ✖ even with a saved chat the browser spec refuses ?host= before any write (18.310742ms)
+  ✖ a full-history read with an empty query fails "cold long chat" (2.971524ms)
+  ✖ a full-history read with an empty query fails "older comment link" (0.318439ms)
+  ✖ a dropped reply prints no agent key, and the key is revoked (3.246291ms)
+  ✖ a lost 201 response from key creation still leaves the new key revoked (10.023772ms)
+✖ agent chat startup browser spec (26682.687672ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 5
+ℹ fail 6
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 26770.179165
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:152:11
+✖ the browser spec seeds without printing a database notice (3495.972226ms)
+  Error [AbortError]: The operation was aborted
+      at abortChildProcess (node:child_process:776:27)
+      at AbortSignal.onAbortListener (node:child_process:847:7)
+      at [nodejs.internal.kHybridDispatch] (node:internal/event_target:869:20)
+      at AbortSignal.dispatchEvent (node:internal/event_target:810:26)
+      at runAbort (node:internal/abort_controller:561:10)
+      at abortSignal (node:internal/abort_controller:525:3)
+      at AbortController.abort (node:internal/abort_controller:580:5)
+      at #cancel (node:internal/test_runner/test:1090:26)
+      at Test.run (node:internal/test_runner/test:1435:23)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    code: 'ABORT_ERR',
+    [cause]: AbortError: This operation was aborted
+        at new DOMException (node:internal/per_context/domexception:76:18)
+        at AbortController.abort (node:internal/abort_controller:579:18)
+        at #cancel (node:internal/test_runner/test:1090:26)
+        at Test.run (node:internal/test_runner/test:1435:23)
+        at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:157:11
+✖ even with a saved chat the browser spec refuses ?host= before any write (18.310742ms)
+  Error [AbortError]: The operation was aborted
+      at abortChildProcess (node:child_process:776:27)
+      at onAbortListener (node:child_process:847:7)
+      at process.processTicksAndRejections (node:internal/process/task_queues:85:11) {
+    code: 'ABORT_ERR',
+    [cause]: AbortError: This operation was aborted
+        at new DOMException (node:internal/per_context/domexception:76:18)
+        at AbortController.abort (node:internal/abort_controller:579:18)
+        at #cancel (node:internal/test_runner/test:1090:26)
+        at Test.run (node:internal/test_runner/test:1435:23)
+        at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:159:73
+✖ a full-history read with an empty query fails "cold long chat" (2.971524ms)
+  Error: ENOENT: no such file or directory, open '<temporary folder>/open.json'
+      at readFileSync (node:fs:483:20)
+      at TestContext.<anonymous> (file://tests/perf/agent-chat/short-limit.integration.test.mjs:160:44)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.start (node:internal/test_runner/test:1262:17)
+      at TestContext.test (node:internal/test_runner/test:400:20)
+      at TestContext.<anonymous> (file://tests/perf/agent-chat/short-limit.integration.test.mjs:159:73)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+    errno: -2,
+    code: 'ENOENT',
+    syscall: 'open',
+    path: '<temporary folder>/open.json'
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:159:73
+✖ a full-history read with an empty query fails "older comment link" (0.318439ms)
+  Error: ENOENT: no such file or directory, open '<temporary folder>/open.json'
+      at readFileSync (node:fs:483:20)
+      at TestContext.<anonymous> (file://tests/perf/agent-chat/short-limit.integration.test.mjs:160:44)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.start (node:internal/test_runner/test:1262:17)
+      at TestContext.test (node:internal/test_runner/test:400:20)
+      at TestContext.<anonymous> (file://tests/perf/agent-chat/short-limit.integration.test.mjs:159:73)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+    errno: -2,
+    code: 'ENOENT',
+    syscall: 'open',
+    path: '<temporary folder>/open.json'
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:170:11
+✖ a dropped reply prints no agent key, and the key is revoked (3.246291ms)
+  Error [AbortError]: The operation was aborted
+      at abortChildProcess (node:child_process:776:27)
+      at onAbortListener (node:child_process:847:7)
+      at process.processTicksAndRejections (node:internal/process/task_queues:85:11) {
+    code: 'ABORT_ERR',
+    [cause]: AbortError: This operation was aborted
+        at new DOMException (node:internal/per_context/domexception:76:18)
+        at AbortController.abort (node:internal/abort_controller:579:18)
+        at #cancel (node:internal/test_runner/test:1090:26)
+        at Test.run (node:internal/test_runner/test:1435:23)
+        at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:185:11
+✖ a lost 201 response from key creation still leaves the new key revoked (10.023772ms)
+  Error [AbortError]: The operation was aborted
+      at abortChildProcess (node:child_process:776:27)
+      at onAbortListener (node:child_process:847:7)
+      at process.processTicksAndRejections (node:internal/process/task_queues:85:11) {
+    code: 'ABORT_ERR',
+    [cause]: AbortError: This operation was aborted
+        at new DOMException (node:internal/per_context/domexception:76:18)
+        at AbortController.abort (node:internal/abort_controller:579:18)
+        at #cancel (node:internal/test_runner/test:1090:26)
+        at Test.run (node:internal/test_runner/test:1435:23)
+        at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:98:1
+✖ agent chat startup browser spec (26682.687672ms)
+  'test timed out after 26000ms'
+RESULT: ended by itself after 26.8 s, exit 1
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:58:39Z

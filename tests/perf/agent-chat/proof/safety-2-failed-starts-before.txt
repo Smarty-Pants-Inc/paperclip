@@ -1,0 +1,281 @@
+Failed starts of the test server: how long each run takes, and what it leaves running or listening.
+Commit: c7c99aad1e82a9fad0ff907381c25da389d4bb5a
+Test: 460bd8ecd9eeeb7c6ccc3c272861eb0069a04fab1b433b147f7b74ceb25434a5  tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+Linux; Playwright 1.62.1; Google Chrome for Testing 151.0.7922.34
+Run as a non-root user. Absolute checkout prefixes, temporary folder names, the test runner's own flags and trailing spaces omitted.
+Network and processes: a new network and process namespace for each run; interfaces: lo dummy0
+Default route: dummy0 (dummy interface, no peer)
+Routes: 2
+Node: 24.22.1
+
+Summary:
+1. The server exits early: still running after 60 s; 1 TCP listeners open then; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+2. tsx is missing: still running after 60 s; 1 TCP listeners open then; at the end 0 processes, 0 TCP listeners and 0 temporary folders left
+3. The server never gets ready, at the test's own limit of 20 minutes: still running after 1290 s; 2 TCP listeners open then; at the end 2 processes, 1 TCP listeners and 0 temporary folders left
+4. The server program starts and does nothing, with a limit of 30 seconds: still running after 60 s; 1 TCP listeners open then; at the end 1 processes, 0 TCP listeners and 0 temporary folders left
+5. The limit ends the test while a browser run is going, with a limit of 26 seconds: ended by itself after 32.2 s, exit 1; at the end 0 processes, 0 TCP listeners and 1 temporary folders left
+
+== 1. The server exits early ==
+How: PATH is an empty folder, so tsx finds no node and stops at once. The run gets 60 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:54:04Z
+✖ agent chat startup browser spec (567.459739ms)
+RESULT: still running after 60 s
+Processes still running:
+       12       1 node --test --test-reporter=spec --test-name-pattern=agent chat startup browser spec tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+       19      12 node [test runner flags] tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners still open: 1
+  LISTEN 0      511    127.0.0.1:39543 *:* users:(("MainThread",pid=19,fd=24))
+(Stopping the test process)
+
+Interrupted while running:
+
+⚠ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:1:1)
+✖ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (59991.18932ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 59994.847185
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:81:1
+✖ agent chat startup browser spec (567.459739ms)
+  Error: The local_trusted server stopped before it was ready
+      at file://tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:76:35
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:1:1
+✖ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (59991.18932ms)
+  'Promise resolution is still pending but the event loop has already resolved'
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:55:05Z
+
+== 2. tsx is missing ==
+How: server/node_modules/.bin/tsx is moved away. The run gets 60 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:55:05Z
+✖ agent chat startup browser spec (493.214475ms)
+RESULT: still running after 60 s
+Processes still running:
+       12       1 node --test --test-reporter=spec --test-name-pattern=agent chat startup browser spec tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+       19      12 node [test runner flags] tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners still open: 1
+  LISTEN 0      511    127.0.0.1:42193 *:* users:(("MainThread",pid=19,fd=24))
+(Stopping the test process)
+
+Interrupted while running:
+
+⚠ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:1:1)
+✖ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (59994.378636ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 1
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 59998.194509
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:81:1
+✖ agent chat startup browser spec (493.214475ms)
+  Error: spawn server/node_modules/.bin/tsx ENOENT
+      at ChildProcess._handle.onexit (node:internal/child_process:316:19)
+      at onErrorNT (node:internal/child_process:554:16)
+      at process.processTicksAndRejections (node:internal/process/task_queues:90:21) {
+    errno: -2,
+    code: 'ENOENT',
+    syscall: 'spawn server/node_modules/.bin/tsx',
+    path: 'server/node_modules/.bin/tsx',
+    spawnargs: [ 'src/index.ts' ]
+  }
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:1:1
+✖ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (59994.378636ms)
+  'Promise resolution is still pending but the event loop has already resolved'
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:56:07Z
+
+== 3. The server never gets ready, at the test's own limit of 20 minutes ==
+How: The first node on PATH is a two-line script: PORT=45999 exec <the real node> "$@". The real server runs, on a port the test does not ask. The run gets 1290 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T02:18:40Z
+✖ agent chat startup browser spec (1200064.212288ms)
+RESULT: still running after 1290 s
+Processes still running:
+       12       1 node --test --test-reporter=spec --test-name-pattern=agent chat startup browser spec tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+       19      12 node [test runner flags] tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+       55      19 node server/node_modules/.bin/../tsx/dist/cli.mjs src/index.ts
+       71      55 node --require node_modules/.pnpm/tsx@4.23.15/node_modules/tsx/dist/preflight.cjs --import file://node_modules/.pnpm/tsx@4.23.15/node_modules/tsx/dist/loader.mjs src/index.ts
+TCP listeners still open: 2
+  LISTEN 0      511    127.0.0.1:45999 *:* users:(("MainThread",pid=71,fd=29))
+  LISTEN 0      511    127.0.0.1:37087 *:* users:(("MainThread",pid=19,fd=24))
+(Stopping the test process)
+
+Interrupted while running:
+
+⚠ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:1:1)
+✖ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (1289973.766746ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 0
+ℹ fail 0
+ℹ cancelled 2
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1289979.938236
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:81:1
+✖ agent chat startup browser spec (1200064.212288ms)
+  'test timed out after 1200000ms'
+
+test at tests/perf/agent-chat/agent-chat-startup.integration.test.mjs:1:1
+✖ tests/perf/agent-chat/agent-chat-startup.integration.test.mjs (1289973.766746ms)
+  'Promise resolution is still pending but the event loop has already resolved'
+Processes left:
+       55       1 node server/node_modules/.bin/../tsx/dist/cli.mjs src/index.ts
+       71      55 node --require node_modules/.pnpm/tsx@4.23.15/node_modules/tsx/dist/preflight.cjs --import file://node_modules/.pnpm/tsx@4.23.15/node_modules/tsx/dist/loader.mjs src/index.ts
+TCP listeners left: 1
+  LISTEN 0      511    127.0.0.1:45999 *:* users:(("MainThread",pid=71,fd=29))
+Temporary folders left: 0
+End UTC: 2026-12-23T02:40:11Z
+
+== 4. The server program starts and does nothing, with a limit of 30 seconds ==
+How: The first node on PATH is a two-line script: exec sleep 100000. The test file is a copy with only its limit changed: sed "s/timeout: 1_200_000/timeout: 30_000/". The run gets 60 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/short-limit.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:56:07Z
+✖ agent chat startup browser spec (30059.842391ms)
+RESULT: still running after 60 s
+Processes still running:
+       12       1 node --test --test-reporter=spec --test-name-pattern=agent chat startup browser spec tests/perf/agent-chat/short-limit.integration.test.mjs
+       19      12 node [test runner flags] tests/perf/agent-chat/short-limit.integration.test.mjs
+       55      19 sleep 100000
+TCP listeners still open: 1
+  LISTEN 0      511    127.0.0.1:40169 *:* users:(("MainThread",pid=19,fd=24))
+(Stopping the test process)
+
+Interrupted while running:
+
+⚠ tests/perf/agent-chat/short-limit.integration.test.mjs (tests/perf/agent-chat/short-limit.integration.test.mjs:1:1)
+✖ tests/perf/agent-chat/short-limit.integration.test.mjs (59995.528183ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 0
+ℹ fail 0
+ℹ cancelled 2
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 59999.306645
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:81:1
+✖ agent chat startup browser spec (30059.842391ms)
+  'test timed out after 30000ms'
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:1:1
+✖ tests/perf/agent-chat/short-limit.integration.test.mjs (59995.528183ms)
+  'Promise resolution is still pending but the event loop has already resolved'
+Processes left:
+       55       1 sleep 100000
+TCP listeners left: 0
+Temporary folders left: 0
+End UTC: 2026-12-23T01:57:08Z
+
+== 5. The limit ends the test while a browser run is going, with a limit of 26 seconds ==
+How: The test file is a copy with only its limit changed: sed "s/timeout: 1_200_000/timeout: 26_000/". The run gets 120 s.
+Command: node --test --test-reporter=spec "--test-name-pattern=agent chat startup browser spec" tests/perf/agent-chat/short-limit.integration.test.mjs
+TCP listeners before start: 0
+Start UTC: 2026-12-23T01:57:08Z
+▶ agent chat startup browser spec
+  ✔ the browser spec refuses ?host= before any write (3722.266249ms)
+  ✔ without a saved chat the browser spec needs a database before any write (1513.34755ms)
+  ✔ the browser spec refuses a name that does not end in _test before any write (1785.231176ms)
+  ✔ the browser spec refuses another host before any write (1529.651881ms)
+  ✔ the browser spec refuses a malformed address before any write (1350.180982ms)
+  ✖ the browser spec seeds without printing a database notice (3654.936339ms)
+  ✖ even with a saved chat the browser spec refuses ?host= before any write (629.422763ms)
+✖ agent chat startup browser spec (26852.709617ms)
+✖ a full-history read with an empty query fails "cold long chat" (0.39857ms)
+✖ a full-history read with an empty query fails "older comment link" (1.274098ms)
+✖ a dropped reply prints no agent key, and the key is revoked (5219.72938ms)
+✖ a lost 201 response from key creation still leaves the new key revoked (0.630006ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 5
+ℹ fail 5
+ℹ cancelled 2
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 32169.612588
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:137:11
+✖ the browser spec seeds without printing a database notice (3654.936339ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   code: 1,
+  +   passed: false,
+  -   code: 0,
+  -   passed: true,
+      printsNotice: false
+    }
+
+      at TestContext.<anonymous> (file://tests/perf/agent-chat/short-limit.integration.test.mjs:139:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (file://tests/perf/agent-chat/short-limit.integration.test.mjs:137:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { code: 1, passed: false, printsNotice: false },
+    expected: { code: 0, passed: true, printsNotice: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:142:11
+✖ even with a saved chat the browser spec refuses ?host= before any write (629.422763ms)
+  'test did not finish before its parent and was cancelled'
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:81:1
+✖ agent chat startup browser spec (26852.709617ms)
+  'test timed out after 26000ms'
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:144:73
+✖ a full-history read with an empty query fails "cold long chat" (0.39857ms)
+  'test could not be started because its parent finished'
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:144:73
+✖ a full-history read with an empty query fails "older comment link" (1.274098ms)
+  'test could not be started because its parent finished'
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:155:11
+✖ a dropped reply prints no agent key, and the key is revoked (5219.72938ms)
+  'test could not be started because its parent finished'
+
+test at tests/perf/agent-chat/short-limit.integration.test.mjs:170:11
+✖ a lost 201 response from key creation still leaves the new key revoked (0.630006ms)
+  'test could not be started because its parent finished'
+RESULT: ended by itself after 32.2 s, exit 1
+Processes left:
+TCP listeners left: 0
+Temporary folders left: 1
+End UTC: 2026-12-23T01:57:40Z
