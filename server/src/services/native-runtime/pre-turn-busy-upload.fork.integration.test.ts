@@ -489,11 +489,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     if (!readFailed) {
       expect(t.boxes.has(box!)).toBe(true);
       // A start that is proven unused leaves the box as it was: the same one goes on. Once that start's files were read out of the box and
-      // saved, the box stays put away, and the task goes on in a second one. When Retry is pressed during that, either can come first.
+      // saved, the box stays put away, and the task goes on in a second one. When Retry is pressed during that, either can come first, and
+      // a save can also have found nothing new and be the one before: then the same box can go on as well.
       const [saved] = await t.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(eq(workspaceOperations.companyId, t.companyId),
         eq(workspaceOperations.heartbeatRunId, failed.id), eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"))).limit(1);
-      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId && !(racing && saved);
-      expect(t.boxes.size, saved ? "after a save" : "without a save").toBe(sameBox ? 1 : 2);
+      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId;
+      expect(sameBox && racing && saved ? [1, 2] : [sameBox ? 1 : 2], saved ? "after a save" : "without a save").toContain(t.boxes.size);
     }
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
