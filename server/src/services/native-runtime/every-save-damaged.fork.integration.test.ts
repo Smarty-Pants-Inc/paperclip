@@ -57,7 +57,7 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   }, 300_000);
 
   // The sandbox can be there, with the only copy of the turn: "expired" and a failed check don't say that it is gone.
-  boxIt.each([["answers its wake with expired", "expired"], ["fails its check", "mismatch"]] as const)("asks a sandbox that %s again, and answers in a new conversation when the wait is over", async (_how, wake) => {
+  boxIt.each([["answers its wake with expired", "expired"], ["fails its check", "mismatch"], ["does not start", "refused"]] as const)("asks a sandbox that %s again, and answers in a new conversation when the wait is over", async (_how, wake) => {
     const t = await neverSaved(), usual = { ...onlyCopyWait };
     try {
       const [box] = [...t.boxes.keys()];

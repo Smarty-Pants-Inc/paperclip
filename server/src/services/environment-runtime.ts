@@ -2529,8 +2529,14 @@ function createSandboxEnvironmentDriver(
           }) : null;
           const unretiredOwnerPlan = await planForOwner();
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
+          const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
           let confirmedAbsent = false;
+          const askedSince = Date.now();
+          let noSaveForReplacement = false;
+          // Fork: without a run nobody waits here, and a provider that can't be asked never says that a sandbox is gone.
+          const canWait = () => input.adapterType === "paperclip_runner" && input.heartbeatRunId !== null
+            && pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease");
           let lastRun: Awaited<ReturnType<typeof resumeLeaseLastRun>> | undefined;
           const reusableLeaseProviderId = reusableLease.providerLeaseId;
           const askToResume = (timeoutMs: number): Promise<PluginEnvironmentResumeLeaseResult> => pluginWorkerManager.call(
@@ -2633,13 +2639,19 @@ function createSandboxEnvironmentDriver(
             if (error instanceof EnvironmentProviderUnavailableError) throw error;
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
-            replacementPlan = await reusableSandboxReplacementPlan({
+            const planFor = (providerCannotStart: boolean) => reusableSandboxReplacementPlan({
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
               executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause: error,
-              providerCannotStart: idleStartWaitSpent,
+              providerCannotStart,
               // Fork: a failed resume cannot waive the outstanding writer's save.
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
+            replacementPlan = await planFor(idleStartWaitSpent);
+            // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then kept as it is.
+            if (!replacementPlan && canWait()) {
+              replacementPlan = await planFor(true);
+              noSaveForReplacement = replacementPlan !== null;
+            }
             if (!replacementPlan) {
               throw new ReusableSandboxResumeError({
                 provider: parsed.config.provider,
@@ -2652,15 +2664,40 @@ function createSandboxEnvironmentDriver(
             replacingUnretiredOwner = !!unretiredOwner;
             replacementReason = "resume_failed";
           }
+          let destroyed: Promise<boolean> | undefined;
+          const seenDestroyed = () => destroyed ??= sandboxSeenDestroyed(reusableLease, () => pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
+            ? pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
+                driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
+                issueId: input.issueId, config: workerConfig, providerLeaseId: reusableLease.providerLeaseId!,
+                leaseMetadata: reusableLease.metadata ?? {},
+              }, 15_000) : undefined);
+          // Fork: a sandbox that is not proven gone is asked again, for ten minutes at most, while only it holds something of the conversation.
+          let waitIsOver = false;
+          const waitForSandbox = async (isStillNeeded?: () => Promise<boolean>) => {
+            if (!input.heartbeatRunId || waitIsOver) return;
+            const waited = await waitForOnlyCopy(db, { lease: reusableLease, runId: input.heartbeatRunId, askedSince, isStillNeeded,
+              isDestroyed: () => (destroyed = undefined, seenDestroyed()),
+              ask: async () => {
+                const resumed = await askToResume(60_000);
+                return resumed.providerLeaseId ? await recordSnapshotRestoredResume(reusableLease, resumed) : null;
+              } });
+            waitIsOver = true;
+            if (typeof waited === "object") {
+              providerLease = waited;
+              replacementReason = undefined;
+              replacementPlan = null;
+              replacingUnretiredOwner = false;
+            }
+          };
+          if (!providerLease && askedForResume && canWait()) {
+            // Fork: no older save counts yet while the newest answer is only in that sandbox (last-saved-turn.fork.ts).
+            const { newestAnswerIsOnlyInSandbox } = await import("./native-runtime/last-saved-turn.fork.js");
+            const isStillNeeded = () => newestAnswerIsOnlyInSandbox(db, reusableLease);
+            if (noSaveForReplacement && !await seenDestroyed()) await waitForSandbox();
+            else if (await isStillNeeded() && !await seenDestroyed()) await waitForSandbox(isStillNeeded);
+          }
+          if (noSaveForReplacement) savedConversationLost = !providerLease && !await anySaveOpens(db, reusableLease);
           if (!providerLease && replacementReason !== "resume_failed") {
-            let destroyed: Promise<boolean> | undefined;
-            const seenDestroyed = () => destroyed ??= sandboxSeenDestroyed(reusableLease, () =>
-              pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
-                ? pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
-                    driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
-                    issueId: input.issueId, config: workerConfig, providerLeaseId: reusableLease.providerLeaseId!,
-                    leaseMetadata: reusableLease.metadata ?? {},
-                  }, 15_000) : undefined);
             // Fork: an expired reply is not authority to destroy the only
             // copy of a newer turn, even when an older save verifies.
             const backup = input.adapterType === "paperclip_runner"
@@ -2685,20 +2722,11 @@ function createSandboxEnvironmentDriver(
             ) {
               // Fork: a sandbox that its provider sees destroyed holds nothing that a refusal could protect. No save opens either, so
               // the start gets another sandbox and answers in a new conversation. One that is not proven gone may hold the only copy:
-              // it is asked again, for ten minutes at most, and is then kept as it is. Refused for good, nobody would ever answer.
+              // it is waited for, and is then kept as it is. Refused for good, nobody would ever answer.
               if (!await seenDestroyed()) {
-                // Without a run nobody waits here, and a provider that can't be asked never says that a sandbox is gone.
-                if (!input.heartbeatRunId || !pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease"))
-                  throw new RunnerHarnessBackupUnavailableError(reusableLease.providerLeaseId);
-                const waited = await waitForOnlyCopy(db, { lease: reusableLease, runId: input.heartbeatRunId, isDestroyed: () => (destroyed = undefined, seenDestroyed()),
-                  ask: async () => {
-                    const resumed = await askToResume(60_000);
-                    return resumed.providerLeaseId ? await recordSnapshotRestoredResume(reusableLease, resumed) : null;
-                  } });
-                if (typeof waited === "object") {
-                  providerLease = waited;
-                  replacementReason = undefined;
-                } else if (waited === "over") {
+                if (!canWait()) throw new RunnerHarnessBackupUnavailableError(reusableLease.providerLeaseId);
+                await waitForSandbox();
+                if (!providerLease && !await seenDestroyed()) {
                   replacementPlan = "keep";
                   replacementReason = "resume_failed";
                 }

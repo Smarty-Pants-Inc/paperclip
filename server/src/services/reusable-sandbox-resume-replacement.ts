@@ -308,21 +308,22 @@ export async function anySaveOpens(db: Db, lease: EnvironmentLease): Promise<boo
   return false;
 }
 
-/** Fork: how long a sandbox is asked for the only copy of a conversation while its provider does not say that it is gone, and how often. */
+/** Fork: how long a sandbox is asked for what only it holds of a conversation while its provider does not say that it is gone, and how often. */
 export const onlyCopyWait = { ms: 10 * 60_000, everyMs: 60_000 };
 const WAITS_FOR_ONLY_COPY = "waitsForOnlyCopy";
 
 /**
  * Fork: the start itself waits, as a run does whose sandbox stops answering in the middle of its turn: failed starts, one a minute,
- * would hold back every automatic run of the company. The time counts from the first start that found the sandbox so, and a server
- * that starts again goes on with it. The answer is the sandbox when it is back, "destroyed", or "over".
+ * would hold back every automatic run of the company. The time counts from the first try of the first start that found the sandbox so,
+ * and a server that starts again goes on with it. The answer is the sandbox when it is back, "destroyed", or "over": the time is, or
+ * the need for it.
  */
-export async function waitForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string;
+export async function waitForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string; askedSince: number; isStillNeeded?: () => Promise<boolean>;
   ask: () => Promise<Back | null>; isDestroyed: () => Promise<boolean> }): Promise<Back | "destroyed" | "over"> {
   const { lease, runId } = input, mark = lease.metadata?.[WAITS_FOR_ONLY_COPY] as { runId?: unknown; since?: unknown } | undefined;
   let since = mark && mark.runId === lease.heartbeatRunId ? Date.parse(String(mark.since)) : Number.NaN;
   if (!Number.isFinite(since)) {
-    since = Date.now();
+    since = input.askedSince;
     await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [WAITS_FOR_ONLY_COPY]:
       { runId: lease.heartbeatRunId, since: new Date(since).toISOString() } })}::jsonb` }).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id)));
   }
@@ -343,6 +344,7 @@ export async function waitForOnlyCopy<Back extends object>(db: Db, input: { leas
       if (!await waits()) throw new Error("The run was stopped while it waited for its sandbox.");
     }
     if (await input.isDestroyed()) return "destroyed";
+    if (input.isStillNeeded && !await input.isStillNeeded()) return "over";
     const back = await input.ask().catch(() => null);
     if (back) {
       await tell("back");
