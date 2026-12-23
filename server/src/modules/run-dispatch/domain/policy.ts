@@ -174,6 +174,8 @@ export type QueuedRunFacts = {
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
+  /** The task is cancelled, and the run's message was written before that. A message after the cancel still starts a run. */
+  wakeCommentBeforeCancel?: boolean;
   /** Verified from current company-scoped parent/child state immediately before dispatch. */
   isCompletedOnboardingHandoffWake?: boolean;
 
@@ -683,7 +685,8 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
+    terminalBypass: (!(facts.wakeCommentBeforeCancel && facts.issueStatus === "cancelled") &&
+      (facts.resumeIntent || facts.wakeCommentIdPresent)) || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
     ),

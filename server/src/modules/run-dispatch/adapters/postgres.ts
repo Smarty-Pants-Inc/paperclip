@@ -26,7 +26,7 @@ import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
-import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -829,6 +829,12 @@ export function createPostgresRunDispatchAdapter(
     const decisionChanged = input.saved && (!issue || !await savedReceiptCurrent(dbOrTx, issue, input.agentId,
       input.saved, input.runId, input.requireExecution));
     const wakeCommentId = deriveCommentId(context);
+    // A run that a manual Pause kept is closed by its own check at the claim (heartbeat/queue.ts).
+    const wakeCommentBeforeCancel = issue?.status === "cancelled" && issue.cancelledAt !== null &&
+      wakeCommentId !== null && isUuidLike(wakeCommentId) && (await dbOrTx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, input.companyId), eq(issueComments.id, wakeCommentId),
+        lt(issueComments.createdAt, issue.cancelledAt), sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.runId}
+          and ${heartbeatRuns.resultJson}->'manualPauseKept' = 'true'::jsonb)`))).length > 0;
     const isInteractionWake = allowsIssueInteractionWake(
       context,
       ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
@@ -961,6 +967,7 @@ export function createPostgresRunDispatchAdapter(
       pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
+      wakeCommentBeforeCancel,
       isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,
@@ -1560,6 +1567,7 @@ export function createPostgresRunDispatchAdapter(
     assigneeUserId: issues.assigneeUserId,
     responsibleUserId: issues.responsibleUserId,
     status: issues.status,
+    cancelledAt: issues.cancelledAt,
     statusVersion: issues.statusVersion,
     lastStatusDecisionId: issues.lastStatusDecisionId,
     assigneeAgentId: issues.assigneeAgentId,

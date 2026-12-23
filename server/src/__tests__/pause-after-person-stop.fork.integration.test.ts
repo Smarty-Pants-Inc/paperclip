@@ -362,6 +362,29 @@ describe("a manual Pause during a person's Stop", () => {
     expect(await claimWithIdentity(companyId, agentId, issueId)).toMatchObject([{ active: member, ids: [id], message: id }]);
   });
 
+  it("a comment from before the cancel starts no run on the cancelled task, a comment after it does", async () => {
+    const { agentId, companyId, member, runId } = await stopped();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const [issue] = await db.insert(issues).values({ companyId, title: "Waits for the agent", status: "todo",
+      assigneeAgentId: agentId, responsibleUserId: member }).returning();
+    const issueId = issue!.id;
+    const say = async (body: string) => {
+      const { id } = await issueService(db).addComment(issueId, body, { userId: member });
+      await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        payload: { issueId, commentId: id }, requestedByActorType: "user", requestedByActorId: member,
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+      return id;
+    };
+    await say("Please also check the second page.");
+    await issueService(db).update(issueId, { status: "cancelled" });
+    expect(await claimWithIdentity(companyId, agentId, issueId)).toEqual([]);
+    expect(await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`))
+      .toMatchObject([{ status: "cancelled", startedAt: null, errorCode: "issue_terminal_status" }]);
+    const id = await say("Please answer this after all.");
+    expect(await claimWithIdentity(companyId, agentId, issueId)).toMatchObject([{ active: member, ids: [id], message: id }]);
+  });
+
   async function stopAndRaiseBudget(companyId: string, agentId: string, runId: string, owner: string,
     work: ReturnType<typeof configureAgentLifecycle>) {
     const scope = { companyId, scopeType: "agent" as const, scopeId: agentId, windowKind: "calendar_month_utc" as const };

@@ -494,6 +494,12 @@ describe("decideQueuedRunStaleness", () => {
     expect(decideQueuedRunStaleness(facts, NOW)).toEqual({ stale: false });
   });
 
+  it.each([["cancelled", true, true], ["cancelled", false, false], ["done", true, false]] as const)(
+    "on a %s task, a comment from before the cancel (%s) makes the queued run stale: %s", (issueStatus, wakeCommentBeforeCancel, stale) => {
+      expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), issueStatus, wakeCommentIdPresent: true, resumeIntent: true, wakeCommentBeforeCancel }, NOW))
+        .toMatchObject(stale ? { stale, errorCode: "issue_terminal_status" } : { stale });
+    });
+
   describe("completed onboarding handoff report", () => {
     const reportingFacts = (): QueuedRunFacts => ({
       ...baseStalenessFacts(), issueStatus: "done", wakeReason: "issue_children_completed",
