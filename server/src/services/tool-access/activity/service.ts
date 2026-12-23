@@ -3,10 +3,42 @@ import type { ConnectionManagementContext } from "../../connection-management.js
 import { and, desc, eq, gte, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionTokenIssuances, authUsers, heartbeatRuns, issues, toolActionRequests, toolConnections, toolCallEvents, toolInvocations } from "@paperclipai/db";
-import type { ToolConnectionActivityResponse, ToolRunDecision, ToolRunDecisionLookup } from "@paperclipai/shared";
+import type { ToolActionRequest, ToolCallEvent, ToolConnectionActivityResponse, ToolInvocation, ToolRunDecision, ToolRunDecisionLookup } from "@paperclipai/shared";
 import { notFound } from "../../../errors.js";
 import { listConnectionLifecycleEvents } from "../../tool-connection-activity.js";
 import { toToolInvocation, toToolActionRequest, toToolCallEvent, userFallbackName, denialReasonForDecision } from "./projection.js";
+import { CALL_TEXT_WITHHELD_SUMMARY, readCallTextVisibility, withheldSummary, withheldText } from "./call-text-visibility.js";
+
+/** A call event with its arguments, result and error text withheld (call-text-visibility.ts). */
+export function withholdCallEventText(event: ToolCallEvent): ToolCallEvent {
+  return { ...event, argumentsSummary: withheldSummary(event.argumentsSummary), requestSummary: withheldSummary(event.requestSummary),
+    resultSummary: withheldSummary(event.resultSummary), errorMessage: withheldText(event.errorMessage) };
+}
+
+export function withholdInvocationText(invocation: ToolInvocation): ToolInvocation {
+  return { ...invocation, argumentsSummary: withheldSummary(invocation.argumentsSummary), resultSummary: withheldSummary(invocation.resultSummary),
+    resultArtifactId: null, errorMessage: withheldText(invocation.errorMessage) };
+}
+
+export function withholdActionRequestText(request: ToolActionRequest): ToolActionRequest {
+  return { ...request, canonicalArgumentsSummary: withheldSummary(request.canonicalArgumentsSummary),
+    signedArguments: null, previewMarkdown: withheldText(request.previewMarkdown) };
+}
+
+/** A run decision with the text of its call withheld: its invocation, its action request and its events. */
+export function withholdRunDecisionText(decision: ToolRunDecision): ToolRunDecision {
+  return {
+    ...decision,
+    invocation: withholdInvocationText(decision.invocation),
+    actionRequest: decision.actionRequest ? withholdActionRequestText(decision.actionRequest) : null,
+    auditEvents: decision.auditEvents.map(withholdCallEventText),
+    latestAuditEvent: decision.latestAuditEvent ? withholdCallEventText(decision.latestAuditEvent) : null,
+    // The reason's code stays; an error message, which can quote the provider, does not.
+    denialReason: decision.denialReason == null ? null
+      : decision.invocation.errorCode ?? decision.latestAuditEvent?.errorCode ?? decision.reasonCode ?? CALL_TEXT_WITHHELD_SUMMARY,
+    pendingAction: decision.pendingAction ? { ...decision.pendingAction, previewMarkdown: withheldText(decision.pendingAction.previewMarkdown) } : null,
+  };
+}
 type ConnectionLookup = (idOrUid: string, companyId?: string) => Promise<typeof toolConnections.$inferSelect>;
 
 export function createToolActivityService(db: Db, getConnectionRow: ConnectionLookup) {
@@ -125,7 +157,20 @@ listConnectionActivity: async (
         }
         rows = visible;
       }
-      const events = rows.map(toToolCallEvent);
+      // A reader that does not hold the connection gets each call's hash, size and outcome, not its text.
+      const mayReadText = await readCallTextVisibility(db, {
+        companyId: connection.companyId, actor: managementContext?.actor, connectionIds: [connection.id],
+      });
+      const invocationIds = [...new Set(rows.flatMap(row => row.invocationId ?? []))];
+      const invocationArguments = new Map(invocationIds.length === 0 ? [] : (await db
+        .select({ id: toolInvocations.id, argumentsSummary: toolInvocations.argumentsSummary })
+        .from(toolInvocations)
+        .where(and(eq(toolInvocations.companyId, connection.companyId), inArray(toolInvocations.id, invocationIds))))
+        .map(row => [row.id, row.argumentsSummary] as const));
+      const events = rows.map(row => {
+        const event = toToolCallEvent(row, row.invocationId ? invocationArguments.get(row.invocationId) : null);
+        return mayReadText(row) ? event : withholdCallEventText(event);
+      });
 
       const issueIds = [
         ...new Set(rows.map((row) => row.issueId).filter(Boolean)),
@@ -324,9 +369,9 @@ listConnectionActivity: async (
         const apiActionRequest = actionRequest
           ? toToolActionRequest(actionRequest)
           : null;
-        const apiAuditEvents = auditEvents.map(toToolCallEvent);
+        const apiAuditEvents = auditEvents.map((event) => toToolCallEvent(event, invocation.argumentsSummary));
         const apiLatestAuditEvent = latestAuditEvent
-          ? toToolCallEvent(latestAuditEvent)
+          ? toToolCallEvent(latestAuditEvent, invocation.argumentsSummary)
           : null;
         const pendingAction =
           actionRequest && actionRequest.status === "pending"

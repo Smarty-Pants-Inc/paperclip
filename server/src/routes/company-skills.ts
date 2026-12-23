@@ -57,7 +57,6 @@ import {
 } from "../services/index.js";
 import {
   isGitRepoSkillImportSource,
-  measureCompanySkillListRefresh,
   parseSkillImportSourceInput,
 } from "../services/company-skills.js";
 import {
@@ -69,6 +68,7 @@ import {
   listCatalogSkillsOrEmpty,
   readCatalogSkillFile,
 } from "../services/skills-catalog.js";
+import { assertNamedPrivacy } from "../services/new-private-root.js";
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -415,7 +415,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       publications.forEach(publishActivity);
       return result;
     } finally {
-      svc.invalidateInventoryFreshness?.(companyId);
+      svc.invalidateRequestCache?.(companyId);
     }
   }
 
@@ -593,6 +593,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     privateJsonEtag({ cacheControl: "private, no-cache", weak: true }),
     async (req, res) => {
       const start = performance.now();
+      const sendList = (items: unknown[]) => {
+        res.setHeader("Server-Timing", `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}`);
+        res.json(items);
+      };
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       const rawView = req.query.view;
@@ -603,11 +607,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       if (view === "autocomplete") {
         const skillAccess = skillAccessService(db, req.actor);
         if (!skillAccess.canReadCompany(companyId)) {
-          res.setHeader(
-            "Server-Timing",
-            `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
-          );
-          res.json([]);
+          sendList([]);
           return;
         }
         const visibilityCondition = await skillAccess.condition(companyId);
@@ -627,11 +627,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
           boundedPrefix: true,
         });
-        res.setHeader(
-          "Server-Timing",
-          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
-        );
-        res.json(
+        sendList(
           rows.map(({ id, key, name, slug }) => ({
             id,
             key,
@@ -661,11 +657,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         folderId: firstQueryString(req.query.folderId),
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
-      const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
-        view === "list"
-          ? svc.list(companyId, parsedQuery, { slim: true })
-          : svc.list(companyId, parsedQuery),
-      );
+      const result = view === "list"
+        ? await svc.list(companyId, parsedQuery, { slim: true })
+        : await svc.list(companyId, parsedQuery);
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({
           companyId,
@@ -676,11 +670,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           resultCount: result.length,
         });
       }
-      res.setHeader(
-        "Server-Timing",
-        `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
-      );
-      res.json(result);
+      sendList(result);
     },
   );
 
@@ -959,6 +949,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         }
         if (!skillProjectId) throw forbidden("Choose an agent with access to this skill's project.");
       }
+      // A board request must be decided before the test snapshots a new version of the skill.
+      if (skillProjectId && !actor.runId) await assertNamedPrivacy(db, companyId, { projectId: skillProjectId });
       const result = await svc.createTestRun(companyId, skillId, req.body, skillActor(req), {
         createHarnessIssue: async (harnessIssue) => {
           const created = await issues.create(companyId, {

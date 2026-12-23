@@ -1,4 +1,5 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
+import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
@@ -310,7 +311,7 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
     const updated = await tx.update(environmentLeases).set({
       status: stopped || gone ? "released" : "pending_cleanup", cleanupStatus: stopped || gone ? "success" : "failed",
       failureReason: stopped ? null : gone ? "workspace_source_unavailable" : "sandbox_stop_pending",
-      releasedAt: now, lastUsedAt: now, updatedAt: now,
+      releasedAt: now, lastUsedAt: cleanupLastUsedAt(now), updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' ${removeIntent}) || ${JSON.stringify({
         ...(gone ? { remoteExecutionTermination: receipt } : {}),
         ...(stopped ? { remoteExecutionTermination: receipt, sandboxStopAndRetainReceipt: {
