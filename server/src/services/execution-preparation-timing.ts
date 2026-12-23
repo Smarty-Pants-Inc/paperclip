@@ -230,11 +230,6 @@ function detailAttributes(details: PhaseDetails | undefined): RecordedPreparatio
 }
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
-/** Fork: kept however short. Its reason says why the next start found no warm Runner, and a fast stop does not make that start warm.
- * One below the floor is held apart, so that it takes no place from another step or another run. */
-const PHASES_RECORDED_AT_ANY_LENGTH: ReadonlySet<string> = new Set<ExecutionPhase>(["execution.warm_predecessor_retire"]);
-const recordedShortPhases = new Map<string, RecordedPreparationPhase[]>();
-const MAX_RECORDED_SHORT_PHASES_PER_RUN = 16;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
 const MAX_RECORDED_RUNS = 256;
 /**
@@ -267,11 +262,7 @@ function isControllerPhaseName(name: string): boolean {
 
 function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase,
   recorded = recordedPreparationPhases, maxPerRun = MAX_RECORDED_PHASES_PER_RUN) {
-  if (phase.endedAtMs - phase.startedAtMs < MIN_RECORDED_PHASE_MS) {
-    if (!PHASES_RECORDED_AT_ANY_LENGTH.has(phase.name)) return;
-    recorded = recordedShortPhases;
-    maxPerRun = MAX_RECORDED_SHORT_PHASES_PER_RUN;
-  }
+  if (phase.endedAtMs - phase.startedAtMs < MIN_RECORDED_PHASE_MS) return;
   let phases = recorded.get(runId);
   if (!phases) {
     if (recorded.size >= MAX_RECORDED_RUNS) {
@@ -286,9 +277,8 @@ function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase,
 
 /** Returns and forgets the recorded preparation phases of a run. */
 export function drainRunPreparationPhases(runId: string): RecordedPreparationPhase[] {
-  const phases = [...recordedPreparationPhases.get(runId) ?? [], ...recordedShortPhases.get(runId) ?? []];
+  const phases = recordedPreparationPhases.get(runId) ?? [];
   recordedPreparationPhases.delete(runId);
-  recordedShortPhases.delete(runId);
   return phases;
 }
 
