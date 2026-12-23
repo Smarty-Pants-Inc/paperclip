@@ -8,6 +8,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { stalledConversationOfSomeoneElse } from "../native-runtime/kept-restart-source.fork.js";
 import { logger } from "../../middleware/logger.js";
+import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
+import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
 
 export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
@@ -77,7 +79,7 @@ export async function describeFreshSessionSelection(db: Db, input: {
     ? reasons.find((reason): reason is string => typeof reason === "string" && (
         reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
         admission.taskSessionAvailable === false
-      ))
+      )) ?? (typeof admission.personResetReason === "string" ? admission.personResetReason : undefined)
     : undefined;
   const recorded = [admission, parseObject(parseObject(result.configFreshness).session)];
   // A credential reset names its own reason. A record without one (an older run) stays unnamed.
@@ -183,7 +185,13 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason: otherPersonReason ?? reportedResetReason ?? credentialResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  // Fork: what the native check refused, where runtime selection could name it.
+  const refusedReason = reason === "checkpoint_rejected" && typeof admission.refusedReason === "string" ? admission.refusedReason : undefined;
+  // Fork: the last turn could not be saved. That is the cause behind each general reason.
+  const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
+  const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
+    issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
+  return { freshWithPriorConversation: true, reason: otherPersonReason ?? unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

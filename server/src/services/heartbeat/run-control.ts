@@ -1568,6 +1568,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         intent.actorId !== wake.requestedByActorId) return;
     const issueId = readNonEmptyString(wake.payload?.issueId);
     if (!issueId) return;
+    // Fork: the Retry scan runs before the answer scan. A person's Retry
+    // must not jump their earlier question answer waiting on the same save.
+    if (!intent.initiatedBy && !intent.acceptedConfirmationOrigin && !intent.boardMessageOrigin && !intent.modelCorrection
+      && await (await import("../superseded-preserved-result.fork.js")).resumeEarlierSavedAnswer(db, issueId, wake, enqueueWakeup)) return;
     const acceptedConfirmation = intent.acceptedConfirmationOrigin
       ? await readStrandedAcceptedConfirmation(db, {
         companyId,

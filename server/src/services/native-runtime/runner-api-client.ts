@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
-import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
+import { PRIVATE_THREAD_RESPONSE_HEADER, runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { runnerApiOperation, type RunnerApiOperation } from "./runner-api-catalog.js";
 import { captureRunnerApiResponse, type RunnerApiResponseBody } from "./runner-api-response.js";
 import type { RunnerApiSavedAnswers, SavedAnswerPage } from "./runner-api-saved-answers.fork.js";
@@ -60,7 +60,8 @@ export interface RunnerApiIo {
   /** Revalidate server-owned authority after asynchronous file preparation. */
   beforeDispatch?(): Promise<void>;
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
-  reserveResponseCapture?(wait?: RunnerApiCaptureWait): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
+  // Fork: completedBytes is the size of a completed tool's result, which waits for its place within bounds of its own.
+  reserveResponseCapture?(wait?: RunnerApiCaptureWait, completedBytes?: number): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
   readFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }>;
   /** Retain evidence of an action that already happened, even under storage pressure. */
   saveResponse(bytes: RunnerApiResponseBody, contentType: string, options?: { retain?: boolean }): Promise<Record<string, unknown>>;
@@ -314,6 +315,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   assertRunnerApiDispatchable(operation, validated, input);
   input = validated;
   const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
+  let privateThread = false;
   const url = runnerApiUrl(operation, input, context, io.apiUrl);
   if (!io.token) throw new Error("Paperclip run authentication is unavailable");
   const headers = new Headers({ Authorization: `Bearer ${io.token}`, "X-Paperclip-Run-Id": context.runId });
@@ -415,7 +417,14 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     // Fork: a saved page carries the headers of the answer it was cut from.
     response = savedPage ? savedPage.response : await (io.fetch ?? fetch)(url, { method: operation.method, headers, body, redirect: "manual", signal: controller.signal });
     clearTimeout(timeout);
-    if (sensitiveResponse) {
+    // Fork: known only from the answer, after the route has let this agent read the thread. See PRIVATE_THREAD_RESPONSE_HEADER.
+    privateThread = response.headers.get(PRIVATE_THREAD_RESPONSE_HEADER) === "true";
+    if (privateThread && input.saveResponse) {
+      await response.body?.cancel();
+      return { ok: false, status: response.status, operationId: operation.operationId, error: "private_thread_response_not_savable",
+        guidance: "This answer belongs to a person's private thread, so no file is made of it. Repeat the read without saving; page a long text with responseText." };
+    }
+    if (sensitiveResponse || (privateThread && !(assetTextRange && response.ok))) {
       timeout = setTimeout(() => controller.abort(), RUNNER_API_TIMEOUT_MS);
       bytes = await readBoundedResponse(response);
       await io.beforeDispatch?.();
@@ -532,7 +541,18 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
           : downloadGuidance(artifact, io.downloadArtifactOffered) ?? "This asset is not text, so responseText cannot read it." };
     }
     if (!totalBytes) return { ...base, data: null };
-    if (!sensitiveResponse && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
+    if (privateThread) {
+      if (!/json|^text\//i.test(type)) {
+        return { ...base, ok: false, error: "private_thread_response_requires_text_content", byteSize: totalBytes,
+          guidance: "This file belongs to a person's private thread and no copy is made of it. Read the file itself: GET /api/assets/{assetId}/content with the attachment's assetId." };
+      }
+      // A write is not repeated to read its answer, so that one comes whole.
+      if (!mutation && totalBytes > inlineBytes) {
+        return { ...base, byteSize: totalBytes, truncated: true, preview: bytes.subarray(0, 2000).toString("utf8"),
+          guidance: "This answer belongs to a person's private thread, so it is not saved as a file. Repeat the same call with responseText: { offsetBytes: 0 } and continue with responseText.nextOffsetBytes until null, or narrow the query." };
+      }
+    }
+    if (!sensitiveResponse && !privateThread && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
       const artifact = await saveResponse(captured?.body ?? bytes, type);
       return { ...base, artifact, byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
         ...(/json|^text\//i.test(type) ? { guidance: savedTextGuidance(artifact, io.downloadArtifactOffered,

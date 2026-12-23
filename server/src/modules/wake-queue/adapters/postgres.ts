@@ -35,6 +35,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
@@ -55,7 +56,8 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
-import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
+import { randomUUID } from "node:crypto";
+import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -356,6 +358,7 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
   const decisions = new Map<string, SavedDecision>();
+  const freshAfterHandback = new Set<string>();
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
   const interruptQueueId = run.runtimeMode !== "native" && run.status === "cancelled"
@@ -632,13 +635,18 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
+      if (task && !activePauseHold) {
+        const session = await savedInputSessionDecision(tx, task, agentId, payload, "release", wakeId);
+        if (session === "wait") return "saved_session_unverified";
+        if (session === "fresh") freshAfterHandback.add(wakeId);
+      }
       const decision = handedBackDecision(wakeId, payload);
       if (!decision) return null;
       // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
       if (activePauseHold) return "pause_hold";
-      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-      if (!task) return "task_missing";
-      return await handedBackReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
+      const [current] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (!current) return "task_missing";
+      return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
     },
 
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
@@ -888,8 +896,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async finalizePromotedWake(input) {
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
+      const receivingRunId = randomUUID();
+      if (freshAfterHandback.has(input.wakeId)) input.contextSnapshot.forceFreshSession = true;
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
-        wakeId: input.wakeId, context: input.contextSnapshot });
+        wakeId: input.wakeId, receivingRunId, context: input.contextSnapshot });
       await notifyQueuedRunDispatch(tx, {
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
@@ -908,6 +918,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
+          id: receivingRunId,
           companyId: input.deferredAgent.companyId,
           agentId: input.deferredAgent.id,
           invocationSource: input.source,
@@ -1448,6 +1459,13 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
+  // A Retry can be refused on todo, before executor checkout. Give that
+  // exact refusal the same board action as the checked-out run, not a
+  // system recovery which would attempt to replay the lost turn.
+  const pin = parseObject(run.contextSnapshot?.preTurnRetrySession);
+  const refused = run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && pin.receivingRunId === run.id && !!pin.failedStartId;
+  const cause = refused ? NATIVE_CHECKPOINT_RESUME_REFUSED : "native_continuation_requires_reconciliation";
+  const ownerType = committed || refused ? "board" : "system";
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
@@ -1456,8 +1474,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       await logActivityAfterCommit(tx, {
         companyId: issue.companyId, actorType: "system", actorId: "execution-recovery",
         action: "issue.updated", entityType: "issue", entityId: issue.id, runId: run.id,
-        details: { status: "blocked", previousStatus: issue.status, reason: "native_continuation_requires_reconciliation",
-          unblockOwner: existing[0]?.ownerType ?? (committed ? "board" : "system") },
+        details: { status: "blocked", previousStatus: issue.status, reason: cause,
+          unblockOwner: existing[0]?.ownerType ?? ownerType },
       });
     }
   }
@@ -1480,7 +1498,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
         leaseExpiresAt: null,
         nextAttemptAt: null,
         recoveryState: "blocked",
-        failureCode: "native_continuation_requires_reconciliation",
+        failureCode: cause,
         updatedAt: now,
       })
       .where(
@@ -1495,12 +1513,12 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
       // Only the uncommitted turn is still eligible for the system's fresh continuation.
-      ownerType: committed ? "board" : "system",
+      ownerType,
       returnOwnerAgentId: run.agentId,
-      cause: "native_continuation_requires_reconciliation",
+      cause,
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      nextAction: "The run stopped before it finished.",
+      nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,

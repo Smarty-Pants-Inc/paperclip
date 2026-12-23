@@ -427,7 +427,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     }
     if (stop.settlement?.settled && !record(hold.evidence.stalledConversation).keptCheckpoint) {
       const person = await personOfRun(tx, run);
-      const keptCheckpoint = person ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
+      const keptCheckpoint = person ? await pinKeptRestart(tx as unknown as Db, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
       await tx.update(issueRecoveryActions).set({ cause: STALLED_CONVERSATION_KEPT, updatedAt: now,
         evidence: { ...hold.evidence, stalledConversation: { heldAt: now.toISOString(), ...(keptCheckpoint ? { person: person!.id, keptCheckpoint } : {}) } },
         nextAction: `Paperclip stopped a run whose turn made no progress for ${minutes(stop.limitMs)}. ` + (keptCheckpoint

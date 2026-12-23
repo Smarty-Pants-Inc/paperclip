@@ -19,6 +19,21 @@ export class RunnerApiResponseLimitError extends Error {
 export const RUNNER_API_CAPTURE_BUSY = "api_response_capture_busy";
 export const RUNNER_API_CAPTURE_WAIT_MS = 2_000;
 export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
+/**
+ * Fork: the result of a completed action waits for a slot, because the action cannot be repeated to get it. The result
+ * is in memory while it waits, so these waits have bounds of their own, per server process. Bytes are of its JSON.
+ */
+export const RUNNER_COMPLETED_RESULT_LIMITS = {
+  waitMs: 30_000,
+  // Two are saved at once and a slow save takes about 3 s, so the 16th still gets its slot within waitMs.
+  companyResults: 16,
+  // Twice a company's share, like the slots: the burst of one company leaves room for another.
+  processResults: 32,
+  // Twelve of the largest results of a remote tool (1 MB, carried twice). A larger one is saved if a slot is free.
+  companyBytes: 24 * 1024 * 1024,
+  // Twice a company's share, for the same reason.
+  processBytes: 48 * 1024 * 1024,
+};
 
 const PROCESS_CAPTURE_SLOTS = 4;
 const COMPANY_CAPTURE_SLOTS = 2;
@@ -32,7 +47,7 @@ function captureBusy() {
 // Hold a slot until the temporary file is removed, including storage upload.
 // These limits are per server process; the run byte budget is database-backed.
 const activeByCompany = new Map<string, number>();
-const waiters = new Set<{ companyId: string; admit: () => boolean }>();
+const waiters = new Set<{ companyId: string; completedBytes?: number; admit: () => boolean }>();
 let active = 0;
 function tryAcquireSlot(companyId: string): (() => void) | undefined {
   const companyActive = activeByCompany.get(companyId) ?? 0;
@@ -59,15 +74,25 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   return release;
 }
 
-export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void): Promise<() => void> {
+// Fork: a completed action's result (completedBytes) waits longer than a read, which can be sent again. The two have
+// separate bounds. Beyond them the caller answers at once.
+export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void, completedBytes?: number): Promise<() => void> {
   signal.throwIfAborted();
   const release = tryAcquireSlot(companyId);
   if (release) return release;
-  if (waiters.size >= PROCESS_CAPTURE_WAITERS
-    || [...waiters].filter(waiter => waiter.companyId === companyId).length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
+  const limits = RUNNER_COMPLETED_RESULT_LIMITS;
+  const completedAction = completedBytes !== undefined;
+  const alike = [...waiters].filter(waiter => (waiter.completedBytes !== undefined) === completedAction);
+  const ofCompany = alike.filter(waiter => waiter.companyId === companyId);
+  const bytesWith = (others: typeof alike) => others.reduce((sum, waiter) => sum + (waiter.completedBytes ?? 0), completedBytes ?? 0);
+  if (completedAction
+    ? alike.length >= limits.processResults || ofCompany.length >= limits.companyResults
+      || bytesWith(alike) > limits.processBytes || bytesWith(ofCompany) > limits.companyBytes
+    : alike.length >= PROCESS_CAPTURE_WAITERS || ofCompany.length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
   onWait?.();
 
-  const expiresAt = performance.now() + RUNNER_API_CAPTURE_WAIT_MS;
+  const waitMs = completedAction ? limits.waitMs : RUNNER_API_CAPTURE_WAIT_MS;
+  const expiresAt = performance.now() + waitMs;
   return new Promise((resolve, reject) => {
     const finish = () => {
       waiters.delete(waiter);
@@ -78,6 +103,7 @@ export async function waitForRunnerApiResponseSlot(companyId: string, signal: Ab
     const expire = () => { finish(); reject(captureBusy()); };
     const waiter = {
       companyId,
+      completedBytes,
       admit: () => {
         if (performance.now() >= expiresAt) { expire(); return false; }
         const release = tryAcquireSlot(companyId);
@@ -87,7 +113,7 @@ export async function waitForRunnerApiResponseSlot(companyId: string, signal: Ab
         return true;
       },
     };
-    const timeout = setTimeout(expire, RUNNER_API_CAPTURE_WAIT_MS);
+    const timeout = setTimeout(expire, waitMs);
     waiters.add(waiter);
     signal.addEventListener("abort", abort, { once: true });
   });
