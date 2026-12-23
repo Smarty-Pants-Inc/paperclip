@@ -545,7 +545,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       const values = { run: run.id, nativeSession: run.nativeSessionId, session: run.sessionIdAfter, runner: run.runnerInstanceId,
         thread: before.opens[0]?.threadId, started: run.startedAt?.toISOString(), first: before.markers?.first, second: before.markers?.second };
       found.push(...Object.entries(values).filter(([, value]) => value && input.includes(value)).map(([name]) => name));
-      // The task's own summary, which each run gets, says when the task's last run ended. Nothing else does.
+      // The task's own summary dates its last run.
       if (input.replaceAll(" at " + finished, "").includes(finished)) found.push("finished");
     }
     const observed = { found, reader: opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
@@ -696,14 +696,12 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       await later?.remove();
     }
     if (loss !== "alive") {
-      // A remote Runner is not a local checkpoint. Its loss terminates this run.
-      // Inspect what the peer really does rather than restarting the lost turn.
-      await waitForCondition("failed run and recovery decision", async () => {
+      // A remote Runner is not a local checkpoint. Its loss ends this run, and the server starts one new run by itself: at
+      // once when the sandbox was stopped, and after it has settled the task when the sandbox says that it was restarted.
+      await waitForCondition("the failed run and the one that follows", async () => {
         const runs = await c.runs(c.issueId);
-        if (runs[1]?.status !== "failed") return false;
-        if (loss === "restart") return (await api<{status:string}>("GET", "/issues/" + c.issueId)).status === "blocked";
-        return runs.length > 2;
-      }, STEP_MS);
+        return runs[1]?.status === "failed" && runs.length > 2;
+      }, 2 * STEP_MS);
       const failed = (await c.runs(c.issueId))[1]!;
       expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
       expect(failed.id).toBe(run.id);
@@ -714,11 +712,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       const kept = await conversation((await records(run.id)).opens[0]!.threadId!);
       expect(kept.split(markers.first!).length - 1).toBe(stop === "between" ? 1 : 0);
       expect(kept.includes(markers.second!)).toBe(false);
-      if (loss === "restart") {
-        expect(await c.events(run.id, "native.interrupted_turn_outcome_unknown")).toHaveLength(0);
-        return;
-      }
-      expect((await c.events(run.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual([false]);
+      expect((await c.events(run.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual(loss === "restart" ? [] : [false]);
       const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
       expect((await c.runs(c.issueId)).map(item => item.id)).toEqual([first.id, run.id, retry.id]);
       expect(retry.nativeSessionId).not.toBe(run.nativeSessionId);
@@ -726,7 +720,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       expect(follow.opens[0]!.threadId).not.toBe((await records(run.id)).opens[0]!.threadId);
       expect(follow.inputs).toHaveLength(1);
       const input = follow.inputs[0]!.raw!;
-      console.info("retry", { stop, failed: run.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
+      console.info("retry", { stop, loss, failed: run.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
         namesLost: input.includes(run.id), results: follow.reads.map(entry => entry.result.code), audits: (await c.audits(retry.id)).length });
       expect(follow.opens[0]!.offered).toBe(true);
       // Selection policy: the interrupted conversation wins, not the older sealed one.
@@ -769,7 +763,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
 
   it.each(["pending", "received", "between"] as const)(
     "remote Runner lost: %s", async stop => { await takeover(await company(), stop, "gone"); }, CASE_MS);
-  it("sandbox restarted during a pending read", async () => { await takeover(await company(), "pending", "restart"); }, CASE_MS);
+  it("sandbox restarted during a pending read", async () => { await takeover(await company(), "pending", "restart"); }, 2 * CASE_MS);
 
   it("a later turn dies: the retry reads only the last sealed turn", async () => {
     const c = await company(), a = server!;
