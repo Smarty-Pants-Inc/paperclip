@@ -87,7 +87,9 @@ Where a double entry does no harm, such as a memory that merges what it already 
 connection's `config`. Its writes are then never held back; a destructive action is held back only when it has the same
 arguments. A tool's own `idempotentHint` or `destructiveHint` has no such effect: it is the other server's word.
 
-`config` replaces the stored one, so send the whole object with the mark added.
+`config` replaces the stored one, so send the whole object with the mark added. Only a person at the board can set the mark, change
+it, or give a marked connection another address. Such a request from an agent changes nothing and returns `403`
+(`repeatable_writes_person_only`), also when the agent may configure connections.
 
 ## Change a Connection's Address
 

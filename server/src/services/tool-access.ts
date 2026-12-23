@@ -943,6 +943,15 @@ function invalidateGitHubRepositoryCatalog(db: Db, companyId: string | null | un
   }
 }
 
+/** Fork: `repeatableWrites` lets a write be sent twice (recovery-effect-receipts.ts), so only a person at the board vouches for it,
+ * for the server at that address. An agent's change is refused as a whole, whatever it may configure. */
+function assertRepeatableWritesByPerson(context: ConnectionManagementContext | undefined, before: Record<string, unknown>, after: Record<string, unknown>) {
+  if (!context || context.actor.type === "board") return;
+  if (before.repeatableWrites === after.repeatableWrites && (after.repeatableWrites === undefined || before.url === after.url)) return;
+  throw forbidden("Only a person at the board can mark a connection's writes as repeatable, change that mark, or give a marked connection another address. "
+    + "Nothing was changed. To save the rest, send `repeatableWrites` and `url` as they are stored.", { code: "repeatable_writes_person_only" });
+}
+
 export function toolAccessService(
   db: Db,
   options: ToolAccessServiceOptions = {},
@@ -5657,6 +5666,7 @@ export function toolAccessService(
       const config = normalizeGoogleSheetsConnectionConfig(
         input.config ?? input.transportConfig ?? {},
       );
+      assertRepeatableWritesByPerson(actor?.managementContext, {}, config);
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
@@ -5805,6 +5815,7 @@ export function toolAccessService(
       const config = normalizeGoogleSheetsConnectionConfig(
         input.config ?? input.transportConfig ?? existing.config,
       );
+      assertRepeatableWritesByPerson(managementContext, existing.config, config);
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));
