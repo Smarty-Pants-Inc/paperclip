@@ -115,7 +115,6 @@ export const TRY_AGAIN_HELD_TASK_ROWS: Record<string, Array<Record<string, unkno
    "blocked_owner_notified_at": null,
    "review_policy": null,
    "status_version": 0,
-   "owner_change_count": 0,
    "last_status_decision_id": null,
    "origin_identity_context_id": null,
    "continuation_identity_context_id": null,

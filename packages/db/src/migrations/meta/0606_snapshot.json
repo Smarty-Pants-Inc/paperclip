@@ -48242,6 +48242,64 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.issue_owner_changes": {
+      "name": "issue_owner_changes",
+      "schema": "",
+      "columns": {
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "change_count": {
+          "name": "change_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "issue_owner_changes_issue_id_issues_id_fk": {
+          "name": "issue_owner_changes_issue_id_issues_id_fk",
+          "tableFrom": "issue_owner_changes",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "issue_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "issue_owner_changes_company_id_companies_id_fk": {
+          "name": "issue_owner_changes_company_id_companies_id_fk",
+          "tableFrom": "issue_owner_changes",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.issue_plan_decompositions": {
       "name": "issue_plan_decompositions",
       "schema": "",
@@ -52207,13 +52265,6 @@
         "status_version": {
           "name": "status_version",
           "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "owner_change_count": {
-          "name": "owner_change_count",
-          "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0

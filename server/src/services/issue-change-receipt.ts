@@ -24,8 +24,6 @@ export function buildIssueChanges(
   const changes: IssueChanges = {};
   const keys = new Set([...Object.keys(existing), ...Object.keys(updated)]);
   keys.delete("updatedAt");
-  // Fork: an inner counter that the database raises itself (who a task belonged to when a card was made).
-  keys.delete("ownerChangeCount");
 
   for (const key of keys) {
     const from = existing[key];

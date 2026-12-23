@@ -9348,15 +9348,13 @@ export function issueRoutes(
   function stripIssueClaimTokenHash<T extends Record<string, unknown>>(
     row: T,
   ): Omit<T, "claimTokenHash"> {
-    if (!("claimTokenHash" in row) && !("ownerChangeCount" in row)) {
+    if (!("claimTokenHash" in row)) {
       return row as Omit<T, "claimTokenHash">;
     }
-    // Fork: ownerChangeCount is an inner counter (who a task belonged to when a card was made). No answer carries it.
-    const { claimTokenHash: _claimTokenHash, ownerChangeCount: _ownerChangeCount, ...safe } = row as T & {
+    const { claimTokenHash: _claimTokenHash, ...safe } = row as T & {
       claimTokenHash?: unknown;
-      ownerChangeCount?: unknown;
     };
-    return safe as unknown as Omit<T, "claimTokenHash">;
+    return safe;
   }
 
   async function resolveVisibleChannelPathsForIssues(

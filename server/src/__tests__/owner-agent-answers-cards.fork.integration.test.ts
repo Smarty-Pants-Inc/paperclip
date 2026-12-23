@@ -28,6 +28,7 @@ import {
   heartbeatRuns,
   issueAccessGrants,
   issueComments,
+  issueOwnerChanges,
   issues,
   issueThreadInteractions,
   principalPermissionGrants,
@@ -49,6 +50,7 @@ import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
+import { deleteCompany } from "../services/company-deletion.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { applyRunnerGoalPrpEvent } from "../services/runner-goals.js";
@@ -1489,9 +1491,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const change = async (http: ReturnType<typeof app>, issueId: string, body: Record<string, unknown>) => {
     const res = await request(http).patch(`/api/issues/${issueId}`).send(body);
     expect(res.status, res.text).toBe(200);
-    // The inner counter that this change raises is in no part of the answer, its list of changes included.
+    // The inner count that this change raises is in no part of the answer, its list of changes included.
     expect(res.body.changes).toEqual(expect.any(Object));
-    expect(res.text).not.toContain("ownerChangeCount");
+    expect(res.text).not.toMatch(/owner_?change|change_?count/i);
   };
   const answerOf = (res: request.Response) => [res.status, codeOf(res) ?? null];
   const approve = async (http: ReturnType<typeof app>, id: string) => answerOf(await request(http).post(`/api/approvals/${id}/approve`).send({}));
@@ -1550,6 +1552,59 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       expect(byP.status, byP.text).toBe(200);
     }
   }, 90_000);
+
+  it("A29n: a task's changes are counted in a table of their own: the first one counts, one that is rolled back does not, and a count goes only with its task", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const counts = async (issueId: string) => (await ctx.db.select({ count: issueOwnerChanges.changeCount }).from(issueOwnerChanges)
+      .where(and(eq(issueOwnerChanges.companyId, w.companyId), eq(issueOwnerChanges.issueId, issueId)))).map(row => row.count);
+    const project = async () => (await ctx.db.insert(projects)
+      .values({ companyId: w.companyId, name: `Launch ${randomUUID().slice(0, 8)}` }).returning())[0]!.id;
+
+    // The first change a task ever has. It stays P's by its assignee, and the card's record no longer holds.
+    const first = await raise(await task(w, { ...FREE, assigneeUserId: w.P }));
+    expect(await counts(first.issueId)).toEqual([]);
+    await change(sp.http, first.issueId, { projectId: await project() });
+    expect([await counts(first.issueId), answerOf(await acceptCard(sp.http, first)), await status(first.id)]).toEqual([[1], NOT_THEIRS, "pending"]);
+
+    // There and back is two changes.
+    await change(app(w.asP), first.issueId, { assigneeUserId: w.K });
+    await change(app(w.asK), first.issueId, { assigneeUserId: w.P });
+    expect(await counts(first.issueId)).toEqual([3]);
+
+    // A change whose transaction is rolled back never happened: the card is still P's agent's to answer.
+    const kept = await raise(await task(w, { ...FREE, assigneeUserId: w.P }));
+    await expect(ctx.db.transaction(async tx => {
+      await tx.update(issues).set({ assigneeUserId: w.K }).where(eq(issues.id, kept.issueId));
+      throw new Error("rolled back");
+    })).rejects.toThrow("rolled back");
+    expect(await counts(kept.issueId)).toEqual([]);
+    expect((await acceptCard(sp.http, kept)).status).toBe(200);
+
+    // A channel that is deleted takes its tasks out of it, by the database's own rule: that is a change of the task too.
+    const [closed] = await ctx.db.insert(channels).values({ companyId: w.companyId, path: "closed", visibility: "private" }).returning();
+    await ctx.db.insert(channelAccessMembers).values(([["user", w.P], ["agent", w.SP], ["agent", w.X]] as const).map(([subjectType, subjectId]) =>
+      ({ companyId: w.companyId, channelId: closed!.id, subjectType, subjectId })));
+    const inChannel = await raise(await task(w, { ...FREE, assigneeUserId: w.P, channelId: closed!.id, scope: "channel" }));
+    await ctx.db.delete(channels).where(eq(channels.id, closed!.id));
+    expect([await counts(inChannel.issueId), answerOf(await acceptCard(sp.http, inChannel))]).toEqual([[1], NOT_THEIRS]);
+
+    // A task's count goes with the task, and the rest stay.
+    const gone = await request(app(w.asP)).delete(`/api/issues/${inChannel.issueId}`);
+    expect(gone.status, gone.text).toBe(200);
+    expect([await counts(inChannel.issueId), await counts(first.issueId)]).toEqual([[], [3]]);
+    // A company whose tasks have counts is deleted whole (one with no saved runs: with them the server keeps a company).
+    const other = await seedCompanyWithBoardAccess(ctx.db, "OX");
+    const [moved] = await ctx.db.insert(issues).values({ companyId: other.companyId, title: "Launch step" }).returning();
+    await ctx.db.update(issues).set({ assigneeUserId: other.userId }).where(eq(issues.id, moved!.id));
+    const others = () => ctx.db.select({ count: issueOwnerChanges.changeCount }).from(issueOwnerChanges)
+      .where(eq(issueOwnerChanges.companyId, other.companyId));
+    expect(await others()).toEqual([{ count: 1 }]);
+    expect(await deleteCompany(ctx.db, other.companyId)).toMatchObject({ id: other.companyId });
+    expect([await others(), await counts(first.issueId)]).toEqual([[], [3]]);
+  }, 120_000);
 
   it("A29c: an approval is P's agent's only as it was made: moved tasks, a link made or taken away later, and there and back are refused", async () => {
     const w = await world();
