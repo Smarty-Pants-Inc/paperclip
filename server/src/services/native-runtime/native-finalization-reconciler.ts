@@ -97,6 +97,7 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { allowsIssueInteractionWake } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { carriedOwnerWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
+import { sayRefusedWait } from "./owner-wait-line.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -210,6 +211,7 @@ export async function claimNativeSessionResumptions(input: {
     let recheckAt = now.getTime() + 30_000;
     // The check that left the candidate unclaimed, named when the candidate is deferred.
     let refusedBy = "claim_failed";
+    let refusedAgentId: string | undefined;
     const claimed = await input.db.transaction(async (tx) => {
       waiterRefused = false;
       endedRunningRun = false;
@@ -242,7 +244,7 @@ export async function claimNativeSessionResumptions(input: {
       // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
       const endRefusedWaiterAtBound = async (closed = false) => {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = closed ? await endWaiterOfClosedTask(tx, { run, coordinator, now }) : await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        const ended = closed ? await endWaiterOfClosedTask(tx, { run, coordinator, now }) : await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now, refusedBy });
         if (!ended) return false;
         endedRunningRun = true;
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
@@ -303,6 +305,7 @@ export async function claimNativeSessionResumptions(input: {
         if (admission.refused !== "stopped" && (!stallNotice || admission.refused === "task_status")
           && await endRefusedWaiterAtBound(admission.closed)) return false;
         waiterRefused = onlyWaited;
+        refusedAgentId = run.agentId;
         return false;
       }
       const { agent } = admission;
@@ -609,6 +612,9 @@ export async function claimNativeSessionResumptions(input: {
         or(isNull(nativeRunFinalizations.nextAttemptAt), lte(nativeRunFinalizations.nextAttemptAt, now)),
         or(isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt), lte(nativeRunFinalizations.leaseExpiresAt, now)),
       )).returning({ runId: nativeRunFinalizations.runId });
+      // Fork: the person reads why the run waits, not that the turn before is still being saved.
+      if (deferred.length && waiterRefused && !claimFailed && refusedAgentId)
+        await sayRefusedWait(tx as unknown as Db, { companyId: candidate.companyId, runId: candidate.runId, agentId: refusedAgentId }, refusedBy);
       // A dispatch for named runs (a timed same-run retry) expected to claim this run now: say why it did not.
       if (deferred.length) input.onDeferred?.(candidate.runId);
       if (deferred.length && input.runIds?.length) {

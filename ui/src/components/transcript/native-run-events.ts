@@ -685,6 +685,8 @@ function runnerConnectionLabel(payload: Record<string, unknown> | null): string 
     case "failed": return "Could not reconnect to this conversation's computer.";
     // Fork: the next turn waits until the one before is saved. "restored" ends it.
     case "saving_last_turn": return "Waiting until your last turn is saved…";
+    // Fork: the run waits for something else than that save (a pause, another task), or did not start because of it. The server says for what.
+    case "not_let_in": case "not_started": return text(payload?.line) ?? undefined;
     default: return undefined;
   }
 }
