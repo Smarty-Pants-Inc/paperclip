@@ -14063,6 +14063,18 @@ export function issueService(db: Db) {
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
         }
+        // Fork: To do says "go on", and the server is about to go on with this task by itself. A new status would read as a decision
+        // against that start, and nothing would take its place. So the task stays in progress, as it is once the start has it.
+        if (patch.status === "todo" && receiptExisting.status === "in_progress" && !blockedByIssueIds?.length
+            && (patch.assigneeAgentId === undefined || patch.assigneeAgentId === receiptExisting.assigneeAgentId)
+            && !patch.assigneeUserId
+            && await (await import("./native-runtime/native-terminal-hold.js")).systemOwesCrashStart(tx, receiptExisting)) {
+          delete patch.status;
+          delete patch.checkoutRunId;
+          delete patch.executionRunId;
+          delete patch.executionAgentNameKey;
+          delete patch.executionLockedAt;
+        }
         // A run can gain a blocker before Stop saves its decision. Only a move
         // into work needs clearance; distinguish it under the task row lock.
         if (patch.status === "in_progress" && receiptExisting.status !== "in_progress") {

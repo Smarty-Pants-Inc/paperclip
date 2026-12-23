@@ -149,6 +149,26 @@ export function systemHeldProviderCrashCondition() {
     eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"))!;
 }
 
+/**
+ * Fork: the caller holds the task's row. After a provider crash the system still owes this task its next start: the hold stands, or its
+ * start is recorded, asked for or being prepared and has not begun its first turn. That start takes a task that stayed in progress.
+ */
+export async function systemOwesCrashStart(tx: Pick<Db, "select">, task: typeof issues.$inferSelect): Promise<boolean> {
+  if (task.status !== "in_progress" || !task.assigneeAgentId || task.assigneeUserId) return false;
+  const [owed] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+    eq(issueRecoveryActions.returnOwnerAgentId, task.assigneeAgentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.ownerType, "system"),
+    sql`${issueRecoveryActions.evidence}->>'crashStatusVersion' = ${String(task.statusVersion)}`,
+    or(eq(issueRecoveryActions.status, "active"), and(eq(issueRecoveryActions.status, "resolved"),
+      or(sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+        exists(tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId),
+          sql`${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'continuationRunId'`, inArray(heartbeatRuns.status, ["queued", "running"]),
+          sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is distinct from 'true'::jsonb`))))))))
+    .limit(1);
+  return Boolean(owed);
+}
+
 // Neither the failure code nor the recovery mode alone implies a system wait.
 const INTERRUPTION = "native_session_interrupted";
 const AMBIGUOUS = "ambiguous_state";
