@@ -19,6 +19,7 @@
   "server/src/services/native-runtime/pre-turn-retry-keeps-session.archive-and-writer.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ssh-checkpoint.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts",
+  "server/src/__tests__/steered-person-server-path.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged-retry.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-rejected-upload.fork.integration.test.ts",
@@ -27,6 +28,7 @@
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unreachable.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-writers.fork.integration.test.ts",
   "server/src/__tests__/runner-program-by-environment.fork.integration.test.ts",
+  "server/src/__tests__/person-block-during-run.fork.integration.test.ts",
   "server/src/__tests__/startup-stop-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/startup-stop-keeps-conversation.fork.integration.test.ts",
   "server/src/realtime/runner-dial-window.fork.integration.test.ts",
@@ -85,5 +87,7 @@
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
+  "server/src/services/native-runtime/comment-breaks-off-turn.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
   "server/src/services/native-runtime/waits-for-another-task.fork.integration.test.ts"
 ]

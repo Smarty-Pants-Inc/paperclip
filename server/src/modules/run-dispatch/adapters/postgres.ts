@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
@@ -133,6 +134,7 @@ import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
 import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
+import { saveRefusedAgentDirection } from "../../../services/agent-direction.fork.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -1065,6 +1067,9 @@ export function createPostgresRunDispatchAdapter(
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
+        // Gate refusals bypass the normal run lifecycle. Give the status
+        // worker notified above a durable cancellation to publish on commit.
+        executionStatusDeliveryId: randomUUID(),
         finishedAt: input.now,
         error: input.removalWait ? null : input.reason,
         errorCode: input.errorCode,
@@ -1491,7 +1496,8 @@ export function createPostgresRunDispatchAdapter(
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }
       const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
-        ? await deferUnstartedUserComment(tx, row, issueId, now) : null);
+        // Fork: or the comment by which another agent broke the last turn off.
+        ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
