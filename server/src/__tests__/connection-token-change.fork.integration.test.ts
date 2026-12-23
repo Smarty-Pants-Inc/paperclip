@@ -6,7 +6,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  companies, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections,
+  companies, companyMemberships, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -21,6 +21,7 @@ const names: Record<string, string> = { [original]: "original", [replacement]: "
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const field = "credentials.authorization";
 const header = "headers.X-Kite-Key";
+const twin = "headers.X-Kite-Twin";
 
 describe("Change sign-in method on a connected custom app", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -28,6 +29,8 @@ describe("Change sign-in method on a connected custom app", () => {
   const board = express();
   let link: string;
   const received: string[] = [];
+  /** The key the app got in a second header, if it got one. */
+  let receivedTwin: string | undefined;
   /** While set, the app has a new key in its hands and does not answer yet. */
   let slow: { key: string; asked: () => void; answer: Promise<void> } | null = null;
   /** How the app turns a wrong key down: plainly, or by asking for a sign-in it offers. */
@@ -53,7 +56,10 @@ describe("Change sign-in method on a connected custom app", () => {
     for await (const chunk of req) body += chunk;
     const { id, method, params } = JSON.parse(body);
     if (id == null) return res.writeHead(202).end();
-    if (method === "tools/list") received.push(names[key]!);
+    if (method === "tools/list") {
+      received.push(names[key]!);
+      receivedTwin = names[String(req.headers["x-kite-twin"])];
+    }
     const result = method === "initialize"
       ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "Kites", version: "1" } }
       : { tools: [{ name: "list_kites", description: "List kites", inputSchema: { type: "object" } }] };
@@ -96,8 +102,8 @@ describe("Change sign-in method on a connected custom app", () => {
     const { body } = await request(board).post(`${path}/connect`)
       .send({ ...input, link: options.address ?? link, credentialValues: { [keyPath]: original } }).expect(201);
     const id: string = body.connectionId;
-    const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id)) => request(board).post(`${path}/${id}/finish`)
-      .send({ access: "all_agents", enabledCatalogEntryIds: enabled }).expect(200);
+    const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id), more: { preserveExistingAccess?: true } = {}) =>
+      request(board).post(`${path}/${id}/finish`).send({ access: "all_agents", enabledCatalogEntryIds: enabled, ...more }).expect(200);
     await finish();
     const change = (value: string, more: Record<string, string> = {}) => request(board).post(`${path}/connect`)
       .send({ ...input, applicationId: body.application.id, reconnectConnectionId: id, credentialValues: { [keyPath]: value, ...more } });
@@ -227,6 +233,28 @@ describe("Change sign-in method on a connected custom app", () => {
     expect(await active()).toEqual([]);
   });
 
+  it("saves nothing when the app was opened to more people while the new key was tried", async () => {
+    const { id, companyId, url, change, check, secrets, secret } = await connect();
+    const people = ["kite-flyer", "kite-maker"];
+    await db.insert(companyMemberships).values(people.map((principalId) => ({ companyId, principalType: "user" as const, principalId, status: "active" as const, membershipRole: "member" })));
+    const [granted] = await db.select({ id: connectionGrants.id }).from(connectionGrants).where(eq(connectionGrants.connectionId, id));
+    const openTo = (memberUserIds: string[]) => request(board).put(`${url}/grants/${granted!.id}/members`).send({ memberUserIds }).expect(200);
+    await openTo(people.slice(0, 1));
+    const app = hold(replacement);
+    const changing = change(replacement).then((response) => response);
+    try {
+      await app.asked;
+      await openTo(people);
+    } finally { app.answer(); }
+    const answer = await changing;
+    expect({ status: answer.status, code: answer.body.details?.code }).toEqual({ status: 409, code: "connection_sign_in_changed" });
+    expect(await secrets()).toEqual([secret]);
+    await check("original");
+    // Asked again, with the new circle of people known, it goes through.
+    await change(replacement).expect(201);
+    await check("replacement");
+  });
+
   it("keeps one key, the last one saved, when two people replace it at once", async () => {
     const { change, secret, secrets, versions, check } = await connect();
     const answers = await Promise.all([change(replacement), change(second)]);
@@ -287,10 +315,60 @@ describe("Change sign-in method on a connected custom app", () => {
     const result = await change(replacement).expect(201);
     expect(result.body.catalog).toHaveLength(1);
     expect(result.body.connection).toMatchObject({ status: "active", enabled: true, config: { mcpPreserveAccess: true } });
-    // The page may send its own defaults here; what was saved wins.
-    const finished = await finish([]);
+    // The setup page may send its own defaults here, and says that saved access is to be kept; what was saved wins.
+    const finished = await finish([], { preserveExistingAccess: true });
     expect(finished.body.profileEntries).toHaveLength(1);
     expect((await row()).config).not.toHaveProperty("mcpPreserveAccess");
+  });
+
+  it("does what the Permissions page says next when the setup was left before its last step", async () => {
+    const { change, finish, row, check } = await connect();
+    await change(replacement).expect(201);
+    // The person closes the setup here. Later the Permissions page turns the action off; it sends its choice to the same address.
+    const saved = await finish([]);
+    expect(saved.body.profileEntries, "actions still allowed after they were turned off").toEqual([]);
+    expect((await row()).config).not.toHaveProperty("mcpPreserveAccess");
+    expect(await row()).toMatchObject({ status: "active", enabled: true });
+    await check("replacement");
+  });
+
+  it("leaves another app's key alone when both used the same stored one", async () => {
+    const { companyId, change, check, row, secret, secrets, versions } = await connect();
+    const { credentialRefs, credentialSecretRefs } = await row();
+    const other = await request(board).post(`/api/companies/${companyId}/tools/connections`).send({
+      name: "Kites for the other team", transport: "mcp_remote", authKind: "api_key", status: "active", enabled: true,
+      config: { url: link }, credentialRefs, credentialSecretRefs });
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
+    const checkOther = async () => {
+      received.length = 0;
+      await request(board).post(`/api/tool-connections/${other.body.id}/health-check`).expect(200);
+      return [...new Set(received)];
+    };
+    expect(await checkOther()).toEqual(["original"]);
+    await change(replacement).expect(201);
+    expect.soft(await checkOther(), "the key the other app's calls carry").toEqual(["original"]);
+    await check("replacement");
+    expect((await versions()).filter((version) => version.id === secret.id)).toEqual([{ id: secret.id, version: 1, value: "original", status: "current" }]);
+    expect(await secrets()).toHaveLength(2);
+    // It has a key of its own now, so the next change is a new version of that one.
+    await change(second).expect(201);
+    await check("second");
+    expect(await secrets()).toHaveLength(2);
+    expect(await checkOther()).toEqual(["original"]);
+  });
+
+  it("stores each header's own key when both used the same stored one", async () => {
+    const { url, change, check, row, secrets } = await connect("organization", { path: header });
+    const { credentialRefs: [ref], credentialSecretRefs: [secretRef] } = await row();
+    await request(board).patch(url).send({
+      credentialRefs: [ref, { ...ref, name: twin, key: "X-Kite-Twin" }], credentialSecretRefs: [secretRef, { ...secretRef, configPath: twin }],
+    }).expect(200);
+    await check("original");
+    expect(receivedTwin).toBe("original");
+    await change(replacement, { [twin]: second }).expect(201);
+    await check("replacement");
+    expect(receivedTwin, "the key in the second header").toBe("second");
+    expect(await secrets()).toHaveLength(2);
   });
 
   it("still versions the key through Secrets → Replace value", async () => {

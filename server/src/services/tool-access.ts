@@ -128,7 +128,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, companySecrets, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { AppDefinition, ConnectionGrantKind, CreateToolApplication, CreateToolConnection, ConnectToolApp, ConnectToolAppResult, CreateToolStdioCommandTemplate, FinishToolApp, FinishToolAppResult, CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, DeploymentExposure, DeploymentMode, ImportMcpJson, McpConnectionCredentialRef, McpJsonImportPreview, ToolApplication, ToolCatalogEntry, ToolCatalogRefreshResult, ToolConnection, ToolConnectionInstall, ToolConnectionHealthCheckResult, ToolConnectionAuthKind, ToolConnectionCredentialPolicy, ToolConnectionCredentialSource, ToolConnectionTransport, ToolAppMetadataPreflightResult, ToolExampleInstallResult, ToolExampleSmokeCheck, ToolExampleSmokeResult, ToolExampleSummary, ToolProfileBinding, ToolProfileEntry, ToolPolicyDecision, ToolStdioCommandTemplate, UpdateToolApplication, UpdateToolConnection, VercelConnectCredentialReference } from "@paperclipai/shared";
 import { connectionSourceSlug, isGoogleWorkspaceUnifiedSlug, isPluginAppSlug, parsePluginAppSlug, getAppDefinitionForUrl, getAvailableConnectionMethods, getConnectableAppDefinition, recommendedDefaultsForApp, type ConnectionMethodDef } from "@paperclipai/shared";
 import {
@@ -157,6 +157,7 @@ import {
 } from "./remote-url-credentials.js";
 import { secretService } from "./secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
+import { findSecretConsumers } from "./connection-secret-consumers.js";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -3854,7 +3855,10 @@ export function toolAccessService(
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
       && connection.transport === "mcp_remote"
-      && !connection.config.sourceTemplateKey;
+      && !connection.config.sourceTemplateKey
+      // Fork: after a key change the app stays in use, so its Permissions page can come here too when the setup was left before its
+      // last step. The setup says that saved access is to be kept. Without that, this is a person's new choice.
+      && (connection.status !== "active" || connection.authKind !== "api_key" || input.preserveExistingAccess === true);
     if (
       connection.config.mcpPreserveAccess === true
       && (
@@ -4341,14 +4345,18 @@ export function toolAccessService(
     }
   }
 
-  /** Who may use a connection, and with which stored credentials. */
-  const accessOf = async (client: ToolAccessMutationDb, connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) => stableHash(
-    await client.select({
+  /** Which people may use a connection, and with which stored credentials. */
+  const accessOf = async (client: ToolAccessMutationDb, connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) => {
+    const ofConnection = and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id));
+    const grants = await client.select({
       id: connectionGrants.id, kind: connectionGrants.kind, status: connectionGrants.status, isDefault: connectionGrants.isDefault,
       subjectUserId: connectionGrants.subjectUserId, credentialSecretRefs: connectionGrants.credentialSecretRefs,
-    }).from(connectionGrants)
-      .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
-      .orderBy(connectionGrants.id));
+    }).from(connectionGrants).where(ofConnection).orderBy(connectionGrants.id);
+    const people = await client.select({ grantId: connectionGrantMembers.grantId, type: connectionGrantMembers.subjectType, id: connectionGrantMembers.subjectId })
+      .from(connectionGrantMembers).innerJoin(connectionGrants, eq(connectionGrantMembers.grantId, connectionGrants.id)).where(ofConnection)
+      .orderBy(connectionGrantMembers.grantId, connectionGrantMembers.subjectType, connectionGrantMembers.subjectId);
+    return stableHash({ grants, people });
+  };
 
   /** What a new credential was entered, and tried, for. The address is compared where the connection is locked. */
   const signInOf = (connection: typeof toolConnections.$inferSelect | null | undefined) => connection && stableHash({
@@ -4377,6 +4385,17 @@ export function toolAccessService(
       enableAllByDefault: true,
     });
     return { ...health, connection: refresh.connection };
+  }
+
+  /** Which of these stored keys anything but this connection uses. They stay locked, so that nothing takes one up meanwhile. */
+  async function secretsUsedElsewhere(tx: ToolAccessMutationDb, connection: typeof toolConnections.$inferSelect, refs: { secretId: string }[]) {
+    const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
+    if (secretIds.length) await tx.select({ id: companySecrets.id }).from(companySecrets)
+      .where(and(eq(companySecrets.companyId, connection.companyId), inArray(companySecrets.id, secretIds)))
+      .orderBy(companySecrets.id).for("no key update");
+    return findSecretConsumers(tx as unknown as Db, {
+      companyId: connection.companyId, connectionId: connection.id, secretIds, removingConnection: true, liveOnly: true,
+    });
   }
 
   /**
@@ -4495,6 +4514,8 @@ export function toolAccessService(
           code: "connection_sign_in_changed", connectionId: connection.id, retryable: true,
         });
       }
+      // A stored key that something else uses too, or a second field of this app, is not this field's to change: it gets one of its own.
+      const notOurs = alongside.setup ? await secretsUsedElsewhere(tx, connection, credentialSecretRefs) : new Set<string>();
       for (const field of providedFields) {
         const value = input.credentialValues[field.configPath]!.trim();
         if (field.placement === "url" && !remoteUrlCredentialMatchesPublicUrl(String(connection.config.url ?? ""), value)) {
@@ -4502,9 +4523,11 @@ export function toolAccessService(
             code: "mcp_remote_url_credential_mismatch",
           });
         }
-        const existing = credentialSecretRefs.find(
+        const stored = credentialSecretRefs.find(
           (ref) => ref.configPath === field.configPath,
         );
+        const existing = stored && notOurs.has(stored.secretId) ? undefined : stored;
+        if (existing && alongside.setup) notOurs.add(existing.secretId);
         const { secret } = await writeConnectionCredential(tx, {
           companyId, connectionName: connection.name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentity?.subjectUserId,
