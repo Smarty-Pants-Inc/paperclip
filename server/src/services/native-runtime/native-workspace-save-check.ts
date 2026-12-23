@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -20,6 +20,8 @@ type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out
  * back to the agent while it can still repair it. A blocker report is checked
  * too, but hears a refusal only once per run: after the repair, or after that
  * one hand-back, it goes through and hands the task to its owner unchanged.
+ * Files the save cannot read are named once per run too, whatever the report
+ * says: an agent that cannot change another user's file must still finish.
  * Every finish leaves one run event: its outcome (a skip and why included), the
  * refusal's reason code, and its duration. The event never holds file contents,
  * the environment, or a path.
@@ -31,6 +33,7 @@ export async function finishWorkspaceSaveCheck(input: {
   result: { reportedWorkDisposition?: string | null }; session?: { cancelRequested: boolean; admissionAbort?: AbortController };
 }): Promise<void> {
   const blocked = input.result.reportedWorkDisposition === "blocked";
+  let once = blocked;
   const startedAt = Date.now();
   const record = (outcome: SaveCheckOutcome["outcome"], reason: string | null, handedBack = false, handedBackReason?: string) => {
     const durationMs = Date.now() - startedAt;
@@ -38,7 +41,7 @@ export async function finishWorkspaceSaveCheck(input: {
       eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
       message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
       payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
-        ...(blocked ? { disposition: "blocked", handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
+        ...(blocked ? { disposition: "blocked" } : {}), ...(once ? { handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
     }).then(() => true, () => false); // The record cannot change the finish.
   };
   const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget?.leaseId;
@@ -57,26 +60,29 @@ export async function finishWorkspaceSaveCheck(input: {
     await record(outcome, reason);
     return;
   }
-  if (!blocked) {
+  const closed = "refusal" in checked && checked.closed !== undefined;
+  once = blocked || closed;
+  if (!once) {
     await record(outcome, reason);
     throw new Error(refusal);
   }
-  // A blocked report hears the refusal once per run. Its record is the mark, so a hand-back that could not be
-  // recorded is not made, nor one whose mark cannot be read (unknown): the report goes through, and the save after the
+  // A blocked report hears the refusal once per run, and every report hears of unreadable files once. Its record is the
+  // mark, so a hand-back that could not be recorded is not made, nor one whose mark cannot be read (unknown): the report goes through, and the save after the
   // turn holds the task as before. An unreadable mark is logged and recorded as such; `reason` keeps the refusal's code.
-  const handedBack = await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId).catch((error: unknown) => {
-    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the blocked refusal's hand-back mark is unreadable");
+  const handedBack = await refusalHandedBack(input.db, input.binding.companyId, input.runId, { blocked, reason: closed ? reason : null }).catch((error: unknown) => {
+    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the refusal's hand-back mark is unreadable");
     return null;
   });
   const handBack = handedBack === false;
   if (await record(outcome, reason, handBack, handedBack === null ? "check_unreadable" : undefined) && handBack) throw new Error(refusal);
 }
 
-async function blockedRefusalHandedBack(db: Db, companyId: string, runId: string): Promise<boolean> {
+async function refusalHandedBack(db: Db, companyId: string, runId: string, asked: { blocked: boolean; reason: string | null }): Promise<boolean> {
   const [row] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
     eq(heartbeatRunEvents.eventType, WORKSPACE_SAVE_CHECK_EVENT_TYPE),
-    sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`,
+    or(asked.blocked ? sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'` : undefined,
+      asked.reason ? sql`${heartbeatRunEvents.payload}->>'reason' = ${asked.reason}` : undefined),
     sql`${heartbeatRunEvents.payload}->'handedBack' = 'true'::jsonb`)).limit(1);
   return Boolean(row);
 }
@@ -170,6 +176,7 @@ const OPERATION_REPAIR: Record<NonNullable<RemoteWorkspaceSaveCheck["operation"]
  * offers to remove the workspace root: that would delete the workspace.
  */
 export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): string | null {
+  if (check.closed) return unreadableFilesFeedback(check.closed);
   const reason = /^remote_workspace_archive_([a-z_]+)/.exec(check.refusal)?.[1];
   const named = check.repository?.startsWith("repo=") ? check.repository.slice("repo=".length) : null;
   // Ours: a repository whose path the save does not print is named by its place in the save's order (#2 of 3).
@@ -232,4 +239,18 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     + `${repair}${paths} Then check that your work is still in place and submit the same report again in this turn. `
     + "If you cannot repair it, report it with paperclip_block. "
     + "Unrepaired, the save is refused after your turn and the task waits on the board.";
+}
+
+/** The agent alone reads this: it names the files, their owner and their rights. */
+function unreadableFilesFeedback(closed: NonNullable<RemoteWorkspaceSaveCheck["closed"]>): string {
+  const more = closed.count - closed.entries.length;
+  const names = closed.entries.map(entry => `${JSON.stringify(entry.path)} (owner ${entry.uid === 0 ? "root" : `uid ${entry.uid}`}, `
+    + `rights ${entry.mode.toString(8).padStart(4, "0")})`).join(", ") + (more > 0 ? `, and ${more} more` : "");
+  return "Paperclip saves this workspace when your turn ends, and the save cannot read "
+    + `${closed.count === 1 ? "this entry" : "these entries"}: ${names}. Paths here are relative to the workspace root. `
+    + "Make what you still need readable for your own user (chmod or chown, with sudo if you have it), or move it out of the workspace; "
+    + "in a folder of your own you can move or delete an entry without owning it. Delete only what is no longer needed, and do not make "
+    + "a secret readable for others. Then submit the same report again in this turn. "
+    + "You hear this once: if you cannot change it, submit the same report again and it goes through, but the save after your turn "
+    + "is refused, none of the workspace's new files are saved, and the task waits for a person.";
 }
