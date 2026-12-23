@@ -1,5 +1,5 @@
-// Fork: a task whose saved folder is missing in the store starts all the same: a new folder with its repositories, in the same
-// conversation, and the person and the agent are told. Real queue, worker, PostgreSQL, store client, executor, Runner and Git.
+// Fork: a task whose saved folder is missing in the store starts all the same, in the same conversation: from the folder's next older
+// save, or in a new folder with its repositories; and the person and the agent are told. Real queue, worker, PostgreSQL, store client, executor, Runner and Git.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -12,7 +12,7 @@ import { asc, desc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request_ from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
-import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -166,6 +166,25 @@ exec $own "$@"
     expect((await fetch(objectUrl(key), { method: "HEAD" })).status).toBe(404);
   }
 
+  type Saved = Awaited<ReturnType<typeof snapshots>>[number];
+  const inStore = async (row: Saved) => (await fetch(objectUrl(row.objectKey!), { method: "HEAD" })).status === 200;
+  /** The older saves of the same folder that the store has, the newest first. */
+  const olderOf = async (saved: Saved) => {
+    const rows = (await snapshots()).filter(row => row.executionWorkspaceId === saved.executionWorkspaceId && row.generation < saved.generation && row.objectKey).reverse();
+    const there = await Promise.all(rows.map(inStore));
+    return rows.filter((_, n) => there[n]);
+  };
+  /** Every save of the folder is gone. Another folder of the company from before is there: so the store is the right one. */
+  async function loseFolder(saved: Saved) {
+    for (const row of [saved, ...await olderOf(saved)]) await takeAway(row.objectKey!);
+    const { id: _id, ...folder } = (await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, saved.executionWorkspaceId)))[0]!;
+    const [other] = await t.db.insert(executionWorkspaces).values({ ...folder, metadata: null, sourceIssueId: null, status: "archived" }).returning();
+    const id = randomUUID(), objectKey = `${t.companyId}/workspace-snapshots/${other!.id}/${id}/of-another-folder`;
+    await t.db.insert(executionWorkspaceSnapshots).values({ ...saved, id, executionWorkspaceId: other!.id, sourceOperationId: randomUUID(), parentSnapshotId: null,
+      objectKey, createdAt: new Date(saved.createdAt.getTime() - 60_000) });
+    expect((await fetch(objectUrl(objectKey), { method: "PUT", body: "of another folder" })).status).toBe(200);
+  }
+
   /** The server's own periodic work, once for every five minutes that pass. */
   async function serverWorks(passes: number, done: () => Promise<boolean> = async () => false) {
     for (let pass = 0; pass < passes && !await done(); pass++) {
@@ -288,7 +307,7 @@ exec $own "$@"
     // What others pushed meanwhile comes along: the folder stands where the remotes are now.
     await writeFile(join(directory, "remotes/second.git/later.txt"), `${randomUUID()}\n`);
     await git(join(directory, "remotes/second.git"), "add", "."); await git(join(directory, "remotes/second.git"), "commit", "--quiet", "-m", "Later");
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     await ask(); await t.drain();
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
     expect(await t.runs()).toHaveLength(3);
@@ -309,11 +328,12 @@ exec $own "$@"
       for (const last = years + 2; years < last; years++) await remoteWorkspaceSnapshotRetentionService(t.db, { storage, mode: "on", batchSize: 500,
         now: () => new Date(Date.now() + (years + 1) * 365 * 24 * 60 * 60_000) }).tick();
     };
-    await cleanUp();
-    // The save before it stays too: the only one after it can't be verified.
+    // The save before it comes back first. It stays: the only one after it can't be verified.
     const older = (await snapshots()).find(row => row.id === before.saved.parentSnapshotId)!;
-    expect(older.status).toBe("committed");
-    expect((await fetch(objectUrl(older.objectKey!), { method: "HEAD" })).status).toBe(200);
+    await putBack({ saved: older });
+    await cleanUp();
+    expect((await snapshots()).find(row => row.id === older.id)!.status).toBe("committed");
+    expect(await inStore(older)).toBe(true);
     await putBack(before);
     await cleanUp();
     // The clean-up did its work: with the save after it whole again, the older one is replaced and goes.
@@ -322,10 +342,200 @@ exec $own "$@"
     expect((await fetch(objectUrl(before.saved.objectKey!), { method: "HEAD" })).status).toBe(200);
   }, 280_000);
 
+  const NEWEST = "The newest saved files of this task are missing. It goes on from the version saved at ";
+  const ofVersion = (row: Saved) => `${NEWEST}${row.createdAt.toISOString().slice(0, 16).replace("T", " ")} UTC; what was changed after that is not in it.`;
+  const DONT_FORCE = "The remote can be ahead of this folder: fetch before you go on, and never force a push.";
+  /** Four finished turns, each with its save. `draft.txt` says in which one it was saved; so does a commit that was never pushed. Then
+   * the box is gone. */
+  async function savedFourTimes() {
+    const own: string[] = [];
+    await t.say("Check January."); await t.drain();
+    for (const month of ["February", "March", "May"]) {
+      await writeFile(join(await folder(), "draft.txt"), `saved in ${month}\n`);
+      await git(await folder(), "commit", "--quiet", "--allow-empty", "-m", month);
+      own.unshift(await git(await folder(), "rev-parse", "HEAD"));
+      await t.say(`Check ${month}.`); await t.drain();
+    }
+    expect((await t.runs()).map(run => run.status)).toEqual(Array(4).fill("succeeded"));
+    await t.heartbeat.drainActiveRunExecutions();
+    const { id } = await workspace(), current = await authority(), rows = (await snapshots()).filter(row => row.executionWorkspaceId === id);
+    const newest = rows.find(row => row.id === current.snapshotId)!, older = await olderOf(newest);
+    expect(older.length).toBeGreaterThanOrEqual(3);
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
+      .some(row => row.status === "current" && row.runId === newest.sourceRunId), { timeout: 15_000 }).toBe(true);
+    await removeBox();
+    return { newest, older, own };
+  }
+
+  boxIt.each([["the next older save is there", 0], ["the next older save is damaged", 1], ["the next older save is to be deleted", 1],
+    ["its owner gave the next older save up", 1]] as const)("goes on from an older save of the folder, once, and says so: %s", async (how, taken) => {
+    await withRepositories("main.git", "second.git");
+    const { newest, older, own } = await savedFourTimes(), expected = older[taken]!, next = older[0]!;
+    await takeAway(newest.objectKey!);
+    if (how.endsWith("damaged")) {
+      const bytes = Buffer.from(await (await fetch(objectUrl(next.objectKey!))).arrayBuffer());
+      bytes[bytes.length >> 1]! ^= 1;
+      expect((await fetch(objectUrl(next.objectKey!), { method: "PUT", body: bytes })).status).toBe(200);
+    }
+    if (how.endsWith("deleted")) await t.db.update(executionWorkspaceSnapshots).set({ status: "delete_requested" }).where(eq(executionWorkspaceSnapshots.id, next.id));
+    if (how.endsWith("up")) await t.db.update(executionWorkspaceSnapshots).set({ metadata: { ...next.metadata, retirementActivityId: randomUUID() } }).where(eq(executionWorkspaceSnapshots.id, next.id));
+    expect(expected.status).toBe("superseded"); expect(expected.deleteAfter).not.toBeNull();
+    // The remote is ahead meanwhile.
+    const root = join(directory, "remotes/main.git"), later = `later-${randomUUID()}.txt`;
+    await writeFile(join(root, later), "later\n"); await git(root, "add", "."); await git(root, "commit", "--quiet", "-m", "Later");
+
+    await t.say(WORDS); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+    const runs = await t.runs(), turns = await t.turns();
+    expect(runs.map(run => run.status), runs.at(-1)!.error ?? "").toEqual(Array(5).fill("succeeded"));
+    expect(runs.at(-1)!.nativeSessionId).toBe(runs[0]!.nativeSessionId);
+    expect(turns.map(turn => turn.before)).toEqual([0, 1, 2, 3, 4]);
+    expect(await t.heard(WORDS)).toBe(1);
+    // Its files, and Git as it was saved: nothing fetched, no branch changed.
+    const path = await folder();
+    expect(await readFile(join(path, "draft.txt"), "utf8")).toBe(`saved in ${["March", "February"][taken]}\n`);
+    expect(existsSync(join(path, later))).toBe(false);
+    expect(await git(path, "rev-parse", "HEAD")).toBe(own[taken + 1]);
+    expect(await git(path, "rev-parse", "origin/main")).not.toBe(await git(root, "rev-parse", "HEAD"));
+    // Both are told, once, with the time.
+    expect((await said()).filter(text => text.includes(NEWEST))).toEqual([ofVersion(expected)]);
+    const told = turns.filter(turn => turn.text!.includes(DONT_FORCE));
+    expect(told.map(turn => turn.text)).toEqual([expect.stringContaining(ofVersion(expected))]);
+    expect(told[0]!.text).toContain(WORDS);
+    // The older one is current again and has no end. The missing one stays apart with its key.
+    expect(await authority()).toMatchObject({ snapshotId: expected.id, dirty: false });
+    const rows = await snapshots();
+    expect(rows.find(row => row.id === expected.id)).toMatchObject({ status: "committed", deleteAfter: null });
+    expect(rows.find(row => row.id === newest.id)).toEqual(newest);
+    expect(rows.filter(row => row.parentSnapshotId === newest.id)).toEqual([]);
+    expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ snapshotId: newest.id, objectKey: newest.objectKey, older: { snapshotId: expected.id } }]);
+    expect(await recorded(newest.id)).toEqual([expect.objectContaining({ objectKey: newest.objectKey, setAside: true, olderSnapshotId: expected.id })]);
+
+    // From here on it is an ordinary task, and its next save comes after the older one.
+    await writeFile(join(path, "draft.txt"), "written again\n");
+    await t.say("Check June."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+    const { snapshotId } = await authority();
+    expect((await snapshots()).find(row => row.id === snapshotId)).toMatchObject({ parentSnapshotId: expected.id, status: "committed" });
+    await removeBox();
+    await t.say("Check July."); await t.drain();
+    expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+    expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("written again\n");
+    expect((await said()).filter(text => text.includes(NEWEST))).toHaveLength(1);
+    expect((await t.turns()).filter(turn => turn.text!.includes(DONT_FORCE))).toHaveLength(1);
+  }, 280_000);
+
+  const TAKEN_AWAY = {
+    "its object comes back": async () => {},
+    "somebody stops the run": async (runId: string) => { void t.heartbeat.cancelRun(runId); await expect.poll(async () => { const [row] = await t.db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId)); return row!.status !== "running" || Object.keys(row!.resultJson ?? {}).some(key => /cancellation/iu.test(key)); }, { timeout: 60_000 }).toBe(true); },
+    "another server takes the run over": async (runId: string) => { await t.db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, runId)); },
+    "the server's hold on the run ends": async (runId: string) => { await t.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(heartbeatRuns.id, runId)); },
+    "its sandbox is released": async (runId: string) => { await t.db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.heartbeatRunId, runId)); },
+  };
+  boxIt.each(Object.keys(TAKEN_AWAY) as Array<keyof typeof TAKEN_AWAY>)("gives nothing up when %s while the store is asked", async what => {
+    await withRepositories("main.git");
+    const { newest, older } = await savedFourTimes();
+    let back = false, asked = 0;
+    store.answer = (req, res) => {
+      const reads = req.method === "GET" || req.method === "HEAD";
+      if (reads && !back && req.url!.includes(newest.objectKey!)) { res.writeHead(404, { "content-type": "application/xml" }).end(req.method === "HEAD" ? undefined : "<Error><Code>NoSuchKey</Code></Error>"); return true; }
+      // The next older save is being looked at: the newest one has been asked for twice by then. The answer waits until it has happened.
+      if (req.method !== "HEAD" || !req.url!.includes(older[0]!.objectKey!) || asked++) return false;
+      void t.runs().then(runs => TAKEN_AWAY[what](runs.at(-1)!.id)).finally(() => { back = what.startsWith("its object"); res.writeHead(200, { "content-length": String(older[0]!.byteSize) }).end(); });
+      return true;
+    };
+    await t.say(WORDS); await t.drain();
+    expect(asked).toBeGreaterThan(0);
+    expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toBeUndefined();
+    expect(await authority()).toMatchObject({ snapshotId: newest.id, dirty: false });
+    expect((await snapshots()).find(row => row.id === older[0]!.id)).toMatchObject({ status: "superseded" });
+    expect(await t.heard(WORDS)).toBe(0);
+    store.answer = null;
+    if (what.startsWith("its object") || what.startsWith("somebody")) await expectWholeAgainWith("saved in May\n");
+  }, 280_000);
+  /** Once the fault is over, the newest save opens. */
+  async function expectWholeAgainWith(draft: string) {
+    await t.say("Is it back?"); await serverWorks(12, async () => await t.heard("Is it back?") > 0 && (await t.runs()).at(-1)!.status === "succeeded");
+    expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toBeUndefined();
+    expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe(draft);
+  }
+
+  boxIt("keeps the older save that is current again, also when the clean-up runs a year later", async () => {
+    await withRepositories("main.git");
+    const { newest, older } = await savedFourTimes();
+    await takeAway(newest.objectKey!);
+    // The start ends after it took the older save and before it saved anything itself.
+    store.answer = (req, res) => {
+      if (req.method !== "PUT" || !req.url!.includes("/workspace-snapshots/")) return false;
+      req.resume(); res.writeHead(403, { "content-type": "application/xml" }).end("<Error><Code>AccessDenied</Code></Error>");
+      return true;
+    };
+    await t.say("Check April."); await t.drain();
+    expect(await authority()).toMatchObject({ snapshotId: older[0]!.id });
+    const storage = getStorageService(), current = async () => (await snapshots()).find(row => row.id === older[0]!.id)!;
+    expect(await current()).toMatchObject({ status: "committed", deleteAfter: null });
+    for (const years of [1, 2]) await remoteWorkspaceSnapshotRetentionService(t.db, { storage, mode: "on", batchSize: 500,
+      now: () => new Date(Date.now() + years * 365 * 24 * 60 * 60_000) }).tick();
+    expect(await current()).toMatchObject({ status: "committed", deleteAfter: null });
+    expect(await inStore(older[0]!)).toBe(true);
+  }, 280_000);
+
+  boxIt("fetches a repository that was added to the task after the older save", async () => {
+    await withRepositories("main.git");
+    await t.say("Start."); await t.drain();
+    const third = await remote("third.git"), repoUrl = `${GITHUB}third.git`, repositoryIdentity = projectRepositoryIdentity(repoUrl), relativePath = taskRepositoryRelativePath(repositoryIdentity);
+    await t.say("Check March."); await t.drain();
+    await t.heartbeat.drainActiveRunExecutions();
+    const without = (await authority()).snapshotId;
+    await t.db.insert(executionWorkspaceRepositories).values({ companyId: t.companyId, executionWorkspaceId: (await workspace()).id,
+      requestedByIssueId: t.issueId, repositoryIdentity, repoUrl, relativePath, requestKey: randomUUID() });
+    await t.say("Check May."); await t.drain();
+    await t.heartbeat.drainActiveRunExecutions();
+    const newest = (await snapshots()).find(row => row.id === without)!, later = (await snapshots()).filter(row => row.executionWorkspaceId === newest.executionWorkspaceId && row.generation > newest.generation && row.objectKey);
+    expect(later.length).toBeGreaterThan(0);
+    await removeBox();
+    for (const row of later) await takeAway(row.objectKey!);
+    await t.say(WORDS); await t.drain();
+    expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+    expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ older: { snapshotId: without } }]);
+    expect(await git(join(await folder(), relativePath), "rev-parse", "HEAD")).toBe(await git(third, "rev-parse", "HEAD"));
+  }, 280_000);
+
+  boxIt("tells both tasks in a shared folder when it goes on from the other task's save", async () => {
+    await withRepositories("main.git");
+    await savedAndBoxGone();
+    const first = t, second = t = await refusingSandboxTask(fixture);
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify(Object.fromEntries(
+      [first, second].map(({ environmentId, controller }) => [environmentId, join(controller, "../pack")]))));
+    try {
+      const [task] = await t.db.select().from(issues).where(eq(issues.id, first.issueId)), older = (await snapshots()).find(row => row.sourceRunId !== null && row.status === "committed" && row.executionWorkspaceId === task!.executionWorkspaceId)!;
+      await t.db.update(issues).set({ projectId, projectWorkspaceId: task!.projectWorkspaceId }).where(eq(issues.id, second.issueId));
+      await t.say("Check June."); await t.drain();
+      expect((await workspace()).id).toBe(task!.executionWorkspaceId);
+      await writeFile(join(await folder(), "of-the-second.txt"), "of the second task\n");
+      await t.say("Check July."); await t.drain();
+      await t.heartbeat.drainActiveRunExecutions();
+      const newestId = async () => { const now = await authority(); return now.dirty ? older.id : now.snapshotId; };
+      await expect.poll(newestId, { timeout: 15_000 }).not.toBe(older.id);
+      const id = await newestId(), newest = (await snapshots()).find(row => row.id === id)!;
+      await removeBox();
+      for (const row of [newest, ...(await olderOf(newest)).filter(row => row.generation > older.generation)]) await takeAway(row.objectKey!);
+      for (const each of [second, first]) {
+        t = each;
+        await t.say(WORDS); await t.drain();
+        expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+        expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
+        expect(existsSync(join(await folder(), "of-the-second.txt"))).toBe(false);
+        expect((await said()).filter(text => text.includes(NEWEST))).toEqual([ofVersion(older)]);
+        expect((await t.turns()).filter(turn => turn.text!.includes(DONT_FORCE)).map(turn => turn.text)).toEqual([expect.stringContaining(WORDS)]);
+        await removeBox();
+      }
+    } finally { t = first; await second.close(); vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", undefined); }
+  }, 280_000);
+
   boxIt("goes on without a repository whose remote refuses, and fetches it when it opens again", async () => {
     await withRepositories("main.git", "closed.git");
     const before = await savedAndBoxGone();
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     await writeFile(join(directory, "closed"), REFUSED);
     await t.say(WORDS); await t.drain();
     await expectGoesOn(before, { fetched: ["main.git"], refused: ["closed.git"] });
@@ -354,7 +564,7 @@ exec $own "$@"
   boxIt("waits for a repository whose remote can't be reached", async () => {
     await withRepositories("main.git", "closed.git");
     const before = await savedAndBoxGone();
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     await writeFile(join(directory, "closed"), UNREACHABLE);
     await t.say(WORDS); await t.drain();
     expect((await t.runs())[2]).toMatchObject({ status: "failed", errorCode: "provider_transport_failed" });
@@ -376,7 +586,7 @@ exec $own "$@"
     const before = await savedAndBoxGone(1);
     expect(await added()).toMatchObject({ state: "ready", pinnedCommit: rewritten, branchName: "main" });
     await writeFile(join(third, "own.txt"), `${randomUUID()}\n`); await git(third, "commit", "--quiet", "-a", "--amend", "-m", "Rewritten");
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     await t.say(WORDS); await t.drain();
     await expectGoesOn(before, { fetched: ["main.git"] });
     expect(await added()).toMatchObject({ state: "ready", pinnedCommit: await git(third, "rev-parse", "HEAD") });
@@ -388,7 +598,7 @@ exec $own "$@"
   boxIt("goes on in an empty folder when the task's main repository refuses", async () => {
     await withRepositories("closed.git", "second.git");
     const before = await savedAndBoxGone();
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     await writeFile(join(directory, "closed"), REFUSED);
     await t.say(WORDS); await t.drain();
     const root = await folder();
@@ -397,6 +607,8 @@ exec $own "$@"
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     const told = (await said()).filter(text => text.includes(SAYS_MISSING));
     expect(told).toEqual([expect.stringContaining("closed refused access")]);
+    expect(told[0]).toContain("with second fetched again");
+    expect((await t.turns()).at(-1)!.text).toContain(`In it, fetched again from the remote: second (branch main, commit ${await heads("second.git")}).`);
     expect(told[0]).toContain("No later start fetches closed by itself. Once its remote gives access again, ask the agent here to fetch it into the folder.");
     // What the notice says to do holds: what is fetched into the folder in a turn is saved with it and comes back in the next sandbox.
     await removeBox(); await rm(join(directory, "closed"));
@@ -504,7 +716,7 @@ exec $own "$@"
     store.answer = anotherPrefix();
     await t.say(retry ? WORDS : "Check May again."); await t.drain();
     expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     store.answer = stillWrong ? anotherPrefix(theConversation) : null;
     if (retry) await press(); else { await t.say(WORDS); await t.drain(); }
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
@@ -571,8 +783,8 @@ exec $own "$@"
     };
     await t.say("Check May again.");
     const ending = t.drain();
-    await expect.poll(() => asked, { timeout: 30_000 }).toBeGreaterThan(0);
-    await takeAway(before.saved.objectKey!);
+    await expect.poll(() => asked, { timeout: 90_000 }).toBeGreaterThan(0);
+    await loseFolder(before.saved);
     store.answer = null;
     await t.say(WORDS);
     expect(await t.heard(WORDS)).toBe(0);
@@ -596,7 +808,7 @@ exec $own "$@"
   boxIt.each([["while the repositories are fetched", true], ["before the new folder has its first save", true], ["while the saved folder is opened, which is there", false]] as const)("goes on when the server stops %s", async (when, gone) => {
     await withRepositories("main.git", "second.git");
     const before = await savedAndBoxGone(), other = await t.otherServer();
-    if (gone) await takeAway(before.saved.objectKey!);
+    if (gone) await loseFolder(before.saved);
     const stopped = new Promise<void>(resolve => other.child.once("exit", () => resolve()));
     let held = 0;
     if (when === "while the repositories are fetched") {
@@ -627,7 +839,7 @@ exec $own "$@"
   boxIt("goes on when the new folder could not be saved for the first time", async () => {
     await withRepositories("main.git", "second.git");
     const before = await savedAndBoxGone();
-    await takeAway(before.saved.objectKey!);
+    await loseFolder(before.saved);
     let refusals = 0;
     store.answer = (req, res) => {
       if (req.method !== "PUT" || !req.url!.includes("/workspace-snapshots/")) return false;
@@ -662,7 +874,7 @@ exec $own "$@"
       await removeBox();
       const { snapshotId, dirty } = await authority(), saved = (await snapshots()).find(row => row.id === snapshotId)!;
       expect(dirty).toBe(false);
-      await takeAway(saved.objectKey!);
+      await loseFolder(saved);
       for (const each of [first, second]) {
         t = each;
         await t.say(WORDS); await t.drain();
@@ -688,7 +900,7 @@ exec $own "$@"
     try {
       await withRepositories("second.git", "main.git");
       const beforeSecond = await savedAndBoxGone();
-      for (const before of [beforeFirst, beforeSecond]) await takeAway(before.saved.objectKey!);
+      for (const before of [beforeFirst, beforeSecond]) await loseFolder(before.saved);
       await Promise.all([first.say(WORDS), second.say(WORDS)]);
       await Promise.all([first.drain(), second.drain()]);
       await expectGoesOn(beforeSecond, { fetched: ["main.git", "second.git"] });

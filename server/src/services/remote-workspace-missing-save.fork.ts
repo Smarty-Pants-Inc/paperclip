@@ -1,15 +1,23 @@
-// Fork: a task whose saved folder is gone from the object store goes on in a new folder of the same name, with its repositories
-// fetched again. The record of the missing save is kept, and the person and the agent are told once.
+// Fork: a task whose saved folder is gone from the object store goes on from the folder's next older save that is still there, or
+// else in a new folder of the same name, with its repositories fetched again. The record of the missing save is kept, and the
+// person and the agent are told once.
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { alias } from "drizzle-orm/pg-core";
-import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, type EnvironmentLease, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { StorageService } from "../storage/index.js";
+import { HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { persistActivity } from "./activity-log.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
+import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -23,6 +31,8 @@ export type MissingSave = {
   schema: typeof SCHEMA; snapshotId: string; epoch: number; runId: string; foundAt: string;
   /** The object's key, without the prefix in the storage settings: a store that keeps versions can bring it back. */
   objectKey: string;
+  /** The older save of the same folder that the task went on from. Without one it went on in a new folder. */
+  older?: { snapshotId: string; savedAt: string };
   /** The folder's name. A saved conversation opens only in the folder it was saved in. */
   directory: string;
   /** The branch each repository was on when the task's first folder was made, by its path. */
@@ -40,40 +50,74 @@ export function readMissingSaves(metadata: Record<string, unknown> | null | unde
   const value = metadata?.[MISSING_SAVES];
   return Array.isArray(value) ? value.filter((entry): entry is MissingSave => entry?.schema === SCHEMA) : [];
 }
-/** The missing save this workspace has been working without, or null when its folder came from a save. */
+/** The missing save this workspace has been working without, or null when it never missed one. */
 export function currentMissingSave(metadata: Record<string, unknown> | null | undefined): MissingSave | null {
   return readMissingSaves(metadata).at(-1) ?? null;
 }
 
-const WITNESSES = 8;
+const WITNESSES = 8, OLDER_ASKED = 8;
+/** A published save that nobody asked to delete. */
+const canBeTaken = and(inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]),
+  sql`${executionWorkspaceSnapshots.metadata}->>'retirementActivityId' is null`);
 /** A store can be behind for a moment after a write, so it is asked again a little later before anything is given up. */
 const SECOND_QUESTION_MS = 3_000;
-/**
- * What the store says about an object it answered "not there" for: it is `there` after all; it is `missing`; or `nothing_found`,
- * where nothing proves that the store is the right one. A wrong bucket or key prefix answers "not there" for every
- * object, and then every task would begin with an empty folder. So the same setting must still find another saved folder of the
- * company that was stored before the missing one. A conversation or an attachment proves nothing about folders: a store can have
- * been moved without them. Neither does a folder saved later: after a wrong change those are the only ones there.
- * A store that doesn't answer throws, as every read of it does.
- */
-export async function askStoreForMissingSave(db: Db, storage: StorageService,
-  missing: { companyId: string; id: string; objectKey: string }): Promise<"there" | "missing" | "nothing_found"> {
+type Lease = Pick<EnvironmentLease, "id" | "environmentId" | "providerLeaseId">;
+type SavedFolder = { companyId: string; workspaceId: string; id: string; generation: number; objectKey: string };
+
+/** Asks a second time for an object the store answered "not there" for. A store that doesn't answer throws, as every read of it does. */
+export async function isThereAfterAll(storage: StorageService, saved: SavedFolder): Promise<boolean> {
   await new Promise(resolve => setTimeout(resolve, SECOND_QUESTION_MS));
-  if ((await storage.headObject(missing.companyId, missing.objectKey)).exists) return "there";
+  return (await storage.headObject(saved.companyId, saved.objectKey)).exists;
+}
+
+/** What an archive that isn't whole ends with. An outage, a refusal or a full disk says nothing about the archive. */
+const NOT_WHOLE = /^remote_workspace_snapshot_(?!download_stalled)[a-z_]+$/u;
+/**
+ * The newest older save of the same folder that is in the store and whole. It is read to its end before anything is given up for
+ * it; the start then finds it in the server's cache. One that is to be deleted, or that its owner gave up, isn't taken.
+ */
+export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<{ id: string; savedAt: Date } | null> {
+  const older = await db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots)
+    .where(and(eq(executionWorkspaceSnapshots.companyId, missing.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, missing.workspaceId),
+      lt(executionWorkspaceSnapshots.generation, missing.generation), canBeTaken))
+    .orderBy(desc(executionWorkspaceSnapshots.generation)).limit(OLDER_ASKED);
+  for (const save of older) {
+    const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-older-"));
+    try {
+      const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
+      // The cache can hold an archive that the store has lost, and the store itself has to be the right one.
+      if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) continue;
+      await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: path.join(scratch, "workspace.pcws"), temporaryParent: scratch });
+      return save;
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 404) && !(error instanceof Error && NOT_WHOLE.test(error.message))) throw error;
+      logger.warn({ err: error, companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id }, "An older saved workspace can't be opened whole either");
+    } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
+  }
+  return null;
+}
+
+/**
+ * Whether the store has another saved folder of the company from before the missing one. A wrong bucket or key prefix answers
+ * "not there" for every object, and then every task would begin with an empty folder. A conversation or an attachment proves
+ * nothing about folders: a store can have been moved without them. Neither does a folder saved later: after a wrong change
+ * those are the only ones there.
+ */
+export async function hasAnotherFolder(db: Db, storage: StorageService, missing: SavedFolder): Promise<boolean> {
   const save = alias(executionWorkspaceSnapshots, "missing_save");
   const others = await db.select({ key: executionWorkspaceSnapshots.objectKey }).from(executionWorkspaceSnapshots)
     .innerJoin(save, and(eq(save.companyId, executionWorkspaceSnapshots.companyId), eq(save.id, missing.id), lt(executionWorkspaceSnapshots.createdAt, save.createdAt)))
     .where(and(eq(executionWorkspaceSnapshots.companyId, missing.companyId), inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]),
       ne(executionWorkspaceSnapshots.objectKey, missing.objectKey)))
     .orderBy(desc(executionWorkspaceSnapshots.createdAt)).limit(WITNESSES);
-  for (const { key } of others) if (key?.startsWith(`${missing.companyId}/`) && (await storage.headObject(missing.companyId, key)).exists) return "missing";
-  return "nothing_found";
+  for (const { key } of others) if (key?.startsWith(`${missing.companyId}/`) && (await storage.headObject(missing.companyId, key)).exists) return true;
+  return false;
 }
 
 /**
  * Whether a person pressed Retry on the start that ended for want of this very save. The task had told them that this Retry goes
  * on without it. Another task may have saved a newer one in the same folder since: that one nobody gave up. Neither does a Retry
- * that the server asks for itself, nor one through a board key, which is how an agent with a grant asks: that is not a person's decision.
+ * that the server asks for itself, nor one from a key or a client: an agent with a grant asks that way. Only a person's own session counts.
  */
 export async function askedByRetry(db: Db, input: { companyId: string; runId: string; snapshotId: string }): Promise<boolean> {
   const source = alias(heartbeatRuns, "retried_run"), intent = sql`${agentWakeupRequests.payload}->'taskRetry'`;
@@ -83,39 +127,76 @@ export async function askedByRetry(db: Db, input: { companyId: string; runId: st
       eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user")))
     .innerJoin(source, and(eq(source.companyId, heartbeatRuns.companyId), sql`${source.id}::text = ${intent}->>'sourceRunId'`))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
-      sql`${intent}->>'actorSource' <> 'board_key'`, sql`${intent}->>'initiatedBy' is null`)).limit(1);
+      sql`${intent}->>'actorSource' in ('session', 'local_implicit', 'cloud_tenant')`, sql`${intent}->>'initiatedBy' is null`)).limit(1);
   return retryGoesOnWithout(retried?.error) === input.snapshotId;
+}
+
+/**
+ * Whether this server still has the run and its sandbox, and nobody has asked to stop it. The questions to the store take a while, and a
+ * server that has lost the run meanwhile may not give its save up. The caller holds the run and the workspace, so whatever takes
+ * them away comes before the decision or after it.
+ */
+async function stillHolds(tx: Transaction, input: { companyId: string; runId: string; lease: Lease }): Promise<boolean> {
+  const live = (expires: typeof heartbeatRuns.controllerLeaseExpiresAt | typeof nativeRunFinalizations.leaseExpiresAt) => sql`${expires} > clock_timestamp()`;
+  const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "running"),
+      sql`not coalesce(${heartbeatRuns.resultJson} ?| array['startupCancellation', 'cancellation', 'executionCancellation', 'nativeCancellation'], false)`,
+      // Before its own runtime has claimed a native run, its server is the one that dispatched it.
+      or(and(ne(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.controllerBootId, legacyControllerBootId), live(heartbeatRuns.controllerLeaseExpiresAt)),
+        and(eq(heartbeatRuns.runtimeMode, "native"), eq(nativeRunFinalizations.controllerBootId, currentControllerBootId()), live(nativeRunFinalizations.leaseExpiresAt)),
+        and(eq(heartbeatRuns.runtimeMode, "native"), isNull(nativeRunFinalizations.controllerBootId), sql`${heartbeatRuns.controllerProcess}->>'bootId' = ${currentControllerBootId()}`))));
+  if (!run) return false;
+  const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.companyId))).for("update");
+  return lease?.status === "active" && lease.heartbeatRunId === input.runId && lease.environmentId === input.lease.environmentId
+    && lease.providerLeaseId === input.lease.providerLeaseId;
 }
 
 /** The task's own record of a save that isn't there, with the key by which the store's keeper finds it. */
 export async function recordMissingSave(db: Db, input: { companyId: string; workspaceId: string; runId: string; snapshotId: string; epoch: number;
-  objectKey: string; setAside: boolean }) {
+  objectKey: string; setAside: boolean; olderSnapshotId?: string }) {
   const { companyId, workspaceId, runId, ...details } = input;
   await persistActivity(db, { companyId, actorType: "system", actorId: "remote-workspaces", action: "workspace.snapshot_missing",
     entityType: "execution_workspace", entityId: workspaceId, runId, details });
 }
 
 /**
- * Makes the workspace one without a save, for the run that holds it, and records the save it had. From here on every start
- * takes the road of a first folder. The save's own row stays committed. The next save has no parent, so nothing counts as its
- * newer state, and the clean-up, which wants a verified descendant, never deletes it.
- * The caller holds the task and the run.
+ * Records the save that is missing, for the run that holds the workspace, and puts the older one in its place: that one is current
+ * again, so it loses its end date, and the next save comes after it. Without an older one the workspace has no save, and from
+ * here on every start takes the road of a first folder. The missing save's own row stays committed. No save ever has it as its
+ * parent, so nothing counts as its newer state, and the clean-up, which wants a verified descendant, never deletes it.
+ * The caller holds the task and the run. Null: the run or its sandbox isn't this server's any more, or the run is being stopped.
  */
-export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string }) {
+export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string;
+  older: { id: string; savedAt: Date } | null; lease: Lease }) {
   const scope = and(eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id));
   const [workspace] = await tx.select().from(executionWorkspaces).where(scope).for("update");
   const current = readRemoteWorkspaceAuthority(workspace?.metadata), { snapshotId, epoch } = input.authority;
   if (!workspace || !current || !snapshotId || current.snapshotId !== snapshotId || current.epoch !== epoch
     || current.writerRunId !== input.runId || current.dirty) throw new Error("remote_workspace_authority_changed");
-  const { [INITIAL_RECIPE]: _recipe, remoteWorkspaceSnapshotRepositories: _saved, ...metadata } = workspace.metadata!;
+  if (!await stillHolds(tx, { companyId: workspace.companyId, runId: input.runId, lease: input.lease })) return null;
+  const { older } = input;
+  if (older) {
+    const own = and(eq(executionWorkspaceSnapshots.id, older.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id));
+    const [row] = await tx.select().from(executionWorkspaceSnapshots).where(and(own, canBeTaken)).for("update");
+    // The clean-up came first: the next try looks again.
+    if (!row) throw new Error("remote_workspace_authority_changed");
+    const { retentionPin: _pin, retentionDueAt: _due, ...kept } = row.metadata ?? {};
+    await tx.update(executionWorkspaceSnapshots).set({ status: "committed", deleteAfter: null, lastError: null, metadata: kept }).where(own);
+  }
+  const { [INITIAL_RECIPE]: recipe, remoteWorkspaceSnapshotRepositories: receipt, ...metadata } = workspace.metadata!;
   const branches = Object.fromEntries((initialRecipe(workspace)?.repositories ?? []).flatMap(({ path, branch }) => branch ? [[path, branch]] : []));
   const missing: MissingSave = { schema: SCHEMA, snapshotId, epoch, runId: input.runId, foundAt: new Date().toISOString(), objectKey: input.objectKey,
-    directory: input.directory, branches, refused: [], told: {} };
-  const next: RemoteWorkspaceAuthority = { ...current, snapshotId: null, location: null };
+    ...(older ? { older: { snapshotId: older.id, savedAt: older.savedAt.toISOString() } } : {}), directory: input.directory, branches, refused: [], told: {} };
+  const next: RemoteWorkspaceAuthority = older ? { ...current, snapshotId: older.id } : { ...current, snapshotId: null, location: null };
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...metadata, remoteWorkspace: next,
+    // Which repositories the older save holds isn't recorded. The start fetches one that it doesn't find there.
+    ...(older ? { ...(recipe === undefined ? {} : { [INITIAL_RECIPE]: recipe }), remoteWorkspaceSnapshotRepositories: {
+      ...((receipt as { snapshotId?: unknown } | undefined)?.snapshotId === snapshotId ? receipt as object : { repositories: current.source.repositories ?? [] }), snapshotId: older.id } } : {}),
     [MISSING_SAVES]: [...readMissingSaves(workspace.metadata), missing] }, updatedAt: new Date() }).where(scope).returning();
   await recordMissingSave(tx as unknown as Db, { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch,
-    objectKey: input.objectKey, setAside: true });
+    objectKey: input.objectKey, setAside: true, ...(older ? { olderSnapshotId: older.id } : {}) });
   return saved!;
 }
 
@@ -168,6 +249,18 @@ function firstNotice(fetched: Repository[], refused: Repository[]) {
   };
 }
 
+/** The folder of an older save. Nothing in it was fetched or changed, so its branches can be behind what the agent has pushed. */
+function olderNotice(savedAt: string, refused: Repository[]) {
+  const said = `The newest saved files of this task are missing. It goes on from the version saved at ${savedAt.slice(0, 16).replace("T", " ")} UTC; what was changed after that is not in it.${
+    refused.length ? ` The remote of ${names(refused)} refused access, so that is not in it either.` : ""}`;
+  return {
+    person: said,
+    agent: `${NOTICE}${said} You go on in the same conversation, in that older folder at the same path. Commits you made after that time and had not pushed, `
+      + "stashes, uncommitted changes and files from after it are gone, though you may remember them. "
+      + "The remote can be ahead of this folder: fetch before you go on, and never force a push. Look before you rely on a file. The person has been told.",
+  };
+}
+
 /**
  * Tells the person in the task, once, and again when a repository that was refused opens or another one is refused. Returns
  * what the agent reads: the whole notice until a run that carried it has succeeded, then at every start what is still refused.
@@ -204,7 +297,7 @@ export async function tellMissingSave(db: Db, input: { companyId: string; worksp
         .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, before.runId))) : [];
       heard = before.runId === null || told?.status === "succeeded";
     }
-    const whole = firstNotice(all.filter(repository => !repository.refused), refused);
+    const whole = record.older ? olderNotice(record.older.savedAt, refused) : firstNotice(all.filter(repository => !repository.refused), refused);
     // No later start asks the main repository again, so there is no news of it.
     const still = refused.filter(repository => repository.path !== ".");
     const changed = [opened.length ? `${names(opened)} could be fetched now and is in the folder.` : "",

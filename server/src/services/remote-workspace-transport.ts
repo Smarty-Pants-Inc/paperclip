@@ -136,6 +136,11 @@ export function isRemoteWorkspaceCloneRefusedError(error: unknown): boolean {
   return false;
 }
 
+/** Fork: a repository that the saved folder should hold isn't in it. */
+export function isRepositoryNotInSaveError(error: unknown): boolean {
+  return error instanceof RemoteWorkspaceOperationError && /; remote_workspace_repository_failed: stage=inspect reason=repository_missing(?: |$)/.test(error.message);
+}
+
 export function isRemoteWorkspaceGitNetworkFailedError(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {

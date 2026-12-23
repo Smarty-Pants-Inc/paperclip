@@ -39,7 +39,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./r
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
-  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, isRemoteWorkspaceCloneRefusedError, type RemoteWorkspaceRestoreStep,
+  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, isRemoteWorkspaceCloneRefusedError, isRepositoryNotInSaveError, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
@@ -64,7 +64,7 @@ import {
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { offerRetryWithout, REMOTE_WORKSPACE_SAVE_MISSING } from "./remote-workspace-missing-save-reason.fork.js";
-import { askedByRetry, askStoreForMissingSave, currentMissingSave, recordFetchedRepositories, recordMissingSave, setMissingSaveAside } from "./remote-workspace-missing-save.fork.js";
+import { askedByRetry, currentMissingSave, findOlderSave, hasAnotherFolder, isThereAfterAll, recordFetchedRepositories, recordMissingSave, setMissingSaveAside, type MissingSave } from "./remote-workspace-missing-save.fork.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
@@ -614,20 +614,25 @@ function isLocalDiskFullError(error: unknown): boolean {
   return false;
 }
 
-/** Fork: the workspace without the save that the store proves missing, or that a person's Retry goes on without. `person_decides`:
- * nothing proves it. `as_before`: the object is there after all, and nothing is given up. */
-async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: string; issueId?: string | null; storage?: StorageService },
-  authority: RemoteWorkspaceAuthority, saved: { companyId: string; id: string; objectKey: string }, directory: string) {
-  const { companyId, objectKey } = saved;
-  const answer = await askStoreForMissingSave(input.db, input.storage ?? getStorageService(), saved);
-  if (answer === "there") return "as_before";
-  if (answer === "nothing_found" && !await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id })) {
+/** Fork: the workspace without its missing save. It stands on the next older one of the same folder that the store still has. Without
+ * one it has no save, but only when the store has another folder of the company or when a person's Retry goes on without this one.
+ * `person_decides`: nothing proves the store to be the right one. `as_before`: the object is there after all, or the run is being
+ * stopped or lost, and nothing is given up. */
+async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: string; issueId?: string | null; lease: EnvironmentLease; storage?: StorageService },
+  authority: RemoteWorkspaceAuthority, saved: NonNullable<Awaited<ReturnType<typeof getWorkspaceSnapshot>>>, directory: string) {
+  const { companyId, objectKey } = saved, storage = input.storage ?? getStorageService();
+  if (await isThereAfterAll(storage, saved)) return "as_before";
+  const older = await findOlderSave(input.db, storage, saved);
+  const decided = older !== null || await hasAnotherFolder(input.db, storage, saved) || await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
+  // All this takes a while. Somebody can have brought the object back meanwhile, or have stopped the run.
+  if ((await storage.headObject(companyId, objectKey)).exists) return "as_before";
+  if (!decided) {
     await recordMissingSave(input.db, { companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, epoch: authority.epoch, objectKey, setAside: false });
     return "person_decides";
   }
   return input.db.transaction(async tx => {
     await lockWorkspaceRunParents(tx, companyId, input.runId, input.issueId);
-    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey });
+    return await setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease }) ?? "as_before";
   });
 }
 
@@ -744,8 +749,8 @@ export async function prepareRemoteWorkspace(input: {
           // Fork: the key is without the prefix in the storage settings.
           logger.warn({ companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, objectKey: saved.objectKey },
             "The store answers that a saved workspace object is not there");
-          // Fork: the folder is made anew, as a first one, when the store proves that only this object is gone. When it finds
-          // no other saved folder either, a person decides: Retry goes on without this one.
+          // Fork: the folder's next older save takes its place. Without one the folder is made anew, as a first one, when the store
+          // proves that only this folder is gone. When it finds no other folder either, a person decides: Retry goes on without this save.
           const answer = target.transport === "sandbox" && !migration && !initial.dirty
             ? await withoutMissingSave(input, initial, saved, path.posix.basename(remoteRoot)).catch((failure: unknown) => { error = failure; return "no_answer" as const; }) : "as_before";
           if (typeof answer !== "string") return prepareRemoteWorkspace({ ...input, workspace: answer });
@@ -828,11 +833,16 @@ export async function prepareRemoteWorkspace(input: {
         // A new project can be unavailable independently of the recorded sources.
         // Do not let it prevent the replacement's first verified publication.
         if (recovering && !pin) return;
-        await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
-          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: missing ? undefined : repository.pinnedCommit,
-          restoreBranch: pin?.branch, pushedBranch: missing?.branches[repository.relativePath],
-          savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth }).catch(error => {
+        const prepare = (again: MissingSave | null) => prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
+          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: again ? undefined : repository.pinnedCommit,
+          restoreBranch: pin?.branch, pushedBranch: again?.branches[repository.relativePath],
+          savedArchive: !again && isSavedWorkspaceRepository(input.workspace, initial, repository),
+          resolveGitAuth });
+        await prepare(missing).catch(error => {
+          // Fork: it was added after the older save that this folder came from.
+          if (missingSave?.older?.snapshotId !== initial.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
+          return prepare(missingSave);
+        }).catch(error => {
             if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
             leaveOut(repository.relativePath)(error);
           });
@@ -842,9 +852,10 @@ export async function prepareRemoteWorkspace(input: {
       }
     });
   }
-  if (missingSave) await recordFetchedRepositories(input.db, input.workspace, { refused, heads: missing && !refused.has(".")
-    ? await inspectInitialRepositories(target, remoteRoot, { ...initial.source, repositories: sourceRepositories.filter(repository => !refused.has(repository.relativePath)) },
-      input.workspace.projectWorkspaceId) : null });
+  if (missingSave) await recordFetchedRepositories(input.db, input.workspace, { refused, heads: missing
+    // A main repository that refused isn't in the folder. The others are, and are named as well.
+    ? await inspectInitialRepositories(target, remoteRoot, { ...(refused.has(".") ? { kind: "empty" as const } : initial.source),
+      repositories: sourceRepositories.filter(repository => !refused.has(repository.relativePath)) }, input.workspace.projectWorkspaceId) : null });
   const recoveredFiles: Array<{ operationId: string; sourceRunId: string; path: string; provenance: string; retired?: true }> = [];
   if (!sameAllocation) {
     await measureRunPhase("workspace.remote.recovery_attachments", async () => {
@@ -1518,11 +1529,16 @@ export async function prepareRemoteWorkspaceRepository(input: {
   await input.assertOwned?.();
   const target = requireRemoteWorkspaceTarget(input.target), savedArchive = isSavedWorkspaceRepository(input.workspace, authority, input.repository);
   // Fork: fetched again after its save was missing, it stands where the remote is now. Its old commit may exist nowhere.
-  const again = !savedArchive && currentMissingSave(input.workspace.metadata) !== null;
-  const result = await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(authority.location.remoteCwd, input.repository),
+  const missingSave = currentMissingSave(input.workspace.metadata), repositoryPath = remoteWorkspaceRepositoryPath(authority.location.remoteCwd, input.repository);
+  const resolveGitAuth = input.resolveGitAuth ?? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
+  const prepare = (again: boolean) => prepareRemoteRepository({ target, remoteCwd: repositoryPath,
     ...input.repository, ...(again ? { pinnedCommit: undefined, pushedBranch: input.pushedBranch ?? undefined } : {}),
-    verifyOnly: input.verifyOnly, savedArchive,
-    resolveGitAuth: input.resolveGitAuth ?? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) });
+    verifyOnly: input.verifyOnly, savedArchive: savedArchive && !again, resolveGitAuth });
+  const result = await prepare(!savedArchive && missingSave !== null).catch(error => {
+    // Fork: it was added after the older save that this folder came from.
+    if (missingSave?.older?.snapshotId !== authority.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
+    return prepare(true);
+  });
   await input.assertOwned?.();
   const descriptor = { ...input.repository, pinnedCommit: result.pinnedCommit };
   const requiresSave = !isSavedWorkspaceRepository(input.workspace, authority, descriptor);
