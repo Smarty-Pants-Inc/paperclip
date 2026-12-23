@@ -18,6 +18,8 @@ export type Controller = {
   pause(): Promise<WarmNativeSessionCloseResult>;
   /** Everything that the server does by itself, once. */
   pass(): Promise<string[]>;
+  /** Starts all of the server's own passes, as its start does. Returns their names. */
+  work(): Promise<string[]>;
   /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
   serve(): Promise<string>;
 };
@@ -95,6 +97,25 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       return settled();
     },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
+    async work() {
+      const { createDeliveryWorkCoordinator } = await import("../../services/delivery-work-coordinator.js");
+      const { registerOwnershipReconciliationWork } = await import("../../services/native-runtime/native-finalization-reconciler.js");
+      const can = () => true, done: string[] = [];
+      const work = createDeliveryWorkCoordinator({ owner: db as object, enabled: true, canRun: can, onError: (error: unknown, queue: unknown) =>
+        console.log("PROBE3 work", String(queue), String(error).slice(0, 160)) } as never);
+      const all = heartbeat as unknown as Record<string, (...args: unknown[]) => { ready?: Promise<unknown> }>;
+      const early = all.registerQueuedRunDispatchWork!(work, can);
+      done.push("registerQueuedRunDispatchWork");
+      for (const name of Object.keys(all).filter(name => /^register[A-Za-z]+Work$/.test(name) && !done.includes(name))) {
+        try {
+          const started = name === "registerRunDispatchWork" ? all[name]!(work, can, early) : name === "registerProviderLimitResumeWork" ? all[name]!(work, can, () => undefined) : all[name]!(work, can);
+          void Promise.resolve(started?.ready).catch(error => console.log("PROBE3 pass", name, String(error).slice(0, 160)));
+          done.push(name);
+        } catch (error) { console.log("PROBE3 not started", name, String(error).slice(0, 160)); }
+      }
+      void Promise.resolve(registerOwnershipReconciliationWork(db as never, work as never, can, { enabled: async () => true } as never).ready).catch(() => undefined);
+      return done;
+    },
     async pass() {
       const { deliverReconciledExecutions, settleUnrecoverableExecutions } = await import("../../services/execution-recovery-resolution.js");
       const failed: string[] = [];
