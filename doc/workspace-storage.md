@@ -558,9 +558,10 @@ must be the object that was read. If it isn't, or if a different save has taken
 the replacement's place, cleanup reads again, at most twice per candidate at
 claim and twice before deletion. If a third is needed, this try has failed.
 
-**One replacement is read once in a pass,** however many saves it replaced. A
-later pass reads it again if it has something to delete. A save that a run or
-another reference holds stays, so cleanup asks the store for neither save.
+**One successful read serves the other saves in a pass** while the object
+stays the same and the check is strong enough. A restore also proves a plain
+read, not the reverse. The worker can reuse a proof for 15 minutes across
+passes, but checks the object's identity again before each deletion.
 
 **Every check that cleanup repeats by itself has six tries.** After the first it
 waits at least 15 minutes, then 1, 4, 16 and 64 hours. The counts are in the
@@ -589,8 +590,13 @@ A count belongs to one stored digest and manifest digest. Two first reads alread
 in progress both count if refused. Only one worker reserves a retry of a
 replacement. A normal stop gives it back immediately. If the worker crashes, the
 reservation expires after the retry's 24-hour limit plus 15 minutes, without
-spending a try. An unfinished upload is never read; its deletion is tried again
-every 15 minutes.
+spending a try.
+
+An unfinished upload is never read back or promoted to committed. Listing its
+versions and trying to delete them still costs requests, so it gets the same
+six tries under `releaseRetry`. After six failures its claim stays fenced with
+no deadline. Check the reported save before intervening; a restart won't
+resume it.
 
 If no replacement passes, the older save returns to committed without a
 deadline. If a replacement passes later, the older save gets a fresh seven-day
@@ -605,9 +611,11 @@ claimed, with `last_error` `snapshot_object_missing` and no deadline. The worker
 logs the save by name. It does not ask for the object again before there is a
 replacement that may be tried.
 
-A claim of an older server does not say which object it saw. If the store shows
-one, the claim is checked like any other save. If it shows none, nothing is
-deleted: a store with versions can still have an earlier one.
+A claim of an older server does not say which object it saw. A null or
+malformed name is not evidence either. If the store shows an object, the
+claim is checked like any other save. If it shows none, nothing is deleted:
+a store with versions can still have an earlier one.
+
 Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
@@ -617,15 +625,20 @@ Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
 `on`, `dry-run`, or `off` (default, no retention worker).
 
-**A dry run takes every step of a real run, but keeps each change to itself.** It
-changes no row and deletes no object. It logs `wouldClaim`, page by page: the
-company, workspace, save and stored bytes of everything that a real run would
-delete now. **The list is whole when `snapshot_preview_finished` follows,** with
-the number of saves and their bytes. It lists once for each start of the server
-and then asks the store for nothing more. If the store does not answer, it logs
-`snapshot_preview_incomplete` and starts the list again after the waits above, at
-most five times. It reads each replacement in full once, so on a large store it
-can take hours. What it can't know is whether the store will refuse a deletion.
+**A dry run makes its own copy of the changes a real run would make.** It
+changes no row and deletes no object. It checks the claim a second time, just
+as it would before deleting. It logs `wouldClaim`, page by page: the company,
+workspace, save and stored bytes of everything that a real run would delete
+under the same conditions. **Use only the pages from the same process and
+attempt as `snapshot_preview_finished`**, which gives the total count and bytes.
+Discard an attempt marked `snapshot_preview_incomplete`. On an interrupted
+scan the worker starts the list over after the waits above, at most five times.
+
+Each worker lists once per startup and stops asking the store after completion
+or exhaustion. Restart for a fresh list. A large preview can take hours. It
+is not a frozen copy of the database or bucket: new saves, changed pins,
+newly due deadlines and changes at the store can change the next run. A dry
+run cannot predict a refusal to delete.
 
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion

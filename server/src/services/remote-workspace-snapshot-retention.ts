@@ -118,22 +118,23 @@ function correlatedPinRow(source: PinSourceColumns): PinRow {
  */
 function previewLedger() {
   const workspaces = new Map<string, Map<string, Partial<Snapshot>>>(), released = new Set<string>();
+  const scope = (row: Snapshot) => `${row.companyId}/${row.executionWorkspaceId}`;
   return {
     released: released as ReadonlySet<string>,
     clear() { workspaces.clear(); released.clear(); },
-    see: (row: Snapshot): Snapshot => ({ ...row, ...workspaces.get(row.executionWorkspaceId)?.get(row.id) }),
+    see: (row: Snapshot): Snapshot => ({ ...row, ...workspaces.get(scope(row))?.get(row.id) }),
     write(row: Snapshot, change: Partial<Snapshot>) {
-      const changes = workspaces.get(row.executionWorkspaceId) ?? new Map<string, Partial<Snapshot>>();
-      workspaces.set(row.executionWorkspaceId, changes.set(row.id, { ...changes.get(row.id), ...change }));
+      const changes = workspaces.get(scope(row)) ?? new Map<string, Partial<Snapshot>>();
+      workspaces.set(scope(row), changes.set(row.id, { ...changes.get(row.id), ...change }));
     },
     /** The save is gone. Remember whether it held another one. */
-    remove(row: Snapshot, held: boolean) {
+    remove(row: Snapshot) {
       this.write(row, { status: "deleted", deleteAfter: null, metadata: null });
-      if (held) released.add(row.id);
+      if ((unpublished(row) && row.parentSnapshotId) || Array.isArray(row.metadata?.importedWorkspaceChildren)) released.add(row.id);
     },
     /** The saves that count as committed now. */
-    committed(workspaceId: string) {
-      const changed = [...workspaces.get(workspaceId) ?? []].filter(([, change]) => change.status);
+    committed(row: Snapshot) {
+      const changed = [...workspaces.get(scope(row)) ?? []].filter(([, change]) => change.status);
       if (!changed.length) return eq(snapshot.status, "committed");
       const now = changed.filter(([, change]) => change.status === "committed").map(([id]) => id);
       return or(and(eq(snapshot.status, "committed"), notInArray(snapshot.id, changed.map(([id]) => id))), now.length ? inArray(snapshot.id, now) : undefined);
@@ -141,6 +142,13 @@ function previewLedger() {
   };
 }
 type Preview = ReturnType<typeof previewLedger>;
+
+/** Re-read the candidate in each transaction. Only a real write needs a row lock. */
+async function readForChange(tx: Tx, preview: Preview | null, scope: SQL) {
+  const read = tx.select().from(snapshot).where(scope);
+  const [row] = await (preview ? read : read.for("update"));
+  return row && preview ? preview.see(row) : row;
+}
 
 /** Every change of a row goes through here, and into the caller's copy of it, which the caller may still write back. */
 async function change(tx: Tx, preview: Preview | null, row: Snapshot, values: Partial<Snapshot>) {
@@ -334,7 +342,21 @@ async function shownObject(storage: StorageService, row: Snapshot, signal?: Abor
   const stored = await storedObject(storage, row, signal), claimed = claimedObject(row);
   return claimed === undefined || claimed === stored ? stored : null;
 }
-const claimedObject = (row: Snapshot) => row.status === "delete_requested" ? row.metadata?.claimedObject : undefined;
+// Only a name written by storedRetentionObject is evidence of a prior sighting. In particular a
+// null, a size alone, or an arbitrary metadata value must not authorize deleting hidden versions.
+function claimedObject(row: Snapshot) {
+  const value = row.status === "delete_requested" ? row.metadata?.claimedObject : undefined;
+  if (typeof value !== "string") return undefined;
+  try {
+    const fields: unknown = JSON.parse(value);
+    if (!Array.isArray(fields) || fields.length !== 4) return undefined;
+    const [version, tag, modified, size] = fields;
+    const label = (part: unknown) => part === null || (typeof part === "string" && part.length > 0);
+    if (label(version) && label(tag) && (modified === null || Number.isSafeInteger(modified))
+      && (version !== null || tag !== null || modified !== null) && size === row.byteSize) return value;
+  } catch { /* An older or incomplete claim must pass the ordinary object check. */ }
+  return undefined;
+}
 
 /** Why the save's own record can't be opened, or null. Asks the store nothing. */
 async function recordFailure(save: Snapshot) {
@@ -380,9 +402,8 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
   async function countReplacement(save: Snapshot, errorCode: string) {
     logger.warn({ ...describe(save), errorCode }, "workspace save verification failed");
     await db.transaction(async tx => {
-      const read = tx.select().from(snapshot).where(and(eq(snapshot.companyId, save.companyId),
-        eq(snapshot.executionWorkspaceId, save.executionWorkspaceId), eq(snapshot.id, save.id)));
-      const [found] = await (preview ? read : read.for("update")), current = found && preview ? preview.see(found) : found;
+      const current = await readForChange(tx, preview, and(eq(snapshot.companyId, save.companyId),
+        eq(snapshot.executionWorkspaceId, save.executionWorkspaceId), eq(snapshot.id, save.id))!);
       if (!current || current.status === "deleted" || current.sha256 !== save.sha256 || current.manifestDigest !== save.manifestDigest) return;
       await countRefusal(tx, current, "restoreRefusal", errorCode);
     });
@@ -390,6 +411,7 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
 
   return {
     name, countRefusal, countReplacement,
+    clearPreview() { proved.clear(); silent.clear(); named.clear(); },
     /** A real pass starts with what the last quarter of an hour has shown. A preview is one pass, and may take hours. */
     startPass() {
       silent.clear();
@@ -466,7 +488,7 @@ async function releaseTest(tx: Tx, storage: StorageService, checks: Checks, row:
   // live objects. Strictly increasing generations also rule out cycles.
   const descendants = tx.select().from(snapshot).where(and(
     eq(snapshot.companyId, row.companyId), eq(snapshot.executionWorkspaceId, row.executionWorkspaceId),
-    preview ? preview.committed(row.executionWorkspaceId) : eq(snapshot.status, "committed"), gt(snapshot.generation, row.generation),
+    preview ? preview.committed(row) : eq(snapshot.status, "committed"), gt(snapshot.generation, row.generation),
     sql`${snapshot.id} in (
       with recursive lineage(id, generation) as (
         select ${row.id}::uuid, ${row.generation}::integer
@@ -580,6 +602,18 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   const preview = mode === "dry-run" ? previewLedger() : null;
   let previewTries = 0, previewAt: number | null = 0, listed = { saves: 0, bytes: 0 };
   const checks = saveChecks({ db, storage, now, preview });
+  function stopPreview(error: unknown) {
+    // Never continue a partial list at the next candidate, or use a proof from an earlier attempt.
+    const delay = REFUSAL_RETRY_MS[previewTries++];
+    previewAt = delay === undefined ? null : now().getTime() + delay;
+    logger.warn({ code: "snapshot_preview_incomplete", mode, attempt: previewTries, ...listed,
+      errorCode: cleanupErrorCode(error), nextTryAt: previewAt === null ? null : new Date(previewAt) },
+      "remote workspace snapshot retention preview stopped: discard this attempt's list");
+    preview?.clear();
+    checks.clearPreview();
+    listed = { saves: 0, bytes: 0 };
+    after = null; rescanRequested = false;
+  }
   async function tick(signal?: AbortSignal) {
     scanning = true;
     const failures = new Map<string, number>();
@@ -670,16 +704,16 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       signal?.throwIfAborted(); result.checked++; after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
-      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
+      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed)!;
       let release = false as Verdict["release"];
       test.because = null;
       try {
         const claimed = await transact(async tx => {
-          const read = tx.select().from(snapshot).where(scope);
-          const [found] = await (preview ? read : read.for("update")), row = found && preview ? preview.see(found) : found;
+          const row = await readForChange(tx, preview, scope);
           if (!row || row.status === "deleted") return null;
-          // The preview's own changes are not in the candidate query.
-          if (preview && row.status !== "committed" && row.deleteAfter && row.deleteAfter > at) return null;
+          // This preview or another worker may already have deferred this candidate.
+          if (row.status !== "committed" && row.deleteAfter && row.deleteAfter > at) return null;
+          if (unpublished(row) && mustWait(row, RELEASE_RETRY, at)) return null;
           const pin = await pinned(tx, row, preview?.released);
           if (!pin) objectKeys(row);
           // A held save stays whatever its replacement is like, so don't ask for either. Two do need the test: a claim, whose
@@ -704,36 +738,36 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
               ...(row.status === "committed" ? { status: "superseded" as const } : {}) });
             return null;
           }
-          const before = { ...row };
-          if (preview) {
-            preview.remove(row, unpublished(row) && !!row.parentSnapshotId || Array.isArray(row.metadata?.importedWorkspaceChildren));
-            return before;
-          }
           const { retentionPin: _pin, unpublishedClaim: _claim, ...metadata } = row.metadata ?? {};
           await change(tx, preview, row, { status: "delete_requested", deleteAfter: at, lastError: null,
-            metadata: unpublished(before) ? { ...metadata, unpublishedClaim: row.id }
+            metadata: unpublished(row) ? { ...metadata, unpublishedClaim: row.id }
               : { ...metadata, ...(verdict.shown ? { claimedObject: verdict.shown } : {}) } });
           return row;
         });
         if (!claimed) continue;
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
-        const deleted = preview ? true : await transact(async tx => {
-          const [current] = await tx.select().from(snapshot).where(scope).for("update");
+        // The preview must take this second look too: even a successful read can lose its replacement.
+        const deleted = await transact(async tx => {
+          const current = await readForChange(tx, preview, scope);
           if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
           const keys = objectKeys(current);
           // Keep the claim and the verified successor locked through object I/O.
           const verdict = await releaseTest(tx, storage, checks, current, test);
           release = verdict.release;
           if (!release) {
-            await keep(tx, null, current, verdict);
+            await keep(tx, preview, current, verdict);
             return false;
           }
-          const pin = await pinned(tx, current);
+          const pin = await pinned(tx, current, preview?.released);
           if (pin) {
-            await hold(tx, null, current, pin, verdict.shown);
+            await hold(tx, preview, current, pin, verdict.shown);
             result.pinned++;
             return false;
+          }
+          if (preview) {
+            preview.remove(current);
+            return true;
           }
           await abortSnapshotAttemptUploads(storage, current.companyId, keys, signal);
           for (const key of keys) {
@@ -759,38 +793,29 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         result.failed++;
         const errorCode = cleanupErrorCode(error);
         failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
-        // Without an answer from the store the list would not be whole. Start again later, as often as any other check.
-        if (preview && unanswered(error)) {
-          const delay = REFUSAL_RETRY_MS[previewTries++];
-          previewAt = delay === undefined ? null : at.getTime() + delay;
-          logger.warn({ code: "snapshot_preview_incomplete", mode, ...listed, errorCode, nextTryAt: previewAt === null ? null : new Date(previewAt) },
-            "remote workspace snapshot retention preview stopped: the store did not answer, so its list is not whole");
-          preview.clear();
-          listed = { saves: 0, bytes: 0 };
-          after = null; rescanRequested = false; result.truncated = false;
-          return result;
+        // A known refusal is a verdict. A failed step leaves a gap in the list.
+        if (preview) {
+          stopPreview(error);
+          return { ...result, truncated: false };
         }
         // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
         // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
         await db.transaction(async tx => {
-          const read = tx.select().from(snapshot).where(scope);
-          const [found] = await (preview ? read : read.for("update")), row = found && preview ? preview.see(found) : found;
+          const row = await readForChange(tx, preview, scope);
           if (!row || row.status === "deleted") return;
           const due = deletionDeadline(row, at) <= at;
-          let retryAt: number | null = at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS;
-          // Each retry checks both saves again, so after six the save stays. An unfinished upload is never read and keeps its retry.
-          if (!unpublished(row)) {
-            retryAt = (await checks.countRefusal(tx, row, RELEASE_RETRY, errorCode, test.because))?.retryAt ?? null;
-            if (due && retryAt === null) {
-              const shown = await shownObject(storage, row, signal).catch(() => null);
-              return keep(tx, preview, row, { shown, reason: RELEASE_EXHAUSTED });
-            }
+          // Unfinished uploads also cost LIST and DELETE requests. Stop them on the same schedule,
+          // but never read one back or turn its claim into a published save.
+          const retry = await checks.countRefusal(tx, row, RELEASE_RETRY, errorCode, test.because);
+          if (due && retry?.retryAt == null) {
+            const shown = retry && !unpublished(row) ? await shownObject(storage, row, signal).catch(() => null) : null;
+            return keep(tx, preview, row, { shown, reason: RELEASE_EXHAUSTED });
           }
-          await change(tx, preview, row, { lastError: "snapshot_cleanup_failed", ...(due && retryAt !== null ? { deleteAfter: new Date(retryAt) } : {}) });
+          await change(tx, preview, row, { lastError: "snapshot_cleanup_failed", ...(due && retry?.retryAt != null ? { deleteAfter: new Date(retry.retryAt) } : {}) });
         });
       }
     }
-    if (wouldClaim.length) logger.info({ mode, wouldClaim }, "remote workspace snapshot retention preview");
+    if (wouldClaim.length) logger.info({ mode, attempt: previewTries + 1, wouldClaim }, "remote workspace snapshot retention preview");
     if (!result.truncated) {
       after = null;
       // Finish the current ordered scan before revisiting a producer that may
@@ -798,11 +823,15 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       if (rescanRequested) { rescanRequested = false; result.truncated = true; }
       else if (preview) {
         previewAt = null;
-        logger.info({ code: "snapshot_preview_finished", mode, ...listed }, "remote workspace snapshot retention preview finished: this is the whole list");
+        logger.info({ code: "snapshot_preview_finished", mode, attempt: previewTries + 1, ...listed }, "remote workspace snapshot retention preview finished: this is the whole list");
         preview.clear();
+        checks.clearPreview();
       }
     }
     return result;
+    } catch (error) {
+      if (preview) stopPreview(error);
+      throw error;
     } finally {
       scanning = false;
       for (const [errorCode, count] of failures) {

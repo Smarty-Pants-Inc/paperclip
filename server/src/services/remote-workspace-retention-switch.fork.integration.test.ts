@@ -95,7 +95,7 @@ const after = (...minutes: number[]) => minutes.map(minute => new Date(LATER.get
 async function asked(saves: Record<string, Saved>, work: () => Promise<unknown>) {
   const from = s3.snapshot().requests.length;
   await work();
-  return s3.snapshot().requests.slice(from).map(({ method, path }) => `${method} ${Object.keys(saves).find(name => path.includes(saves[name]!.id)) ?? "other"}`);
+  return s3.snapshot().requests.slice(from).map(({ method, path }) => `${method === "GET" && path.includes("prefix=") ? "LIST" : method} ${Object.keys(saves).find(name => path.includes(saves[name]!.id)) ?? "other"}`);
 }
 
 /** One cleanup process with the operator's settings, a full pass for each time. Gives back its log. */
@@ -173,6 +173,69 @@ it("stops after six refused deletions, names the save and keeps it", async () =>
   expect([(await row(older)).status, await isStored(older)]).toEqual(["committed", true]);
 }, 60_000);
 
+it("stops retrying an unfinished upload across restarts without ever publishing it", async () => {
+  const upload = await save(randomUUID(), 1, null, { status: "uploaded", deleteAfter: DUE });
+  refuseDelete = 403;
+  const log: Array<Record<string, unknown>> = [];
+  const requests = await asked({ upload }, async () => {
+    log.push(...await cleanUp("on", after(0, 14, 15, 74, 75)));
+    log.push(...await cleanUp("on", after(314, 315, 1274, 1275, 5114, 5115)));
+  });
+  expect(requests.filter(request => request === "DELETE upload")).toHaveLength(6);
+  expect(requests.some(request => request === "GET upload" || request === "HEAD upload")).toBe(false);
+  expect(warningsNaming(log, upload)).toEqual(["snapshot_release_exhausted"]);
+  refuseDelete = undefined;
+  expect(await asked({}, () => cleanUp("on", after(5116, 90 * 1440)))).toEqual([]);
+  expect(await row(upload)).toMatchObject({ status: "delete_requested", deleteAfter: null, lastError: "snapshot_release_exhausted" });
+  expect(await isStored(upload)).toBe(true);
+}, 60_000);
+
+it("does not take a null or malformed claim for evidence that the store showed a missing object", async () => {
+  const claims: Saved[] = [];
+  for (const claimedObject of [null, "", "[]", "not an object name"]) {
+    const { older } = await pair({ status: "delete_requested", metadata: { claimedObject } });
+    await storage.deleteObject(companyId, older.objectKey);
+    claims.push(older);
+  }
+  const preview = await cleanUp("dry-run");
+  const log = await cleanUp("on");
+  expect(listedIn(preview)).toEqual([]);
+  for (const saved of claims) {
+    expect(warningsNaming(log, saved)).toEqual(["snapshot_object_missing"]);
+    expect(await row(saved)).toMatchObject({ status: "delete_requested", lastError: "snapshot_object_missing" });
+    expect(s3.snapshot().versions.filter(v => v.key === saved.objectKey).map(v => v.marker)).toEqual([false, true]);
+  }
+}, 60_000);
+
+it("checks the replacement again after a preview claim just as it does before deletion", async () => {
+  const { older, newer } = await pair(), bytes = await stored(newer), before = await ledger();
+  // The store loses the replacement after the read and its confirmation, before the final check.
+  let looks = 0;
+  during.head = async key => {
+    if (key === newer.objectKey && ++looks === 3) await storage.deleteObject(companyId, key);
+  };
+  const preview = await cleanUp("dry-run");
+  expect(await ledger()).toEqual(before);
+  await put(newer, bytes);
+  looks = 0;
+  await cleanUp("on");
+  expect(await deletedNow()).toEqual([]);
+  expect(listedIn(preview)).toEqual([]);
+  expect(codes(preview)).toEqual(["snapshot_preview_finished"]);
+  expect([(await row(older)).status, await isStored(older)]).toEqual(["committed", true]);
+}, 60_000);
+
+it("ends an incomplete preview after six attempts even if new work keeps waking it", async () => {
+  const { newer } = await pair(), before = await ledger();
+  during.get = async key => { if (key === newer.objectKey) s3.server.closeAllConnections(); };
+  const log = await cleanUp("dry-run", after(...TRIES.flatMap(t => [t, t + 1]), 90 * 1440));
+  expect(codes(log)).toEqual(TRIES.map(() => "snapshot_preview_incomplete"));
+  expect(log.filter(line => line.code === "snapshot_preview_incomplete").map(line => line.nextTryAt))
+    .toEqual([...after(...TRIES.slice(1)).map(time => time.toISOString()), null]);
+  expect(listedIn(log)).toEqual([]);
+  expect(await ledger()).toEqual(before);
+}, 90_000);
+
 it("does not let an outage of the store cost a try or the older save's deadline", async () => {
   const { older, newer } = await pair(), before = await row(newer);
   outageDuringFirstPass(newer);
@@ -209,11 +272,11 @@ it("lists the same as the real run deletes when the newest save is gone and an o
   }
   for (const saved of newest) await storage.deleteObject(companyId, saved.objectKey);
   const preview = await cleanUp("dry-run");
-  expect(codes(preview)).toEqual(["snapshot_preview_finished"]);
   await cleanUp("on");
   const deleted = await deletedNow();
   expect(deleted.length).toBeGreaterThan(0);
   expect(byId(listedIn(preview))).toEqual(byId(deleted));
+  expect(codes(preview)).toEqual(["snapshot_preview_finished"]);
   // Each workspace keeps a save that opens.
   for (const { workspaceId } of newest) expect([...(await ledger()).values()].filter(entry => entry.executionWorkspaceId === workspaceId
     && entry.status === "committed" && !newest.some(saved => saved.id === entry.id)).length).toBeGreaterThan(0);
