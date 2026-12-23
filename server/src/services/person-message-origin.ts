@@ -13,7 +13,7 @@ import {
 } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { credentialMayAnswer, endedByStop } from "./message-credential.js";
-import { decidedSince } from "./person-decided-since.js";
+import { decidedSince, DELETED_TASK } from "./person-decided-since.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 
 /**
@@ -74,6 +74,11 @@ export type PersonMessageOriginResult =
 
 /** Names the place and not the words: the agent reads them there. */
 function decidedSinceMessage(place: string) {
+  if (place === DELETED_TASK) {
+    return "A task on which you may have asked the person something was deleted since this message, and an answer of theirs would be gone "
+      + "with it, so the message no longer lets you answer for them. Finish the turn, and ask the person to write in this chat after it, or "
+      + "to answer on the card.";
+  }
   return `You had asked the person about ${place}, and since this message they have decided or written there. That is their newer word, `
     + "so the message no longer lets you answer for them. Read it there. Then finish the turn, and ask the person to write in this chat "
     + "after it, or to answer on the card.";

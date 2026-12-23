@@ -3202,6 +3202,41 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         async (w, _sp, issueId) => {
           const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return note(w, issueId, read.body); }],
     };
+    /** The whole task goes, with its text, its comments and its cards. */
+    const wipe = async (actor: unknown, issueId: string) => {
+      const gone = await request(app(actor)).delete(`/api/issues/${issueId}`);
+      expect(gone.status, gone.text).toBeLessThan(300);
+    };
+    const cardOn = async (w: World, sp: Turn) => card(w, { issueId: await ask(w, sp), createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
+    const reject = (w: World, row: { id: string; issueId: string }) => go(w.asP, "post", `/issues/${row.issueId}/interactions/${row.id}/reject`, { reason: NO });
+    /** An approval of SP's that is linked to a task of P's own. */
+    const linked = async (w: World, sp: Turn) => {
+      const issueId = await task(w, madeBy(w.P));
+      const { id } = await go(sp.actor, "post", `/companies/${w.companyId}/approvals`,
+        { type: "request_board_approval", payload: { title: ASK, summary: ASK, recommendedAction: "Approve." }, issueIds: [issueId] });
+      return { issueId, id };
+    };
+    Object.assign(refused, {
+      "a card on a task for him: he writes there and deletes the task": [null, async (w: World, sp: Turn) => {
+        const row = await cardOn(w, sp); await write(w, row.issueId); await wipe(w.asP, row.issueId); }],
+      "a card on a task for him: he rejects it, and his agent deletes the task": [null, async (w: World, sp: Turn) => {
+        const row = await cardOn(w, sp); await reject(w, row); await wipe(sp.actor, row.issueId); }],
+      "a task for him: he writes there, and his agent deletes it": [null, async (w: World, sp: Turn) => {
+        const issueId = await ask(w, sp); await write(w, issueId); await wipe(sp.actor, issueId); }],
+      "a task for him from an earlier turn: he writes there, and another member deletes it": [(w: World) => before(w, sp => ask(w, sp)),
+        async (w: World, _sp: Turn, issueId: string) => { await write(w, issueId); await wipe(w.asK, issueId); }],
+      "a task for him: he writes there, and it is gone before that is logged": [null, async (w: World, sp: Turn) => {
+        const issueId = await ask(w, sp); await write(w, issueId); await wipe(sp.actor, issueId);
+        await ctx.db.delete(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.deleted"))); }],
+      "an approval of its on his own task: he writes there, and the task is deleted": [null, async (w: World, sp: Turn) => {
+        const { issueId } = await linked(w, sp); await write(w, issueId); await wipe(w.asK, issueId); }],
+      "an approval of its on his own task: he writes there, and the link is taken away": [null, async (w: World, sp: Turn) => {
+        const { issueId, id } = await linked(w, sp); await write(w, issueId);
+        expect((await request(app(w.asK)).delete(`/api/issues/${issueId}/approvals/${id}`)).status).toBeLessThan(300); }],
+      ...Object.fromEntries([["assign", { assignee: null }], ["handoff", { assignee: null }]].map(([route, body]) =>
+        [`a task for him from an earlier turn: he writes there and hands it back by ${route}`, [(w: World) => before(w, sp => ask(w, sp)),
+          async (w: World, _sp: Turn, issueId: string) => { await write(w, issueId); return go(w.asP, "post", `/issues/${issueId}/${route}`, body as Record<string, unknown>); }]])),
+    });
     /** In the chat itself: a message of SP's to vote on, and a document on the chat's own task. */
     const vote = async (w: World, body: Record<string, unknown>) => {
       const [said] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorAgentId: w.SP, authorType: "agent", body: ASK }).returning();
@@ -3229,6 +3264,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         expect(answerOf(await acceptCard(app(w.asP), row))).toEqual([200, null]); }],
       "a task for him from an earlier turn, closed before the message: he writes there": [w => before(w, sp => ask(w, sp), true), (w, _sp, issueId) => write(w, issueId)],
       "a task for him from an earlier turn: another member takes it over": [w => before(w, sp => ask(w, sp)), (w, _sp, issueId) => go(w.asK, "patch", `/issues/${issueId}`, { assigneeUserId: w.K })],
+      "a task of his own that it never touched: he writes there and deletes it": [w => task(w, madeBy(w.P)), async (w, _sp, issueId) => {
+        await write(w, issueId); await wipe(w.asP, issueId); }],
       "a task of his own that it never touched: he writes there": [w => task(w, madeBy(w.P)), (w, _sp, issueId) => write(w, issueId)],
       "a document of his own: he changes it": [async w => { const issueId = await task(w, madeBy(w.P)); await doc(w.asP, issueId, "Mine."); return issueId; }, async (w, _sp, issueId) => {
         const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return doc(w.asP, issueId, "Mine, again.", read.body.latestRevisionId); }],
@@ -3246,6 +3283,14 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await over(sp.runId);
       outcomes[name] = [now, name in refused ? await answersNow(w, (await nextTurn(w)).http, asked[1]) : ANSWERED];
     }
+    // Nobody can read there any more, so the refusal does not send the agent there.
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const [asked, sp] = [await waiting(w), await nextTurn(w)];
+    await wipe(sp.actor, await ask(w, sp));
+    const denied = await acceptCard(sp.http, asked.card);
+    expect([denied.status, denied.text]).toEqual([403, expect.stringMatching(/A task on which you may have asked .* was deleted since/)]);
+    expect(denied.text).not.toContain("Read it there");
     expect(outcomes).toEqual(Object.fromEntries([...Object.keys(refused).map(name => [name, [DECIDED, ANSWERED]]),
       ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
   }, 300_000);

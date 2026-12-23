@@ -50,6 +50,9 @@ function leavesMessageStanding(card: AskedCard, sameTurn: boolean): boolean {
   return card.status === "expired" || (card.status === "cancelled" && !card.resolvedByUserId && Boolean(card.outcome));
 }
 
+/** What `decidedSince` returns for a task that is gone: there is nothing to read there any more. */
+export const DELETED_TASK = "a task that was deleted since";
+
 const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 type Entry = { action: PgColumn; details: PgColumn };
@@ -96,12 +99,14 @@ function saysNothing(entry: Entry): SQL {
  *   is an approved review a plain yes: it needs a note, and the turn has not read that.
  *
  * What they wrote counts whatever it says: on such an approval, on a task that it is linked to, on the task of such a card or
- * decision, on a task under review, where such a turn wrote, on a task that the agent made for them, or on its document. Where the
- * question stands in a task, whatever else they do there counts too (`saysNothing` names what does not). None of it wakes anybody,
- * so the turn does not know of it. Of the chat itself only votes and documents are read here: the newest message has a rule of its
- * own (wroteAgain in owner-primary-agent-answers.ts). Any sign-in under the person's name counts, it only refuses; an agent's or
- * somebody else's comment does not, nor a deleted one, and an edited one counts from its last change. An approval that the agent
- * or a review sends in again loses the fields of the first answer, so that answer is read from the activity log.
+ * decision, on a task under review, where such a turn wrote, on a task that the agent made for them, or on its document. Where
+ * the question stands in a task, whatever else they do there counts too (`saysNothing` names what does not). None of it wakes
+ * anybody, so the turn does not know of it. Of the chat itself only votes and documents are read here: the newest message has a
+ * rule of its own (wroteAgain in owner-primary-agent-answers.ts). Any sign-in under the person's name counts, it only refuses;
+ * an agent's or somebody else's comment does not, nor a deleted one, and an edited one counts from its last change. An approval
+ * that the agent or a review sends in again loses the fields of the first answer, so that answer is read from the activity log.
+ * So is a task that was deleted: whoever did it, it ends the message if the agent had been there, since the person may have
+ * answered there and the server cannot tell any more.
  *
  * Returns where the person decided or wrote, for the agent to read it there, or null.
  */
@@ -142,6 +147,11 @@ export async function decidedSince(
 
   const onRecord = and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "approval"),
     sql`${activityLog.entityId} = ${approvals.id}::text`);
+  // An agent can take the link between an approval and a task away. What they wrote on that task is about the approval all the same.
+  // Read once and not for each approval: the log is long, and these entries are few.
+  const unlinked = (await db.select({ issueId: activityLog.entityId, approvalId: sql<string | null>`${activityLog.details} ->> 'approvalId'` }).from(activityLog)
+    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.action, "issue.approval_unlinked"),
+      gte(activityLog.createdAt, firstMessage)))).filter(({ issueId: task, approvalId }) => UUID_RE.test(task) && UUID_RE.test(approvalId ?? ""));
   const askedAt = sql`greatest(${approvals.createdAt}, (${db.select({ at: sql`max(${activityLog.createdAt})` }).from(activityLog)
     .where(and(onRecord, eq(activityLog.action, "approval.resubmitted"), eq(activityLog.agentId, input.agentId)))}))`;
   const [approval] = await db
@@ -175,6 +185,7 @@ export async function decidedSince(
             sinceMessage(sql`date_trunc('milliseconds', greatest(${approvalComments.createdAt}, ${approvalComments.updatedAt}))`)))),
           exists(db.select({ id: issueApprovals.issueId }).from(issueApprovals).where(and(eq(issueApprovals.companyId, input.companyId),
             eq(issueApprovals.approvalId, approvals.id), wroteOn(issueApprovals.issueId, approvals.createdAt)))),
+          ...unlinked.map(({ issueId: task, approvalId }) => and(eq(approvals.id, approvalId!), wroteOn(sql`${task}::uuid`, approvals.createdAt))),
         )),
       ),
     ))
@@ -257,6 +268,21 @@ export async function decidedSince(
         sql`(${activityLog.details} ->> 'vote' is distinct from 'up' or ${activityLog.details} ->> 'hasReason' = 'true')`),
       and(sql`${activityLog.action} like 'issue.document%'`, ne(activityLog.action, "issue.document_annotation_remapped"))))).limit(1);
   if (inChat) return "a message or a document in this chat";
+
+  // A deleted task takes its text, its comments and its cards with it, and the person's No there too. Their own agent can delete it.
+  // Only the log still says that the agent was there, or had an approval linked to it, and not for certain what the person did. The
+  // deletion itself is logged a little after it, so a task that they had touched and that is not there any more counts as well.
+  const touched = await db.selectDistinct({ id: activityLog.entityId, deleted: sql<boolean>`${activityLog.action} = 'issue.deleted'` }).from(activityLog)
+    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), gte(activityLog.createdAt, firstMessage),
+      or(eq(activityLog.action, "issue.deleted"), and(eq(activityLog.actorType, "user"), eq(activityLog.actorId, input.personUserId)))));
+  const stillThere = new Set(touched.length === 0 ? [] : (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId),
+    inArray(issues.id, touched.map(({ id }) => id).filter((id) => UUID_RE.test(id)))))).map(({ id }) => id));
+  const gone = touched.filter(({ id, deleted }) => deleted || !stillThere.has(id)).map(({ id }) => id);
+  const [wasThere] = gone.length === 0 ? [] : await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.agentId, input.agentId), or(
+      and(eq(activityLog.entityType, "issue"), inArray(activityLog.entityId, gone)),
+      and(eq(activityLog.entityType, "approval"), sql`${activityLog.details} -> 'issueIds' ?| ${sql.param(gone)}::text[]`)))).limit(1);
+  if (wasThere) return DELETED_TASK;
 
   const askedInWords = alias(issueComments, "asked_in_words");
   const [replied] = wroteOnTasks.length === 0 ? [] : await db

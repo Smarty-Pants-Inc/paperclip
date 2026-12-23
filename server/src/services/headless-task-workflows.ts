@@ -251,6 +251,8 @@ export async function assignTask(
       entityId: updated!.id,
       details: {
         assigneeAgentId: resolvedAgentId,
+        previousAssigneeAgentId: issue.assigneeAgentId,
+        previousAssigneeUserId: issue.assigneeUserId,
         status: nextStatus,
         forcedLeaseClear: clearingLease,
       },
@@ -563,6 +565,8 @@ export async function handoffTask(
         toChannel: finalChannel?.path ?? null,
         status: nextStatus,
         assigneeAgentId: nextAssigneeAgentId,
+        previousAssigneeAgentId: issue.assigneeAgentId,
+        previousAssigneeUserId: issue.assigneeUserId,
       },
     });
 
