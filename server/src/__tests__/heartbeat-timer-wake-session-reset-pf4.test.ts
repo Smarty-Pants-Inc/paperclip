@@ -30,9 +30,8 @@ describe("PF-4 shouldResetTaskSessionForWake", () => {
     ).toBe(false);
   });
 
-  it("keeps assignment, approval, and review-participant recovery as fresh boundaries", () => {
+  it("keeps approval and review-participant recovery as fresh boundaries", () => {
     for (const wakeReason of [
-      "issue_assigned",
       "execution_approval_requested",
       "execution_review_participant_recovery",
     ] as const) {
@@ -85,9 +84,6 @@ describe("PF-4 describeSessionResetReason", () => {
   });
 
   it("returns reasons for wake reasons that still force a fresh task session", () => {
-    expect(describeSessionResetReason({ wakeReason: "issue_assigned" })).toBe(
-      "wake reason is issue_assigned",
-    );
     expect(describeSessionResetReason({ wakeReason: "execution_approval_requested" })).toBe(
       "wake reason is execution_approval_requested",
     );
@@ -108,6 +104,7 @@ describe("PF-4 describeSessionResetReason", () => {
   });
 
   it("returns null for non-resetting wake reasons", () => {
+    expect(describeSessionResetReason({ wakeReason: "issue_assigned" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "issue_commented" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "transient_failure_retry" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "unknown_reason" })).toBeNull();
