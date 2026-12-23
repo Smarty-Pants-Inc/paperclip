@@ -190,6 +190,12 @@ export function nativeTerminalHoldHandOffCondition() {
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait'`)!;
 }
 
+/** Fork: when the bound of a hold begins: with the hold, or, if its task waited for another task after that, with the end of that wait. */
+export function nativeTerminalHoldBoundFromSql() {
+  return sql`greatest(date_trunc('milliseconds', ${issueRecoveryActions.createdAt}),
+    to_timestamp((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,waitedUntil}')::bigint / 1000.0))`;
+}
+
 /** A committed cancellation can just release run resources. It gives the task no new direction. */
 export function runOnlyCancellationCondition(db: Db) {
   return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
@@ -209,7 +215,7 @@ export function runOnlyCancellationCondition(db: Db) {
 
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
+  const [row] = await db.select({ at: sql<string | null>`min(${nativeTerminalHoldBoundFromSql()})` })
     .from(issueRecoveryActions).where(nativeTerminalHoldHandOffCondition());
   return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
 }

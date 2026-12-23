@@ -48,7 +48,7 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -214,6 +214,14 @@ export function freshContinuationKeepsSession(evidence: Record<string, unknown> 
 export function requiresCrashResume(evidence: Record<string, unknown>): boolean {
   const fresh = object(evidence.freshContinuation);
   return evidence.crashSession !== undefined || (fresh.failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && fresh.awaitedTasksDone !== true);
+}
+
+/** Fork: whether nobody has decided the task anew since this continuation was recorded. That is asked whether or not the run
+ * must go on in the saved conversation. The record left the task open, so any other status was set after it: hours can pass
+ * until the run starts, for example while the agent is paused. */
+export function continuationDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null }, evidence: Record<string, unknown>): boolean {
+  if (requiresCrashResume(evidence)) return crashDecisionCurrent(task, evidence);
+  return object(evidence.freshContinuation).awaitedTasksDone !== true || ["todo", "in_progress"].includes(task.status);
 }
 
 export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";
@@ -1684,7 +1692,11 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
   const firstPendingAt = result.kind === "exact_recovery_pending"
     ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
+  // Fork: when the task stopped waiting for another one. The system's time for the hold begins then.
+  const waitedUntil = result.kind === "dependency_wait" ? undefined : prior.kind === "dependency_wait" ? now.getTime()
+    : typeof prior.waitedUntil === "number" ? prior.waitedUntil : undefined;
   const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
+    ...(waitedUntil !== undefined ? { waitedUntil } : {}),
     ...(firstPendingAt !== null ? { firstPendingAt,
       progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
       savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };

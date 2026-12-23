@@ -85,7 +85,7 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  nativeTerminalHoldHandOffCondition, runOnlyCancellationCondition, systemSignInWait, SIGN_IN_HANDOFF,
+  nativeTerminalHoldBoundFromSql, nativeTerminalHoldHandOffCondition, runOnlyCancellationCondition, systemSignInWait, SIGN_IN_HANDOFF,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -1015,7 +1015,7 @@ function recoveryStillCurrent(task: typeof issues.$inferSelect, run: typeof hear
 /** Backoff cannot postpone a handoff past the bound, but the task can change while the system waits. */
 export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
   const due = and(nativeTerminalHoldHandOffCondition(),
-    sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+    sql`${nativeTerminalHoldBoundFromSql()}
       <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`);
   const candidates = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     sourceIssueId: issueRecoveryActions.sourceIssueId, runId: canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`) })
