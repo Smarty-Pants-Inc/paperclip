@@ -14,6 +14,15 @@ on:
   push:
     branches: [fix-line]
   workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request whose head is merged into this branch, for the count of its own reds
+        type: string
+        default: ''
+      head:
+        description: That pull request's head commit, 40 hex digits
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -698,7 +707,7 @@ jobs:
     # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
     # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
     # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
@@ -2186,3 +2195,34 @@ jobs:
             assert.equal(results[job].result, selected ? 'success' : 'skipped', job);
           }
           NODE
+
+  # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what
+  # scripts/ci/known-reds.json names, and says what is left in the run's summary. In the shadow for now: it writes
+  # the status `ci-count-shadow` beside the one set by hand, and nothing waits for it.
+  count_own_reds:
+    name: Count of own reds
+    if: ${{ always() && !cancelled() && needs.gate.result == 'success' }}
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the rules of the count
+        run: node --test scripts/ci/ci-count.test.mjs
+      - name: Count
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+          RUN: ${{ github.run_id }}
+        run: |
+          args=(--run "$RUN")
+          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post ci-count-shadow); fi
+          node scripts/ci/ci-count.mjs "${args[@]}"
