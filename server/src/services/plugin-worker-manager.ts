@@ -314,6 +314,12 @@ function nextDuplexRoutePrefix(): string {
 // number of routes with bounded memory and without losing its open ones.
 const MAX_CLOSED_DUPLEX_ROUTE_SESSIONS = 4096;
 
+// How many routes that ended before anyone read them one worker keeps the output of.
+// It is as many as the process holds open at once by default, so the caller of each
+// one still gets its output when they all end together. Past it the host drops the
+// oldest output, so callers that neither read nor close cannot make it grow.
+const MAX_UNREAD_ENDED_DUPLEX_ROUTES = 128;
+
 /** Minimum time between two dropped-`execute.log` debug records. The router
  * rate-limits the record so a flood of dropped chunks writes at most one line
  * per window with a running count. */
@@ -2193,7 +2199,15 @@ export function createPluginWorkerHandle(
   // The terminalized routes that still hold buffered bytes for a late listener
   // drain. A terminalized route leaves the opening and live maps, so this registry
   // keeps the worker-exit sweep able to clear its still-buffered representations.
+  // At most `MAX_UNREAD_ENDED_DUPLEX_ROUTES` routes, oldest first.
   const terminalDuplexRoutes = new Set<DuplexChannelRoute>();
+
+  // Drop the output of a route that nobody read.
+  function dropUnreadDuplexOutput(route: DuplexChannelRoute): void {
+    route.buffered = [];
+    route.bufferedChars = 0;
+    terminalDuplexRoutes.delete(route);
+  }
 
   // Try to reserve one aggregate route slot for a route. Return true when the
   // route holds a slot after the call. When no controller is present, the route
@@ -2310,6 +2324,9 @@ export function createPluginWorkerHandle(
     route.preBindExit = null;
     if (route.buffered.length > 0) {
       terminalDuplexRoutes.add(route);
+      if (terminalDuplexRoutes.size > MAX_UNREAD_ENDED_DUPLEX_ROUTES) {
+        dropUnreadDuplexOutput(terminalDuplexRoutes.values().next().value!);
+      }
     }
     clearDuplexChannelLifetimeTimer(route);
     // Remove the live binding and remember the closed pair in one synchronous step,
@@ -2652,9 +2669,7 @@ export function createPluginWorkerHandle(
       route.preBind = [];
       route.preBindBytes = 0;
       route.preBindExit = null;
-      route.buffered = [];
-      route.bufferedChars = 0;
-      terminalDuplexRoutes.delete(route);
+      dropUnreadDuplexOutput(route);
     }
     // Clear the terminal registry. Every route in it was just discarded above.
     terminalDuplexRoutes.clear();
@@ -2859,13 +2874,11 @@ export function createPluginWorkerHandle(
         sendBoundedRequest("duplexChannelStop", { hostRouteId: route.hostRouteId, workerSessionId: sid });
       },
       async close(): Promise<void> {
-        const closed = terminalizeDuplexChannelRoute(route);
         // The caller is done with the line. Drop the output it never read, so a
-        // worker that closes many lines does not keep it until the worker ends.
-        route.buffered = [];
-        route.bufferedChars = 0;
-        terminalDuplexRoutes.delete(route);
-        await closed;
+        // worker that closes many lines does not keep it until the worker ends. Drop
+        // it before the end, so this route takes no other ended route's place.
+        dropUnreadDuplexOutput(route);
+        await terminalizeDuplexChannelRoute(route);
       },
     };
   }

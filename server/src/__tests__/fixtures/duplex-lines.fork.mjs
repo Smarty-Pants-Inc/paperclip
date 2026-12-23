@@ -9,6 +9,8 @@ import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 //   {"exit": true}           end this worker process
 // A line opened with the command ["print", text] sends `text` and then its exit
 // before the open reply, so the host holds both when the open call returns.
+// ["overrun", text] sends `text` and then one chunk over the host's size limit, so
+// the host itself ends the line.
 let context;
 const sessions = new Map(); // host route id -> session id, also after the close
 const bytes = (text) => new TextEncoder().encode(text);
@@ -21,6 +23,10 @@ runWorker(definePlugin({
     if (command[0] === "print") {
       context.duplexChannel.data(hostRouteId, workerSessionId, bytes(command[1]));
       context.duplexChannel.exit(hostRouteId, workerSessionId, 0);
+    }
+    if (command[0] === "overrun") {
+      context.duplexChannel.data(hostRouteId, workerSessionId, bytes(command[1]));
+      context.duplexChannel.data(hostRouteId, workerSessionId, new Uint8Array(262_145));
     }
     return { hostRouteId, workerSessionId };
   },

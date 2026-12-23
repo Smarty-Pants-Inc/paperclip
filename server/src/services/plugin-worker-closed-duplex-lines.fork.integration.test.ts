@@ -131,12 +131,13 @@ it("a new worker process does not know the lines of the one before it", async ()
   expect(before.received).toEqual([before.route]);
 }, HANG_GUARD_MS);
 
+const listen = (session: Awaited<ReturnType<PluginWorkerHandle["openDuplexChannel"]>>) => {
+  const received: string[] = [];
+  session.onData((chunk) => received.push(new TextDecoder().decode(chunk)));
+  return received;
+};
+
 it("a line closed before anyone read it keeps none of its output", async () => {
-  const listen = (session: Awaited<ReturnType<PluginWorkerHandle["openDuplexChannel"]>>) => {
-    const received: string[] = [];
-    session.onData((chunk) => received.push(new TextDecoder().decode(chunk)));
-    return received;
-  };
   // The exit follows the output, so after the wait the host holds the output.
   const read = await worker.openDuplexChannel(lineInput(["print", "output"]));
   await expect(read.wait()).resolves.toEqual({ exitCode: 0 });
@@ -147,4 +148,17 @@ it("a line closed before anyone read it keeps none of its output", async () => {
   await expect(unread.wait()).resolves.toEqual({ exitCode: 0 });
   await unread.close();
   expect(listen(unread)).toEqual([]);
+}, HANG_GUARD_MS);
+
+it("lines the host ended keep their unread output only for the 128 newest, and closing an unread line costs no other line its output", async () => {
+  const ended: Array<Awaited<ReturnType<PluginWorkerHandle["openDuplexChannel"]>>> = [];
+  for (let count = 0; count < 130; count += 1) {
+    const session = await worker.openDuplexChannel(lineInput(["overrun", `output ${count}`]));
+    await expect(session.wait()).resolves.toEqual({ exitCode: null });
+    ended.push(session);
+  }
+  const closedUnread = await worker.openDuplexChannel(lineInput(["print", "output"]));
+  await closedUnread.close();
+  // Nobody closed these lines. The two oldest lost their output, every other kept it.
+  expect(ended.map(listen)).toEqual(ended.map((_, count) => count < 2 ? [] : [`output ${count}`]));
 }, HANG_GUARD_MS);
