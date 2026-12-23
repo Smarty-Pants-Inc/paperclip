@@ -572,6 +572,12 @@ export function AgentDetail() {
       if (resolvedCompanyId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
       if (!syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
+        // Show the saved value at once, as the Advanced save does; the editor closes before the refetch lands.
+        // A terminated record is never written under a short name (a current agent may hold it).
+        if (updated.status !== "terminated" || routeAgentRef === updated.id) {
+          queryClient.setQueryData<AgentDetailRecord>([...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
+            current => current?.id === updated.id ? { ...current, ...updated } : current);
+        }
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(target)) });
       }
