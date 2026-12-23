@@ -1,3 +1,4 @@
+import { AnsweredAfterThisTurnError } from "../../../services/answered-after-turn.fork.js";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { providerInputRedactor } from "../../../services/provider-input-redaction.js";
 import { agents, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
@@ -40,6 +41,7 @@ function steeringSqlState(error: unknown): string | undefined {
  * as before: nothing behind it is sent past an unknown.
  */
 function refusesOneMessage(error: unknown): boolean {
+  if (error instanceof AnsweredAfterThisTurnError) return true; // Fork: said before anything is sent
   // Only a failure the send path marked as BEFORE the provider took the message: after it, the message may have been delivered and the pass ends.
   if (!(error instanceof Error) || (error as { steeringPreSend?: unknown }).steeringPreSend !== true) return false;
   if (error instanceof NativeSessionSteeringError) return error.code === "steering_temporarily_unavailable" || error.code === "steering_unsupported";

@@ -1,0 +1,95 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { agents, authUsers, companies, createDb, heartbeatRuns, issueComments, issues, personalCredentialHolders, runIdentityContexts, type Db } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { createAutomaticGoalCommentSteering } from "../modules/wake-queue/application/automatic-goal-comment-steering.js";
+import { commentJoinsRunningTurn, messagesAnsweredAfterThisTurn } from "./answered-after-turn.fork.js";
+import { reserveSteeredIdentity } from "./run-identity.js";
+
+// Whether another person's message goes into the running turn. The whole way, with a server and a Runner: several-people-in-one-turn.
+const support = await getEmbeddedPostgresTestSupport();
+const dbIt = support.supported ? it : it.skip;
+let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined, db: Db;
+beforeAll(async () => { if (support.supported) { temp = await startEmbeddedPostgresTestDatabase("answered-after-turn-"); db = createDb(temp.connectionString); } }, 120_000);
+afterAll(async () => { await db?.$client.end(); await temp?.cleanup(); });
+
+/** A task whose agent works for `opener`. Anna has a sign-in of her own; Ben and Cleo have none. */
+async function turn(opener: "anna" | "ben" | null, session: string | null = randomUUID()) {
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+  const people = { anna: `anna-${companyId}`, ben: `ben-${companyId}`, cleo: `cleo-${companyId}` };
+  type Name = keyof typeof people;
+  await db.insert(authUsers).values(Object.values(people).map(id => ({ id, name: id, email: `${id}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() })));
+  await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `T${companyId.slice(0, 6)}` });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {} });
+  await db.insert(issues).values({ id: issueId, companyId, title: "Example task", status: "in_progress", assigneeAgentId: agentId });
+  await db.insert(personalCredentialHolders).values({ companyId, userId: people.anna });
+  const run = async (id: string, person: Name | null, nativeSessionId: string | null, status = "succeeded") => {
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status, runtimeMode: "native", nativeSessionId, nativeIssueId: issueId, invocationSource: "automation",
+      responsibleUserId: person && people[person], contextSnapshot: { issueId } } as never);
+  };
+  await run(runId, opener, session, "running");
+  await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+  const says = async (person: Name | "agent") => (await db.insert(issueComments).values({ companyId, issueId, body: "Example",
+    ...(person === "agent" ? { authorType: "agent", authorAgentId: agentId } : { authorType: "user", authorUserId: people[person] }) }).returning())[0]!.id;
+  return { companyId, issueId, runId, people, run, session, says,
+    async waits(person: Name | "agent") {
+      const id = await says(person);
+      const [held, joins] = [(await messagesAnsweredAfterThisTurn(db, { id: runId, companyId, agentId, nativeSessionId: session }, issueId, [id])).has(id),
+        await commentJoinsRunningTurn(db, { companyId, issueId, commentId: id })];
+      expect(joins).toBe(!held);
+      return held;
+    },
+    /** A steered message of that person on this run. */
+    joined: (person: Name, status: string) => db.insert(runIdentityContexts).values({ companyId, runId, revision: 2, status, cause: "steering", responsibleUserId: people[person],
+      messageId: randomUUID(), correlationId: randomUUID() }) };
+}
+
+dbIt("lets a message wait when another person of the turn has a sign-in of their own", async () => {
+  const anna = await turn("anna"), ben = await turn("ben");
+  expect([await anna.waits("ben"), await anna.waits("anna"), await anna.waits("agent")]).toEqual([true, false, false]);
+  expect([await ben.waits("cleo"), await ben.waits("ben"), await ben.waits("anna")]).toEqual([false, false, false]);
+});
+
+dbIt("counts everyone whose message has joined or can have joined, and nobody whose message was turned away", async () => {
+  for (const [status, waits] of [["accepted", true], ["pending", true], ["rejected", false]] as const) {
+    const t = await turn("ben");
+    await t.joined("anna", status);
+    expect(await t.waits("cleo"), status).toBe(waits);
+    expect(await t.waits("ben"), status).toBe(waits);
+  }
+});
+
+dbIt("counts the people of the conversation that the turn goes on with", async () => {
+  const same = await turn("ben"), other = await turn("ben"), unknown = await turn("ben", null);
+  await same.run(randomUUID(), "anna", same.session);
+  await other.run(randomUUID(), "anna", randomUUID());
+  await unknown.run(randomUUID(), "anna", randomUUID());
+  expect([await same.waits("cleo"), await other.waits("cleo"), await unknown.waits("cleo")]).toEqual([true, false, true]);
+  expect(await same.waits("ben"), "the turn is his alone").toBe(false);
+});
+
+dbIt("takes a turn that names nobody for a turn of anybody in the company", async () => {
+  const t = await turn(null);
+  expect([await t.waits("ben"), await t.waits("anna")], "Anna holds the only sign-in").toEqual([true, false]);
+});
+
+dbIt("keeps no place in the turn for a message that waits", async () => {
+  const t = await turn("anna"), reserve = async (person: "anna" | "ben") => reserveSteeredIdentity(db, { companyId: t.companyId, issueId: t.issueId, runId: t.runId, messageId: await t.says(person) });
+  await expect(reserve("ben")).rejects.toMatchObject({ status: 409, details: { code: "queued_comment_answered_after_turn" } });
+  await expect(reserve("anna")).resolves.toBeDefined();
+  // One that the turn has already: the receipt is asked for again.
+  const messageId = await t.says("ben");
+  await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [messageId]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, t.runId));
+  await expect(reserveSteeredIdentity(db, { companyId: t.companyId, issueId: t.issueId, runId: t.runId, messageId })).resolves.toBeDefined();
+});
+
+it("sends no comment that waits into the turn of an active goal", async () => {
+  const queueCommand = vi.fn(() => ({ runId: "run", completion: Promise.resolve() }));
+  const steer = (joins: boolean) => createAutomaticGoalCommentSteering({ readGoal: async () => ({ goal: { status: "active" }, workingNow: true }), queueCommand,
+    reportCommandFailure: () => undefined, joinsTurn: async () => joins })({ id: "task", companyId: "company", assigneeAgentId: "agent", externalConversationState: null } as never,
+    { actorType: "user", actorId: "ben" }, { id: "comment", body: "Example" });
+  expect(await steer(false)).toBe(false);
+  expect(queueCommand).not.toHaveBeenCalled();
+  expect(await steer(true)).toBe(true);
+});

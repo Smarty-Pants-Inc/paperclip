@@ -1260,6 +1260,7 @@ export interface IssueQueuedCommentEntry {
    * Automatic delivery does not send this chat message into the live reply: the reply's run has not answered the
    * message that woke it, so this one waits for its own next run (`next_run`), or it is queued behind such a
    * message (`behind_held`). A person's own Steer still sends it.
+   * Fork: `behind_held` also marks a message that is answered after the running turn (answered-after-turn.fork.ts). No Steer sends that one.
    */
   automaticHold?: "next_run" | "behind_held";
 }
