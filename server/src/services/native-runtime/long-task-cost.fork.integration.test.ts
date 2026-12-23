@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { leftOutMessagesNote } from "./native-continuation.js";
 
 // Fork suite. A turn's opening asks which answer of the agent was the last one. A task that ran for months has hundreds of runs,
 // each with 250 KB of saved context: the question may not open them all. Two callers ask it while they hold the task's row.
@@ -52,7 +53,7 @@ describe("the opening of a task with hundreds of runs (fork)", () => {
     await db.execute(sql`analyze heartbeat_run_events`);
     const build = (context: Record<string, unknown> = {}, input: Partial<Parameters<typeof buildExecutionContinuation>[0]> = {}) =>
       buildExecutionContinuation({ db, companyId, issueId, agentId, context, summary: null, exposeLowTrustRaw: false, ...input });
-    return { companyId, agentId, issueId, sessionId, build, runs: runs.map(run => run.id), answers: answers.map(answer => answer.id) };
+    return { companyId, agentId, issueId, userId, sessionId, build, runs: runs.map(run => run.id), answers: answers.map(answer => answer.id) };
   }
 
   /** How much of the runs' saved contexts these reads opened, in blocks. They run in one transaction, as for a caller that holds the task's row. */
@@ -106,6 +107,21 @@ describe("the opening of a task with hundreds of runs (fork)", () => {
     expect((await t.build()).answeredBy, "the 51st from the newest").toBeUndefined();
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, t.runs[10]!));
     expect((await t.build()).answeredBy, "the 50th").toEqual({ agentId: t.agentId, lastAnswerId: t.answers[10] });
+  }, 120_000);
+
+  it("says of requests that they may not have been answered when the look for an answer ended at its bound", async () => {
+    const t = await task(60, 100), before = new Date(Date.now() - 24 * 60 * 60_000);
+    // More than later turns bring whole: the note names the call that reads the rest.
+    await db.insert(issueComments).values(Array.from({ length: 80 }, (_, index) => ({ companyId: t.companyId, issueId: t.issueId, authorType: "user" as const,
+      authorUserId: t.userId, body: `Request ${index}: ${"r".repeat(3_000)}`, createdAt: before, updatedAt: before })));
+    // The tenth run from the first answered them all. Then 50 turns were cut, and each of their runs wrote a comment.
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(inArray(heartbeatRuns.id, t.runs.slice(10)));
+    await db.delete(heartbeatRunEvents).where(and(inArray(heartbeatRunEvents.runId, t.runs.slice(10)), eq(heartbeatRunEvents.eventType, "turn.completed")));
+    const note = async () => leftOutMessagesNote(await t.build(), []);
+    expect.soft(await note()).toMatch(/^\d+ of the older messages omitted here are from a person or another agent, and may not have been answered\. No later turn brings them\..* \d+ more that may not have been answered follow whole in your next turns\.$/);
+    // Without the older runs the look saw every one: none answered.
+    await db.delete(issueComments).where(inArray(issueComments.createdByRunId, t.runs.slice(0, 10)));
+    expect(await note()).toMatch(/^\d+ of the older messages omitted here are from a person or another agent, and you have not answered them\..* \d+ more that you have not answered follow whole/);
   }, 120_000);
 
   it("takes no answer from another task's run or from a run without the task's opening, and takes one from a run of before the task had its own column", async () => {

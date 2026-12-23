@@ -20,6 +20,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { heartbeatService } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { buildLowTrustSourceTrust } from "../source-trust.js";
 import { requestTaskRetry } from "../task-retry.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -214,19 +215,24 @@ child.on('exit', code => process.exit(code ?? 0));
     };
     const stop = async (runId: string) => (await http(`/api/heartbeat-runs/${runId}/cancel`, { method: "POST",
       headers: { "content-type": "application/json" }, body: "{}" })).status;
-    /** Reads with the call that a turn names, page after page as it says, and returns what the call returns. */
+    /** Reads with the calls that a turn names, page after page as it says, and returns what they return. */
     async function readAsTold(turn: Turn) {
       const prompt = String(json(json(JSON.parse(turn.text.split("\n")[0]!)).task).prompt);
-      const told = /operationId "GET (\/api\/issues\/\{id\}\/comments)", pathParams (\{.*?\}) and query (\{.*?\})(?:.*? until you have message ([0-9a-f-]{36}))?/.exec(prompt);
+      const told = /operationId "GET (\/api\/issues\/\{id\}\/comments)", pathParams (\{.*?\}) and (query .*)/.exec(prompt);
       if (!told) return [];
-      const [, path, params, first, last] = told, query = JSON.parse(first!), read: Array<{ id: string; body: string }> = [];
-      do {
-        const { status, body } = await http(`${path!.replace("{id}", JSON.parse(params!).id)}?${new URLSearchParams(query)}`);
-        expect(status).toBe(200);
-        expect(body.length, "a page is not empty").toBeGreaterThan(0);
-        read.push(...body);
-        query.after = body.at(-1).id;
-      } while (last && !read.some(({ id }) => id === last));
+      const [, path, params, calls] = told, read: Array<{ id: string; body: string }> = [];
+      const call = /query (\{.*?\})(?:\. For the next page, set "after" to the last id you got(?:, for the last of the (\d+) pages also "limit" to (\d+))?, until you have message ([0-9a-f-]{36}))?/g;
+      for (const [, first, pages, lastLimit, last] of calls!.matchAll(call)) {
+        const query = JSON.parse(first!);
+        for (let page = 1; page === 1 || (last && !read.some(({ id }) => id === last)); page += 1) {
+          if (pages && page === Number(pages)) query.limit = lastLimit;
+          const { status, body } = await http(`${path!.replace("{id}", JSON.parse(params!).id)}?${new URLSearchParams(query)}`);
+          expect(status).toBe(200);
+          expect(body.length, "a page is not empty").toBeGreaterThan(0);
+          read.push(...body);
+          query.after = body.at(-1).id;
+        }
+      }
       return read;
     }
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
@@ -504,6 +510,26 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(readable.length).toBeGreaterThan(0);
     const last = await t.send("Anything missing?");
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // A comment from outside is held back from the agent: the opening's list shows a placeholder. The call returns every
+  // message of its range as it was written.
+  realProcessIt("names no call that reads a message which is held back from the agent", async () => {
+    const t = await task({ history: 6 });
+    const all: Array<typeof issueComments.$inferSelect> = [], held = new Set<string>();
+    for (let index = 0; index < 90; index += 1) {
+      const comment = await t.say(`Note ${index}: ${"n".repeat(13_000)} END OF NOTE ${index}.`, [3, 26].includes(index) ? t.helper : t.avery);
+      all.push(comment);
+      if (![3, 26].includes(index)) continue;
+      held.add(comment.id);
+      await t.db.update(issueComments).set({ sourceTrust: buildLowTrustSourceTrust({ issueId: t.issueId }) }).where(eq(issueComments.id, comment.id));
+    }
+    const first = await t.send("Please check all of them.");
+    const told = await t.readAsTold(first.turn), count = Number(/(\d+) of the older messages omitted here/.exec(first.turn.text)?.[1]);
+    expect(told.length, "the calls reach behind both").toBeGreaterThan(26);
+    expect(told.filter(({ id }) => held.has(id)).map(({ body }) => body.slice(0, 8)), "held back, and read all the same").toEqual([]);
+    expect(told.map(({ id }) => id), "each of the others, in order").toEqual(all.filter(({ id }) => !held.has(id)).slice(0, told.length).map(({ id }) => id));
+    expect(count, "the number in the note").toBe(told.length);
   }, 300_000);
 
   // No agent ever wrote on this task. More than a short turn can hold is not owed: the long form would come at every wake.
@@ -924,6 +950,34 @@ child.on('exit', code => process.exit(code ?? 0));
     for (const { text } of later) expect(text).not.toContain(IN_CUT_TURN);
     const last = await t.send("And August.");
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // The Stop holds for these messages at this revision, whatever becomes of the turns after it: the newest turn that carried
+  // them was cut, and that is the weaker word.
+  realProcessIt("says of stopped messages that the person stopped their turn, also after later turns that failed", async () => {
+    const t = await task({ history: 6 });
+    await t.keepDirectory();
+    const first = await t.send("Please check April.");
+    const green = await t.say("Send the green form to Arbor."), purple = await t.say("Send the purple form to Birch.");
+    const { turn: stopped } = await stopInTurn(t, purple.id);
+    const both = [green.id, purple.id];
+    for (const id of both) expect(stopped.text).toContain(id);
+    const told = (await t.turns()).length;
+    await t.failTurns(true);
+    await wakeWithoutMessage(t);
+    await t.failTurns(false);
+    const failed = (await t.turns()).length;
+    expect(failed, "the empty wake had a turn").toBeGreaterThan(told);
+    // Nobody sent a message, and then somebody sent another one.
+    await wakeWithoutMessage(t);
+    await t.send("Only tell me which month it is.");
+    const later = (await t.turns()).slice(told);
+    process.stderr.write(`[stopped, then failed] ${later.map(turn => `${turn.compact ? "short" : "long"} ${both.filter(id => turn.text.includes(id)).length}`).join(", ")}\n`);
+    expect(later.map(({ thread }) => thread), "one kept conversation").toEqual(later.map(() => first.turn.thread));
+    const again = later.map(({ text }) => both.filter(id => text.includes(id)));
+    expect(again.slice(failed - told).flat().length, "they come again after the failed turn").toBeGreaterThan(0);
+    expect(later.map(turn => saysOfEarlierTurn(turn, IN_STOPPED_TURN)), "said each time they come").toEqual(again);
+    for (const { text } of later) expect(text).not.toContain(IN_CUT_TURN);
   }, 300_000);
 
   // The provider died when the Runner resumed it, before any turn. The recovery keeps the conversation.

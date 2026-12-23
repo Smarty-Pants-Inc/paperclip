@@ -29,7 +29,7 @@ import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
-import { isPersonMessage, readOpeningHistory } from "./native-runtime/opening-history-receipt.js";
+import { ANSWERING_RUNS_LOOKED_AT, answersByRun, isPersonMessage, readOpeningHistory } from "./native-runtime/opening-history-receipt.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
@@ -827,9 +827,11 @@ export async function buildExecutionContinuation(input: {
       const joined = readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: run.firstTurnQueuedInput } });
       const newThere = newIn(envelope);
       for (const message of resumeDelta.messages) {
-        if (carriedSince.has(message.id) || !((joined?.commentIds.includes(message.id) && Date.parse(message.updatedAt) <= Date.parse(joined.claimedAt)) || (newThere.has(message.id)
+        if (carriedSince.get(message.id) === "stopped" || !((joined?.commentIds.includes(message.id) && Date.parse(message.updatedAt) <= Date.parse(joined.claimedAt)) || (newThere.has(message.id)
           && (carried.whole[message.id] === message.updatedAt || carried.cut[message.id] === message.updatedAt)))) continue;
-        carriedSince.set(message.id, stoppedByPerson(run) ? "stopped" : "cut");
+        // A person's Stop holds, whatever became of the turns after it that carried the message at this revision.
+        const stoppedThere = stoppedByPerson(run) || (Array.isArray(carried.delta.stoppedTurnMessageIds) && carried.delta.stoppedTurnMessageIds.includes(message.id));
+        if (stoppedThere || !carriedSince.has(message.id)) carriedSince.set(message.id, stoppedThere ? "stopped" : "cut");
       }
     }
     const earlierCut = object(lastTurn.delta.shownCut), earlierCutTurn = lastTurn.delta.cutTurnMessageIds;
@@ -841,7 +843,7 @@ export async function buildExecutionContinuation(input: {
         || (inFirstTurn(message) && !!firstTurnReceipt?.wholeCommentIds);
       const newThere = inLastTurn && byOthers(message) && (newInLastTurn.has(message.id) || inFirstTurn(message));
       const since = byOthers(message) ? carriedSince.get(message.id) : undefined;
-      const stopped = since ? since === "stopped" : (lastTurnStopped && newThere) || (Array.isArray(earlierStopped) && earlierStopped.includes(message.id));
+      const stopped = since === "stopped" || (lastTurnStopped && newThere) || (Array.isArray(earlierStopped) && earlierStopped.includes(message.id));
       if (since || stopped || (readRunCut && newThere) || (Array.isArray(earlierCutTurn) && earlierCutTurn.includes(message.id))) cutTurnMessageIds.push(message.id);
       if (stopped) stoppedTurnMessageIds.push(message.id);
       if (Object.hasOwn(earlierCut, message.id) || (!readRunCut && inLastTurn)) {
@@ -858,14 +860,10 @@ export async function buildExecutionContinuation(input: {
   // answer, nor is what this agent wrote in a turn that was cut, or what names no run. It asks from the newest answer
   // back, ten runs at a time, and stops at the first that counts: a task can have hundreds of runs with a large saved
   // context each, and some callers hold the task's row. So the runs' own columns decide, and only a run that can be the
-  // one has its context opened. After 50 runs it knows of no answer, and nothing then counts as answered.
+  // one has its context opened. After ANSWERING_RUNS_LOOKED_AT runs it knows of no answer: nothing then counts as
+  // answered, and the opening says only that it may not have been (answerUnknown).
   const lastAnswer = async (): Promise<{ lastAnswerId?: string; notShownIds?: string[] }> => {
-    const answers = new Map<string, (typeof messages)[number]>();
-    for (const message of messages.toReversed()) {
-      if (message.authorType === "agent" && message.authorId === input.agentId && !message.deleted && message.createdByRunId
-        && message.createdByRunId !== input.runId && !answers.has(message.createdByRunId)) answers.set(message.createdByRunId, message);
-    }
-    const candidates = [...answers].slice(0, 50);
+    const candidates = [...answersByRun(messages, input.agentId)].filter(([runId]) => runId !== input.runId).slice(0, ANSWERING_RUNS_LOOKED_AT);
     const runs = new Map<string, { id: string; status: string }>();
     for (const [index, [runId, answer]] of candidates.entries()) {
       if (index % 10 === 0) {

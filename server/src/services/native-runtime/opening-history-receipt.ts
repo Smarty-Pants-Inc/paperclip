@@ -1,4 +1,5 @@
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import type { ExecutionContinuationEnvelope, SourceTrustMetadata } from "@paperclipai/shared";
+import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 
 /**
  * Ours: what a run's opening did with the history it did not carry whole. The messages it carried whole keep their own
@@ -39,6 +40,28 @@ const record = (value: unknown): Record<string, unknown> =>
 export const isPersonMessage = (message: Pick<Message, "authorType" | "createdByRunId">) =>
   message.authorType === "user" && !message.createdByRunId;
 
+/** At most this many of the agent's own runs that wrote on the task are asked for its last answer (execution-continuation.ts). */
+export const ANSWERING_RUNS_LOOKED_AT = 50;
+
+/** The newest comment of each run in which this agent wrote on the task, the newest run first. Without an id: any agent. */
+export function answersByRun<Entry extends Pick<Message, "authorType" | "authorId" | "deleted" | "createdByRunId">>(history: readonly Entry[], agentId?: string): Map<string, Entry> {
+  const answers = new Map<string, Entry>();
+  for (const message of history.toReversed()) {
+    if (message.authorType === "agent" && message.authorId === (agentId ?? message.authorId) && !message.deleted && message.createdByRunId
+      && !answers.has(message.createdByRunId)) answers.set(message.createdByRunId, message);
+  }
+  return answers;
+}
+
+/** The look for the last answer ended at its bound without one: an older run can have answered. Without `answeredBy` no
+ * other agent wrote on the task. */
+export const answerUnknown = ({ messages, answeredBy }: Pick<ExecutionContinuationEnvelope, "messages" | "answeredBy">) =>
+  !answeredBy?.lastAnswerId && answersByRun(messages, answeredBy?.agentId).size > ANSWERING_RUNS_LOOKED_AT;
+
+/** A message whose text is held back from this agent: its list entry shows a placeholder, and a call that reads it does not. */
+export const isHeldBack = (message: Pick<Message, "body" | "deleted" | "sourceTrust">) => !message.deleted
+  && message.body === LOW_TRUST_QUARANTINED_BODY && isLowTrustQuarantined(message.sourceTrust as SourceTrustMetadata | null);
+
 /** The messages this turn must not only name: those the run was woken for, and those by others the conversation was never told of. */
 const mustTellIds = (continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) =>
   new Set([...(continuation.originCommentIds ?? []), ...(continuation.resumeDelta?.owedMessageIds ?? [])]);
@@ -57,14 +80,15 @@ function unansweredMessages(history: readonly Message[], answeredBy: ExecutionCo
  * The others' messages that an opening of the whole history leaves out and that this agent has not answered: the newest
  * follow whole in later turns, a person's first, as many as short turns can bring (owing more would bring the long form
  * back at every wake).
- * No later turn brings the older ones: the opening says how to read them (native-continuation.ts leftOutMessagesNote).
+ * No later turn brings the older ones: the opening says how to read them (native-continuation.ts leftOutMessagesNote),
+ * except those that are held back from this agent.
  */
 export function leftOutUnanswered(continuation: Pick<ExecutionContinuationEnvelope, "messages" | "originCommentIds" | "resumeDelta" | "answeredBy">,
   shown: readonly Message[], newestInShortTurn: (messages: Message[]) => Message[]) {
   const shownIds = new Set(shown.map(message => message.id)), mustTell = mustTellIds(continuation);
   const leftOut = unansweredMessages(continuation.messages, continuation.answeredBy).filter(message => !shownIds.has(message.id));
   const follow = newestInShortTurn([...leftOut.filter(message => !isPersonMessage(message)), ...leftOut.filter(isPersonMessage)]);
-  return { follow, toRead: leftOut.filter(message => !follow.includes(message) && !mustTell.has(message.id)) };
+  return { follow, toRead: leftOut.filter(message => !follow.includes(message) && !mustTell.has(message.id) && !isHeldBack(message)) };
 }
 
 /** The messages that go whole in a later turn when an opening carries them cut. */

@@ -2,7 +2,7 @@ import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePa
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
+import { answerUnknown, isHeldBack, isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -53,18 +53,41 @@ export function newestInShortTurn(messages: DeltaMessage[]): DeltaMessage[] {
 
 /** At most this many messages in one page of the call below. */
 const LEFT_OUT_PAGE = 20;
+/** At most this many calls, when messages that are held back from the agent stand between those it may read. */
+const LEFT_OUT_RANGES = 5;
 /** Fork: what an opening says of the others' messages it leaves out when no later turn brings them: how many there are,
- * and the call that reads them, oldest first. Null when every one of them follows whole. */
+ * and the call that reads them, oldest first. The call returns every message of its range as it was written, so a range
+ * ends before one that is held back from this agent. Null when every one of them follows whole. */
 export function leftOutMessagesNote(continuation: ExecutionContinuationEnvelope, shown: DeltaMessage[]): string | null {
   const { follow, toRead } = leftOutUnanswered(continuation, shown, newestInShortTurn);
   if (!toRead.length) return null;
-  const at = (id: string) => continuation.messages.findIndex((message) => message.id === id);
-  const first = at(toRead[0]!.id), last = toRead.at(-1)!.id, count = at(last) - first + 1, many = toRead.length > 1;
-  return `${toRead.length} of the older messages omitted here ${many ? "are" : "is"} from a person or another agent, and you have not answered ${many ? "them" : "it"}. No later turn brings ${
+  const { messages } = continuation, wanted = new Set(toRead.map(({ id }) => id));
+  const ranges: Array<{ first: number; last: number; end: number; holds: number }> = [];
+  for (let index = 0, open = false; index < messages.length; index += 1) {
+    if (isHeldBack(messages[index]!)) {
+      if (open) ranges.at(-1)!.end = index;
+      open = false;
+    } else if (wanted.has(messages[index]!.id)) {
+      if (!open) ranges.push({ first: index, last: index, end: Number.POSITIVE_INFINITY, holds: 0 });
+      open = true;
+      Object.assign(ranges.at(-1)!, { last: index, holds: ranges.at(-1)!.holds + 1 });
+    }
+  }
+  const call = ({ first, last, end }: (typeof ranges)[number]) => {
+    const count = last - first + 1, pages = Math.ceil(count / LEFT_OUT_PAGE), lastPage = count - (pages - 1) * LEFT_OUT_PAGE;
+    // Full pages may read on behind the last one, but never as far as a message that is held back.
+    const shorter = first + pages * LEFT_OUT_PAGE > end ? `, for the last of the ${pages} pages also "limit" to ${lastPage}` : "";
+    return `query ${JSON.stringify({ order: "asc", ...(first > 0 ? { after: messages[first - 1]!.id } : {}), limit: Math.min(count, LEFT_OUT_PAGE) })}${
+      pages > 1 ? `. For the next page, set "after" to the last id you got${shorter}, until you have message ${messages[last]!.id}` : ""}`;
+  };
+  const named = ranges.slice(0, LEFT_OUT_RANGES), unnamed = ranges.slice(LEFT_OUT_RANGES).reduce((sum, { holds }) => sum + holds, 0);
+  const many = toRead.length > 1, unknown = answerUnknown(continuation);
+  return `${toRead.length} of the older messages omitted here ${many ? "are" : "is"} from a person or another agent, and ${
+    unknown ? "may not have been answered" : `you have not answered ${many ? "them" : "it"}`}. No later turn brings ${
     many ? "them" : "it"}. Read ${many ? "them, oldest first," : "it"} with call_api, operationId "GET /api/issues/{id}/comments", pathParams ${
-    JSON.stringify({ id: continuation.issueId })} and query ${JSON.stringify({ order: "asc", ...(first > 0 ? { after: continuation.messages[first - 1]!.id } : {}),
-    limit: Math.min(count, LEFT_OUT_PAGE) })}${count > LEFT_OUT_PAGE ? `. For the next page, set "after" to the last id you got, until you have message ${last}` : ""}.${
-    follow.length ? ` ${follow.length} more that you have not answered ${follow.length > 1 ? "follow" : "follows"} whole in your next turns.` : ""}`;
+    JSON.stringify({ id: continuation.issueId })} and ${named.map(call).join(". Then, with the same operationId and pathParams, ")}.${
+    unnamed ? ` ${unnamed} more of them ${unnamed > 1 ? "stand" : "stands"} among messages that are held back from you: read them in the executionContinuation field of get_task_context with view=full.` : ""}${
+    follow.length ? ` ${follow.length} more that ${unknown ? "may not have been answered" : "you have not answered"} ${follow.length > 1 ? "follow" : "follows"} whole in your next turns.` : ""}`;
 }
 
 /**
