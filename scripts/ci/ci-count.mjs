@@ -303,7 +303,10 @@ async function main() {
   const dirs = Object.fromEntries(packages.map((path) => [JSON.parse(readFileSync(join(values.root, path), 'utf8')).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
   const { repo, run } = values;
   const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion}|@json']))
-    .trim().split('\n').map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name));
+    .trim().split('\n').map((line) => JSON.parse(line))
+    // count-start.yml calls the suite as its job `suite`, and GitHub puts that name in front. Its own job is no part of the suite.
+    .filter((job) => job.name !== 'May the rule count it').map((job) => ({ ...job, name: job.name.replace(/^suite \/ /, '') }))
+    .filter((job) => !SELF.test(job.name));
   const files = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate', '--jq', '.[]|select(.status!="removed")|.filename'])).trim().split('\n') : [];
   const ownTests = files.filter(holdsTests);
   // Green logs are needed only to see that the change's own tests ran and that a twin is green.

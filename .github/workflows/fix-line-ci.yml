@@ -23,6 +23,11 @@ on:
         description: That pull request's head commit, 40 hex digits
         type: string
         default: ''
+  # count-start.yml runs this suite on a ready pull request.
+  workflow_call:
+    inputs:
+      pr: { type: string, default: '' }
+      head: { type: string, default: '' }
 
 permissions:
   actions: read
@@ -2229,7 +2234,10 @@ jobs:
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head }}
           RUN: ${{ github.run_id }}
+          CONTEXT: ${{ vars.CI_COUNT_CONTEXT || 'ci-count-shadow' }}
         run: |
-          args=(--run "$RUN")
-          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post ci-count-shadow); fi
+          # The line's commit in this merge, for "on tip" in the status.
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/compare/fix-line...$GITHUB_SHA?per_page=1" --jq .merge_base_commit.sha)"
+          args=(--run "$RUN" --base "$tip")
+          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post "$CONTEXT"); fi
           node scripts/ci/ci-count.mjs "${args[@]}"

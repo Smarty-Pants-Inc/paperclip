@@ -1,0 +1,78 @@
+name: Count start
+
+# Starts the full run (fix-line-ci.yml) for a ready pull request, on the merge GitHub makes of its head and its line. The
+# last job of that run counts the change's own reds and sets the status. The label `count-again` starts a new count.
+# There is no ci/count/ branch here: GitHub's token may not create a branch whose workflow files differ from the default
+# branch's, and the line's do.
+# Any other label, and a new head that goes back to draft, makes a run named "No count" with nothing in it.
+run-name: >-
+  ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+  (github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'count-again') || (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]')) &&
+  format('Count #{0}', github.event.pull_request.number) || 'No count' }}
+
+on:
+  pull_request:
+    # pr.yml sends a new head back to draft, and it is counted when it is ready again. Only an update by the merge queue
+    # stays ready, so that one is counted at once.
+    types: [ready_for_review, labeled, synchronize]
+    branches: [fix-line]
+
+permissions: {}
+
+concurrency:
+  # A new head or a new request stops the count that is running. Any other label is a group of its own.
+  group: count-start-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  # The count runs its script from the merge, with a token that may set a status. So a pull request that changes that
+  # script, its list or a workflow is not counted here: a person does it. This job checks out nothing.
+  check:
+    name: May the rule count it
+    # The same condition as in run-name.
+    if: >-
+      !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'count-again') || (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write # take the label off, so that it can be set again
+      statuses: write
+    outputs:
+      by_hand: ${{ steps.files.outputs.by_hand }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+    steps:
+      - name: Take the label off
+        if: contains(github.event.pull_request.labels.*.name, 'count-again')
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/${PR##*/}/labels/count-again" --silent || true
+      - name: Read which files it changes
+        id: files
+        env:
+          CONTEXT: ${{ vars.CI_COUNT_CONTEXT || 'ci-count-shadow' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          gh api --paginate "$PR/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > files
+          # GitHub lists 3,000 files at most.
+          if [[ "$(wc -l < files)" -lt "$FILES" ]]; then found='more files than GitHub lists'
+          else found="$(tr '\t' '\n' < files | grep -m1 -E '^(\.github/workflows/|scripts/ci/(ci-count\.mjs|known-reds\.json)$)' || true)"; fi
+          echo "by_hand=$found" >> "$GITHUB_OUTPUT"
+          if [[ -n "$found" ]]; then
+            text="run $GITHUB_RUN_ID: count by hand, it changes $found"
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="$CONTEXT" -f description="${text:0:139}" --silent
+          fi
+
+  suite:
+    needs: [check]
+    if: needs.check.outputs.by_hand == ''
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write # only the count job asks for it; every job that runs tests keeps the suite's read-only token
+    uses: ./.github/workflows/fix-line-ci.yml
+    with:
+      pr: ${{ format('{0}', github.event.pull_request.number) }}
+      head: ${{ github.event.pull_request.head.sha }}
