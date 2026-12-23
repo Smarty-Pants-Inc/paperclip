@@ -2755,7 +2755,7 @@ export async function commitNativeStatusDecision(input: {
       ]),
     );
     if (input.refusedRunsBefore?.length && originRun?.agentId) await retireNativeStatusRetriesContinuedBy(tx as unknown as Db,
-      { companyId: input.companyId, issueId: input.issueId, agentId: originRun.agentId, sourceRunIds: input.refusedRunsBefore });
+      { companyId: input.companyId, issueId: input.issueId, agentId: originRun.agentId, sourceRunIds: input.refusedRunsBefore, claimedToo: true });
     for (const effect of input.decision.effects) {
       materialized.push(
         await materializeDecisionEffect({
