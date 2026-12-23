@@ -4,14 +4,14 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
-import { deriveCommentId } from "../../modules/run-dispatch/index.js";
 import { lastSavedTurnNotice, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
 
 const messagesOf = (context: Record<string, unknown> | null) => context ? [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])]
   .filter((id): id is string => typeof id === "string" && id.length > 0) : [];
-const replayThrough = (context: Record<string, unknown>) => typeof context.conversationReplayThroughCommentId === "string" && context.conversationReplayThroughCommentId
-  ? context.conversationReplayThroughCommentId : context.interactionKind ? null : deriveCommentId(context, null);
+// The index of that module is read when it is asked for: it loads files that need its values, so nobody may open it first from here.
+const replayThrough = async (context: Record<string, unknown>) => typeof context.conversationReplayThroughCommentId === "string" && context.conversationReplayThroughCommentId
+  ? context.conversationReplayThroughCommentId : context.interactionKind ? null : (await import("../../modules/run-dispatch/index.js")).deriveCommentId(context, null);
 
 /**
  * What the agent reads before it goes on: which turns it does not remember, and what was said in them. Asked for right before the
@@ -28,7 +28,7 @@ export async function missingTurnsHandoff(db: Db, runId: string): Promise<string
     // The messages of this run are in its own text.
     excludeCommentIds: messagesOf(run.context),
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
-    throughCommentId: replayThrough(run.context ?? {}),
+    throughCommentId: await replayThrough(run.context ?? {}),
     missing: { runIds: pin.missingRunIds, commentIds: missing.flatMap(turn => messagesOf(turn.context)),
       since: new Date(Math.min(...missing.map(turn => turn.createdAt.getTime()))) } }) : null;
   if (run?.issueId) {
