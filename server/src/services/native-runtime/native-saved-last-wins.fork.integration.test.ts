@@ -148,9 +148,9 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       onCommittedEvent: observe, onDuplicateEvent: observe });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId: runner });
     let seq = 0;
-    const append = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>) => { seq += 1; return port.appendEvent({
+    const append = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>, emittedAt = new Date().toISOString()) => { seq += 1; return port.appendEvent({
       schema: "paperclip.prp.event.v2", schemaVersion: 2, sourceEventId: `${runner}:${runId}:${seq}`, sourceInstanceId: runner, sourceSeq: seq,
-      sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn", eventType, priority: 0, emittedAt: new Date().toISOString(), payload }); };
+      sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn", eventType, priority: 0, emittedAt, payload }); };
     await append(begun.thread ? "session.resumed" : "session.started", { providerSessionId });
     await append("turn.started", {});
     await append("turn.accepted", {});
@@ -190,7 +190,40 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       });
     }
     await tick();
+    // The dead Runner's final event may be observed or delivered long after its last turn.
+    if (how === "lost unsaved") {
+      const interruptedAt = new Date().toISOString();
+      return (observedLate: boolean) => append("turn.interrupted", { status: "interrupted" }, observedLate ? undefined : interruptedAt);
+    }
   }
+
+  const arrivals = ["on time", "delivered late", "observed late", "stored late with the whole turn"] as const;
+  it.each(arrivals)("keeps the next answer when an earlier turn's interruption is %s", async when => {
+    const f = await seed(), z = await queue(f, "Zero: hello.");
+    await claim(f, z);
+    await end(f, z, await start(f, z), "Z", "succeeded");
+    const y = await queue(f, "One: count green coins.");
+    await claim(f, y);
+    const first = await start(f, y);
+    const interrupt = await end(f, y, first, "Y", "lost unsaved");
+    if (!interrupt) throw new Error("missing lost turn");
+    if (when === "on time") await interrupt(false);
+    const w = await queue(f, "Two: count blue coins.");
+    await claim(f, w);
+    const next = await start(f, w);
+    expect(next.sessionId).toBe(first.sessionId);
+    await end(f, w, next, "W", "succeeded");
+    if (when !== "on time") await interrupt(when === "observed late");
+    if (when === "stored late with the whole turn") {
+      // Only the Runner's delivery time still says when Y worked: both the write and server settlement came later.
+      await ctx.db.update(heartbeatRunEvents).set({ createdAt: new Date() }).where(eq(heartbeatRunEvents.runId, y));
+      await ctx.db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, y));
+    }
+    const n = await queue(f, "Three: count amber coins.");
+    await claim(f, n);
+    expect((await readPointer(f))?.lastRunId).toBe(w);
+    expect(await start(f, n)).toMatchObject({ sourceId: w, state: "W", sessionId: next.sessionId });
+  }, 120_000);
 
   async function play(order: Order, first: End, waiting: End, change: "none" | "model") {
     const f = await seed(), names = new Map<string, string>();
