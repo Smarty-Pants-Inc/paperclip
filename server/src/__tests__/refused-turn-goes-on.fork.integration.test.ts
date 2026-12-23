@@ -580,11 +580,11 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await server.drainActiveRunExecutions();
     };
     /** The server ends after the decision, before the turn that follows it has started. */
-    const cutOff = async (t: Seeded, turns = [OPUS, OPUS]) => {
+    const cutOff = async (t: Seeded, turns = [OPUS, OPUS], still?: () => Promise<void>) => {
       const name = `ends_${randomUUID().replaceAll("-", "")}`;
       await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin raise exception 'the server ended'; end $$`));
       await t.db.execute(sql.raw(`create trigger ${name} before insert on agent_wakeup_requests for each row when (NEW.requested_by_actor_id like 'native-status-wake-dispatch:%') execute function ${name}()`));
-      try { await t.run(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
+      try { await t.run(); await still?.(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
       expect(models(t)).toEqual(turns);
     };
     const refusedAfterCalls = async (entries?: readonly Record<string, unknown>[]) => {
@@ -642,6 +642,28 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         expect(models(t)).toEqual([SOL, SOL, SOL]);
         expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
         expect((await t.runs()).at(-1)!.resultJson?.finalizationReasonCode).toBe("provider_policy_refusal");
+      }, 120_000);
+
+    it.each([["no list: held at the second flag", [], [SOL, SOL, SOL]], ["the next model refuses too: held for both", [{ from: SOL, to: OPUS }], [SOL, SOL, SOL, OPUS]]] as const)(
+      "a server had claimed the turn that the first flag was owed, and ended before it sent it: two servers later do not send it (%s)", async (_name, entries, turns) => {
+        const t = await begin(SOL, [SOL, OPUS], entries);
+        t.gate.speaksFirst = "I looked at the files.";
+        const owed = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"))).orderBy(agentWakeupRequests.requestedAt))[0]!;
+        await cutOff(t, [SOL, SOL], async () => {
+          await expect(t.startServer().dispatchPendingNativeStatusWakeups({ onError: () => { throw new Error("the server ended"); } })).rejects.toThrow("the server ended");
+        });
+        expect(await owed()).toMatchObject({ status: "claimed", runId: null });
+        await t.message("Please count the mangoes.");
+        expect(models(t)).toEqual(turns);
+        expect((await task(t)).status).toBe("blocked");
+        // The claim of the server that ended runs out.
+        await expect.poll(() => Date.now()).toBeGreaterThan((await owed()).claimedAt!.getTime() + 100);
+        const servers = [t.startServer(), t.startServer()];
+        await Promise.all(servers.map(server => server.dispatchPendingNativeStatusWakeups({ staleClaimMs: 100 })));
+        for (const server of servers) { await server.resumeQueuedRuns(); await server.drainActiveRunExecutions(); }
+        expect(models(t)).toEqual(turns);
+        expect(await owed()).toMatchObject({ status: "cancelled", runId: null });
+        expect((await task(t)).status).toBe("blocked");
       }, 120_000);
 
     it("a person's message takes the turn between two flags after some work, and the next model is listed: it goes on there, in one turn", async () => {

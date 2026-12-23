@@ -240,6 +240,70 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [] } });
   }, 60_000);
 
+  /** Another agent with the same settings, and the task given from one to the other. */
+  const colleague = async (t: Seeded) => {
+    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId)), id = randomUUID();
+    await t.db.insert(agents).values({ ...agent!, id, name: "Second worker" });
+    const give = (assigneeAgentId: string) => issueService(t.db).update(t.issueId, { assigneeAgentId, status: "todo", actorUserId: t.owner });
+    const works = async (agentId: string) => {
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      await t.heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } });
+      await t.heartbeat.resumeQueuedRuns();
+      await t.heartbeat.drainActiveRunExecutions();
+    };
+    return { id, give, works };
+  };
+
+  it("the task goes to another agent, whose turn is refused, and back: the first agent goes on in its own conversation, with its own model and connection", async () => {
+    const { t, openai, claude } = await begin(), other = await colleague(t);
+    await other.give(other.id);
+    await other.works(other.id);
+    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
+    expect(t.turns.at(-1)).toMatchObject({ value: claude.key });
+    t.gate.refuses = undefined;
+    await other.give(t.agentId);
+    await t.message("Please go on.");
+    expect(models(t).at(-1)).toBe(SOL);
+    expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: openai.key });
+    expect(await conversation(t)).toHaveLength(1); // Its runs alone: the one it had before.
+    expect((await task(t)).assigneeAdapterOverrides).toBeNull();
+  }, 120_000);
+
+  it("both models refused the other agent, and the task goes back: the first agent begins at its own model, and no third one is asked", async () => {
+    const { t } = await begin(), other = await colleague(t);
+    t.gate.refuses = launch => model(launch) === SOL ? FLAGGED : model(launch) === OPUS ? "Provider declined this request." : null;
+    await other.give(other.id);
+    await other.works(other.id);
+    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
+    expect((await task(t)).status).toBe("blocked");
+    await other.give(t.agentId);
+    await t.message("Please go on.");
+    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS, SOL, SOL, OPUS]);
+    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/refused the task's text .*, and Claude Opus 5\.5 refused it too/) } });
+  }, 120_000);
+
+  const usedUp = async (t: Seeded, turn: "first" | "last", provider: string) => {
+    const source = (await t.runs()).at(turn === "first" ? 0 : -1)!;
+    await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, status: "failed", errorCode: "native_provider_usage_limit", runtimeMode: "native", driverKind: "pi_rpc",
+      runnerProfileJson: source.runnerProfileJson, contextSnapshot: source.contextSnapshot, startedAt: new Date(), finishedAt: new Date(),
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider, phase: "turn", category: "quota_exhausted", message: "Used up.", retryability: "transient",
+        retryAt: new Date(Date.now() + 3_600_000).toISOString() } } });
+  };
+  it.each([["a fresh session", "other"], ["another model in the agent's settings", "other"], ["a fresh session", "own"], ["another model in the agent's settings", "own"]] as const)(
+    "after %s the limit of the %s account counts as that of the account that the turn runs on", async (how, limited) => {
+      const { t, openai } = await begin();
+      await t.run();
+      expect(models(t).at(-1)).toBe(OPUS);
+      t.gate.refuses = undefined;
+      await usedUp(t, limited === "other" ? "last" : "first", limited === "other" ? "anthropic" : "openai");
+      if (how === "a fresh session") await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      else await t.saveSettings({ model: "paperclip/gpt-6.3-astra" });
+      const before = t.turns.length;
+      await t.message("Please go on.");
+      expect(t.turns).toHaveLength(before + (limited === "other" ? 1 : 0));
+      if (limited === "other") expect(t.turns.at(-1)).toMatchObject({ value: openai.key });
+    }, 120_000);
+
   it("a used-up allowance of the agent's own connection does not hold the task that left it", async () => {
     const { t, claude } = await begin();
     await t.run();

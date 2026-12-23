@@ -7,13 +7,14 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ModelAfterRefusalReviewers, patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
-import { activityLog, agents, agentWakeupRequests, companies, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, heartbeatRuns, instanceSettings, issueComments, issues } from "@paperclipai/db";
 import express from "express";
 import request from "supertest";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { logActivity } from "../services/activity-log.js";
+import { announceInstanceSettingsChange } from "../services/instance-settings-cache.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { modelPolicyDigest } from "../services/model-policy.js";
 import { postgresErrorCode } from "../services/transient-lock-contention.js";
@@ -378,6 +379,27 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     await instanceSettingsService(t.db).updateGeneral({ censorUsernameInLogs: false });
   }, 120_000);
 
+  it("a damaged entry that is saved costs neither another entry, nor another company or setting, and the next save keeps them all", async () => {
+    const t = await seed({ bindAgent: false, model: FIRST }), settings = instanceSettingsService(t.db), other = randomUUID(), third = randomUUID(), good = { from: FIRST, to: SECOND };
+    const original = await settings.getGeneral(), agent = randomUUID();
+    const store = async (general: Record<string, unknown>) => { await t.db.update(instanceSettings).set({ general: general as never }); await announceInstanceSettingsChange(t.db); };
+    const kept = { censorUsernameInLogs: true, executionMode: "kubernetes",
+      modelAfterRefusal: { [t.companyId]: [good], [other]: { models: [good], reviewers: { agents: [agent] } } } };
+    try {
+      await store({ ...original, ...kept, modelAfterRefusal: { [t.companyId]: [{ from: FIRST, to: "no-route" }, good, { ...good, review: "yes" }, null], [other]: { models: [{ from: 1 }, good], reviewers: { agents: [agent] } },
+        // Nobody can say what a review is there: no list is safer than a review that takes the entries of other work.
+        [third]: { models: [good], reviewers: { agents: "all" } }, "not a company": [good] } });
+      expect(await settings.getGeneral()).toMatchObject(kept);
+      expect((await settings.getGeneral()).modelAfterRefusal).toEqual(kept.modelAfterRefusal);
+      await settings.updateGeneral({ feedbackDataSharingPreference: "not_allowed" });
+      const [saved] = await t.db.select().from(instanceSettings);
+      expect(saved!.general).toMatchObject({ ...kept, feedbackDataSharingPreference: "not_allowed" });
+      await store({ ...original, ...kept, modelAfterRefusal: "none" });
+      expect(await settings.getGeneral()).toMatchObject({ censorUsernameInLogs: true, executionMode: "kubernetes" });
+      expect(await settings.getGeneral()).not.toHaveProperty("modelAfterRefusal");
+    } finally { await store(original as unknown as Record<string, unknown>); }
+  }, 60_000);
+
   it("only who manages the server reads the list, and a company's history shows only its own", async () => {
     const t = await seed({ bindAgent: false, model: FIRST }), other = randomUUID();
     await t.db.insert(companies).values({ id: other, name: "Other", issuePrefix: `O${other.slice(0, 5).toUpperCase()}` });
@@ -398,8 +420,11 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     expect((await whole(false)).general).toEqual(rest);
     const history = async (companyId: string) => JSON.stringify((await t.db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.action, "instance.settings.general_updated")))).map(row => row.details));
-    expect(await history(other)).toContain(SECOND);
-    expect(await history(t.companyId)).not.toContain(SECOND);
+    // Members and agents read their company's history: it says that the setting changed, and names no model.
+    for (const companyId of [t.companyId, other]) {
+      expect(await history(companyId)).toContain('"changedKeys":["modelAfterRefusal"]');
+      expect(await history(companyId)).not.toMatch(/claude-opus-5-5|gpt-6\.1-sol/);
+    }
     expect(await history(t.companyId)).not.toContain(other);
     // A vote that saves the choice to share feedback writes into every company's history: that choice alone.
     const [answer] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: t.agentId, body: "Done." }).returning();
