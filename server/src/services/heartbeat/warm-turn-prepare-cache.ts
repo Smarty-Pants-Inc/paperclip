@@ -344,6 +344,13 @@ export class WarmTurnPrepareCache {
       : false;
   }
 
+  // Agent hits are promoted into the issue cache before handoff. After an
+  // awaited check, neither a replacement nor an expired entry is still ours.
+  isCurrentEntry(key: WarmTurnPrepareCacheKey, version: number): boolean {
+    const entry = this.entries.get(formatWarmTurnPrepareCacheKey(key));
+    return entry?.entryVersion === version && this.now() - entry.cachedAtMs <= this.ttlMs;
+  }
+
   hasAgent(companyId: string, agentId: string): boolean {
     for (const entry of this.agentEntries.values()) {
       if (entry.companyId === companyId && entry.agentId === agentId) return true;

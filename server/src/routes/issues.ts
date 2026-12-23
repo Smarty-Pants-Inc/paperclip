@@ -20610,7 +20610,7 @@ export function issueRoutes(
   }
 
   type QueuedInterruptContext = {
-    issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>;
+    issue: IssueRouteSnapshot;
     actor: ReturnType<typeof getActorInfo>;
     target: { commentId: string; revision: string; targetRunId: string | null };
   };

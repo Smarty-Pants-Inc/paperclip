@@ -4401,7 +4401,10 @@ impl CodexCommandExecutor {
         });
         let committed_in_startup_admission = self.provider.is_none() && goals_unsupported;
         let skips_goal_probe = goals_unsupported
-            || self.state.as_ref().is_some_and(|state| state.config.provider == "opencode");
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.config.provider == "opencode");
         let (
             thread_id,
             provider_session_id,

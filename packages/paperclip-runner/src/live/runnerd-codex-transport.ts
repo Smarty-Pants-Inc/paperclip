@@ -11081,12 +11081,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#adoptedRunnerExitError = exitError ?? null;
           this.#evidence.runnerExited = true;
           this.#publish();
-          this.#failTransport(
-            createAdoptedRunnerExitedError(
-              "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
-              exitError,
-            ),
+          const failure = createAdoptedRunnerExitedError(
+            "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+            exitError,
           );
+          // Requests need the remote process diagnostics. Only the notification
+          // stream uses a verified exit to continue the adopted session.
+          this.#failTransport(failure, new NativeNotificationTransportFailure(
+            NATIVE_ADOPTED_RUNNER_EXITED_CODE, failure.message, { cause: failure },
+          ));
         })
         .catch((error) => {
           const now = Date.now();
@@ -11450,7 +11453,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  #failTransport(error: Error): void {
+  #failTransport(error: Error, notificationError: Error = error): void {
     if (this.#failure !== null || this.#closed) return;
     this.#failure = error;
     this.#rejectFailureSignal(error);
@@ -11461,7 +11464,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } finally {
       // An observer is not allowed to leave notification consumers waiting
       // after the request path has already received this terminal failure.
-      this.#queue.close(error);
+      this.#queue.close(notificationError);
     }
   }
 
