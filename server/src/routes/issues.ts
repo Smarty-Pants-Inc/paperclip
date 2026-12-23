@@ -7139,7 +7139,7 @@ export function issueRoutes(
       const txDb = tx as Db;
       const [lockedInteraction] = await txDb.select().from(issueThreadInteractions).where(and(
         eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, issue.companyId),
-        eq(issueThreadInteractions.issueId, issue.id)));
+        eq(issueThreadInteractions.issueId, issue.id))).for("update");
       const [lockedIssue] = await txDb.select({
         id: issueRows.id, companyId: issueRows.companyId,
         conversationAgentId: issueRows.conversationAgentId, conversationUserId: issueRows.conversationUserId,

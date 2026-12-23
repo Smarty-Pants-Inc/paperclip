@@ -2569,6 +2569,64 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(answerOf(await acceptCard((await nextTurn(w)).http, emptied))).toEqual([200, null]);
   }, 60_000);
 
+  it("A36f: a card that changed in the turn stays refused after somebody else answers one of its items; this run's own answers do not count as a change", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const items = ["intro", "pricing", "claims"].map(id => ({ id, label: id }));
+    const review = async () => raising(w).card(await task(w, madeBy(w.P)), { kind: "request_item_verdicts", title: "Review the sections",
+      addresseeUserId: w.P, payload: { version: 1, prompt: "Review each section", verdicts: ["approve", "reject"], items } });
+    const give = async (http: ReturnType<typeof app>, row: { id: string; issueId: string }, id: string) =>
+      answerOf(await request(http).post(`/api/issues/${row.issueId}/interactions/${row.id}/verdicts`).send({ verdicts: [{ id, verdict: "approve" }] }));
+    const handOver = async (id: string) => {
+      for (const [who, to] of [[w.asP, w.K], [w.asK, w.P]] as const) {
+        const res = await request(app(who)).post(`/api/companies/${w.companyId}/attention/issue_thread_interaction/${id}/transfer`).send({ userId: to });
+        expect(res.status, res.text).toBeLessThan(300);
+      }
+    };
+    const [changedFirst, answeredFirst, onlyP] = [await review(), await review(), await review()];
+    const sp = await nextTurn(w);
+    // It changes, then P answers an item himself (only he and his main agent can answer this card).
+    await handOver(changedFirst.id);
+    expect(await give(app(w.asP), changedFirst, "intro")).toEqual([200, null]);
+    expect(await give(sp.http, changedFirst, "pricing")).toEqual(NEWER);
+    // SP answers an item, then the card changes, then SP goes on.
+    expect(await give(sp.http, answeredFirst, "intro")).toEqual([200, null]);
+    await handOver(answeredFirst.id);
+    expect(await give(sp.http, answeredFirst, "pricing")).toEqual(NEWER);
+    // P's own answer alone is enough: what the server cannot tell from a change counts as one.
+    expect(await give(app(w.asP), onlyP, "intro")).toEqual([200, null]);
+    expect(await give(sp.http, onlyP, "pricing")).toEqual(NEWER);
+    // P's next message, and SP's verdicts one after the other.
+    const later = await nextTurn(w);
+    for (const row of [changedFirst, answeredFirst, onlyP]) {
+      expect([await give(later.http, row, "pricing"), await status(row.id), await give(later.http, row, "claims"), await status(row.id)])
+        .toEqual([[200, null], "pending", [200, null], "answered"]);
+    }
+  }, 60_000);
+
+  it("A36g: an item that this run answered with an agent's ordinary rights does not hide a change of the card", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // Open to anyone, and there before P writes.
+    const row = await raising(w).card(await task(w, { ...madeBy(w.P), assigneeAgentId: null }), { kind: "request_item_verdicts", title: "Review the sections",
+      resolverPolicy: "anyone", payload: { version: 1, prompt: "Review each section", verdicts: ["approve", "reject"],
+        items: [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" }] } });
+    const sp = await nextTurn(w);
+    const give = async (http: ReturnType<typeof app>, id: string) => request(http).post(`/api/issues/${row.issueId}/interactions/${row.id}/verdicts`)
+      .send({ verdicts: [{ id, verdict: "approve" }] });
+    // Fixtures: the card changes in the turn; SP answers its first item as any agent may; then it becomes P's alone to answer,
+    // with its dates as they were (every route that does this sets a new one).
+    const saved = eq(issueThreadInteractions.id, row.id);
+    await ctx.db.update(issueThreadInteractions).set({ summary: "Changed meanwhile.", updatedAt: new Date() }).where(saved);
+    const first = await give(sp.http, "intro");
+    expect(first.status, first.text).toBe(200);
+    expect(first.body.result.items[0]).toMatchObject({ resolvedByRunId: sp.runId });
+    expect(first.body.result.items[0].resolvedForUserId).toBeUndefined();
+    await ctx.db.update(issueThreadInteractions).set({ requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", addresseeUserId: w.P }).where(saved);
+    expect([answerOf(await give(sp.http, "pricing")), await status(row.id)]).toEqual([NEWER, "pending"]);
+    expect(answerOf(await give((await nextTurn(w)).http, "pricing"))).toEqual([200, null]);
+  }, 60_000);
+
   it("A36d: equal times refuse; one millisecond earlier is before", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);

@@ -74,10 +74,11 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
      * A card for the person on its own open task: one agent's confirmations on one task replace each other. It was made a
      * minute ago, so it was there when the person wrote.
      */
-    async function card(kind: string, payload: Record<string, unknown>) {
+    async function card(kind: string, payload: Record<string, unknown>, how: { onTheirTask?: boolean } = {}) {
       const issueId = randomUUID();
-      await db.insert(issues).values({ id: issueId, companyId, title: "Draft", status: "in_progress",
-        assigneeAgentId: askerId, createdByAgentId: askerId });
+      // On the person's own task a card needs no addressee: it is theirs because the task is.
+      await db.insert(issues).values({ id: issueId, companyId, title: "Draft", status: "in_progress", createdByAgentId: askerId,
+        ...(how.onTheirTask ? { assigneeUserId: userId } : { assigneeAgentId: askerId }) });
       const sourceRunId = randomUUID();
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: askerId, status: "running",
         invocationSource: "assignment", issueId, startedAt: new Date() });
@@ -87,7 +88,7 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
         continuationPolicy: "wake_assignee", createdByAgentId: askerId, requestedResolverPolicy: "human_only",
         effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested",
         createdAt: made, updatedAt: made,
-        addresseeUserId: userId, title: "For the person", payload: { version: 1, ...payload } } as typeof issueThreadInteractions.$inferInsert).returning();
+        addresseeUserId: how.onTheirTask ? null : userId, title: "For the person", payload: { version: 1, ...payload } } as typeof issueThreadInteractions.$inferInsert).returning();
       await recordCardOwner(db, saved!);
       const answer = (app: typeof person, verb: string, body: Record<string, unknown> = {}) =>
         request(app).post(`/api/issues/${issueId}/interactions/${id}/${verb}`).send(body);
@@ -194,6 +195,30 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
       expect({ http: result.status, status: after.status, forPerson: after.resolvedForUserId, events: (await asked.events()).length })
         .toEqual({ http: 403, status: "pending", forPerson: null, events: 0 });
       expect(after).toEqual(before);
+    }, 60_000);
+
+  it.each([["given to somebody else", false, "interaction_human_only"], ["given to somebody else and back", true, "not_recorded_as_theirs"]] as const)(
+    "refuses an answer to a card with no addressee that waited for the task's lock while the task was %s", async (_change, back, code) => {
+      const w = await setup();
+      const other = `user-${randomUUID()}`;
+      await ctx.db.insert(companyMemberships).values({ companyId: w.companyId, principalType: "user", principalId: other,
+        status: "active", membershipRole: "member" });
+      const asked = await w.card("request_confirmation", confirmation, { onTheirTask: true });
+      const give = (tx: Pick<typeof ctx.db, "update">, to: string) => tx.update(issues).set({ assigneeUserId: to }).where(eq(issues.id, asked.issueId));
+      let response!: Promise<request.Response>;
+      await ctx.db.transaction(async tx => {
+        await give(tx, other);
+        // The answer reads whose card it is from before this change, and waits for the lock that the change holds.
+        response = asked.answer(w.agent, "accept").then(r => r);
+        await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+          where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`)).length, { timeout: 10_000 }).toBe(1);
+        if (back) await give(tx, w.userId);
+      });
+      const result = await response;
+      expect([result.status, result.body.code, (await asked.read()).status, (await asked.events()).length]).toEqual([403, code, "pending", 0]);
+      // With no such change, the same kind of card is answered.
+      const kept = await w.card("request_confirmation", confirmation, { onTheirTask: true });
+      await kept.answer(w.agent, "accept").expect(200);
     }, 60_000);
 
   it("writes one row for each part of a review, also when a repeated verdict changes nothing", async () => {

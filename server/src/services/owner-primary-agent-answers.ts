@@ -232,13 +232,14 @@ async function personPrimaryAgentIds(db: Db, companyId: string, userId: string):
  * - An approval counts from the later of its two dates: one that is sent in again keeps the date it was made.
  * - A card too: the few places that change an open card (its addressee, a server's own line in its summary, a
  *   connection's card that is asked again) set its second date. Text that goes with a removed connection leaves its own
- *   date in the payload. The answer to one item of a card with many sets the second date as well, and is no change of the
- *   card: then the date it was made counts.
+ *   date in the payload. The answer to one item of a card with many sets the second date as well. When this run gave the
+ *   last one for P, the date the card was made counts: the run could give it only while nothing newer was there. After any
+ *   other answer to an item, the card counts as changed.
  * - Read to the millisecond, the shortest step that every one of these dates keeps.
  */
 async function thereBeforeMessage(
   db: Db,
-  input: { companyId: string; runId: string; origin: Extract<PersonMessageOriginResult, { ok: true }>;
+  input: { companyId: string; runId: string; forUserId: string; origin: Extract<PersonMessageOriginResult, { ok: true }>;
     source: { kind: "card" | "approval"; id: string; payload?: unknown } },
 ): Promise<boolean> {
   const { companyId, origin, source } = input;
@@ -251,7 +252,8 @@ async function thereBeforeMessage(
     ? sql`(select greatest(${approvals.createdAt}, ${approvals.updatedAt}) from ${approvals}
         where ${approvals.companyId} = ${companyId} and ${approvals.id} = ${source.id})`
     : sql`(select case when date_trunc('milliseconds', ${issueThreadInteractions.updatedAt})
-            = (select max((item ->> 'resolvedAt')::timestamptz) from jsonb_array_elements(${cardItems}) item)
+            = (select max((item ->> 'resolvedAt')::timestamptz) from jsonb_array_elements(${cardItems}) item
+                where item ->> 'resolvedByRunId' = ${input.runId} and item ->> 'resolvedForUserId' = ${input.forUserId})
           then ${issueThreadInteractions.createdAt}
           else greatest(${issueThreadInteractions.createdAt}, ${issueThreadInteractions.updatedAt}) end
         from ${issueThreadInteractions}
@@ -464,7 +466,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     const payload = readObject(interaction.payload);
     if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
     // Last, so its answer ("their next message counts") is true.
-    if (!await thereBeforeMessage(db, { companyId, runId, origin, source: { kind: "card", id: interaction.id, payload } })) {
+    if (!await thereBeforeMessage(db, { companyId, runId, forUserId, origin, source: { kind: "card", id: interaction.id, payload } })) {
       return refused("newer_than_their_message", baseDetails);
     }
   } else {
@@ -482,7 +484,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     if (!await recordStillNames(db, forUserId, { kind: "approval", companyId, id: card.approval.id })) {
       return refused("not_recorded_as_theirs", baseDetails);
     }
-    if (!await thereBeforeMessage(db, { companyId, runId, origin, source: { kind: "approval", id: card.approval.id } })) {
+    if (!await thereBeforeMessage(db, { companyId, runId, forUserId, origin, source: { kind: "approval", id: card.approval.id } })) {
       return refused("newer_than_their_message", baseDetails);
     }
   }
