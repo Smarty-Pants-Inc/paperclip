@@ -16,6 +16,7 @@ import { activityLog, agents, companyMemberships, environmentLeases, executionWo
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
+import { logger } from "../../middleware/logger.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -92,6 +93,8 @@ exec $own "$@"
     t = await refusingSandboxTask(fixture);
     // The cases share a company. Work that an earlier one left waiting must not start in this one.
     await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    // Nor do the folders that earlier cases lost count in this one: that was more than an hour ago.
+    await t.db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} - interval '61 minutes'` }).where(eq(activityLog.action, "workspace.snapshot_missing"));
   });
   afterEach(async () => { store.answer = null; await t?.close(); await rm(join(directory, "closed"), { force: true }); });
 
@@ -440,6 +443,48 @@ exec $own "$@"
     expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("written again\n");
     expect((await said()).filter(text => text.includes(NEWEST))).toHaveLength(1);
     expect((await t.turns()).filter(turn => turn.text!.includes(DONT_FORCE))).toHaveLength(1);
+  }, 280_000);
+
+  boxIt("waits for a person when three other folders have lost their newest save within the hour, also when that happens at the same time", async () => {
+    await withRepositories("main.git");
+    const { newest, older } = await savedFourTimes();
+    await takeAway(newest.objectKey!);
+    const lost = (db: typeof t.db, entityId: string) => db.insert(activityLog).values({ companyId: t.companyId, actorType: "system", actorId: "remote-workspaces",
+      action: "workspace.snapshot_missing", entityType: "execution_workspace", entityId, details: { setAside: true } });
+    // Two other folders, one of them twice. The third one is just being given up by another start, which hasn't finished.
+    const [first, second, third] = [randomUUID(), randomUUID(), randomUUID()];
+    for (const id of [first, first, second]) await lost(t.db, id);
+    const log = vi.spyOn(logger, "error"), decision = sql`hashtextextended('remote-workspace-missing-save', 0)`;
+    const waits = () => t.db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted and ((classid::bigint << 32) | objid::bigint) = ${decision}`);
+    let ended!: Promise<unknown>;
+    await t.db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${decision})`);
+      await lost(tx as unknown as typeof t.db, third);
+      ended = t.say(WORDS).then(() => t.drain());
+      await expect.poll(async () => (await waits()).length, { timeout: 60_000 }).toBe(1);
+    });
+    await ended;
+    const stopped = async () => {
+      expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
+      expect(await authority()).toMatchObject({ snapshotId: newest.id, dirty: false });
+      expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toBeUndefined();
+      expect((await snapshots()).find(row => row.id === older[0]!.id)).toMatchObject({ status: "superseded" });
+      expect(await t.heard(WORDS)).toBe(0);
+    };
+    await stopped();
+    expect(await offered()).toContain("the same happened to other tasks within the last hour");
+    expect(await recorded(newest.id)).toEqual([expect.objectContaining({ objectKey: newest.objectKey, setAside: false, manyAtOnce: true })]);
+    expect(log.mock.calls.filter(([, text]) => String(text).includes("Many saved workspaces are missing"))).toHaveLength(1);
+    log.mockRestore();
+    // The hour is over and nobody has looked: a message alone still doesn't take the task back to an older day.
+    await t.db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} - interval '61 minutes'` }).where(eq(activityLog.action, "workspace.snapshot_missing"));
+    await t.say("Are you there?"); await t.drain();
+    await stopped();
+    await press();
+    expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in March\n");
+    expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ snapshotId: newest.id, older: { snapshotId: older[0]!.id } }]);
   }, 280_000);
 
   const TAKEN_AWAY = {

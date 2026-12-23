@@ -5,8 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, companies, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { alias } from "drizzle-orm/pg-core";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { StorageService } from "../storage/index.js";
@@ -57,6 +57,9 @@ export function currentMissingSave(metadata: Record<string, unknown> | null | un
 }
 
 const WITNESSES = 8, OLDER_ASKED = 8;
+/** So many other folders without their newest save in the last hour are no accident of one object. */
+const MANY_FOLDERS = 3;
+const RECORDED = "workspace.snapshot_missing";
 /** A published save that nobody asked to delete. */
 const canBeTaken = and(inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]),
   sql`${executionWorkspaceSnapshots.metadata}->>'retirementActivityId' is null`);
@@ -156,11 +159,30 @@ async function stillHolds(tx: Transaction, input: { companyId: string; runId: st
     && lease.providerLeaseId === input.lease.providerLeaseId;
 }
 
+/**
+ * Whether other folders of this server, of any company, have lost their newest save in the last hour too. A server that wrote to
+ * another store for a while and was put back finds that for every task, and an older save beside it: without a brake all of them
+ * would go back to that day without a word from anyone who runs it. A save this once stopped at waits for a person also when the hour is over.
+ * One start decides at a time, so that many at once count each other. The caller holds every row it needs before it waits here.
+ */
+async function manyFoldersLostTheirs(tx: Transaction, missing: { companyId: string; workspaceId: string; snapshotId: string }): Promise<boolean> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('remote-workspace-missing-save', 0))`);
+  // By company, as the log's index is.
+  const [others] = await tx.select({ folders: sql<number>`count(distinct ${activityLog.entityId})::int` }).from(companies)
+    .innerJoin(activityLog, and(eq(activityLog.companyId, companies.id), gt(activityLog.createdAt, sql`clock_timestamp() - interval '1 hour'`),
+      eq(activityLog.action, RECORDED), ne(activityLog.entityId, missing.workspaceId)));
+  if ((others?.folders ?? 0) >= MANY_FOLDERS) return true;
+  const [stopped] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, missing.companyId),
+    eq(activityLog.entityType, "execution_workspace"), eq(activityLog.entityId, missing.workspaceId), eq(activityLog.action, RECORDED),
+    sql`${activityLog.details}->>'snapshotId' = ${missing.snapshotId} and ${activityLog.details}->'manyAtOnce' = 'true'::jsonb`)).limit(1);
+  return stopped !== undefined;
+}
+
 /** The task's own record of a save that isn't there, with the key by which the store's keeper finds it. */
 export async function recordMissingSave(db: Db, input: { companyId: string; workspaceId: string; runId: string; snapshotId: string; epoch: number;
-  objectKey: string; setAside: boolean; olderSnapshotId?: string }) {
+  objectKey: string; setAside: boolean; olderSnapshotId?: string; manyAtOnce?: true }) {
   const { companyId, workspaceId, runId, ...details } = input;
-  await persistActivity(db, { companyId, actorType: "system", actorId: "remote-workspaces", action: "workspace.snapshot_missing",
+  await persistActivity(db, { companyId, actorType: "system", actorId: "remote-workspaces", action: RECORDED,
     entityType: "execution_workspace", entityId: workspaceId, runId, details });
 }
 
@@ -169,23 +191,28 @@ export async function recordMissingSave(db: Db, input: { companyId: string; work
  * again, so it loses its end date, and the next save comes after it. Without an older one the workspace has no save, and from
  * here on every start takes the road of a first folder. The missing save's own row stays committed. No save ever has it as its
  * parent, so nothing counts as its newer state, and the clean-up, which wants a verified descendant, never deletes it.
- * The caller holds the task and the run. Null: the run or its sandbox isn't this server's any more, or the run is being stopped.
+ * The caller holds the task and the run. `as_before`: the run or its sandbox isn't this server's any more, or the run is being stopped.
+ * `many_at_once`: a person decides, and only the record is written.
  */
 export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string;
-  older: OlderSave | null; lease: Lease }) {
+  older: OlderSave | null; lease: Lease; askedByPerson: boolean }) {
   const scope = and(eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id));
   const [workspace] = await tx.select().from(executionWorkspaces).where(scope).for("update");
   const current = readRemoteWorkspaceAuthority(workspace?.metadata), { snapshotId, epoch } = input.authority;
   if (!workspace || !current || !snapshotId || current.snapshotId !== snapshotId || current.epoch !== epoch
     || current.writerRunId !== input.runId || current.dirty) throw new Error("remote_workspace_authority_changed");
-  if (!await stillHolds(tx, { companyId: workspace.companyId, runId: input.runId, lease: input.lease })) return null;
-  const { older } = input;
-  if (older) {
-    const own = and(eq(executionWorkspaceSnapshots.id, older.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
-      eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id));
-    const [row] = await tx.select().from(executionWorkspaceSnapshots).where(and(own, canBeTaken)).for("update");
-    // The clean-up came first: the next try looks again.
-    if (!row) throw new Error("remote_workspace_authority_changed");
+  if (!await stillHolds(tx, { companyId: workspace.companyId, runId: input.runId, lease: input.lease })) return "as_before" as const;
+  const { older } = input, record = { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch, objectKey: input.objectKey };
+  const own = older ? and(eq(executionWorkspaceSnapshots.id, older.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+    eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)) : null;
+  const [row] = own ? await tx.select().from(executionWorkspaceSnapshots).where(and(own, canBeTaken)).for("update") : [];
+  // The clean-up came first: the next try looks again.
+  if (own && !row) throw new Error("remote_workspace_authority_changed");
+  if (!input.askedByPerson && await manyFoldersLostTheirs(tx, record)) {
+    await recordMissingSave(tx as unknown as Db, { ...record, setAside: false, manyAtOnce: true });
+    return "many_at_once" as const;
+  }
+  if (own && row) {
     const { retentionPin: _pin, retentionDueAt: _due, ...kept } = row.metadata ?? {};
     await tx.update(executionWorkspaceSnapshots).set({ status: "committed", deleteAfter: null, lastError: null, metadata: kept }).where(own);
   }
@@ -201,8 +228,7 @@ export async function setMissingSaveAside(tx: Transaction, input: { workspace: W
     ...(older ? { ...(recipe === undefined ? {} : { [INITIAL_RECIPE]: recipe }), remoteWorkspaceSnapshotRepositories: {
       ...ofMissing, snapshotId: older.id, repositories: ofMissing.repositories.filter(repository => older.directories.has(repository.relativePath)) } } : {}),
     [MISSING_SAVES]: [...readMissingSaves(workspace.metadata), missing] }, updatedAt: new Date() }).where(scope).returning();
-  await recordMissingSave(tx as unknown as Db, { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch,
-    objectKey: input.objectKey, setAside: true, ...(older ? { olderSnapshotId: older.id } : {}) });
+  await recordMissingSave(tx as unknown as Db, { ...record, setAside: true, ...(older ? { olderSnapshotId: older.id } : {}) });
   return saved!;
 }
 

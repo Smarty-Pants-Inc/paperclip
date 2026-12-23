@@ -32,6 +32,13 @@ export const REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION =
   + "Check the storage settings, or bring the files back into the store, and then write to the task again. "
   + "Press Retry to go on without the saved files, in a new folder.";
 
+/** Fork: many folders have lost their newest save within an hour. What Retry then takes depends on what is there. */
+export const REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION =
+  "The newest saved files of this task can't be found, and the same happened to other tasks within the last hour. The storage is "
+  + "probably not set up right, so nothing was started. Please tell whoever runs this server. Once it's repaired, write a message here "
+  + "and the task goes on with its files. Press Retry only if you can do without the newest ones: it goes on from an older save, or "
+  + "in a new folder if there is none.";
+
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
 
@@ -603,12 +610,12 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     failedStage?: string | null;
     previousSessionUnconfirmed?: boolean;
     /** Fork: the store didn't have the run's saved folder, and a person's Retry goes on without it. */
-    savedFilesMissing?: boolean;
+    savedFilesMissing?: boolean | "many_at_once";
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
   const scanNotice = input.sourceRun?.savedFilesMissing
-    ? { title: "Saved files are missing", nextAction: REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+    ? { title: "Saved files are missing", nextAction: input.sourceRun.savedFilesMissing === "many_at_once" ? REMOTE_WORKSPACE_MANY_MISSING_NEXT_ACTION : REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }

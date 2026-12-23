@@ -616,24 +616,29 @@ function isLocalDiskFullError(error: unknown): boolean {
 
 /** Fork: the workspace without its missing save. It stands on the next older one of the same folder that the store still has. Without
  * one it has no save, but only when the store has another folder of the company or when a person's Retry goes on without this one.
- * `person_decides`: nothing proves the store to be the right one. `as_before`: the object is there after all, or the run is being
+ * `person_decides`: nothing proves the store to be the right one. `many_at_once`: too many folders have lost their newest save
+ * within the hour, and a person decides as well. `as_before`: the object is there after all, or the run is being
  * stopped or lost, and nothing is given up. */
 async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: string; issueId?: string | null; lease: EnvironmentLease; storage?: StorageService },
   authority: RemoteWorkspaceAuthority, saved: NonNullable<Awaited<ReturnType<typeof getWorkspaceSnapshot>>>, directory: string) {
   const { companyId, objectKey } = saved, storage = input.storage ?? getStorageService();
   if (await isThereAfterAll(storage, saved)) return "as_before";
   const older = await findOlderSave(input.db, storage, saved);
-  const decided = older !== null || await hasAnotherFolder(input.db, storage, saved) || await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
+  const askedByPerson = await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
+  const decided = older !== null || askedByPerson || await hasAnotherFolder(input.db, storage, saved);
   // All this takes a while. Somebody can have brought the object back meanwhile, or have stopped the run.
   if ((await storage.headObject(companyId, objectKey)).exists) return "as_before";
   if (!decided) {
     await recordMissingSave(input.db, { companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, epoch: authority.epoch, objectKey, setAside: false });
     return "person_decides";
   }
-  return input.db.transaction(async tx => {
+  const answer = await input.db.transaction(async tx => {
     await lockWorkspaceRunParents(tx, companyId, input.runId, input.issueId);
-    return await setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease }) ?? "as_before";
+    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease, askedByPerson });
   });
+  if (answer === "many_at_once") logger.error({ companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id },
+    "Many saved workspaces are missing in the store within an hour, so this task waits for a person's Retry. Check whether the storage settings were changed");
+  return answer;
 }
 
 export async function prepareRemoteWorkspace(input: {
@@ -756,7 +761,7 @@ export async function prepareRemoteWorkspace(input: {
           if (typeof answer !== "string") return prepareRemoteWorkspace({ ...input, workspace: answer });
           if (answer !== "no_answer") {
             const gone = new RemoteWorkspaceRestoreError(step, false, new Error(REMOTE_WORKSPACE_SAVE_MISSING));
-            if (answer === "person_decides") gone.message = offerRetryWithout(gone.message, initial.snapshotId!);
+            if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer === "many_at_once");
             throw gone;
           }
         }
