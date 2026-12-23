@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,8 +23,8 @@ const enabled = process.platform === "linux" && (process.env.GITHUB_ACTIONS === 
 const USER = `pcoom-${randomBytes(5).toString("hex")}`, SUDOERS = `/etc/sudoers.d/${USER}`;
 
 type Result = { exitCode: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string };
-const run = (command: string, args: string[]) => new Promise<Result>((resolve, reject) => {
-  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+const run = (command: string, args: string[], environment: Record<string, string> = {}) => new Promise<Result>((resolve, reject) => {
+  const child = spawn(command, args, { env: { ...process.env, ...environment }, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.on("data", data => { stdout += data; });
   child.stderr.on("data", data => { stderr += data; });
@@ -91,14 +91,16 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     USER, uid, SUDOERS, String(options.sudo !== false), folder, String(options.managerAt ?? ""));
     const manager = await root('systemctl show "user@$1.service" --property MainPID --value', uid);
     const execute: CommandManagedRuntimeRunner["execute"] = async request => {
-      const environment = Object.entries(request.env ?? {}).flatMap(([name, value]) => name === "PATH" || value === undefined ? [] : [`${name}=${value}`]);
-      const command = [...environment, `XDG_RUNTIME_DIR=/run/user/${uid}`, `PATH=${folder}:/usr/bin:/bin`, request.command, ...(request.args ?? [])];
+      // The Runner's sign-in ticket is in the environment. sudo logs its arguments, so they carry the names only.
+      const environment = Object.fromEntries(Object.entries(request.env ?? {}).filter(([name, value]) => name !== "PATH" && value !== undefined));
+      const keep = `--preserve-env=${Object.keys(environment).join(",")}`;
+      const command = [`XDG_RUNTIME_DIR=/run/user/${uid}`, `PATH=${folder}:/usr/bin:/bin`, request.command, ...(request.args ?? [])];
       // The score the sandbox gives a command: 0, or the row's.
-      const start = `echo ${options.runnerAt ?? 0} > /proc/self/oom_score_adj; cd "$1"; user=$2; shift 2; exec `;
-      const place = request.args?.[2] !== "paperclip-runner-launch" ? 'sudo -n -u "$user" env "$@"' : options.outsideManager
+      const start = `echo ${options.runnerAt ?? 0} > /proc/self/oom_score_adj; cd "$1"; user=$2; keep=$3; shift 3; exec `;
+      const place = request.args?.[2] !== "paperclip-runner-launch" ? 'sudo -n "$keep" -u "$user" env "$@"' : options.outsideManager
         ? `systemd-run --quiet --scope --collect --unit=${USER} --uid="$user" env "$@"`
-        : 'sudo -n -u "$user" env XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" systemd-run --user --quiet --scope --collect -p OOMPolicy=continue env "$@"';
-      const result = await run("sudo", ["-n", "bash", "-euc", start + place, "box", folder, USER, ...command]);
+        : 'sudo -n "$keep" -u "$user" env XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" systemd-run --user --quiet --scope --collect -p OOMPolicy=continue env "$@"';
+      const result = await run("sudo", ["-n", keep, "bash", "-euc", start + place, "box", folder, USER, keep, ...command], environment);
       return { ...result, timedOut: false, pid: null, startedAt: null };
     };
     const launcher = createRemoteRunnerProcessLauncher({
@@ -178,6 +180,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   // The real Runner with its real event journal, connected to the server's real control plane. The provider is the fake
   // Codex app server. Its turn calls a tool of the server's, and a container's load fills the memory before the answer.
   realProcessIt("a turn of the real Runner goes on while a container's load fills the memory, and its record is whole", async () => {
+    // Kept afterwards, with the Runner's own state: this folder holds the record of the run.
     const controller = await mkdtemp(join(tmpdir(), "runner-oom-turn-")), runnerInstanceId = "runner-oom-turn";
     const box = await sandbox({}, runnerInstanceId, {}, { "paperclip-runnerd": defaultCapabilityRunnerdBinary(), codex: fakeCodexAppServer });
     let core!: DurablePrpControlPlane, handle: ReturnType<typeof box.launcher> | undefined, tools = 0, runner = "";
@@ -208,8 +211,9 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       let end: unknown;
       for await (const notice of bundle.transport.notifications()) if (notice.method === "turn/completed") { end = notice; break; }
       expect(end).toMatchObject({ params: { turn: { status: "completed" } } });
-      // The server's journal of the run: no event is missing, and it ends with the turn's own end.
-      const events = core.store.state.committedEvents, types = events.map(event => event.eventType);
+      // The server's stored journal of the run: no event is missing, and it ends with the turn's own end.
+      const { committedEvents: events } = JSON.parse(await readFile(core.store.path, "utf8")) as typeof core.store.state;
+      const types = events.map(event => event.eventType);
       expect(events.map(event => event.sourceSeq)).toEqual(events.map((_event, index) => index + 1));
       expect(types.filter(type => type.startsWith("semantic_tool.") || type.startsWith("turn.")))
         .toEqual(["turn.accepted", "turn.started", "semantic_tool.input", "semantic_tool.result", "turn.completed"]);
@@ -218,10 +222,10 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       expect(await scoreOf(runner)).toBe(-400);
     } finally {
       await box.stop();
+      await root('cp -a "$1/state" "$2/runner-state"; chown -R "$3" "$2/runner-state"', box.folder, controller, String(process.getuid!()));
       await bundle.transport.close().catch(() => undefined);
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
-      await rm(controller, { recursive: true, force: true });
     }
   }, 180_000);
 });
