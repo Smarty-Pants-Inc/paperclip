@@ -275,7 +275,7 @@ function refusedWords(refused: Repository[]) {
   if (!refused.length) return "";
   // The main repository's place is the folder itself, which has files by the next start: no later start fetches it there.
   const main = refused.filter(repository => repository.path === "."), many = several(refused);
-  return ` ${names(refused)} ${many ? "aren't" : "isn't"} in it either: access to ${many ? "them" : "it"} was refused.${
+  return ` ${names(refused)} ${many ? "aren't" : "isn't"} in the folder either: access to ${many ? "them" : "it"} was refused.${
     main.length ? ` Once access works again, ask the agent here to fetch ${main.length < refused.length ? names(main) : "it"}.` : ""}`;
 }
 /** How much later the missing save was made, always rounded up: a person wants to know how much is gone, not when. */
@@ -371,7 +371,7 @@ export async function tellMissingSave(db: Db, input: { companyId: string; worksp
     // A loss stands open: a person must not have to look for it.
     if (!before) await say("", whole.person, record.older ? "Newest files are missing" : "Saved files are missing", "warning", true);
     else if (JSON.stringify(before.refused) !== JSON.stringify(paths) && changed) {
-      await say(`:${input.runId}:${createHash("sha256").update(JSON.stringify(paths)).digest("hex").slice(0, 16)}`, news, "Repositories of the new folder", still.length ? "warning" : "info");
+      await say(`:${input.runId}:${createHash("sha256").update(JSON.stringify(paths)).digest("hex").slice(0, 16)}`, news, "Repositories of this task", still.length ? "warning" : "info");
     }
     await changeCurrent(tx, workspace, () => ({ told: { ...record.told, [input.issueId]: { runId: heard ? null : input.runId, refused: paths } } }));
     return !heard ? whole.agent : changed ? NOTICE + changed : null;

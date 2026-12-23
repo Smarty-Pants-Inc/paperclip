@@ -285,7 +285,7 @@ exec $own "$@"
       expect(words[0]!.text).toMatch(new RegExp(`${plain} \\([^)]*commit ${await heads(name)}\\)`));
     }
     for (const name of (expected.refused ?? []).map(name => name.replace(".git", ""))) {
-      expect(told[0]).toContain(`${name} isn't in it either: access to it was refused.`);
+      expect(told[0]).toContain(`${name} isn't in the folder either: access to it was refused.`);
       expect(words[0]!.text).toContain(`${name} refused access`);
     }
 
@@ -735,7 +735,7 @@ exec $own "$@"
     expect(await git(join(root, (await repositories())["second.git"]!), "rev-parse", "HEAD")).toMatch(new RegExp(`^${await heads("second.git")}`));
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     const told = (await said()).filter(text => text.includes(SAYS_MISSING));
-    expect(told).toEqual([expect.stringContaining("closed isn't in it either: access to it was refused. Once access works again, ask the agent here to fetch it.")]);
+    expect(told).toEqual([expect.stringContaining("closed isn't in the folder either: access to it was refused. Once access works again, ask the agent here to fetch it.")]);
     expect(told[0]).toContain("with second fetched again");
     expect((await t.turns()).at(-1)!.text).toContain(`In it, fetched again from the remote: second (branch main, commit ${await heads("second.git")}).`);
     // What the notice says to do holds: what is fetched into the folder in a turn is saved with it and comes back in the next sandbox.
