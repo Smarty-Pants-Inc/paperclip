@@ -5758,7 +5758,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // the resolved-hold sweep, without a queuedCommentRequestId.
             if (lockedIssue && pending.requestedByActorType === "user" && wakeCommentId) {
               const session = await savedInputSessionDecision(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission", pending.id);
-              if (session === "wait") return { kind: "deferred" as const };
+              if (session === "wait") {
+                // That answer may just have handed the message back and told the person why, once. Unlike a gate's
+                // refusal it is not repeated, so it stays also when the task did not change.
+                stopMessage = null;
+                return { kind: "deferred" as const };
+              }
               afterSessionHandback = session === "fresh";
             }
             if (savedPerson || savedResultAnswerId) {

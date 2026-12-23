@@ -27,6 +27,8 @@ import { issueRoutes } from "../routes/issues.js";
 import { persistActivity } from "../services/activity-log.js";
 import { prepareConversationTurn } from "../services/agent-conversations.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -1378,6 +1380,118 @@ describe("a person's message after a startup Stop starts a run once the task's r
         expect(await taskOf(f)).toMatchObject({ status: "todo" });
       });
     }
+  });
+
+  // The first message's run fails before its turn, and the failure is settled for the second message, which keeps the
+  // conversation (fresh-continuation-fallback.ts records that decision and marks the request; no provider session exists here,
+  // so both rows are written). The conversation cannot be verified, so the second message waits for its owner's next one.
+  describe("a second message, whose conversation could not be verified after the first message's run failed", () => {
+    const texts = { second: "And send it today.", third: "Use the new template.", next: "Please continue." };
+    async function settledForSecond() {
+      const f = await stoppedPiStartup({ chat: true });
+      const first = await savedWhileRepairing(f);
+      const second = await comment(f, PERSON, texts.second);
+      await completeSave(f);
+      await passes(f);
+      const [run, ...more] = await laterRuns(f);
+      expect(more).toEqual([]);
+      expect(run!.contextSnapshot?.wakeCommentIds).toEqual([first.commentId]);
+      const finished = new Date();
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: CAUSE, runtimeMode: "native", nativeIssueId: f.issueId, startedAt: finished, finishedAt: finished }).where(eq(heartbeatRuns.id, run!.id));
+      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: finished }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
+      await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: run!.id, phase: "committed", attempt: 0, controllerGeneration: 0 });
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      const [keep] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", cause: CAUSE,
+        ownerType: "system", status: "resolved", outcome: "restored", resolvedAt: finished, returnOwnerAgentId: f.agentId, fingerprint: `native-recovery:${run!.id}`,
+        nextAction: "Continue with the saved message.", evidence: { runId: run!.id, continuationDelivery: "not_requested",
+          freshContinuation: { schema: "paperclip.fresh-continuation.v1", sourceRunId: run!.id, delivery: "saved_input", session: "kept" } } }).returning();
+      const wake = (await wakesOf(f)).find(row => row.payload?.commentId === second)!;
+      const context = wake.payload!._paperclipWakeContext as Record<string, unknown>;
+      await db.update(agentWakeupRequests).set({ payload: { ...wake.payload, _paperclipWakeContext: { ...context, previousRunId: run!.id,
+        savedInputFreshContinuation: { schema: "paperclip.fresh-continuation.v1", sourceRunId: run!.id } } } }).where(eq(agentWakeupRequests.id, wake.id));
+      const keepOf = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, keep!.id)))[0]!;
+      const notices = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
+      const later = async () => (await laterRuns(f)).filter(row => row.id !== run!.id);
+      return { f, second, wakeId: wake.id, keepOf, notices, later };
+    }
+
+    it("it waits with one notice; the owner's next message lets it go first, in a new conversation", async () => {
+      const { f, second, wakeId, keepOf, notices, later } = await settledForSecond();
+      await passes(f);
+      await callback(f);
+      await passes(f);
+      expect(await keepOf()).toMatchObject({ outcome: "blocked", evidence: { continuationInvalidatedReason: "saved_session_unverified" } });
+      expect(await notices()).toHaveLength(1);
+      expect(await taskOf(f)).toMatchObject({ status: "blocked" });
+      expect(await later()).toEqual([]);
+
+      const next = await comment(f, PERSON, texts.next);
+      await heartbeatService(db).drainActiveRunExecutions();
+      await passes(f);
+      const [started, ...more] = await later();
+      expect(more).toEqual([]);
+      expect(started).toMatchObject({ status: "queued", wakeupRequestId: wakeId, contextSnapshot: { wakeCommentId: second, forceFreshSession: true,
+        savedPersonDecision: { status: "todo", statusVersion: (await taskOf(f)).statusVersion } } });
+      expect(started!.contextSnapshot!.wakeCommentIds).not.toContain(next);
+      expect((await wakesOf(f)).find(row => row.payload?.commentId === next)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    });
+
+    it("the owner's /new goes first, and the message stays saved", async () => {
+      const { f, wakeId, later } = await settledForSecond();
+      await passes(f);
+      const reset = await comment(f, PERSON, "/new");
+      await heartbeatService(db).drainActiveRunExecutions();
+      await passes(f);
+      expect((await later()).map(run => run.contextSnapshot?.wakeCommentIds)).toEqual([[reset]]);
+      expect(await wakeOf(f, wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    });
+
+    it("in a chat the person had blocked and wrote in again: the notice stays too, and their next message starts it", async () => {
+      const { f, second, wakeId, keepOf, notices, later } = await settledForSecond();
+      expect(await wakeOf(f, wakeId)).toMatchObject({ payload: { executionWait: { refusalKept: true } } });
+      await decide(f, BLOCK);
+      await comment(f, PERSON, texts.third);
+      await heartbeatService(db).drainActiveRunExecutions();
+      await passes(f);
+      expect(await keepOf()).toMatchObject({ outcome: "blocked" });
+      expect(await notices()).toHaveLength(1);
+      expect(await later()).toEqual([]);
+
+      await comment(f, PERSON, texts.next);
+      await heartbeatService(db).drainActiveRunExecutions();
+      await passes(f);
+      expect((await later()).map(run => [run.wakeupRequestId, run.contextSnapshot?.wakeCommentId])).toEqual([[wakeId, second]]);
+    });
+  });
+
+  for (const chat of [true, false]) it(`${chat ? "in a chat" : "on a task"}, the first message's run may not restore the saved conversation: both messages reach one new run, in a new conversation`, async () => {
+    const f = await stoppedPiStartup({ chat });
+    const first = await savedWhileRepairing(f);
+    const second = await comment(f, PERSON, "And send it today.");
+    await completeSave(f);
+    await passes(f);
+    const [queued, ...others] = await laterRuns(f);
+    expect(others).toEqual([]);
+    // In a chat the first message goes alone; on a task one run takes both.
+    expect(queued!.contextSnapshot?.wakeCommentIds).toEqual(chat ? [first.commentId] : [first.commentId, second]);
+    const run = await claimAndCheckOut(f, queued!);
+    // What the executor writes when the sandbox may not restore the saved conversation (no Runner here).
+    await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", nativeIssueId: f.issueId, finishedAt: new Date(),
+      errorCode: "runner_harness_state_mismatch", error: "runner_harness_state_mismatch: backup_without_reusable_lease" }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: run.id, phase: "terminal_failure",
+      attempt: 0, controllerGeneration: 0, recoveryState: "blocked", failureCode: "runner_harness_state_mismatch" });
+    expect(await ensureFreshContinuation(db, { companyId: f.companyId, runId: run.id, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: chat ? "saved_input" : "recorded" });
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    await callback(f);
+    await passes(f);
+    await callback(f);
+    const [started, ...more] = (await laterRuns(f)).filter(row => row.id !== run.id);
+    expect(more).toEqual([]);
+    expect(started).toMatchObject({ status: "queued", contextSnapshot: { forceFreshSession: true, previousRunId: run.id, refusedBackupSourceRunId: run.id } });
+    if (chat) expect(started).toMatchObject({ contextSnapshot: { wakeCommentId: second, savedPersonDecision: { status: "in_progress" } } });
+    expect(started!.contextSnapshot!.wakeCommentIds).toEqual([first.commentId, second]);
+    await expectRecordsKept(f, { [first.commentId]: "Only April, please.", [second]: "And send it today." });
   });
 
   it("a later finished run's release does not start the message before the stopped run's log is final", async () => {

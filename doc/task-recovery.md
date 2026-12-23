@@ -173,6 +173,9 @@ task lock:
   starts, also when a gate has written its own reason into the wait. The first
   refusal stays as the record. A later one that leaves the task as it was is
   rolled back, so trying again adds no request, activity or comment.
+- A saved conversation that cannot be verified is not such a refusal. The message
+  is handed back once, with one notice, and that stays also when the task did not
+  change. The owner's next message then starts it, in a new conversation.
 - The run carries the task version it was admitted at, and dispatch checks it
   until the first turn. If dispatch hands the message back, the run records the
   version it still owned, its own checkout included. The message starts again by
