@@ -463,7 +463,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           } else if (reference) {
             const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
             if (!copied) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
-            const after = await inspectWorkspaceRecoverySource(db, input);
+            const after = await inspectWorkspaceRecoverySource(db, input, { savedInThisPass: true });
             const finalized = after.sources.find(item => item.lease.id === lease.id)?.reference;
             if (finalized?.state !== "finalized" || !finalized.finalHostSha256)
               throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
