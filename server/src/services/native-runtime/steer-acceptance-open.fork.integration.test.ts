@@ -18,7 +18,7 @@ import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
 import { errorHandler } from "../../middleware/index.js";
 import { actorMiddleware } from "../../middleware/auth.js";
 import { createBoardQueuedCommentSteering } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
-import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
+import { createQueuedCommentQueue, readBoardQueuedComments } from "../../modules/wake-queue/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -649,6 +649,39 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     } finally { await untilPressed(false); }
   }, 200_000);
 
+  boxIt("gives its place back when the run goes to another server before a press of Steer on an older page is refused", async () => {
+    await untilPressed(true);
+    try {
+      const other = await t.otherServer(), run = await annasTurn(other.wakeup), holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+      await writes(ben, WORDS);
+      const { pressed } = await bensPage(run);
+      await t.db.update(issueComments).set({ body: "And April and May, please.", updatedAt: new Date() }).where(eq(issueComments.body, WORDS));
+      // The press has made the place, and its question for an earlier receipt hangs. Everybody else's are answered.
+      await holder.execute(sql`begin`);
+      await holder.execute(sql`lock table heartbeat_run_events in access exclusive mode`);
+      let ended = "waits";
+      void other.press(...pressed).then(() => { ended = "steered"; }, error => { ended = String(error); });
+      const asking = async () => await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+        and query like '%from "heartbeat_run_events"%steering_acknowledgement%'`) as unknown as Array<{ pid: number }>;
+      await expect.poll(async () => (await asking()).length, { timeout: 15_000 }).toBe(1);
+      const [{ pid }] = await asking() as [{ pid: number }];
+      process.kill(pid, "SIGSTOP");
+      try {
+        await holder.execute(sql`rollback`);
+        await holder.$client.end();
+        expect(await steered()).toEqual([["Ben", "pending"]]);
+        await dialled(() => takesOver(run));
+        expect([await steered(), ended], "nobody has refused the press yet").toEqual([[["Ben", "pending"]], "waits"]);
+      } finally { process.kill(pid, "SIGCONT"); }
+      await expect.poll(() => ended, { timeout: 30_000 }).toContain("changed");
+      expect(await steered()).toEqual([["Ben", "rejected"]]);
+      expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+      expect(await madeFor()).toEqual([["March", "Anna"]]);
+      expect(await t.steers()).toEqual([]);
+    } finally { await untilPressed(false); }
+    await finish();
+  }, 200_000);
+
   /** The same stand-in model behind Codex's own door. */
   async function asCodex() {
     const root = dirname(t.controller), path = join(root, "codex");
@@ -733,6 +766,27 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
         expect(await delivered(), "his own run answers it").toEqual({ steered: 1, opened: 1 });
       } finally { await untilPressed(false); }
     }, 280_000);
+
+    boxIt("can be discarded once its sender knows that it was refused, also when its place was already gone", async () => {
+      const { run } = await openSteerElsewhere();
+      const sends = async () => ((await t.runs())[0]!.resultJson?.automaticSteeringSends as Array<{ state: string }> ?? []).map(send => send.state);
+      expect(await sends()).toEqual(["pending"]);
+      // What a waiting call writes when the journal proves the refusal before the sender has cleaned up.
+      await t.db.update(runIdentityContexts).set({ status: "rejected" }).where(and(eq(runIdentityContexts.runId, run.id), eq(runIdentityContexts.cause, "steering")));
+      await t.refuseSteer();
+      await t.release("steer");
+      await expect.poll(async () => (await steerCommand(run))?.status, { timeout: 15_000 }).toBe("failed");
+      const { pressed: [{ issue, actor, queueId, revision, commentId }] } = await bensPage(run);
+      const discard = () => createQueuedCommentQueue(t.db, { deleteCommentReferenceSource: async () => {}, syncCommentExternalObjectsSafely: async () => {} } as never).discardQueuedComment({ issue, actor, commentId, queueId, revision, now: new Date(), logActivity: false } as never)
+        .then(() => "discarded", error => String(error.code ?? error.message));
+      await expect.poll(discard, { timeout: 15_000 }).toBe("discarded");
+      expect(await sends()).toEqual(["rejected"]);
+      expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+      await t.release("answer");
+      await expect.poll(async () => (await t.runs()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)]), { timeout: 60_000 })
+        .toEqual([[run.id, "succeeded", "Anna"]]);
+      expect(await delivered(), "the model was asked once, and got nothing").toEqual({ steered: 1, opened: 0 });
+    }, 200_000);
 
     boxIt("goes on here when the other server dies with the acceptance open", async () => {
       const { other, run } = await openSteerElsewhere();

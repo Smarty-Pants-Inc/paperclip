@@ -552,9 +552,10 @@ export const placeVersion = sql<string>`run_identity_contexts.xmin::text`;
 export const runOwner = sql<string>`concat_ws(':', ${nativeRunFinalizations.controllerBootId}, ${nativeRunFinalizations.controllerGeneration})`;
 
 /** The caller holds the locks of the task and the run: whether the place is still the one that was reserved, and the run still has its owner. */
-export async function isSamePlace(tx: Pick<Db, "select">, context: Pick<RunIdentityContext, "id" | "runId">, place: ReservedPlace): Promise<boolean> {
+export async function isSamePlace(tx: Pick<Db, "select">, context: Pick<RunIdentityContext, "id" | "runId">, place: ReservedPlace, anyOwner = false): Promise<boolean> {
   const [now] = await tx.select({ status: runIdentityContexts.status, version: placeVersion }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id)).for("update");
   if (now?.status !== "pending" || now.version !== place.version) return false;
+  if (anyOwner) return true;
   const [held] = await tx.select({ owner: runOwner }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, context.runId));
   return (held?.owner ?? "") === place.owner;
 }
@@ -562,10 +563,10 @@ export async function isSamePlace(tx: Pick<Db, "select">, context: Pick<RunIdent
 /** Fork: the places that this process has just made. A place that was there before can belong to a message that is already on its way. */
 const placedHere = new WeakMap<RunIdentityContext, ReservedPlace>();
 export const placedByCaller = (context: RunIdentityContext) => placedHere.has(context);
-/** Its run can have gone to the next owner meanwhile, which gave the message its place anew. */
-export async function isStillCallersPlace(tx: Pick<Db, "select">, context: RunIdentityContext): Promise<boolean> {
+/** Its run can have gone to the next owner meanwhile, which gave the message its place anew. `anyOwner`: the caller knows that nobody has sent it. */
+export async function isStillCallersPlace(tx: Pick<Db, "select">, context: RunIdentityContext, anyOwner = false): Promise<boolean> {
   const place = placedHere.get(context);
-  return place !== undefined && isSamePlace(tx, context, place);
+  return place !== undefined && isSamePlace(tx, context, place, anyOwner);
 }
 async function rememberPlace(tx: Pick<Db, "select">, context: RunIdentityContext) {
   const [place] = await tx.select({ version: placeVersion, owner: runOwner }).from(runIdentityContexts)

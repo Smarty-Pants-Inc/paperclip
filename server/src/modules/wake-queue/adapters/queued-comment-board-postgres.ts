@@ -1316,13 +1316,14 @@ export function createAutomaticQueuedCommentSteering(db: Db, settleAttemptId?: s
       const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
       if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
         const run = await lockRun(tx);
-        if (refused.identity && placedByCaller(refused.identity) && !await isStillCallersPlace(tx, refused.identity)) return;
+        // Fork: the place can have ended already, or be the next owner's. This send has failed all the same, and stops holding the message.
+        const placeIsOurs = !refused.identity || !placedByCaller(refused.identity) || await isStillCallersPlace(tx, refused.identity);
         const result = parseObject(run?.result);
         const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
           automaticSteeringSends: automaticSteeringSends(result).map(saved =>
             saved.attemptId === refused.send.attemptId ? { ...saved, state: "rejected" as const } : saved) } })
           .where(and(runScope, automaticSendPending(refused.send))).returning({ id: heartbeatRuns.id });
-        if (written && refused.identity) await rejectSteeredIdentity(tx, refused.identity);
+        if (written && refused.identity && placeIsOurs) await rejectSteeredIdentity(tx, refused.identity);
       }).catch(() => undefined);
       throw error;
     }

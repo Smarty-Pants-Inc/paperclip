@@ -227,7 +227,8 @@ export async function giveUpPlace(db: Db, context: RunIdentityContext): Promise<
     const commands = run.resultJson?.nativeSteeringCommands;
     if (Array.isArray(commands) && commands.some(command => command?.state === "pending" && command.reserved === true
       && command.input?.commentId === messageId)) return;
-    if (placedByCaller(context) && !await isStillCallersPlace(tx, context)) return;
+    // Also when the run has gone to the next owner meanwhile: that one can't end the place of a call it doesn't know.
+    if (placedByCaller(context) && !await isStillCallersPlace(tx, context, true)) return;
     await rejectSteeredIdentity(tx, context);
   });
 }
