@@ -10,11 +10,18 @@ const rowVersion = sql<string>`${heartbeatRuns}.xmin::text`;
 /** Selects a whole run together with its stored version, for toLoadedRun. */
 export const loadedRunColumns = { ...getTableColumns(heartbeatRuns), rowVersion };
 
-/** A run as one committed read returned it. Nothing may change `run`: a later lock hands out this same object. */
+/** A run as one committed read returned it. Its nested values are shared with every run handed out from it. */
 export type LoadedRun = { readonly run: HeartbeatRun; readonly rowVersion: string };
 
+/** The same run with JSON columns of its own, as another read would give it: a claim adds keys to the context it holds. */
+function ownCopy(run: HeartbeatRun): HeartbeatRun {
+  return Object.fromEntries(Object.entries(run).map(([key, value]) => [key,
+    Array.isArray(value) ? [...value] : value && typeof value === "object" && !(value instanceof Date) ? { ...value } : value,
+  ])) as HeartbeatRun;
+}
+
 export function toLoadedRun({ rowVersion, ...run }: HeartbeatRun & { rowVersion: string }): LoadedRun {
-  return { run, rowVersion };
+  return { run: ownCopy(run), rowVersion };
 }
 
 /**
@@ -31,7 +38,7 @@ export function lockRunRow(tx: Executor, where: SQL | undefined, loaded: LoadedR
 }
 
 /**
- * Step 2: the run as it is under that lock. `loaded.run` itself while its stored version is unchanged, else a whole read.
+ * Step 2: the run as it is under that lock: a copy of `loaded.run` while its stored version is unchanged, else a whole read.
  * That read sees the locked row only in a READ COMMITTED transaction, which every caller uses.
  */
 export async function lockedRun(tx: Executor, where: SQL | undefined, rows: Awaited<ReturnType<typeof lockRunRow>>,
@@ -39,7 +46,7 @@ export async function lockedRun(tx: Executor, where: SQL | undefined, rows: Awai
   const [row] = rows;
   if (!row) return null;
   if (!("rowVersion" in row)) return row;
-  if (loaded && row.id === loaded.run.id && row.rowVersion === loaded.rowVersion) return loaded.run;
+  if (loaded && row.id === loaded.run.id && row.rowVersion === loaded.rowVersion) return ownCopy(loaded.run);
   const [run] = await tx.select().from(heartbeatRuns).where(where);
   return run ?? null;
 }
