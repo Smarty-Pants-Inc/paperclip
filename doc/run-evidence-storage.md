@@ -260,27 +260,26 @@ cancellation still propagates.
 The [remote continuity](testing-native-remote-continuity.md) protocol and the
 parent deployment's other filesystem and HTTP handoff requirements still apply.
 
-## Trace deletion, expiry, and sleep
+## Trace hiding, expiry, and sleep
 
-Deletion/expiry denies reads through a database tombstone before payload cleanup.
-Object journal tombstones prevent further publication. If an active writer may
-have an in-flight upload, cleanup waits at least 30 seconds and remains a durable
-retry obligation. A successful manual DELETE requires payload cleanup; an
-unsettled cleanup returns a retryable failure, and the shared retention worker
-retries it. Tombstones remain after object removal. Historical backups and
-object-version retention need a separate operator policy; an ordinary DELETE
-must not be mistaken for erasure of historical versions.
+Hiding or expiry denies reads through a database tombstone. The trace is hidden;
+kept under the trace rules: raw trace bytes, local sidecars and object-store
+journals are never deleted or altered by an ordinary DELETE or by retention
+expiry. A hide or expiry releases any live object-store capture ownership, so
+watchers close and idle work ends. The metadata tombstone remains. Historical
+backups and object-version retention need a separate operator policy; an
+ordinary DELETE must not be mistaken for erasure of historical versions.
 
-The shared coordinator restores expiry/cleanup work on startup and registers
+The shared coordinator restores expiry work on startup and registers
 actual deadlines for local and external captures. New local inserts also wake it;
 expired backlogs drain in bounded pages. No completed-history polling is added. Trace expiry
 is not yet part of Cloud's durable wake contract, so outstanding trace deadlines
 conservatively block instance sleep. Removing that blocker requires qualification
 of the corresponding external wake, not a longer polling interval.
 
-Trace expiry and failed-deletion recovery remain registered when
+Trace expiry and hide/expiry recovery remain registered when
 `HEARTBEAT_SCHEDULER_ENABLED=false`. Disabling agent scheduling does not disable
-retained-data cleanup. The worker still respects warm standby, admission drain,
+retained-data expiry. The worker still respects warm standby, admission drain,
 actual deadlines, and shutdown.
 
 ## History migration and rollback
@@ -396,8 +395,9 @@ run still has a pending or leased attempt, the log stays blocked as
 `legacy_writer_retry_pending`, and the publication rechecks this condition.
 
 An interrupted trace import keeps an `s3-import-v1:` reference: reads still use
-the original local sidecars, while deletion and expiry retain responsibility for
-the staged object prefix. The automatic worker resumes the verified switch after restart or retry.
+the original local sidecars. Hiding or expiry writes only the metadata tombstone;
+the trace is hidden; kept under the trace rules, and the staged object prefix
+stays untouched. The automatic worker resumes the verified switch after restart or retry.
 Ordinary local traces have no S3 cleanup dependency.
 
 Keep the volume until every retained item has been verified from a clean web

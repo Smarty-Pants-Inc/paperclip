@@ -109,6 +109,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
     await replacement.remove(runId, companyId);
     expect(await store.nextRetentionDeadline()).toBeNull();
   });
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it("drains more than one page of expired local files without requiring another producer", async () => {
     const companyId = randomUUID(),
       expiresAt = new Date(Date.now() - 60_000);
@@ -131,14 +132,18 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
     expect(await store.nextRetentionDeadline()).not.toBeNull();
     expect(await store.cleanupExpired()).toHaveLength(1);
     expect(await store.nextRetentionDeadline()).toBeNull();
-    expect(await fs.readdir(directory)).toEqual([]);
+    expect((await fs.readdir(directory)).sort()).toEqual(rows.map((row) => row.traceRef).sort());
+    for (const row of rows) {
+      expect(await fs.readFile(path.join(directory, row.traceRef), "utf8")).toBe("{}\n");
+    }
   });
-  it("retains an expired local cleanup deadline after filesystem deletion fails", async () => {
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
+  it("expires a local trace without touching its sidecar even when the path cannot be unlinked", async () => {
     const companyId = randomUUID(),
       runId = randomUUID(),
       traceRef = `${randomUUID()}.ndjson`;
-    const file = path.join(directory, traceRef);
-    await fs.mkdir(file);
+    const sidecar = path.join(directory, traceRef);
+    await fs.mkdir(sidecar);
     await db
       .insert(providerTraceRecords)
       .values({
@@ -151,15 +156,18 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
         expiresAt: new Date(Date.now() - 60_000),
       });
     const store = providerTraceStore(db);
-    await expect(store.cleanupExpired()).rejects.toThrow();
-    expect(await store.nextRetentionDeadline()).toBeLessThanOrEqual(Date.now());
-    await fs.rmdir(file);
-    await fs.writeFile(file, "{}\n");
-    await store.cleanupExpired();
+    expect(await store.cleanupExpired()).toHaveLength(1);
     expect(await store.nextRetentionDeadline()).toBeNull();
+    expect((await fs.stat(sidecar)).isDirectory()).toBe(true);
+    expect(await store.getByRun(runId, companyId)).toMatchObject({
+      status: "expired",
+      deletedAt: expect.any(Date),
+      traceRef,
+    });
   });
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
-    "shares capture ownership across routes and workers and releases deleted captures",
+    "shares capture ownership across routes and workers and hides deleted traces without deleting them",
     async () => {
       external();
       const company = randomUUID(),
@@ -168,7 +176,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       const heartbeat = providerTraceStore(db),
         route = providerTraceStore(db);
       owners.push({ store: heartbeat, run, company });
-      await heartbeat.prepare({
+      const capture = await heartbeat.prepare({
         companyId: company,
         runId: run,
         provider: "codex",
@@ -186,20 +194,27 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
         requestedBy: "test",
         expiresAt: new Date(Date.now() + 3600_000),
       });
-      await expect(route.remove(run, company)).rejects.toThrow("cleanup_pending");
-      expect(await route.nextRetentionDeadline()).toBeLessThanOrEqual(Date.now());
+      expect(await route.remove(run, company)).toMatchObject({
+        status: "deleted",
+        deletedAt: expect.any(Date),
+        traceRef: expect.any(String),
+      });
+      expect(await route.nextRetentionDeadline()).toBeGreaterThan(Date.now());
       await route.remove(other, company);
       expect(idleWorkSnapshot().active).toBe(baseline);
       expect(await heartbeat.finalize(run, company)).toBeNull();
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 31_000);
-      await route.remove(run, company);
+      expect(await route.remove(run, company)).toBeNull();
       expect(await route.nextRetentionDeadline()).toBeNull();
-      expect(await fs.readdir(directory)).toEqual([]);
+      expect((await fs.readdir(directory)).sort()).toEqual(
+        [path.basename(capture.path), `${path.basename(capture.path)}.rehydration`].sort(),
+      );
     },
   );
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
-    "keeps an interrupted import readable locally and fences its staged remote prefix on deletion",
+    "keeps an interrupted import readable locally and leaves its staged remote prefix untouched when hidden",
     async () => {
       external();
       const companyId = randomUUID(),
@@ -219,22 +234,23 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       });
       const store = providerTraceStore(db);
       expect((await store.download(runId, companyId))!.bytes).toEqual(bytes);
-      await store.remove(runId, companyId);
+      expect(await store.remove(runId, companyId)).toMatchObject({ status: "deleted", traceRef });
       expect(await store.download(runId, companyId)).toBeNull();
       expect(await store.nextRetentionDeadline()).toBeNull();
-      expect(await fs.readdir(directory)).toEqual([]);
+      expect(await fs.readdir(directory)).toEqual([filename]);
+      expect(await fs.readFile(path.join(directory, filename))).toEqual(bytes);
       const objects = await client!.send(
         new ListObjectsV2Command({
           Bucket: bucket,
           Prefix: `provider-traces/segments-v1/${companyId}/${runId}/${filename}/`,
         }),
       );
-      expect(objects.Contents).toHaveLength(2);
-      expect(objects.Contents!.every((object) => object.Key!.endsWith("head.json"))).toBe(true);
+      expect(objects.Contents ?? []).toEqual([]);
     },
   );
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
-    "does not resurrect a trace deleted before its first journal claim",
+    "does not resurrect a hidden trace before its first journal claim",
     async () => {
       external();
       const company = randomUUID(),
@@ -261,12 +277,18 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
         },
       });
       await entered;
-      await route.remove(run, company);
+      await expect(route.remove(run, company)).resolves.toMatchObject({ status: "deleted" });
       release();
       await expect(preparing).rejects.toThrow();
       expect(idleWorkSnapshot().active).toBe(baseline);
       expect(await heartbeat.finalize(run, company)).toBeNull();
       expect(await route.download(run, company)).toBeNull();
+      const saved = await route.getByRun(run, company);
+      expect(saved).toMatchObject({ status: "deleted" });
+      expect(saved!.deletedAt).not.toBeNull();
+      expect((await fs.readdir(directory)).sort()).toEqual(
+        [path.basename(saved!.traceRef), `${path.basename(saved!.traceRef)}.rehydration`].sort(),
+      );
       const objects = await client!.send(
         new ListObjectsV2Command({
           Bucket: bucket,

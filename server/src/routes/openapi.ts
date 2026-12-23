@@ -418,6 +418,7 @@ import {
   COMPANY_IMPORT_TRANSFERS_API_PATH,
   companyImportTransferDeclarationSchema,
 } from "@paperclipai/shared/company-import-transfer";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 type JsonSchema = Record<string, unknown>;
 type OpenApiResponse = Record<string, unknown>;
@@ -9106,7 +9107,7 @@ registry.registerPath({
   method: "delete",
   path: "/api/heartbeat-runs/{runId}/provider-trace",
   tags: ["runs"],
-  summary: "Permanently delete a provider trace",
+  summary: "Hide a provider trace (hidden; kept under the trace rules)",
   request: { params: z.object({ runId: heartbeatRunIdParamSchema }) },
   responses: {
     200: r.ok(),

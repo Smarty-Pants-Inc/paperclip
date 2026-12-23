@@ -281,21 +281,25 @@ describe("provider trace retention", () => {
     expect(returning).toHaveBeenCalledOnce();
   });
 
-  it("keeps an expired row denied and retries failed raw-file cleanup", async () => {
-    const unlinkError = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
+  it("keeps an expired row denied and preserves its raw trace reference without cleanup", async () => {
     mockUnlink.mockReset();
-    mockUnlink.mockRejectedValueOnce(unlinkError).mockResolvedValue(undefined);
     const { db, row } = statefulExpiredTraceDb();
     const store = providerTraceStore(db as never);
-
-    await expect(store.inspect("run-1", "company-1")).rejects.toThrow("permission denied");
-    expect(row()).toMatchObject({ status: "expired", deletedAt: expect.any(Date) });
 
     await expect(store.inspect("run-1", "company-1")).resolves.toEqual({
       trace: null,
       entries: [],
     });
-    expect(row().traceRef).toBe("00000000-0000-0000-0000-000000000000.ndjson");
+    expect(row()).toMatchObject({ status: "expired", deletedAt: expect.any(Date) });
+    expect(row().traceRef).toBe("11111111-1111-4111-8111-111111111111.ndjson");
+
+    await expect(store.inspect("run-1", "company-1")).resolves.toEqual({
+      trace: null,
+      entries: [],
+    });
+    expect(row().traceRef).toBe("11111111-1111-4111-8111-111111111111.ndjson");
+    expect(mockUnlink).not.toHaveBeenCalled();
   });
 
   it("never returns a writable capture path for an expired existing trace", async () => {
@@ -312,7 +316,8 @@ describe("provider trace retention", () => {
     })).rejects.toThrow("provider_trace_unavailable");
   });
 
-  it("does not let concurrent finalization overwrite expiry or strand raw files", async () => {
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
+  it("does not let concurrent finalization overwrite expiry or lose the trace reference", async () => {
     mockUnlink.mockReset();
     mockUnlink.mockResolvedValue(undefined);
     const { db, row } = finalizeExpiryRaceDb();
@@ -322,7 +327,8 @@ describe("provider trace retention", () => {
     expect(row()).toMatchObject({
       status: "expired",
       deletedAt: expect.any(Date),
-      traceRef: "00000000-0000-0000-0000-000000000000.ndjson",
+      traceRef: expiredTraceRow().traceRef,
     });
+    expect(mockUnlink).not.toHaveBeenCalled();
   });
 });

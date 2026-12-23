@@ -76,7 +76,7 @@ Deletion starts right away and continues in the background. It finishes even if 
 - **Anything your agents wrote into tasks: comments, documents and files.** This action does not remove them, even when an agent copied data from the app into them. Delete or edit those items yourself, or delete the task.
 - The connection's audit activity, which records counts only.
 - Transcripts of later runs that only read the context an interactive app view shared. Paperclip does not record which runs read it. Delete those tasks if you need that text gone.
-- Raw provider traces. An administrator must turn them on, and they expire on their own within 24 hours.
+- Raw provider traces. An administrator must turn them on. Hiding a trace or letting it expire only hides it from reads: the trace is hidden; kept under the trace rules, and its raw bytes are not deleted.
 
 ## Deleting a task or a company
 

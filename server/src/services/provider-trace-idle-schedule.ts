@@ -13,13 +13,11 @@ export function projectIdleProviderTraceSchedule(rows: IdleProviderTraceRow[], n
   if (rows.length > idleDeadlineRowLimit) return blocked();
   for (const { trace, finishedRun } of rows) {
     if (finishedRun !== true) return blocked();
-    if (trace.traceRef === expiredTraceRef) {
-      if (!["expired", "deleted"].includes(trace.status) || !trace.deletedAt) return blocked();
-      continue;
-    }
+    // A tombstoned trace is hidden regardless of the storage reference it keeps.
+    if (["expired", "deleted"].includes(trace.status) && trace.deletedAt) continue;
+    if (trace.traceRef === expiredTraceRef) return blocked();
     const objectRef = objectProviderTraceRef(trace.traceRef);
     const localRef = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.ndjson$/.test(trace.traceRef);
-    if (localRef && trace.status === "deleted" && trace.deletedAt) continue;
     if (importingProviderTraceRef(trace.traceRef) || (objectRef && (objectRef[1] !== trace.companyId || objectRef[2] !== trace.runId))
       || (!objectRef && !localRef)
       || trace.deletedAt || !["complete", "incomplete", "truncated"].includes(trace.status)) return blocked();

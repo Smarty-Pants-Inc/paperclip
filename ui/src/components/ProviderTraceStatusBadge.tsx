@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import type { ProviderTraceMetadata } from "@paperclipai/shared";
 import { Bug, CircleOff } from "lucide-react";
 import { cn } from "@/lib/utils";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 export function runRequestedProviderTrace(
   contextSnapshot: Record<string, unknown> | null | undefined,
@@ -44,7 +45,7 @@ export function ProviderTraceStatusBadge({
             : status === "expired"
               ? "Trace expired"
               : status === "deleted"
-                ? "Trace deleted"
+                ? "Hidden; kept"
                 : requested
                   ? "Trace requested"
                   : showOff
@@ -62,7 +63,7 @@ export function ProviderTraceStatusBadge({
     <span
       className={cn(
         "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-(length:--text-micro) font-medium",
-        label === "Trace off" || label === "Trace deleted" || label === "Trace expired"
+        label === "Trace off" || label === "Hidden; kept" || label === "Trace expired"
           ? "border-border bg-background text-muted-foreground"
           : warning
             ? uiStyle("border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
@@ -71,7 +72,7 @@ export function ProviderTraceStatusBadge({
       )}
       title={
         trace
-          ? `${trace.frameCount} frames · ${trace.byteCount} bytes · expires ${new Date(trace.expiresAt).toLocaleString()}`
+          ? `${trace.frameCount} frames · ${trace.byteCount} bytes · expires ${new Date(trace.expiresAt).toLocaleString()}${status === "deleted" ? " · hidden; kept under the trace rules" : ""}`
           : requested
             ? "This run requested sensitive provider-frame capture."
             : "Raw provider-frame capture was disabled for this run."

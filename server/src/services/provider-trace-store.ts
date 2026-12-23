@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { providerTraceRecords } from "@paperclipai/db";
 import type {
@@ -15,6 +15,7 @@ import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { loadStorageConfig } from "../storage/config.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logActivity } from "./activity-log.js";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 export const PROVIDER_TRACE_MAX_BYTES = 64 * 1024 * 1024;
 // Seam 0271: raw provider traces are kept (0) unless PAPERCLIP_PROVIDER_TRACE_RETENTION_MS sets an expiry in ms.
@@ -22,7 +23,6 @@ const retentionOverride = process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS?.tri
 export const PROVIDER_TRACE_RETENTION_MS = retentionOverride ? Number(retentionOverride) : 0;
 if (!Number.isSafeInteger(PROVIDER_TRACE_RETENTION_MS) || PROVIDER_TRACE_RETENTION_MS < 0)
   throw new Error("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS must be a whole number of milliseconds (0 keeps traces)");
-const EXPIRED_PROVIDER_TRACE_REF = "00000000-0000-0000-0000-000000000000.ndjson";
 
 export function providerTraceRequiredChannels(provider: string): string[] {
   if (provider === "opencode") return ["typescript_opencode_native"];
@@ -283,85 +283,44 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
       catch { return [{ kind: "trace_status", status: "incomplete", reason: "invalid_sidecar_record" }]; }
     });
   }
-  async function removeTraceFiles(traceRef: string, signal?: AbortSignal) {
-    signal?.throwIfAborted();
-    const cleanupRef = providerTraceCleanupRef(traceRef);
-    if (cleanupRef) await objectStore().remove(cleanupRef, signal);
-    for (const filePath of [tracePath(traceRef), rehydrationTracePath(traceRef)]) {
-      try {
-        await fs.unlink(filePath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
-  }
-
   async function expireRow(row: TraceRow, now: Date, signal?: AbortSignal) {
-    let expired = row;
-    let newlyExpired = false;
-    if (!row.deletedAt) {
-      if (row.expiresAt.getTime() > now.getTime()) return null;
-      const updated = await db
-        .update(providerTraceRecords)
-        .set({
-          status: "expired",
-          deletedAt: now,
-          updatedAt: now,
-        })
-        .where(and(
-          eq(providerTraceRecords.id, row.id),
-          isNull(providerTraceRecords.deletedAt),
-          lte(providerTraceRecords.expiresAt, now),
-        ))
-        .returning()
-        .then((rows) => rows[0] ?? null);
-      if (!updated) return null;
-      expired = updated;
-      newlyExpired = true;
-    } else if (row.expiresAt.getTime() > now.getTime()) {
-      if (row.status !== "deleted" || !providerTraceCleanupRef(row.traceRef)) return null;
-      await removeTraceFiles(row.traceRef, signal);
-      const [cleaned] = await db.update(providerTraceRecords).set({ traceRef: EXPIRED_PROVIDER_TRACE_REF, updatedAt: now })
-        .where(and(eq(providerTraceRecords.id, row.id), eq(providerTraceRecords.traceRef, row.traceRef))).returning();
-      return cleaned ?? row;
-    }
-
-    // The database tombstone is authoritative before filesystem cleanup, so
-    // concurrent readers fail closed. traceRef becomes a durable completion
-    // marker only after both raw sidecars are absent; failures are retried by
-    // later reads and cleanup passes.
-    if (expired.traceRef !== EXPIRED_PROVIDER_TRACE_REF) {
-      await removeTraceFiles(expired.traceRef, signal);
-      await db
-        .update(providerTraceRecords)
-        .set({
-          status: "expired",
-          traceRef: EXPIRED_PROVIDER_TRACE_REF,
-          updatedAt: now,
-        })
-        .where(and(
-          eq(providerTraceRecords.id, expired.id),
-          lte(providerTraceRecords.expiresAt, now),
-          eq(providerTraceRecords.traceRef, expired.traceRef),
-        ));
-      expired = { ...expired, traceRef: EXPIRED_PROVIDER_TRACE_REF };
-    }
-    if (newlyExpired) {
-      await logActivity(db, {
-        companyId: row.companyId,
-        actorType: "system",
-        actorId: "provider-trace-expiry",
-        runId: row.runId,
-        action: "provider_trace.expired",
-        entityType: "heartbeat_run",
-        entityId: row.runId,
-        details: {
-          traceId: row.id,
-          expiredAt: now.toISOString(),
-          payloadLogged: false,
-        },
-      });
-    }
+    signal?.throwIfAborted();
+    if (row.deletedAt) return row;
+    if (row.expiresAt.getTime() > now.getTime()) return null;
+    const expired = await db
+      .update(providerTraceRecords)
+      .set({
+        status: "expired",
+        deletedAt: now,
+        updatedAt: now,
+      })
+      .where(and(
+        eq(providerTraceRecords.id, row.id),
+        isNull(providerTraceRecords.deletedAt),
+        lte(providerTraceRecords.expiresAt, now),
+      ))
+      .returning()
+      .then((rows) => rows[0] ?? null);
+    if (!expired) return null;
+    // Expiry hides the trace with a database tombstone and releases any live
+    // object-store capture ownership. Raw trace bytes are never deleted or
+    // altered by retention or cleanup.
+    const cleanupRef = providerTraceCleanupRef(expired.traceRef);
+    if (cleanupRef) await objectStore().stop(cleanupRef);
+    await logActivity(db, {
+      companyId: row.companyId,
+      actorType: "system",
+      actorId: "provider-trace-expiry",
+      runId: row.runId,
+      action: "provider_trace.expired",
+      entityType: "heartbeat_run",
+      entityId: row.runId,
+      details: {
+        traceId: row.id,
+        expiredAt: now.toISOString(),
+        payloadLogged: false,
+      },
+    });
     return expired;
   }
 
@@ -369,13 +328,11 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const expired = await db
       .select()
       .from(providerTraceRecords)
-      .where(
-        and(
-          or(lte(providerTraceRecords.expiresAt, now), and(eq(providerTraceRecords.status, "deleted"),
-            or(sql`${providerTraceRecords.traceRef} like 's3-segments-v1:%'`, sql`${providerTraceRecords.traceRef} like 's3-import-v1:%'`))),
-          or(isNull(providerTraceRecords.deletedAt), ne(providerTraceRecords.traceRef, EXPIRED_PROVIDER_TRACE_REF)),
-        ),
-      ).orderBy(asc(providerTraceRecords.expiresAt)).limit(100);
+      .where(and(
+        isNull(providerTraceRecords.deletedAt),
+        lte(providerTraceRecords.expiresAt, now),
+      ))
+      .orderBy(asc(providerTraceRecords.expiresAt)).limit(100);
     const removed: TraceRow[] = [];
     let failure: unknown;
     for (const row of expired) {
@@ -387,6 +344,20 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     }
     if (failure) throw failure;
     return removed;
+  }
+
+  // Fork: release the capture if the handoff after open fails, so a failed handoff never leaves the trace held.
+  async function handOffCapture<T>(traceRef: string, handoff: () => Promise<T>): Promise<T> {
+    try {
+      return await handoff();
+    } catch (error) {
+      try {
+        await objectStore().stop(traceRef);
+      } catch (stopError) {
+        throw new AggregateError([error, stopError], "provider trace handoff and capture release failed");
+      }
+      throw error;
+    }
   }
 
   async function prepare(input: {
@@ -414,6 +385,18 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
         await fs.mkdir(traceRoot(), { recursive: true, mode: 0o700 });
         await objectStore().open(existing.traceRef, tracePath(existing.traceRef), input.assertWriterAuthority);
+        // Fork: the handoff releases the capture on any failure.
+        return await handOffCapture(existing.traceRef, async () => {
+          const current = await getByRun(input.runId, input.companyId);
+          const now = new Date();
+          if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
+            if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
+              await expireRow(current, now);
+            }
+            throw new Error("provider_trace_unavailable");
+          }
+          return { metadata: asMetadata(current), path: tracePath(current.traceRef) };
+        });
       }
       return { metadata: asMetadata(existing), path: tracePath(existing.traceRef) };
     }
@@ -443,6 +426,18 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     if (objectProviderTraceRef(traceRef)) {
       if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
       await objectStore().open(traceRef, filePath, input.assertWriterAuthority);
+      // Fork: the handoff releases the capture on any failure.
+      return await handOffCapture(traceRef, async () => {
+        const current = await getByRun(input.runId, input.companyId);
+        const now = new Date();
+        if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
+          if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
+            await expireRow(current, now);
+          }
+          throw new Error("provider_trace_unavailable");
+        }
+        return { metadata: asMetadata(current), path: filePath };
+      });
     }
     return { metadata: asMetadata(row), path: filePath };
   }
@@ -466,15 +461,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const row = await getByRun(runId, companyId);
     if (!row) return null;
     const now = new Date();
-    if (row.deletedAt) {
-      if (
-        row.expiresAt.getTime() <= now.getTime()
-        && row.traceRef !== EXPIRED_PROVIDER_TRACE_REF
-      ) {
-        await expireRow(row, now);
-      }
-      return null;
-    }
+    if (row.deletedAt) return null;
     if (row.expiresAt.getTime() <= now.getTime()) {
       await expireRow(row, now);
       return null;
@@ -627,33 +614,27 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
 
   async function remove(runId: string, companyId: string) {
     const row = await getByRun(runId, companyId);
-    if (!row) return null;
-    if (providerTraceCleanupRef(row.traceRef)) {
-      const now = new Date();
-      await db.transaction(async tx => {
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerTraceRetention);
-        await tx.update(providerTraceRecords).set({ status: "deleted", deletedAt: row.deletedAt ?? now, updatedAt: now })
-          .where(and(eq(providerTraceRecords.id, row.id), eq(providerTraceRecords.traceRef, row.traceRef)));
-      });
-
-      await removeTraceFiles(row.traceRef);
-      return (await db.update(providerTraceRecords).set({ traceRef: EXPIRED_PROVIDER_TRACE_REF, updatedAt: new Date() })
-        .where(and(eq(providerTraceRecords.id, row.id), eq(providerTraceRecords.traceRef, row.traceRef))).returning())[0] ?? null;
-    }
-    if (row.deletedAt) return null;
-    await removeTraceFiles(row.traceRef);
+    if (!row || row.deletedAt) return null;
     const now = new Date();
-    return db.update(providerTraceRecords).set({ status: "deleted", deletedAt: now, updatedAt: now })
-      .where(eq(providerTraceRecords.id, row.id)).returning().then(rows => rows[0] ?? null);
+    const cleanupRef = providerTraceCleanupRef(row.traceRef);
+    // Hiding a trace writes the metadata tombstone, then releases any live
+    // object-store capture ownership exactly as the base cleanup did: watchers
+    // close and idle work ends. Raw trace bytes, sidecars and object-store
+    // journals are never deleted or altered by an admin call.
+    const removed = await db.update(providerTraceRecords)
+      .set({ status: "deleted", deletedAt: now, updatedAt: now })
+      .where(and(eq(providerTraceRecords.id, row.id), isNull(providerTraceRecords.deletedAt)))
+      .returning().then(rows => rows[0] ?? null);
+    if (removed && cleanupRef) await objectStore().stop(cleanupRef);
+    return removed;
   }
 
   async function nextRetentionDeadline() {
-    const [row] = await db.select({ at: providerTraceRecords.expiresAt, deletedAt: providerTraceRecords.deletedAt })
-      .from(providerTraceRecords).where(and(ne(providerTraceRecords.traceRef, EXPIRED_PROVIDER_TRACE_REF),
-        or(isNull(providerTraceRecords.deletedAt), lte(providerTraceRecords.expiresAt, new Date()),
-          sql`${providerTraceRecords.traceRef} like 's3-segments-v1:%'`, sql`${providerTraceRecords.traceRef} like 's3-import-v1:%'`)))
-      .orderBy(asc(sql`case when ${providerTraceRecords.deletedAt} is not null then 0 else 1 end`), asc(providerTraceRecords.expiresAt)).limit(1);
-    return row ? row.deletedAt ? Date.now() : row.at.getTime() : null;
+    const [row] = await db.select({ at: providerTraceRecords.expiresAt })
+      .from(providerTraceRecords)
+      .where(isNull(providerTraceRecords.deletedAt))
+      .orderBy(asc(providerTraceRecords.expiresAt)).limit(1);
+    return row ? row.at.getTime() : null;
   }
 
   return {
