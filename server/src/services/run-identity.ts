@@ -16,6 +16,7 @@ import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+import { preparesTakenOverRun } from "./takeover-preparation.fork.js";
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
@@ -604,6 +605,8 @@ export async function reserveSteeredIdentityWithTaskLock(
   if (existing) return existing;
   const context = await prepareSteeredIdentity(tx, input);
   if (context.status === "rejected") {
+    // Fork: refused, and still on record as sent into this run: it waits for the next one. Nobody would ever settle a second reservation.
+    if (await onRecordAsSent(tx, run, input.messageId)) throw new PendingSteeredIdentityError(null);
     await tx
       .update(runIdentityContexts)
       .set({ status: "pending" })
@@ -611,6 +614,15 @@ export async function reserveSteeredIdentityWithTaskLock(
     return { ...context, status: "pending" };
   }
   return context;
+}
+
+async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, messageId: string) {
+  const sends = run.resultJson?.automaticSteeringSends;
+  if (Array.isArray(sends) && sends.some(send => send?.commentId === messageId && send.state === "pending")) return true;
+  const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text->>'targetRunId' = ${run.id}`)).limit(1);
+  return wake !== undefined;
 }
 
 export async function rejectSteeredIdentity(
@@ -798,14 +810,16 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
       .limit(1);
     if (pending) {
       const acknowledgement = await storedSteeringAcknowledgement(tx, pending);
-      if (!acknowledgement)
+      if (acknowledgement) {
+        await acceptSteeredIdentity(tx, pending);
+        run.activeIdentityContextId = pending.id;
+        run.responsibleUserId = pending.responsibleUserId;
+      } else if (!preparesTakenOverRun(run.id)) {
         throw conflict(
           "Message acceptance is being reconciled; retry credential acquisition",
           { code: RUN_IDENTITY_RECONCILING_CODE },
         );
-      await acceptSteeredIdentity(tx, pending);
-      run.activeIdentityContextId = pending.id;
-      run.responsibleUserId = pending.responsibleUserId;
+      }
     }
     const [context] = run.activeIdentityContextId
       ? await tx
