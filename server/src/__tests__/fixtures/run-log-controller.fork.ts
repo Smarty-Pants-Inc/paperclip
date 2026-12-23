@@ -69,7 +69,10 @@ async function apply(command: ControllerCommand): Promise<unknown> {
     case "finish": {
       const ids = command.endAll ? [...owners.keys()] : [runId];
       const [summary] = await Promise.all(ids.map(async id => {
-        const result = await store.finalize(owners.get(id)!.output.handle!);
+        const runOutput = owners.get(id)!.output;
+        const result = await store.finalize(runOutput.handle!);
+        // As in run completion, flush before marking the run ended: live pieces can still be waiting on progress.
+        await runOutput.flushOutputProgress({ force: true });
         const [ended] = await db.update(heartbeatRuns).set({ status: "succeeded", logBytes: result.bytes, logSha256: result.sha256 })
           .where(eq(heartbeatRuns.id, id)).returning();
         if (command.endAll) publishLiveEvent({ companyId: ended!.companyId, type: "heartbeat.run.status",
