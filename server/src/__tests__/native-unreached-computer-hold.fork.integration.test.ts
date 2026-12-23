@@ -8,7 +8,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
@@ -142,7 +142,20 @@ describeAttentionEmbeddedPostgres("the hold of a run that never reached its comp
     const handOffs = async () => (await db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.entityId, issueId),
       eq(activityLog.action, "issue.execution_recovery_handed_off")))).map(row => row.details?.reason);
     const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;
-    return { companyId, issueId, runId, leaseId, coordinator, holds, hold, cards, handOffs, status };
+    /** The pass reads the real clock too, so time goes on by moving everything recorded about the task into the past. */
+    const moveBack = async (minutes: number) => {
+      const by = Math.round(minutes * 60_000), earlier = sql.raw(`interval '${by} milliseconds'`);
+      await db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} - ${earlier}` }).where(eq(activityLog.entityId, issueId));
+      await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} - ${earlier}`, startedAt: sql`${heartbeatRuns.startedAt} - ${earlier}`,
+        finishedAt: sql`${heartbeatRuns.finishedAt} - ${earlier}` }).where(eq(heartbeatRuns.id, runId));
+      for (const row of await holds()) {
+        const check = row.evidence.freshContinuationCheck as { checkedAt: number; nextCheckAt: number | null } | undefined;
+        await db.update(issueRecoveryActions).set({ createdAt: sql`${issueRecoveryActions.createdAt} - ${earlier}`,
+          ...(check ? { evidence: { ...row.evidence, freshContinuationCheck: { ...check, checkedAt: check.checkedAt - by,
+            nextCheckAt: check.nextCheckAt === null ? null : check.nextCheckAt - by } } } : {}) }).where(eq(issueRecoveryActions.id, row.id));
+      }
+    };
+    return { companyId, issueId, runId, leaseId, coordinator, holds, hold, cards, handOffs, status, moveBack };
   }
 
   it("stays the system's, asks nobody, and the fresh continuation goes on with the task", async () => {
@@ -155,6 +168,29 @@ describeAttentionEmbeddedPostgres("the hold of a run that never reached its comp
       evidence: { freshContinuation: { sourceRunId: f.runId } } });
     expect(await f.status()).toBe("todo");
     expect(await f.cards()).toEqual([]);
+    expect(await f.handOffs()).toEqual([]);
+  }, 60_000);
+
+  // The task used its automatic continuations of this hour. The system books its next look for when the oldest of them
+  // leaves the hour: 57 minutes on, past the 30-minute bound of a hold, or 28.5 minutes on, before it.
+  it.each([57, 28.5])("asks nobody while its own next look is booked %s minutes on, and goes on with the task then", async minutes => {
+    const f = await neverReached("saved version");
+    const made = (await f.hold()).createdAt.getTime();
+    await h.db.insert(activityLog).values(Array.from({ length: 6 }, (_, index) => ({ companyId: f.companyId, actorType: "system" as const,
+      actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: f.issueId, details: { outcome: "queued" },
+      createdAt: new Date(made + (index ? 59 : minutes) * 60_000 - 60 * 60_000) })));
+    await settleUnrecoverableExecutions(h.db);
+    expect.soft((await f.hold()).evidence.freshContinuationCheck).toMatchObject({ kind: "backoff", nextCheckAt: made + minutes * 60_000 });
+    let minute = 0;
+    for (const at of [10, 29, 30, 31, minutes - 1, minutes].filter(at => at <= minutes).sort((a, b) => a - b)) {
+      await f.moveBack(at - minute);
+      minute = at;
+      await settleUnrecoverableExecutions(h.db);
+      expect.soft(await f.cards(), `cards ${at} minutes after the hold`).toEqual([]);
+    }
+    expect(await f.hold()).toMatchObject({ status: "resolved", outcome: "restored", ownerType: "system",
+      evidence: { freshContinuation: { sourceRunId: f.runId } } });
+    expect(await f.status()).toBe("todo");
     expect(await f.handOffs()).toEqual([]);
   }, 60_000);
 
