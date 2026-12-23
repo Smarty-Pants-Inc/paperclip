@@ -655,6 +655,10 @@ export interface IssueBlockerStalledWakeContext {
     ownerType: string;
     nextAction: string;
   };
+  /** Fork: what the user's card for this stall says; null when no card is up. Only a wake carries it. */
+  userCard?: string | null;
+  /** Fork: the stop ended while the wake waited to be delivered. */
+  over?: boolean;
 }
 
 export interface IssueRecoveryAction {
