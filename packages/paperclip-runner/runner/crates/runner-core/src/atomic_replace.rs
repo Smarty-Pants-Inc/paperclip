@@ -483,6 +483,38 @@ mod tests {
         );
     }
 
+    /// Fork: a disk that is mounted anew can have another number. What this Runner saved last on it is its own all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_comes_back_under_another_number_still_holds_this_runners_own_save() {
+        let fixture = Fixture::new();
+        let mut before = LastContents::default();
+        before.disks().insert(u64::MAX, state_digest(b"old bytes"));
+        // More saves on the disk below than the list of the last ones holds.
+        for save in 0..100_u32 {
+            before.add(state_digest(&save.to_le_bytes()));
+        }
+        let own = OwnContents {
+            before,
+            saving: state_digest(b"replacement bytes"),
+        };
+        let private = |file: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let other = fixture.directory.join("other");
+        fs::write(&other, b"another writer's").unwrap();
+        private(&other);
+        let refused = own.may_replace(&other).unwrap_err();
+        assert!(refused.to_string().contains("another writer"), "{refused}");
+        fs::remove_file(&other).unwrap();
+        private(&fixture.target);
+        own.rename_replace(&fixture.temporary, &fixture.target, true)
+            .unwrap();
+        assert_eq!(fs::read(&fixture.target).unwrap(), b"replacement bytes");
+        fixture.assert_no_temporary();
+    }
+
     // Injected EXDEV and a fake clock exercise real temporary files and rename
     // without needing a filesystem that is still being restored.
     #[cfg(unix)]
