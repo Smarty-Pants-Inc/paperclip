@@ -1,7 +1,8 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
-import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRuns, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
+import { classifyRemoteConnectionError, CONNECT_TIMEOUT_CODE } from "./remote-connection-failure.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -41,26 +42,58 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
       action: RUNNER_API_RELEASED_ACTION, entityType: "heartbeat_run", entityId: source.id, details: { callKey } });
     if (!marks.length || marks.some(mark => mark.action === RUNNER_API_RELEASED_ACTION)) return "rejected";
   }
+  return await personActedOnTaskAfter(db, input, source.finishedAt) ? "superseded" : "fenced";
+}
+
+/** A person who comments on or changes the task after a run ended has taken over what that run left open. */
+async function personActedOnTaskAfter(db: Db, input: { companyId: string; issueId: string }, end: Date): Promise<boolean> {
   const [human] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
     eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
     eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"),
     inArray(activityLog.action, ["issue.updated", "issue.comment_added"]),
-    gt(activityLog.createdAt, source.finishedAt),
+    gt(activityLog.createdAt, end),
   )).limit(1);
-  return human ? "superseded" : "fenced";
+  return Boolean(human);
 }
 
 // Keep this equal to GITHUB_DURABLE_PUBLICATION_TOOLS plus the repeatable begin_review preflight.
 // Importing chat-github-tools here pulls the receipt checks into the tool gateway's dependency cycle.
 const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review", "publish_artifact", "begin_review"];
 
+// Failures of a socket that was never ready to carry a request. A reset or a timed-out read is none of them.
+const NEVER_CONNECTED = ["connection_refused", "dns_failure", "tls_failure"];
+
+/**
+ * Whether the log line of a failed tool call (`call_failed`) proves that nothing was carried out: the gateway stopped
+ * before it sent the call, no connection was opened, or the server refused it. A 408 and a 409 are no refusal of that kind.
+ */
+function certainlyNotDone(sent: unknown, value: unknown): boolean {
+  if (sent === false) return true;
+  const execution = record(value);
+  if (record(execution.request).dispatched === false) return true;
+  // The answer to the call itself. Once there is one, a later error (a reply to the server's question) proves nothing.
+  const status = record(execution.response).httpStatus;
+  if (typeof status === "number") return status >= 400 && status < 500 && status !== 408 && status !== 409;
+  for (let error = record(execution.error), depth = 0; Object.keys(error).length && depth < 8; error = record(error.cause), depth += 1) {
+    // The MCP handshake comes before the call.
+    if (error.name === "McpHttpInitializationError" || error.code === CONNECT_TIMEOUT_CODE
+      || NEVER_CONNECTED.includes(String(classifyRemoteConnectionError(error)))) return true;
+  }
+  return false;
+}
+
 /** Generic upstream tools have no common authoritative result-query protocol.
  * Preserve their uncertain mutation fence across recovery. Exact publication
  * protocols can reconcile through their existing owner instead. No transcript
- * assertion or new call/idempotency key clears an old uncertain operation. */
+ * assertion or new call/idempotency key clears an old uncertain operation.
+ * What clears it: a log line that proves the call was not carried out, or a person who acted on the task after that run.
+ * A tool's own hints (idempotent, additive) clear nothing, they are the other server's word. Whoever sets up a connection
+ * can vouch for it (`config.repeatableWrites`): its writes are then never held back, and a deletion only when it is the same. */
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   companyId: string; issueId: string; runId: string; connectionId: string;
   toolName: string; risk: string; providerType?: string | null; upstreamToolName?: string | null;
+  /** The call's `toolRequestIdentityHash`, as its row will hold it. */
+  argumentsHash?: string | null;
 }): Promise<string | null> {
   if (input.risk === "read") return null;
   if (input.providerType === "paperclip_github_chat"
@@ -68,7 +101,12 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
     issueId: input.issueId, sourceRunIds: [input.runId] });
   if (!ancestry.some(source => source.id !== input.runId)) return null;
-  const [prior] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
+  const [connection] = await db.select({ config: toolConnections.config }).from(toolConnections).where(and(
+    eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId)));
+  const repeatable = connection?.config?.repeatableWrites === true;
+  if (repeatable && input.risk !== "destructive") return null;
+  const priors = await db.select({ id: toolInvocations.id, argumentsHash: toolInvocations.argumentsHash,
+    finishedAt: heartbeatRuns.finishedAt }).from(toolInvocations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId),
       eq(heartbeatRuns.companyId, input.companyId)))
     .where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.issueId, input.issueId),
@@ -79,8 +117,21 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${toolInvocations.startedAt} is not null`,
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
-    )).limit(1);
-  return prior?.id ?? null;
+    )).orderBy(desc(toolInvocations.startedAt));
+  const open = priors.filter(prior => !repeatable || !prior.argumentsHash || prior.argumentsHash === input.argumentsHash);
+  if (!open.length) return null;
+  const failures = await db.select({ invocationId: toolCallEvents.invocationId, sent: sql<unknown>`${toolCallEvents.metadata}->'sent'`,
+    execution: sql<unknown>`${toolCallEvents.metadata}->'execution'` }).from(toolCallEvents).where(and(
+    eq(toolCallEvents.companyId, input.companyId), eq(toolCallEvents.eventType, "call_failed"),
+    inArray(toolCallEvents.invocationId, open.map(prior => prior.id))));
+  for (const prior of open) {
+    // A row can hold several attempts: each of them must prove it.
+    const attempts = failures.filter(failure => failure.invocationId === prior.id);
+    if (attempts.length && attempts.every(attempt => certainlyNotDone(attempt.sent, attempt.execution))) continue;
+    if (prior.finishedAt && await personActedOnTaskAfter(db, input, prior.finishedAt)) continue;
+    return prior.id;
+  }
+  return null;
 }
 
 /** Keep the mutation fence across provider/session replacement. Read operations
