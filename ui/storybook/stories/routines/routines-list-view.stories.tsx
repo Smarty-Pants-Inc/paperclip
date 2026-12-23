@@ -1,3 +1,4 @@
+import { bindDesignProposal } from "@/lib/design-proposal";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { Routines } from "@/pages/Routines";
 import { Routines as ClassicRoutines } from "@/pages/Routines.production";
@@ -6,11 +7,10 @@ import { baseRoutine } from "../../fixtures/routineWebhooks";
 import { storybookAgents, storybookProjects } from "../../fixtures/paperclipData";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
 import { routineViewStorageKey } from "@/lib/routine-list-view";
-import { bindDesignProposalTheme } from "@/lib/design-proposal-theme";
 
 function RoutineListPage({ classic = false }: { classic?: boolean }) {
   const location = useLocation();
-  return <main ref={bindDesignProposalTheme} className="design-proposal-theme p-6"><a className="sr-only" data-testid="routine-view-location" href={`${location.pathname}${location.search}`}>Current routine view</a><Routes><Route path="/PAP/routines" element={classic ? <ClassicRoutines /> : <Routines />} /></Routes></main>;
+  return <main ref={bindDesignProposal} className="design-proposal-theme p-6"><a className="sr-only" data-testid="routine-view-location" href={`${location.pathname}${location.search}`}>Current routine view</a><Routes><Route path="/PAP/routines" element={classic ? <ClassicRoutines /> : <Routines />} /></Routes></main>;
 }
 const baseRoutines = [
   { ...baseRoutine, id: "weekly-review", title: "Weekly project review", folderId: null as string | null, projectId: storybookProjects[0].id, responsibleUserId: "user-board", lastRun: { triggeredAt: "2026-11-17T08:00:00Z", status: "completed" } },
