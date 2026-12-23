@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
@@ -208,6 +208,33 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await releaseReportRun(f);
     expect(await delivered(f, [message])).toEqual([]);
     expect(await runsTaking(f, message)).toHaveLength(1);
+  }, 120_000);
+
+  it("a joined message is answered once by the reply of a turn whose task was opened again meanwhile", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Did the export include March?");
+    await seal(f);
+    // The turn has begun with the report, and then the task is opened again.
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ chatCompletionUpdates: [{ id: f.taskId }] })}::jsonb` })
+      .where(reportScope(f));
+    await accept(f);
+    await issueService(db).update(f.taskId, { status: "todo" });
+    const body = "The task is done, and about your question: yes.";
+    await assistantMessage(f, body);
+    const answer = () => issueService(db).addComment(f.issueId, body, { agentId: f.agentId, runId: f.reportRunId },
+      { authorizationReason: "paperclip_runner_protocol", completionReply: true });
+    const posted = await answer();
+    expect((await answer()).id, "asked again, it is the same answer").toBe(posted.id);
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [message])).toEqual([message]);
+    expect(await runsTaking(f, message)).toEqual([]);
+    expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).has(f.issueId)).toBe(false);
+    const shown = (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).filter(comment => !comment.authorUserId);
+    expect(shown.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map(comment => comment.authorType)).toEqual(["agent", "system"]);
+    const [report] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, f.deliveryId));
+    expect(report).toMatchObject({ status: "superseded", responseCommentId: posted.id });
   }, 120_000);
 
   it.each([["ON", "true"], ["OFF", "false"]] as const)("a joined message gets its own run when the report run posts a progress note and its final reply is refused (cross-process work %s)", async (_arm, crossProcess) => {

@@ -75,7 +75,7 @@ import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { storedAssetKind } from "./tool-access/connections/stored-object-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
+import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply, reopenedReportNotice } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -16718,7 +16718,13 @@ export function issueService(db: Db) {
         const { recordSavedInputReply } = await import("./fresh-continuation-fallback.js");
         await recordSavedInputReply(dbOrTx, comment);
       }
-      if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
+      if (options?.completionReply && actor.agentId && createdByRunId) {
+        const reopened = await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
+        if (reopened.length && insertedNewComment) {
+          const notice = reopenedReportNotice(createdByRunId, reopened, comment.createdAt);
+          await addComment(issueId, notice.body, {}, notice.options, dbOrTx);
+        }
+      }
 
       const boundAttachments: Array<{
         id: string;
