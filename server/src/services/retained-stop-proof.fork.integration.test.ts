@@ -1,4 +1,6 @@
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { recordRetainedSourceFallbackDeferral } from "./workspace-recovery-fallback.js";
+import { retainedSourceFallbackDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { describe, expect, it } from "vitest";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
 import { action, db, makeRetryDue, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
@@ -81,6 +83,28 @@ describe("retained files waiting for the previous run to stop", () => {
     } });
     expect(readSystemRecovery(scheduled.evidence)?.generationId).not.toBe(state.generationId);
     expect(await cards()).toHaveLength(0);
+  });
+
+  it("discovers the stopped attachment's files again if its interruption ends without settling them", async () => {
+    const { f, release } = await exhaust("resolved", "native", "spent");
+    await release();
+    await db.update(heartbeatRuns).set({ errorCode: "native_session_interrupted",
+      runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb), '{remoteWorkspace}', '{"state":"prepared"}'::jsonb)`
+    }).where(eq(heartbeatRuns.id, f.runId));
+    const [sibling] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", status: "active", ownerType: "system", cause: "native_session_interrupted",
+      fingerprint: f.runId, nextAction: "Continue the task", evidence: { runId: f.runId } }).returning();
+    const due = async () => (await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.id, f.actionId), retainedSourceFallbackDueCondition(Date.now())))).length;
+    expect(await due()).toBe(1);
+    await recordRetainedSourceFallbackDeferral(db, f, "interruption_owns_retired_attach");
+    expect(await due()).toBe(0);
+    await db.update(issueRecoveryActions).set({ status: "escalated" }).where(eq(issueRecoveryActions.id, sibling.id));
+    expect(await due()).toBe(0);
+    await db.update(issueRecoveryActions).set({ status: "cancelled" }).where(eq(issueRecoveryActions.id, sibling.id));
+    expect(await due()).toBe(1);
+    await recordRetainedSourceFallbackDeferral(db, f, "execution_not_stopped");
+    expect(await due()).toBe(0);
   });
 
   it("picks up a previous release's board-owned save only once its backoff expires", async () => {

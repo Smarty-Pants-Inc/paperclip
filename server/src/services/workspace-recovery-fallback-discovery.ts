@@ -147,6 +147,40 @@ export function capturePolicyRearmDueCondition(now: number) {
   return sql`(${capturePolicyRearmPendingCondition()} and ${capturePolicyRearmDueAt()} <= ${now}::bigint)`;
 }
 
+// Fork: use the same live owner at deferral and discovery. Its end makes
+// the files due again without a timer or an unrelated lease write.
+export const RETIRED_ATTACH_DEFERRED = "interruption_owns_retired_attach";
+export function interruptionOwnsRetiredAttach() {
+  // Fork: the second attempt can relabel the interruption, then hand its
+  // bounded check to this exact hold. The owner's live receipt can also win
+  // admission. Don't quarantine the folder between those two checks.
+  return sql`(exists (select 1 from issue_recovery_actions sibling
+    join heartbeat_runs source on source.id = ${sourceRunId} and source.company_id = sibling.company_id
+    where sibling.company_id = ${issueRecoveryActions.companyId} and sibling.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and sibling.id <> ${issueRecoveryActions.id} and sibling.evidence->>'runId' = source.id::text
+      and sibling.kind = 'active_run_watchdog'
+      and (sibling.cause = source.error_code or (sibling.cause = 'native_session_interrupted'
+        and source.error_code = 'native_continuation_requires_reconciliation'))
+      and (sibling.status in ('active', 'escalated') or (sibling.status = 'cancelled'
+        and sibling.evidence->>'supersedingRecoveryActionId' = ${issueRecoveryActions.id}::text
+        and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'
+        -- A check during the save and one just after it belong to the same hand-off.
+        and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in ('saved_work_recovery_running', 'workspace_recovery_owns_restore')
+        and case when jsonb_typeof(${issueRecoveryActions.evidence}#>'{freshContinuationCheck,nextCheckAt}') = 'number'
+          then (${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::numeric
+            > extract(epoch from now() - interval '15 minutes') * 1000 else false end)))
+    or exists (select 1 from agent_wakeup_requests w join heartbeat_runs source
+      on source.id = ${sourceRunId} and source.company_id = w.company_id and source.agent_id = w.agent_id
+      where w.company_id = ${issueRecoveryActions.companyId} and w.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
+        and w.status = 'deferred_issue_execution' and w.run_id is null and w.requested_by_actor_type = 'user'
+        and w.requested_by_actor_id = source.responsible_user_id and w.requested_at > source.created_at
+        and w.requested_at > now() - interval '10 minutes'
+        and (w.payload#>>'{taskRetry,sourceRunId}' = source.id::text or exists (select 1 from issue_comments c
+          where c.company_id = w.company_id and c.issue_id = ${issueRecoveryActions.sourceIssueId}
+            and c.id::text = w.payload->>'commentId' and c.deleted_at is null and c.author_type = 'user'
+            and c.author_user_id = w.requested_by_actor_id and c.created_at > source.created_at))))`;
+}
+
 const check = sql`${issueRecoveryActions.evidence}->${RETAINED_SOURCE_FALLBACK_CHECK_KEY}`;
 // New stop evidence (any change to an allocation of the source run, such as a
 // late provider stop receipt) after the last deferred check reconsiders the
@@ -193,6 +227,7 @@ export function retainedSourceFallbackPendingCondition() {
     and (${check} is null
       or ${check}->>'generationId' is distinct from ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
       or ${leaseChangedSinceCheck}
+      or (${check}->>'reason' = ${RETIRED_ATTACH_DEFERRED} and not ${interruptionOwnsRetiredAttach()})
       or jsonb_typeof(${check}->'nextCheckAt') = 'number'))`;
 }
 

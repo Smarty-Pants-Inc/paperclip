@@ -25,6 +25,7 @@ import {
   type PrimaryAgentLinkEndedReason,
   type PrimaryAgentLinkForPerson,
   type PrimaryAgentLinkPeerRefusal,
+  type PrimaryAgentLinkRunningWork,
   type PrimaryAgentLinkState,
   type PrimaryAgentLinkStopKind,
 } from "@paperclipai/shared";
@@ -216,6 +217,14 @@ async function currentPrimaryAgentId(db: Db, companyId: string, userId: string):
   return row?.primaryAgentId ?? null;
 }
 
+/**
+ * Whether the agent is this person's primary agent in a company whose primary agents may have links now. It says nothing
+ * about a link: the answer is the same with one, several or none.
+ */
+export async function mayHavePrimaryAgentLinks(db: Db, companyId: string, userId: string, agentId: string): Promise<boolean> {
+  return await contactOn(db, companyId) && await currentPrimaryAgentId(db, companyId, userId) === agentId;
+}
+
 /** The current checks every effective bind (a make, a remake, a move, or a person's own link) must pass. */
 async function assertBindable(tx: Db, companyId: string, userId: string, settings: LinkSettings) {
   if (!settings.enabled) throw unprocessable("Primary agent links are not enabled on this server.", { code: CODES.linksDisabled });
@@ -381,6 +390,22 @@ async function adminView(db: Db, evaluation: PrimaryAgentLinkEvaluation): Promis
     madeAt: link.madeAt.toISOString(),
     updatedAt: link.updatedAt.toISOString(),
   };
+}
+
+/**
+ * What a link's messages started here, for the person's own view (the messaging layer registers it): local runs
+ * woken by a link message, by half. Never anything about the other company's work.
+ */
+export type PrimaryAgentLinkRunningWorkReader = (db: Db, companyId: string, linkIds: string[]) => Promise<Map<string, PrimaryAgentLinkRunningWork[]>>;
+let runningWorkReader: PrimaryAgentLinkRunningWorkReader | null = null;
+/** Whether the agent here has reached its limit of answers without a word from its person (the message layer knows). */
+export type PrimaryAgentLinkWaitsForPersonReader = (db: Db, link: PrimaryAgentLinkRow) => Promise<boolean>;
+let waitsForPersonReader: PrimaryAgentLinkWaitsForPersonReader | null = null;
+export function registerPrimaryAgentLinkWaitsForPersonReader(reader: PrimaryAgentLinkWaitsForPersonReader) {
+  waitsForPersonReader = reader;
+}
+export function registerPrimaryAgentLinkRunningWorkReader(reader: PrimaryAgentLinkRunningWorkReader) {
+  runningWorkReader = reader;
 }
 
 function personView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLinkForPerson {
@@ -576,6 +601,10 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
         peerRefusal: null, peerRefusalAt: null, updatedAt: now, assertionRefusalCount: 0,
         confirmCount: sql`${primaryAgentLinks.confirmCount} + 1`, lastConfirmedAt: now,
       }).where(halfIn(row.companyId, row.id));
+      // The other half confirmed a new generation: work bound to its old one ends now, not at its next attempt.
+      if (row.peerGeneration !== null && peerGeneration !== row.peerGeneration) {
+        for (const handler of stopHandlers) await handler(tx, { companyId: row.companyId, linkIds: [row.id], reason: "peer_generation_changed" });
+      }
     });
     return;
   }
@@ -747,6 +776,9 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
     const refusal = coarseRefusal(evaluation.blocks);
     if (row.peerGeneration !== envelope.generation) {
       await tx.update(primaryAgentLinks).set({ peerGeneration: envelope.generation, updatedAt: now }).where(halfIn(row.companyId, row.id));
+      if (row.peerGeneration !== null && envelope.generation !== row.peerGeneration) {
+        for (const handler of stopHandlers) await handler(tx, { companyId: row.companyId, linkIds: [row.id], reason: "peer_generation_changed" });
+      }
     }
     // A refusal here is state on the half, counted once per distinct reason and generations: a repeated hello
     // with the same ones changes nothing, and no refusal writes an audit row.
@@ -771,6 +803,10 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
     peerConfirmedAt: row.peerConfirmedAt ?? now, peerRefusal: null, peerRefusalAt: null, updatedAt: now,
     confirmCount: sql`${primaryAgentLinks.confirmCount} + 1`, lastConfirmedAt: now,
   }).where(halfIn(row.companyId, row.id)).returning();
+  // The other half confirmed a new generation: work bound to its old one ends now, not at its next attempt.
+  if (row.peerGeneration !== null && envelope.generation !== row.peerGeneration) {
+    for (const handler of stopHandlers) await handler(tx, { companyId: row.companyId, linkIds: [row.id], reason: "peer_generation_changed" });
+  }
   return { status: 200, json: { ok: true, state: stateOf(updated ?? row, []), generation: row.stopGeneration } };
 }));
 
@@ -1270,8 +1306,8 @@ export function primaryAgentLinkService(db: Db) {
           const tx = rawTx as unknown as Db;
           const [half] = await tx.select().from(primaryAgentLinks).where(halfIn(companyId, near.id)).for("update");
           // Its verified hello is as good as the answer that didn't arrive: both sides are open and may have exchanged
-          // messages. That half is never taken away again.
-          if (!half || half.peerGeneration !== null) return Boolean(half);
+          // messages. That half is never taken away again, also not when a re-issue has cleared its generations since.
+          if (!half || half.peerGeneration !== null || half.confirmCount > 0) return Boolean(half);
           // Without an answer the other half may exist: a stop set meanwhile stays, so that it holds when they link again.
           if (refused || (!half.personStoppedAt && !half.adminStoppedAt)) await tx.delete(primaryAgentLinks).where(halfIn(companyId, near.id));
           return false;
@@ -1435,8 +1471,13 @@ export function primaryAgentLinkService(db: Db) {
       )).orderBy(primaryAgentLinks.madeAt, primaryAgentLinks.id);
       const settings = await readLinkSettings(db);
       const links: PrimaryAgentLinkForPerson[] = [];
-      for (const row of rows) links.push(personView(await evaluateRow(db, row, { record: false, settings })));
-      return links;
+      for (const row of rows) {
+        const view = personView(await evaluateRow(db, row, { record: false, settings }));
+        const waits = view.state === "open" && waitsForPersonReader ? await waitsForPersonReader(db, row) : false;
+        links.push(waits ? { ...view, waitsForPerson: true } : view);
+      }
+      const running = runningWorkReader ? await runningWorkReader(db, companyId, links.map((link) => link.id)) : null;
+      return running ? links.map((link) => ({ ...link, runningWork: running.get(link.id) ?? [] })) : links;
     },
 
     async get(companyId: string, linkId: string): Promise<PrimaryAgentLink | null> {

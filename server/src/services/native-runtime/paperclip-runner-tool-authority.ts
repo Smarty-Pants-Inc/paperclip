@@ -84,7 +84,7 @@ import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
-import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../assignee-trust-boundary.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
@@ -102,6 +102,7 @@ import {
   ROUTINE_TOOL_NAMES,
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
+import { planModeToolRefusal } from "./plan-mode-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -133,6 +134,7 @@ import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
+import { whileRunContinues } from "./waiting-result-runs.fork.js";
 import { enqueueWake } from "./status-decision-committer.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1115,7 +1117,16 @@ export class PaperclipRunnerToolAuthority {
         }
         throw formatAssignedToolGatewayError(error);
       }
-      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation);
+      const presentation = this.binding.assignedToolResultPresentation;
+      // Fork: the action completed, so a failure to save its result is an answer. An unknown outcome would leave the
+      // call without one, and the session could then not be closed cleanly.
+      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), presentation).catch(async (error: unknown) => {
+        const readOnly = await this.#isScriptToolCallReadOnly(call.tool, call.arguments).catch(() => false);
+        const answer = unsavedRunnerToolResult(error, result, { readOnly, presentation });
+        logger.warn({ runId: this.binding.runId, tool: call.tool, code: answer.responseCaptureError, resultBytes: answer.resultBytes },
+          "a completed tool call's large result could not be saved");
+        return answer;
+      });
     }
     if (isConnectorTool(call.tool)) {
       if (!this.#hasAssignedConnectorTool(call.tool)) throw forbidden("Connector tool is not available to this run");
@@ -1169,6 +1180,9 @@ export class PaperclipRunnerToolAuthority {
       call.tool !== REUSE_CHAT_ATTACHMENT_TOOL_NAME &&
       call.tool !== READ_CHAT_ATTACHMENT_TOOL_NAME
     ) {
+      // Fork: a conversation that goes on after its apps changed can still know an action by its earlier name.
+      if (this.binding.assignedMcpTools) throw new Error("paperclip_runner_tool_not_advertised: no action has this name in this run. "
+        + "The connected apps can have changed since an earlier turn. Search again with paperclip_search_assigned_tools and use what it returns.");
       throw new Error("paperclip_runner_tool_not_advertised");
     }
     if (
@@ -1244,6 +1258,9 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
+    // Fork: Plan mode writes the plan and nothing else.
+    const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
+    if (planRefusal) return planRefusal;
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -2489,8 +2506,9 @@ export class PaperclipRunnerToolAuthority {
     let reservationId: string | undefined;
     let storageAttempted = false;
     return {
-      reserveResponseCapture: async (wait) => {
-        const reservation = await this.#reserveApiResponseCapture(wait);
+      reserveResponseCapture: async (wait, resultBytes) => {
+        // Fork: an assigned tool has already run when its result is saved, so it waits for its slot.
+        const reservation = await this.#reserveApiResponseCapture(wait, resultBytes);
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
@@ -2569,9 +2587,12 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedBytes?: number) {
     let waited = false;
-    const release = wait
+    // Fork: the wait for a completed result also ends when the run is stopped or replaced, and when this authority closes.
+    const release = completedBytes !== undefined
+      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
+      : wait
       ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
       : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
@@ -2587,6 +2608,8 @@ export class PaperclipRunnerToolAuthority {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
           const resultJson = record(locked.run.resultJson);
+          // Fork: the run may have been stopped while its completed result waited. Then nothing more is saved.
+          if (completedBytes !== undefined && nativeRunHasStopRequest(resultJson)) throw forbidden("The run was requested to stop.");
           const used = resultJson.apiResponseCaptureBytes ?? 0;
           if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
             || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
@@ -3479,7 +3502,8 @@ export class PaperclipRunnerToolAuthority {
       // execute() checks the work mode before dispatch. A recovered write
       // applies later, so it checks the mode it locked; a saved receipt
       // still replays without this check because its effect already applied.
-      if (recovering && !nativeToolAllowedInMode("write_document", context.issue.workMode)) {
+      if (recovering && (!nativeToolAllowedInMode("write_document", context.issue.workMode)
+        || planModeToolRefusal(context.issue.workMode, "write_document", input))) {
         throw new Error("paperclip_runner_tool_mode_denied");
       }
       const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
