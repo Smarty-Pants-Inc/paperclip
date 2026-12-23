@@ -5,7 +5,7 @@ import express from "express";
 import request from "supertest";
 import { expect, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentTaskSessions, agentWakeupRequests, issues } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -43,6 +43,10 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect(await t.db.select().from(activityLog).where(and(eq(activityLog.companyId, t.companyId), eq(activityLog.action, "heartbeat.cancelled"))),
       "the task's activity tells of it").not.toEqual([]);
   }
+  const recorded = async (t: Task, runId: string) => ({
+    events: (await t.db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
+      eq(heartbeatRunEvents.eventType, "lifecycle")))).map(event => event.message).filter(message => message === "run cancelled"),
+    activity: (await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, runId), eq(activityLog.action, "heartbeat.cancelled"), eq(activityLog.actorType, "user")))).length });
   async function endsAtLimit(t: Task, mode: string) {
     await writeFile(t.mode, mode); await t.wake(); await writeFile(t.mode, "ok");
     const next = await waiting(t);
@@ -69,6 +73,8 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     try { await t.wake(); } finally { t.db.transaction = transact; }
     expect(pressed).toMatchObject({ status: "running" });
     expect.soft(await waiting(t), "nothing is announced any more").toBeUndefined();
+    const withdrawn = (await t.runs()).find(run => run.retryOfRunId === pressed!.on)!;
+    expect.soft(await recorded(t, withdrawn.id), "the withdrawn attempt and the task's activity tell of it").toEqual({ events: ["run cancelled"], activity: 1 });
     const before = await turns(t);
     await writeFile(t.mode, "ok");
     await due(t); await due(t);
@@ -78,8 +84,11 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
   realProcessIt.each(LIMITS)("a person's Stop on the finished run takes its continuation: %s", async mode => {
     const t = await open(undefined, true);
     const next = await endsAtLimit(t, mode), before = await turns(t);
-    await stop(t, next.retryOfRunId!);
+    const finished = (await t.runs()).find(run => run.id === next.retryOfRunId)!;
+    await stop(t, finished.id);
     expect.soft(await waiting(t)).toBeUndefined();
+    expect.soft((await t.runs()).find(run => run.id === finished.id)?.resultJson, "a finished run's result stays as it was").toEqual(finished.resultJson);
+    expect.soft(await recorded(t, next.id)).toEqual({ events: ["run cancelled"], activity: 1 });
     await due(t); await due(t);
     expect(await turns(t)).toBe(before);
   }, 90_000);
@@ -119,6 +128,21 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect(await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId))).toEqual([]);
     await t.heartbeat.cancelRun((await waiting(t))!.id, "Superseded", { expectedStatus: "scheduled_retry", errorCode: CAP_START_REFUSED });
     const last = (await t.wake()).at(-1)!;
+    expect(last.status, last.error ?? "went on").toBe("succeeded");
+    expect(JSON.stringify(last.runnerProfileJson)).not.toContain(NOTE[mode]);
+  }, 90_000);
+
+  realProcessIt.each(LIMITS)("a run that is asked for as a new conversation does not hear of the turn before: %s", async mode => {
+    const t = await open(undefined, true);
+    await endsAtLimit(t, mode);
+    // Withdrawn for the person's request itself, so nothing else starts the task.
+    const next = (await waiting(t))!;
+    await t.db.update(heartbeatRuns).set({ status: "cancelled", errorCode: CAP_START_REFUSED, finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
+    await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, next.wakeupRequestId!));
+    await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: t.owner,
+      payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, forceFreshSession: true } });
+    const last = (await t.drain()).at(-1)!;
+    expect(last.contextSnapshot).toMatchObject({ forceFreshSession: true });
     expect(last.status, last.error ?? "went on").toBe("succeeded");
     expect(JSON.stringify(last.runnerProfileJson)).not.toContain(NOTE[mode]);
   }, 90_000);

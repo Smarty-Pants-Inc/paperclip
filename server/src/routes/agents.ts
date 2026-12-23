@@ -99,7 +99,7 @@ import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
-import { markStopOfFinishedRun } from "../services/native-runtime/cap-start.fork.js";
+import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -8369,7 +8369,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // separately fences retirement renewal if the failed run still owns the task claim.
       // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
       if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
-        const taken = await markStopOfFinishedRun(db, existing, { pressedAt, userId: req.actor.userId ?? null });
+        const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
         const withdrawn = await withdrawRetry(existing);
         // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
         if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
