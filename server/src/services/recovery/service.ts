@@ -3266,6 +3266,8 @@ export function recoveryService(
     const leavesSave = await leavesSaveNextAction(database, { companyId: input.issue.companyId, issueId: input.issue.id, errorCode: input.latestRun?.errorCode }); // Fork
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const shown = input.latestRun?.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE ? await actions.getActiveForIssue(input.issue.companyId, input.issue.id) : null; // Fork
+    const cardOfCutRun = shown?.cause === "native_session_interrupted" && shown.evidence.runId !== input.latestRun?.id;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -3273,7 +3275,8 @@ export function recoveryService(
       // (for example the unresolved workspace base ref). A different ref is a
       // distinct blocker, so it must get a new recovery action and notify the
       // operator, not overwrite the active action of the prior ref.
-      supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
+      // Fork: so is a save that could not be opened, when the card is still about the cut run that Retry has gone on from.
+      supersedeOnIdentityChange: recoveryCause === "configuration_incomplete" || cardOfCutRun,
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
