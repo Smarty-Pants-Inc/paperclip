@@ -13,7 +13,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 
 // The saved copies of an agent's files wait in three queues. A change names one run, one company or everything. These
-// tests look only at the database, the folders on disk and the coordinator's next wake time.
+// tests look only at the database, the folders on disk, the coordinator's next wake time and whether the queue is settled.
 const HOUR = 3_600_000;
 const WAIT = { timeout: 15_000, interval: 50 };
 type Service = ReturnType<typeof agentInstructionWorkingCopyService>;
@@ -59,7 +59,9 @@ describe("queues of saved agent-file copies", () => {
   /** Runs whose cleanup was recorded as finished, once for each time that was written. */
   const finished = async () =>
     (await db.execute<{ run_id: string }>(sql`select run_id from finished_cleanups order by run_id`)).map(row => row.run_id);
-  const wakesAt = (at: number | null) => vi.waitFor(() => expect(coordinator.nextWakeAt()).toBe(at), WAIT);
+  /** The queue has read every change, no pass is running, and it wakes next at `at`. A running pass has no wake time. */
+  const settlesAt = (worker: ReturnType<Register>, at: number | null) => vi.waitFor(() =>
+    expect({ reconciled: worker.reconciliationSnapshot().reconciled, wake: coordinator.nextWakeAt() }).toEqual({ reconciled: true, wake: at }), WAIT);
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("instruction-copy-queue-scopes-");
@@ -97,7 +99,7 @@ describe("queues of saved agent-file copies", () => {
     for (let i = 0; i < 6; i++) waiting.push(await copy(i % 2 ? companyB : companyA, start + HOUR + i));
     const worker = agentInstructionWorkingCopyService(db).registerDirectoryCleanupWork(coordinator, () => true, async () => true);
     await worker.ready;
-    await wakesAt(start + HOUR);
+    await settlesAt(worker, start + HOUR);
     expect(await finished()).toEqual([...due].sort());
     expect(await folders(due)).toEqual([]);
     expect(await folders(waiting)).toEqual(waiting);
@@ -110,7 +112,7 @@ describe("queues of saved agent-file copies", () => {
     await change(notifyDirectoryCleanup, { companyId: companyA.id, runId: added[2]! });
     await change(notifyDirectoryCleanup, { companyId: companyA.id, runId: early },
       tx => tx.update(copies).set({ nextAttemptAt: new Date() }).where(eq(copies.runId, early)));
-    await wakesAt(start + HOUR + 1);
+    await settlesAt(worker, start + HOUR + 1);
     expect(await finished()).toEqual([...due, ...added, early].sort());
     expect(await folders([...added, early])).toEqual([]);
     expect(await folders(later)).toEqual(later);
@@ -119,14 +121,14 @@ describe("queues of saved agent-file copies", () => {
     const ofB = later.filter((_, index) => index % 2 === 0), ofA = later.filter((_, index) => index % 2 === 1);
     await change(notifyDirectoryCleanup, { companyId: companyB.id },
       tx => tx.update(copies).set({ nextAttemptAt: new Date() }).where(inArray(copies.runId, ofB)));
-    await wakesAt(start + HOUR + 2);
+    await settlesAt(worker, start + HOUR + 2);
     expect(await finished()).toEqual([...due, ...added, early, ...ofB].sort());
     expect(await folders(later)).toEqual(ofA);
 
     // A change without a scope takes everything.
     await change(notifyDirectoryCleanup, undefined,
       tx => tx.update(copies).set({ nextAttemptAt: new Date() }).where(inArray(copies.runId, ofA)));
-    await wakesAt(null);
+    await settlesAt(worker, null);
     expect(await finished()).toEqual([...due, ...added, ...waiting].sort());
     expect(await folders([...due, ...added, ...waiting])).toEqual([]);
     expect(errors).toEqual([]);
@@ -147,7 +149,7 @@ describe("queues of saved agent-file copies", () => {
       .set({ state: "resolved", receipt: null, nextAttemptAt: null }).where(eq(copies.runId, runId));
     const worker = register(agentInstructionWorkingCopyService(db))(coordinator, () => true, async () => true);
     await worker.ready;
-    await wakesAt(start + HOUR);
+    await settlesAt(worker, start + HOUR);
 
     // Another company's change that names the run is not about this company's run. It arrives together with a change
     // that is, and only the latter's run leaves the queue.
@@ -155,13 +157,13 @@ describe("queues of saved agent-file copies", () => {
     await change(notify, { companyId: companyA.id, runId: second }, settle(second));
     const extra = await copy(companyA, start + HOUR - 1, values);
     await change(notify, { companyId: companyA.id, runId: extra });
-    await wakesAt(start + HOUR - 1);
+    await settlesAt(worker, start + HOUR - 1);
     await change(notify, { companyId: companyA.id, runId: extra }, settle(extra));
-    await wakesAt(start + HOUR);
+    await settlesAt(worker, start + HOUR);
     await change(notify, { companyId: companyA.id, runId: first }, settle(first));
-    await wakesAt(start + HOUR + 2);
+    await settlesAt(worker, start + HOUR + 2);
     await change(notify, { companyId: companyB.id }, tx => tx.delete(copies).where(eq(copies.companyId, companyB.id)));
-    await wakesAt(null);
+    await settlesAt(worker, null);
     expect(errors).toEqual([]);
   }, 60_000);
 });
