@@ -9,7 +9,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -424,6 +424,27 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(4);
     await expectSameConversation(first, 2);
     expect(t.boxes.size).toBe(1);
+  }, 400_000);
+
+  boxIt("a start that can't take over says what Retry does, and the answer says that it comes in a new conversation", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    // The fallen Runner's process record is gone for good, so nothing can prove that it ended.
+    await rename(join(dirname(live!), "runner-process.identity"), join(dirname(live!), "lost"));
+    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    const card = () => issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId);
+    await expect.poll(async () => { await pass(); return card(); }, { timeout: 60_000 }).toMatchObject({ cause: "native_checkpoint_resume_refused", ownerType: "board",
+      nextAction: "Your message is saved, so you don’t need to send it again. Press Retry to get an answer. Your agent may have to start fresh and no longer remember what’s above. If something in it still matters, remind it." });
+    const answer = await pressRetry();
+    expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded" });
+    expect(answer.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+    const lines = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => comment.body).filter(body => body.startsWith("New session"));
+    expect(lines.at(-1)).toBe("New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.");
+    expect(await card()).toBeNull();
   }, 400_000);
 
   boxIt("anything less than a Runner proved gone without a turn keeps its place", async () => {
