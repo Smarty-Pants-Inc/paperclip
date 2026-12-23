@@ -35,12 +35,16 @@ export const PROVIDER = "boat";
 
 /** Where every box keeps its files, as seen from inside it: the same path in each box, as a provider's boxes have. */
 const HOME = "/box";
-/** The mounts of a box: the host's own files, its own directory at HOME, and a network of its own. */
-function boxArguments(files?: string): string[] {
-  const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net"];
+/** A service that a box has of its own. It does nothing, and it stays. */
+export const SERVICE = "sleep 86400";
+const childrenOf = (pid: number) => readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(" ").filter(Boolean).map(Number);
+/** The mounts of a box: the host's own files, its own directory at HOME, and a network of its own; if asked, its own processes too. */
+function boxArguments(files?: string, ownProcesses = false): string[] {
+  const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net", ...(ownProcesses ? ["--unshare-pid"] : [])];
   for (const entry of readdirSync("/", { withFileTypes: true })) {
     const source = join("/", entry.name);
     if (entry.isSymbolicLink()) args.push("--symlink", readlinkSync(source), source);
+    else if (ownProcesses && entry.name === "proc") args.push("--proc", source);
     else if (entry.isDirectory()) args.push("--dev-bind-try", source, source);
   }
   if (files) args.push("--dir", HOME, "--bind", files, HOME);
@@ -190,36 +194,56 @@ function killAll(pid: number) {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   if (!own || own === network(process.pid)) return;
-  for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
+  const first = Number(/PPid:\s*(\d+)/.exec(readFileSync(`/proc/${pid}/status`, "utf8"))![1]);
+  for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && Number(id) !== first && network(id) === own) {
     try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
   }
 }
 
-/** The Runners alive on the network of this box. */
-function runnersOf(pid: number): number {
+/** The Runners alive on the network of this box, as the host knows them. */
+function runnersOf(pid: number): number[] {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
-  return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
+  return !own || own === network(process.pid) ? [] : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | "gone") {
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | "gone", ownProcesses = false, ownServices = false) {
   const files = join(root, "files");
   await mkdir(files, { recursive: true });
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
-createServer(outer => {
+${ownServices ? `// Two services of the box itself. They run from its start as children of its first process, under the same user as a Runner.
+require("node:child_process").spawnSync("sh", ["-c", "${SERVICE} & ${SERVICE} &"], { detached: true, stdio: "ignore" });
+` : ""}createServer(outer => {
   const inner = createConnection({ host: "127.0.0.1", port: ${PAPERCLIP_RUNNER_INGRESS_PORT} });
   for (const end of [outer, inner]) end.on("error", () => { outer.destroy(); inner.destroy(); });
   outer.pipe(inner).pipe(outer);
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
+// The provider's service in the box starts the commands of its API, so each has a living parent there.
+createServer({ allowHalfOpen: true }, asked => {
+  let text = "", stdout = "", stderr = "";
+  asked.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("error", () => undefined).on("end", () => {
+    const { command, args, cwd, env, stdin } = JSON.parse(text);
+    const child = require("node:child_process").spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(stdin);
+    child.on("error", error => asked.end(JSON.stringify({ exitCode: 127, signal: null, stdout, stderr: String(error) })));
+    child.on("close", (exitCode, signal) => asked.end(JSON.stringify({ exitCode, signal, stdout, stderr })));
+    asked.on("close", () => child.kill("SIGKILL"));
+  });
+}).listen(${JSON.stringify(`${socket}.exec`)});
 `);
-  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
-  const pid = await new Promise<number>((resolve, reject) => {
+  const init = spawn("bwrap", [...boxArguments(files, ownProcesses), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const said = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
   });
+  // With processes of its own the box knows itself under another number than the host does.
+  const pid = ownProcesses ? childrenOf(childrenOf(init.pid!)[0]!)[0]! : said;
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
     const how = answers();
@@ -242,8 +266,10 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, /** Every connection into the box breaks. */
-    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
+  return { pid, service: ownProcesses ? `${socket}.exec` : undefined, outside, /** Every connection into the box breaks. */
+    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid).length,
+    /** The Runner crashes: whatever it had started is left to itself. */
+    crashRunner: () => { for (const id of runnersOf(pid)) process.kill(id, "SIGKILL"); }, async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -280,7 +306,11 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean;
+  /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
+  ownProcesses?: boolean;
+  /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
+  ownServices?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -377,6 +407,19 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
+    if (box.service) {
+      const asked = createConnection(box.service);
+      let text = "", late = false;
+      const timer = setTimeout(() => { late = true; asked.destroy(); }, timeoutMs ?? 30_000);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          asked.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("close", () => resolve()).on("error", reject);
+          asked.end(JSON.stringify({ command, args, cwd: cwd ?? HOME, stdin, env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env } }));
+        });
+      } finally { clearTimeout(timer); }
+      if (late) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
+      return { ...JSON.parse(text) as { exitCode: number | null; signal: string | null; stdout: string; stderr: string }, timedOut: false };
+    }
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
@@ -417,7 +460,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (await provider.create?.()) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "create refused" });
       const providerLeaseId = randomUUID();
       running.add(providerLeaseId);
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId)));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId), options.ownProcesses, options.ownServices));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
