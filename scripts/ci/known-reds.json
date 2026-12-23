@@ -8,27 +8,27 @@
  "standing": [
   {
    "title": "@paperclipai/server src/__tests__/agent-task-run-telemetry.test.ts > Paperclip runner adapter_type coverage > reports each runner harness as its expected adapter_type",
-   "error": "AssertionError: expected { codex: 'codex_local', …(#) } to deeply equal { codex: 'codex_local', …(#) }"
+   "error": "AssertionError: expected { codex: 'codex_local', …(15) } to deeply equal { codex: 'codex_local', …(14) }"
   },
   {
    "title": "@paperclipai/server src/__tests__/assets.test.ts > GET /api/assets/:assetId/content > reads only the requested storage range for a large asset",
-   "error": "AssertionError: expected # to be # // Object.is equality"
+   "error": "AssertionError: expected 500 to be 206 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/__tests__/assigned-tool-gateway-hot-path.test.ts > assigned tool gateway hot path > does not reread the context an assigned call or search already verified",
-   "error": "AssertionError: expected # to be less than or equal to #"
+   "error": "AssertionError: expected 56 to be less than or equal to 50"
   },
   {
    "title": "@paperclipai/server src/__tests__/attention-current-cards.test.ts > attention current cards (PAP-749 task 2a) > hydrates inline interactions on attention feed items in one batch while withholding Google Workspace reviews from support sessions",
-   "error": "AssertionError: expected # to be less than or equal to #"
+   "error": "AssertionError: expected 4 to be less than or equal to 3"
   },
   {
    "title": "@paperclipai/server src/__tests__/authorization-retained-rows.test.ts > authorization with retained rows > decides like a fresh read for a standard run and skips the rows it was given",
-   "error": "AssertionError: expected [ Array(#) ] to deeply equal []"
+   "error": "AssertionError: expected [ Array(1) ] to deeply equal []"
   },
   {
    "title": "@paperclipai/server src/__tests__/chat-admission-condition.test.ts > unadmitted chat wakeup condition > uses chat_actions partial indexes under force_generic_plan for GitHub work sweeps and failed-run retry",
-   "error": "AssertionError: expected [ …(#) ] to include 'Index Scan:chat_actions_github_termin…'"
+   "error": "AssertionError: expected [ …(4) ] to include 'Index Scan:chat_actions_github_termin…'"
   },
   {
    "title": "@paperclipai/server src/__tests__/chat-channels/discord-command-registration.integration.test.ts > chat channels: discord command registration > Discord automatic command registration > updates scheduled registration after real company deletion",
@@ -76,11 +76,11 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/connection-intents-service.test.ts > connectionIntentService > separates GitHub runtime discovery from tool setup options",
-   "error": "AssertionError: expected { service: 'github', …(#) } to deeply equal ObjectContaining{…}"
+   "error": "AssertionError: expected { service: 'github', …(8) } to deeply equal ObjectContaining{…}"
   },
   {
    "title": "@paperclipai/server src/__tests__/connector-tool-policy.test.ts > custom connection catalog policy > completes Dreamdata managed Cloud OAuth (dreamdata.mcp) with reviewed tools, agent instructions, refresh enforcement, and quarantine",
-   "error": "AssertionError: expected { …(#) } to match object { riskLevel: 'write', …(#) }"
+   "error": "AssertionError: expected { …(31) } to match object { riskLevel: 'write', …(2) }"
   },
   {
    "title": "@paperclipai/server src/__tests__/conversation-decision-receipts-perf.test.ts > conversationDecisionReceiptsService ACL deduplication and pending-questions fast-path > evaluates issueReadSqlCondition once across source() and handoffs query for listCreatedTasks() including non-empty rows",
@@ -104,15 +104,15 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > can flush a single shared trace immediately by trace id",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: #, failed: +# }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: 1, failed: +0 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > captures Claude project session artifacts as full traces",
-   "error": "AssertionError: expected \"vi.fn()\" to be called # times, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > captures OpenCode message and part files as full traces",
-   "error": "AssertionError: expected \"vi.fn()\" to be called # times, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > enables sharing metadata on the first consented vote and upserts subsequent votes",
@@ -120,7 +120,7 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > flushes pending shared traces into configured object storage and marks them sent",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: #, failed: +# }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: 1, failed: +0 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > keeps earlier local votes local when a later vote enables sharing",
@@ -128,27 +128,27 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > leaves aborted and unstarted exports available for recovery after shutdown",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: +#, failed: # }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > leaves the run and harness session out of a shared trace when the session used Google Workspace",
-   "error": "AssertionError: expected \"vi.fn()\" to be called # times, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > marks pending shared traces as failed when no feedback export backend is configured",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: +#, failed: # }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > marks pending shared traces as failed when remote export upload fails",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: +#, failed: # }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > retries an unsent feedback export when log page 0 is busy",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: +#, failed: # }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > retries an unsent feedback export when log page 1 is busy",
-   "error": "AssertionError: expected { attempted: +#, sent: +#, failed: +# } to match object { attempted: #, sent: +#, failed: # }"
+   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
   },
   {
    "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > stores a trace record for document revision feedback targets",
@@ -180,11 +180,11 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/heartbeat-execution-configuration.test.ts > heartbeat execution configuration through adapter dispatch > requires an agent AI account for a new SSH environment when remote authentication is off",
-   "error": "AssertionError: expected Error: Configuration changed before launc… { …(#) } to match object { resultJson: { …(#) } }"
+   "error": "AssertionError: expected Error: Configuration changed before launc… { …(2) } to match object { resultJson: { …(1) } }"
   },
   {
    "title": "@paperclipai/server src/__tests__/heartbeat-run-detail-cold-open-perf.test.ts > heartbeat run detail cold-open perf and error precedence > POST /heartbeat-runs/:runId/cancel does NOT pass verifiedCompanyScopeReadId because company_scope:read was not checked",
-   "error": "AssertionError: expected # to be # // Object.is equality"
+   "error": "AssertionError: expected 500 to be 200 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/__tests__/heartbeat-run-privacy-routes.test.ts > heartbeat run privacy routes > has a decision for every field of a run, session, state or activity row",
@@ -192,7 +192,7 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/host-process-inventory.test.ts > host process inventory > lists every file that imports, requires, or dynamically imports child_process (bare child_process.exec is not counted as a start; remote-script template strings are classified not guarded)",
-   "error": "AssertionError: expected [ …(#) ] to deeply equal [ …(#) ]"
+   "error": "AssertionError: expected [ …(80) ] to deeply equal [ …(78) ]"
   },
   {
    "title": "@paperclipai/server src/__tests__/http-log-policy.test.ts > shouldSilenceHttpSuccessLog > silences successful polling endpoints",
@@ -200,23 +200,23 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/instance-settings-service.fork.test.ts > instance settings service > ignores retired experimental flags without resetting current settings",
-   "error": "AssertionError: expected { enableEnvironments: true, …(#) } to deeply equal { enableEnvironments: true, …(#) }"
+   "error": "AssertionError: expected { enableEnvironments: true, …(61) } to deeply equal { enableEnvironments: true, …(60) }"
   },
   {
    "title": "@paperclipai/server src/__tests__/instance-settings-service.test.ts > instance settings service > ignores retired experimental flags without resetting current settings",
-   "error": "AssertionError: expected { enableEnvironments: true, …(#) } to deeply equal { enableEnvironments: true, …(#) }"
+   "error": "AssertionError: expected { enableEnvironments: true, …(61) } to deeply equal { enableEnvironments: true, …(60) }"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-attachment-routes.test.ts > issue attachment routes > serves video attachments inline with byte-range support",
-   "error": "AssertionError: expected \"vi.fn()\" to be called with arguments: [ 'company-#', …(#) ]"
+   "error": "AssertionError: expected \"vi.fn()\" to be called with arguments: [ 'company-1', …(2) ]"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-comment-receipt-postgres.test.ts > accepted comment finalization > serializes receipt completion with actual company deletion",
-   "error": "Error: Test timed out in #ms."
+   "error": "Error: Test timed out in 30000ms."
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-comment-reopen-routes.test.ts > issue comment reopen routes > counts bundled cross-issue PATCH updates and comments separately before mutation",
-   "error": "AssertionError: expected # to be # // Object.is equality"
+   "error": "AssertionError: expected 404 to be 429 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-review-attention.test.ts > issue review attention > matches traced path across all review states and external waits in one consolidated fact query",
@@ -224,43 +224,43 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-summaries-routes.test.ts > bounded issue summaries > returns only summaries in requested order without full-detail reads",
-   "error": "AssertionError: expected [ 'companyId', 'displayStatus', …(#) ] to deeply equal [ 'companyId', 'displayStatus', …(#) ]"
+   "error": "AssertionError: expected [ 'companyId', 'displayStatus', …(7) ] to deeply equal [ 'companyId', 'displayStatus', …(6) ]"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-update-lock-contention-postgres.test.ts > issue PATCH response under PostgreSQL lock contention > records an abort, not HTTP 200, when a blocked write fails after the client disconnects",
-   "error": "AssertionError: expected [ { …(#) } ] to have a length of # but got #"
+   "error": "AssertionError: expected [ { …(12) } ] to have a length of 2 but got 1"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-update-lock-contention-postgres.test.ts > issue PATCH response under PostgreSQL lock contention > returns 200 only for persisted writes while the company row is locked",
-   "error": "AssertionError: expected # to be # // Object.is equality"
+   "error": "AssertionError: expected 1 to be 2 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-update-lock-contention-postgres.test.ts > issue PATCH response under PostgreSQL lock contention > returns 200 only for persisted writes while the issue row is locked",
-   "error": "AssertionError: expected # to be # // Object.is equality"
+   "error": "AssertionError: expected 1 to be 2 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/__tests__/issue-update-lock-contention-postgres.test.ts > issue PATCH response under PostgreSQL lock contention > returns an error when the database rejects the issue write",
-   "error": "AssertionError: expected [ { …(#) } ] to have a length of # but got #"
+   "error": "AssertionError: expected [ { …(12) } ] to have a length of 2 but got 1"
   },
   {
    "title": "@paperclipai/server src/__tests__/live-event-delivery.fork-batched-reads.integration.test.ts > live delivery: batched permission reads > keeps each page's order across read sets",
-   "error": "Error: Unexpected server response: #"
+   "error": "Error: Unexpected server response: 403"
   },
   {
    "title": "@paperclipai/server src/__tests__/live-event-delivery.fork-batched-reads.integration.test.ts > live delivery: batched permission reads > never delivers an event queued after the viewer's membership is revoked",
-   "error": "Error: Unexpected server response: #"
+   "error": "Error: Unexpected server response: 403"
   },
   {
    "title": "@paperclipai/server src/__tests__/live-events-run-read.fork.integration.test.ts > live-event run read boundaries (fork guards) > ignores an older open authorization scope when checking a live session event",
-   "error": "Error: Unexpected server response: #"
+   "error": "Error: Unexpected server response: 403"
   },
   {
    "title": "@paperclipai/server src/__tests__/maintenance-server-routes.test.ts > assembled maintenance server production wiring > releases an ordinary held task Retry into one real process execution",
-   "error": "Error: Maintenance API POST /issues/#/retry: # {\"error\":\"Retry is unavailable. This task is on hold, placed by Local user (reason: Retain ordinary Retry). Release the hold to retry.\",\"code\":\"task_retr"
+   "error": "Error: Maintenance API POST /issues/3285e124-9d66-41d9-a67b-93eeb316d521/retry: 409 {\"error\":\"Retry is unavailable. This task is on hold, placed by Local user (reason: Retain ordinary Retry). Release the hold to retry.\",\"code\":\"task_retry_held\",\"details\":{\"code\":\"task_retry_held\",\"hold\":{\"kind\":\"tre"
   },
   {
    "title": "@paperclipai/server src/__tests__/operator-stop-before-selection.fork.integration.test.ts > a board Stop while a parent waits for its child > keeps a live preparer's Stop off the board until it hangs without an instigator",
-   "error": "AssertionError: expected [] to match object [ { …(#) } ]"
+   "error": "AssertionError: expected [] to match object [ { …(2) } ]"
   },
   {
    "title": "@paperclipai/server src/__tests__/queued-comments-read-perf.test.ts > readBoardQueuedComments fast-path > skips the agents lookup for conversation issues and keeps steeringDisposition unsupported",
@@ -272,11 +272,11 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/secret-binding-and-sandbox-config-cache.test.ts > secret binding cache and plugin sandbox runtime config cache > caches resolved plugin sandbox runtime config across repeated execute calls and invalidates on rotation or unbinding",
-   "error": "AssertionError: expected [ { …(#) }, { …(#) }, …(#) ] to have a length of # but got #"
+   "error": "AssertionError: expected [ { …(22) }, { …(22) }, …(3) ] to have a length of 1 but got 5"
   },
   {
    "title": "@paperclipai/server src/__tests__/secret-binding-and-sandbox-config-cache.test.ts > secret binding cache and plugin sandbox runtime config cache > caches secret and binding reads and invalidates immediately on rotate, delete, and peer invalidation",
-   "error": "AssertionError: expected # to be +# // Object.is equality"
+   "error": "AssertionError: expected 2 to be +0 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/__tests__/secret-proposals-routes.test.ts > secret proposal routes > expiry scheduling > removes the cached expiry when the company deletion owner commits",
@@ -284,15 +284,15 @@
   },
   {
    "title": "@paperclipai/server src/__tests__/server-git-inventory.test.ts > starts of Git by the server > are all known, so that a new one uses withServerGit or serverGit",
-   "error": "AssertionError: expected { …(#) } to deeply equal { …(#) }"
+   "error": "AssertionError: expected { …(36) } to deeply equal { …(34) }"
   },
   {
    "title": "@paperclipai/server src/__tests__/server-git-inventory.test.ts > starts of Git by the server > never read a repository that is in use as if Git had found nothing",
-   "error": "AssertionError: expected [ [ …(#) ], [ …(#) ], [ …(#) ], …(#) ] to deeply equal []"
+   "error": "AssertionError: expected [ [ …(2) ], [ …(2) ], [ …(2) ], …(3) ] to deeply equal []"
   },
   {
    "title": "@paperclipai/server src/__tests__/task-interruption-query-plans.test.ts > task interruption query plans and sub-phases > batches restore_holds in O(1) queries with indexed generic plans and zero seq scans across workspace_operations, environment_leases, and heartbeat_run_events",
-   "error": "AssertionError: expected # to be less than or equal to #"
+   "error": "AssertionError: expected 15 to be less than or equal to 14"
   },
   {
    "title": "@paperclipai/server src/__tests__/task-interruption-query-plans.test.ts > task interruption query plans and sub-phases > keeps generic plans indexed, short-circuits lateral fallback scans, skips admission waits for started tasks, preserves blocked/retry resultJson, and reports OTel sub-phases",
@@ -316,15 +316,15 @@
   },
   {
    "title": "@paperclipai/server src/middleware/runner-call-outcome.test.ts > runner call outcome > records the final status 201 of an agent run's keyed mutation once",
-   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/middleware/runner-call-outcome.test.ts > runner call outcome > records the final status 422 of an agent run's keyed mutation once",
-   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/middleware/runner-call-outcome.test.ts > runner call outcome > records the final status 500 of an agent run's keyed mutation once",
-   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/modules/agent-lifecycle/__tests__/lifecycle.test.ts > agent lifecycle commands > agent purge with retained cost history > still purges an agent whose runs have no cost history",
@@ -340,7 +340,7 @@
   },
   {
    "title": "@paperclipai/server src/modules/execution-admission/adapters/postgres.test.ts > execution admission storage > guards agent deletion while unsettled and removes admissions with the company",
-   "error": "AssertionError: expected Error: Saved run history requires this ag… { …(#) } to match object { status: #, …(#) }"
+   "error": "AssertionError: expected Error: Saved run history requires this ag… { …(2) } to match object { status: 409, …(1) }"
   },
   {
    "title": "@paperclipai/server src/realtime/live-event-delivery.test.ts > keeps a read set at 249 ms and replaces it at 250 ms",
@@ -348,11 +348,11 @@
   },
   {
    "title": "@paperclipai/server src/realtime/live-event-delivery.test.ts > stops sharing a read after 250 ms and never reuses a failed read",
-   "error": "AssertionError: expected \"vi.fn()\" to be called # times, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called 3 times, but got 2 times"
   },
   {
    "title": "@paperclipai/server src/services/attention-live-invalidation.test.ts > shouldInvalidateAttentionSummaryForLiveEvent > invalidates immediately for state-changing live events",
-   "error": "AssertionError: expected # to be # // Object.is equality"
+   "error": "AssertionError: expected 18 to be 21 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/connectors/tailscale/connections.test.ts > durable Tailscale consent state > cancels an in-flight authorization when its company is deleted",
@@ -372,11 +372,11 @@
   },
   {
    "title": "@paperclipai/server src/services/execution-blocker-read.test.ts > execution blocker PostgreSQL read projection > evaluates batched restore holds, migrated legacy workspaces, ownership signals, boundaries, chat bindings, and refusals with exact expectations and O(1) queries",
-   "error": "AssertionError: expected # to be less than or equal to #"
+   "error": "AssertionError: expected 19 to be less than or equal to 18"
   },
   {
    "title": "@paperclipai/server src/services/execution-blocker-read.test.ts > execution blocker PostgreSQL read projection > skips deep verification queries for resolved history and non-legacy holds while keeping single-issue ownership on UNION ALL",
-   "error": "AssertionError: expected [ { …(#) }, { …(#) }, { …(#) }, …(#) ] to have a length of # but got #"
+   "error": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(3) ] to have a length of 5 but got 6"
   },
   {
    "title": "@paperclipai/server src/services/heartbeat/task-context.test.ts > prepareHeartbeatTaskContext overlap and redundant-read elimination > overlaps Wave 1 wake comments, Wave 2 conversation confirmations, and trailing secret redaction in a single wave and skips getAncestors when parentId is null",
@@ -392,23 +392,23 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/assigned-mcp-tools-cache.test.ts > shared assigned tool catalogs > handles missing parametersSchema with a deeply frozen default schema and preserves work-mode overlong description filtering",
-   "error": "AssertionError: expected [ …(#) ] to deeply equal [ …(#) ]"
+   "error": "AssertionError: expected [ …(3) ] to deeply equal [ …(2) ]"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/assigned-mcp-tools.test.ts > assigned MCP runner tools > delivers on demand when one description exceeds the runner's contract limit, and keeps that tool callable",
-   "error": "AssertionError: expected [ 'app_app_read_ad#bc#c#a#b', …(#) ] to deeply equal [ …(#) ]"
+   "error": "AssertionError: expected [ 'app_app_read_ad8bc11c8a7b', …(2) ] to deeply equal [ …(2) ]"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > expires obsolete objects without clearing an open conversation or its exact lease backup",
-   "error": "AssertionError: expected +# to be # // Object.is equality"
+   "error": "AssertionError: expected +0 to be 1 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > keeps a resumable run pin when an interrupted backup is retired",
-   "error": "AssertionError: expected +# to be # // Object.is equality"
+   "error": "AssertionError: expected +0 to be 1 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > keeps deleted-source objects unchanged during a retention dry run",
-   "error": "AssertionError: expected +# to be # // Object.is equality"
+   "error": "AssertionError: expected +0 to be 1 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > refuses publication after a pending upload was retired without demoting the current backup",
@@ -416,11 +416,11 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > retains an in-flight pending upload and removes it once its owner settles",
-   "error": "AssertionError: expected +# to be # // Object.is equality"
+   "error": "AssertionError: expected +0 to be 1 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > retains live work and retries an uncertain object deletion through the existing startup retention pass",
-   "error": "AssertionError: expected +# to be # // Object.is equality"
+   "error": "AssertionError: expected +0 to be 1 // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-harness-backup-storage.integration.test.ts > durable native provider backups > reuses a sequentially admitted closure and releases it only after the last stopped checkpoint retires",
@@ -428,11 +428,11 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-never-opened-run.integration.test.ts > follow-ups after a run that never opened its session > keeps the refusal when the proof has a gap: no controller record",
-   "error": "AssertionError: expected '#' to be '#' // Object.is equality"
+   "error": "AssertionError: expected '48323229-5189-4939-9f87-ff4598ddd3cd' to be 'a1c1ad81-f430-4c86-964c-15ff9b344cde' // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-never-opened-run.integration.test.ts > follow-ups after a run that never opened its session > never skips a refused run that may have started a turn: process id",
-   "error": "AssertionError: expected '#' to be '#' // Object.is equality"
+   "error": "AssertionError: expected '920b0da2-240d-404e-80f3-d0ad81ff67b3' to be '7ea2c677-7a14-4199-93b6-181e254c9bb0' // Object.is equality"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-resume-refused-continuation.integration.test.ts > native run whose environment refuses to resume its saved session > continues in a new run when the sandbox check itself refuses the interrupted start (Runner: started)",
@@ -444,15 +444,15 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-runner-restart-preparation.integration.test.ts > native runner restart recovery: preparation > reconciles the drained remote backend with cancelled task",
-   "error": "AssertionError: expected { done: true, commands: +#, …(#) } to match object { commands: +#, …(#) }"
+   "error": "AssertionError: expected { done: true, commands: +0, …(2) } to match object { commands: +0, …(2) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-runner-restart-preparation.integration.test.ts > native runner restart recovery: preparation > reconciles the drained remote backend with provider event",
-   "error": "AssertionError: expected { done: true, commands: +#, …(#) } to match object { commands: +#, …(#) }"
+   "error": "AssertionError: expected { done: true, commands: +0, …(2) } to match object { commands: +0, …(2) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-runner-restart-preparation.integration.test.ts > native runner restart recovery: preparation > reconciles the drained remote backend with recover",
-   "error": "AssertionError: expected { done: true, commands: +#, …(#) } to match object { commands: +#, …(#) }"
+   "error": "AssertionError: expected { done: true, commands: +0, …(2) } to match object { commands: +0, …(2) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > native startup restart detachment > detaches a remote sandbox run for restart when the local runtime API listener closes during shutdown",
@@ -460,15 +460,15 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > native warm session supervision > closes idle warm sessions of different agents in parallel and one at a time within an agent",
-   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called once, but got 0 times"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > native warm session supervision > composes remote warm ownership with real DB successor leases and current-run collection: claim-remove-entry",
-   "error": "AssertionError: expected { …(#) } to match object { …(#) }"
+   "error": "AssertionError: expected { …(10) } to match object { …(2) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > remote provider pack manifest > accepts a fully digested pack and rejects artifact tampering",
-   "error": "AssertionError: promise rejected \"AssertionError: expected # to be les… { …(#) }\" instead of resolving"
+   "error": "AssertionError: promise rejected \"AssertionError: expected 120000 to be les… { …(4) }\" instead of resolving"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > remote provider pack manifest > uses the bundled Linux image authority for remote opencode-new-durable without controller overrides",
@@ -484,7 +484,7 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > remote provider pack manifest > uses the bundled Linux image authority for remote opencode-new-durable-publish-failed without controller overrides",
-   "error": "AssertionError: expected \"vi.fn()\" to not be called at all, but actually been called # times"
+   "error": "AssertionError: expected \"vi.fn()\" to not be called at all, but actually been called 1 times"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > remote provider pack manifest > uses the bundled Linux image authority for remote opencode-new-durable-reset without controller overrides",
@@ -656,27 +656,27 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: resumed-other-sandbox",
-   "error": "AssertionError: promise rejected \"NativePredecessorRetirementUnprovenError: … { …(#) }\" instead of resolving"
+   "error": "AssertionError: promise rejected \"NativePredecessorRetirementUnprovenError: … { …(3) }\" instead of resolving"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > uses a task-only acpx driver with a prior description for undefined without exposing Core paths or transferring the agent home",
-   "error": "AssertionError: expected { provider: 'acpx', …(#) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
+   "error": "AssertionError: expected { provider: 'acpx', …(34) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > uses a task-only codex driver with a prior description for previous-task without exposing Core paths or transferring the agent home",
-   "error": "AssertionError: expected { provider: 'codex', …(#) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
+   "error": "AssertionError: expected { provider: 'codex', …(25) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > uses a task-only codex driver with a prior description for task without exposing Core paths or transferring the agent home",
-   "error": "AssertionError: expected { provider: 'codex', …(#) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
+   "error": "AssertionError: expected { provider: 'codex', …(25) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > uses a task-only codex driver with a prior description for undefined without exposing Core paths or transferring the agent home",
-   "error": "AssertionError: expected { provider: 'codex', …(#) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
+   "error": "AssertionError: expected { provider: 'codex', …(25) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > uses a task-only opencode driver with a prior description for undefined without exposing Core paths or transferring the agent home",
-   "error": "AssertionError: expected { provider: 'opencode', …(#) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
+   "error": "AssertionError: expected { provider: 'opencode', …(25) } to match object { Object (prepareLaunch, runnerProcessLauncher, ...) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-warm-remote-lease-reuse.test.ts > executePaperclipNativeSession remote sandbox provider-lease warm attach > hits fast path when Turn 2 gets a new environment_leases id for the same providerLeaseId, rebinds remote runner and checkpoint stamp, and falls back on refreshTools",
@@ -684,35 +684,35 @@
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/remote-launch-assets.test.ts > transfers only missing or changed skills when a retained Runner proves the full digest",
-   "error": "AssertionError: expected \"vi.fn()\" to be called # times, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 2 times"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/runner-api.integration.test.ts > runner API against real HTTP routes > recovers completed hire_agent receipts without repeating the write",
-   "error": "AssertionError: expected { ok: false, status: #, …(#) } to match object { ok: true, status: Any<Number>, …(#) }"
+   "error": "AssertionError: expected { ok: false, status: 422, …(4) } to match object { ok: true, status: Any<Number>, …(1) }"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/runner-tool-query-budget.integration.test.ts > runner tool query budget > authorizes the bind from its own rows instead of re-reading them",
-   "error": "AssertionError: /from \"agents\" where \"agents\"\\.\"id\" = \\$#/: expected [ Array(#) ] to deeply equal []"
+   "error": "AssertionError: /from \"agents\" where \"agents\"\\.\"id\" = \\$1/: expected [ Array(1) ] to deeply equal []"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/runner-tool-query-budget.integration.test.ts > runner tool query budget > binds a task comment before its receipt, before dispatch, and after the response",
-   "error": "AssertionError: expected [ …(#) ] to have a length of # but got #"
+   "error": "AssertionError: expected [ …(4) ] to have a length of 3 but got 4"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/runner-tool-query-budget.integration.test.ts > runner tool query budget > does not re-bind a saved API read before its immediately granted capture slot",
-   "error": "AssertionError: expected [ …(#) ] to have a length of # but got #"
+   "error": "AssertionError: expected [ …(3) ] to have a length of 2 but got 3"
   },
   {
    "title": "@paperclipai/shared src/app-definitions.test.ts > AppDefinition catalog > requires only reviewed provider or safety-boundary configuration on the default path",
-   "error": "AssertionError: expected [ …(#) ] to deeply equal [ …(#) ]"
+   "error": "AssertionError: expected [ …(32) ] to deeply equal [ …(28) ]"
   },
   {
    "title": "@paperclipai/shared src/app-definitions.test.ts > AppDefinition catalog > separates GitHub tools from the review bot without changing the provider identity",
-   "error": "AssertionError: expected [ 'managed', 'mcp-key', …(#) ] to deeply equal [ 'managed', 'mcp-key' ]"
+   "error": "AssertionError: expected [ 'managed', 'mcp-key', …(1) ] to deeply equal [ 'managed', 'mcp-key' ]"
   },
   {
    "title": "@paperclipai/ui src/adapters/paperclip-runner/index.test.ts > paperclip runner transcript projection > deduplicates mid-turn progress snapshots that reuse the streamed delta itemId",
-   "error": "AssertionError: expected [ { kind: 'assistant', …(#) } ] to deeply equal []"
+   "error": "AssertionError: expected [ { kind: 'assistant', …(4) } ] to deeply equal []"
   },
   {
    "title": "@paperclipai/ui src/components/MarkdownBody.test.tsx > MarkdownBody > linkifies plain internal issue paths in markdown text",
@@ -724,7 +724,7 @@
   },
   {
    "title": "@paperclipai/ui src/components/MobileBottomNav.test.tsx > MobileBottomNav > counts a large chat list in one pass in coordinator navigation",
-   "error": "AssertionError: expected undefined to be 'Chat, # unread conversations' // Object.is equality"
+   "error": "AssertionError: expected undefined to be 'Chat, 500 unread conversations' // Object.is equality"
   },
   {
    "title": "@paperclipai/ui src/components/MobileBottomNav.test.tsx > MobileBottomNav > tracks cached unread conversations on the coordinator Chat tab",
@@ -740,7 +740,7 @@
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread Paperclip Runner queue > keeps a chat follow-up in the conversation while its previous turn finishes",
-   "error": "AssertionError: expected <div …(#)>…(#)</div> to be null"
+   "error": "AssertionError: expected <div …(2)>…(2)</div> to be null"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread live transcript > keeps the transcript mounted through run settle until the settled turn renders (PAP-462 B4)",
@@ -752,11 +752,11 @@
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread live transcript > renders one native turn while its completion comment refresh is delayed: done",
-   "error": "AssertionError: expected <div class=\"w-full\" …(#)>…(#)</div> to be null"
+   "error": "AssertionError: expected <div class=\"w-full\" …(3)>…(1)</div> to be null"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread live transcript > renders one native turn while its completion comment refresh is delayed: yielded",
-   "error": "AssertionError: expected <div class=\"w-full\" …(#)>…(#)</div> to be null"
+   "error": "AssertionError: expected <div class=\"w-full\" …(3)>…(1)</div> to be null"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread live transcript > surfaces the live runtime status while no transcript has streamed yet",
@@ -892,11 +892,11 @@
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > keeps report fallbacks behind complete terminal history (streamed, mobile=false)",
-   "error": "AssertionError: expected <a …(#)>…(#)</a> to be null // Object.is equality"
+   "error": "AssertionError: expected <a …(3)>…(2)</a> to be null // Object.is equality"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > keeps report fallbacks behind complete terminal history (streamed, mobile=true)",
-   "error": "AssertionError: expected <a …(#)>…(#)</a> to be null // Object.is equality"
+   "error": "AssertionError: expected <a …(3)>…(2)</a> to be null // Object.is equality"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > keeps runner layout during admission and native transcripts scoped to native runs",
@@ -936,15 +936,15 @@
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > recomputes a runner turn when only the message channel changes",
-   "error": "AssertionError: expected <div class=\"w-full\" …(#)>…(#)</div> to be null"
+   "error": "AssertionError: expected <div class=\"w-full\" …(3)>…(1)</div> to be null"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > removes only the final repeated progress across steering segments",
-   "error": "AssertionError: expected [] to have a length of # but got +#"
+   "error": "AssertionError: expected [] to have a length of 1 but got +0"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > renders only an authorized terminal response-wake answer: persisted_response_comment",
-   "error": "AssertionError: expected <div class=\"w-full\" …(#)>…(#)</div> to have a length of +# but got #"
+   "error": "AssertionError: expected <div class=\"w-full\" …(3)>…(1)</div> to have a length of +0 but got 1"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > TaskChatThread runtime transcript selection > shows a refused /swarm in its own plain words, without its code or a Retry",
@@ -972,11 +972,11 @@
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > fast-response causal ordering and queued-tray visibility > keeps fast-response receipts directly after their source comment and ahead of the run turn even when the source comment anchors later at run start or drains after a previous turn",
-   "error": "AssertionError: expected [ 'comment-spell', …(#) ] to deeply equal [ 'comment-spell', …(#) ]"
+   "error": "AssertionError: expected [ 'comment-spell', …(5) ] to deeply equal [ 'comment-spell', …(5) ]"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > fast-response causal ordering and queued-tray visibility > keeps progress and final comments together with the work below the last answer",
-   "error": "AssertionError: expected <a …(#)>…(#)</a>"
+   "error": "AssertionError: expected <a …(3)>…(2)</a>"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > historical legacy system status > keeps the latest failure actionable after hiding earlier errors",
@@ -984,23 +984,23 @@
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > historical legacy system status > replaces old failure and wait notices when a new attempt succeeds, regardless of fetch order",
-   "error": "AssertionError: expected 'Worked#s · # toolSystem update· Old …' to contain 'Run failed'"
+   "error": "AssertionError: expected 'Worked29s · 1 toolSystem update· Old …' to contain 'Run failed'"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > historical native system status > removes failures, stops, waits and stored notices on cancelled tasks (streamlined=false)",
-   "error": "AssertionError: expected 'USUserPlease keep this message.#:# …' not to contain 'Run cancelled'"
+   "error": "AssertionError: expected 'USUserPlease keep this message.10:00 …' not to contain 'Run cancelled'"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > historical native system status > removes failures, stops, waits and stored notices on cancelled tasks (streamlined=true)",
-   "error": "AssertionError: expected 'USUserPlease keep this message.#:# …' not to contain 'Run cancelled'"
+   "error": "AssertionError: expected 'USUserPlease keep this message.10:00 …' not to contain 'Run cancelled'"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > historical native system status > removes failures, stops, waits and stored notices on done tasks (streamlined=false)",
-   "error": "AssertionError: expected 'USUserPlease keep this message.#:# …' not to contain 'Run cancelled'"
+   "error": "AssertionError: expected 'USUserPlease keep this message.10:00 …' not to contain 'Run cancelled'"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > historical native system status > removes failures, stops, waits and stored notices on done tasks (streamlined=true)",
-   "error": "AssertionError: expected 'USUserPlease keep this message.#:# …' not to contain 'Run cancelled'"
+   "error": "AssertionError: expected 'USUserPlease keep this message.10:00 …' not to contain 'Run cancelled'"
   },
   {
    "title": "@paperclipai/ui src/components/TaskChatThread.test.tsx > keeps an existing legacy thread's responder mounted with clock offset -300000",
@@ -1096,7 +1096,7 @@
   },
   {
    "title": "@paperclipai/ui src/components/task-chat/TaskChatComposer.lazy.test.tsx > TaskChatComposer lazy MarkdownEditor shell > defers idle MarkdownEditor load on /chats/:agentRef until Conversation messages paints, while still upgrading immediately on focus",
-   "error": "AssertionError: expected # to be +# // Object.is equality"
+   "error": "AssertionError: expected 1 to be +0 // Object.is equality"
   },
   {
    "title": "@paperclipai/ui src/components/task-chat/TaskChatComposer.lazy.test.tsx > TaskChatComposer lazy MarkdownEditor shell > defers upgrade during active IME composition, blocks keyCode 229 / readOnly submit, and upgrades on compositionend",
@@ -1108,7 +1108,7 @@
   },
   {
    "title": "@paperclipai/ui src/components/task-chat/TaskChatComposer.lazy.test.tsx > TaskChatComposer lazy MarkdownEditor shell > keeps the lightweight textarea shell on /chats/:agentRef frame 0 even when agent chat paint already latched earlier",
-   "error": "AssertionError: expected # to be +# // Object.is equality"
+   "error": "AssertionError: expected 1 to be +0 // Object.is equality"
   },
   {
    "title": "@paperclipai/ui src/components/task-chat/TaskChatComposer.lazy.test.tsx > TaskChatComposer lazy MarkdownEditor shell > renders an interactive composer immediately before MarkdownEditor loads, preserves typed draft across upgrade, and transfers focus",
@@ -1136,15 +1136,15 @@
   },
   {
    "title": "@paperclipai/ui src/components/task-chat/transcript-adapter.test.ts > splitTranscriptAtAnchors > assigns each boundary and its following entries to the next segment",
-   "error": "AssertionError: expected [ #, +#, +#, # ] to deeply equal [ #, #, # ]"
+   "error": "AssertionError: expected [ 1, +0, +0, 3 ] to deeply equal [ 1, 2, 1 ]"
   },
   {
    "title": "@paperclipai/ui src/components/transcript/native-run-events.test.ts > nativeRunEventsToTranscript > projects provider-neutral messages, tools, usage, and the final reply",
-   "error": "AssertionError: expected [ { kind: 'assistant', …(#) }, …(#) ] to deeply equal [ ObjectContaining{…}, …(#) ]"
+   "error": "AssertionError: expected [ { kind: 'assistant', …(8) }, …(5) ] to deeply equal [ ObjectContaining{…}, …(4) ]"
   },
   {
    "title": "@paperclipai/ui src/components/transcript/useLiveRunTranscripts.test.tsx > useLiveRunTranscripts abort lifecycle > still arms first-subscription catch-up when a tab mounts hidden before becoming visible",
-   "error": "AssertionError: expected \"log\" to not be called at all, but actually been called # times"
+   "error": "AssertionError: expected \"log\" to not be called at all, but actually been called 1 times"
   },
   {
    "title": "@paperclipai/ui src/context/LiveUpdatesProvider.fanout.test.ts > ambient invalidation lane > spaces the company-wide key [\"issues\",\"company-1\",\"descendants\",\"11111111-1111-4111-8111-111111111111\"]",
@@ -1152,11 +1152,11 @@
   },
   {
    "title": "@paperclipai/ui src/context/LiveUpdatesProvider.mention-pool.test.ts > LiveUpdatesProvider @task mention pool > refetches active compact index mention-pool observers even when inactive base mention-pool cache exists",
-   "error": "AssertionError: expected \"vi.fn()\" to be called # times, but got # times"
+   "error": "AssertionError: expected \"vi.fn()\" to be called 2 times, but got 1 times"
   },
   {
    "title": "@paperclipai/ui src/hooks/useUpdateIssueMutation.test.tsx > useUpdateIssueMutation > lists active subtask titles and status icons without IDs or links before cancellation",
-   "error": "AssertionError: expected [ 'Backlog', 'Todo', …(#) ] to deeply equal [ 'Backlog', 'Todo', …(#) ]"
+   "error": "AssertionError: expected [ 'Backlog', 'Todo', …(3) ] to deeply equal [ 'Backlog', 'Todo', …(3) ]"
   },
   {
    "title": "@paperclipai/ui src/hooks/useUpdateIssueMutation.test.tsx > useUpdateIssueMutation > omits blocker task IDs from stalled review icon labels and hover titles",
@@ -1168,7 +1168,7 @@
   },
   {
    "title": "@paperclipai/ui src/lib/issue-filters.test.ts > issue filters > keeps agent-created board handoffs visible by default when scope is set",
-   "error": "AssertionError: expected [ Array(#) ] to deeply equal [ 'handoff' ]"
+   "error": "AssertionError: expected [ Array(3) ] to deeply equal [ 'handoff' ]"
   },
   {
    "title": "@paperclipai/ui src/pages/AgentChat.perf.test.tsx > /chats duplicate read elimination, instant thread switch, and compact mention/task queries > coalesces pointerDown -> onSelect -> AgentChat render warmups to 1x chat-bootstrap per thread across A -> B -> C switches and suppresses window-focus refetches",
@@ -1256,11 +1256,11 @@
   },
   {
    "title": "@paperclipai/ui src/pages/AgentChat.warm-persisted-paint.test.tsx > AgentChat warm persisted-cache instant paint and fail-closed security > renders conversation messages and composer immediately on warm reload while /api/health, /api/auth/get-session, and /by-prefix/.../bootstrap are all still pending",
-   "error": "AssertionError: expected <div …(#)><p …(#)></p></div> to be null"
+   "error": "AssertionError: expected <div …(3)><p …(1)></p></div> to be null"
   },
   {
    "title": "@paperclipai/ui src/pages/CorePagesReadiness.test.tsx > Core pages content readiness gates > AgentChats gates readiness across loading, settled data, terminal error, disabled chat, and missing company",
-   "error": "AssertionError: expected { blockingCount: +#, …(#) } to match object { contentCount: #, …(#) }"
+   "error": "AssertionError: expected { blockingCount: +0, …(3) } to match object { contentCount: 1, …(1) }"
   },
   {
    "title": "@paperclipai/ui src/pages/CorePagesReadiness.test.tsx > Core pages content readiness gates > AgentChats keeps gate pending across reconnecting, primary.loading, resolvingRecent, and entryPath redirect",
@@ -1268,7 +1268,7 @@
   },
   {
    "title": "@paperclipai/ui src/pages/InboxSwitchPerf.test.tsx > Inbox large-list mount, view switch, and order-commit budgets > renders 120 real rows in a single pass with zero eager Radix tooltips and zero duplicate auxiliary refetches",
-   "error": "AssertionError: expected # to be less than or equal to #"
+   "error": "AssertionError: expected 600 to be less than or equal to 240"
   },
   {
    "title": "@paperclipai/ui src/pages/IssueDetail.conversationBootstrapFirstPaint.test.tsx > TaskDetailSurface conversationMode hard-load bootstrap first paint and zero redundant refetches > renders Conversation messages on frame 0 with zero skeleton frames and fires zero redundant issue/comments/activity/runs refetches during the fresh bootstrap window",
@@ -1276,19 +1276,19 @@
   },
   {
    "title": "@paperclipai/ui src/pages/IssueDetail.conversationRequestBudget.test.tsx > IssueDetail conversationMode secondary query gating and post-paint deferral > in conversationMode with an active run, fetches queued-comments immediately without waiting for post-paint settle",
-   "error": "AssertionError: expected [ Array(#) ] to deeply equal []"
+   "error": "AssertionError: expected [ Array(1) ] to deeply equal []"
   },
   {
    "title": "@paperclipai/ui src/pages/IssueDetail.conversationRequestBudget.test.tsx > IssueDetail conversationMode secondary query gating and post-paint deferral > in conversationMode, gates task-only tree-holds off permanently and defers secondary per-issue endpoints until after post-paint settle",
-   "error": "AssertionError: expected [ Array(#) ] to deeply equal []"
+   "error": "AssertionError: expected [ Array(1) ] to deeply equal []"
   },
   {
    "title": "[chromium] › tests/e2e/agent-chat-sessions-navigation.spec.ts › Coordinator agent switching preserves drafts and opens one conversation only on send",
-   "error": "Error: expect(locator).toBeVisible() failed"
+   "error": "Error: expect(locator).toBeVisible() failed | Error: element(s) not found"
   },
   {
    "title": "[chromium] › tests/e2e/agent-chat-sessions-navigation.spec.ts › chat list row kebab menu sits left of the pin and opens the agent configuration page",
-   "error": "Test timeout of #ms exceeded."
+   "error": "Test timeout of 120000ms exceeded. | Error: apiRequestContext.get: Target page, context or browser has been closed"
   },
   {
    "title": "[chromium] › tests/e2e/agent-chat-sessions-navigation.spec.ts › secondary chat navigation preserves layout, unique conversations, history, and drafts",
@@ -1296,7 +1296,7 @@
   },
   {
    "title": "[chromium] › tests/e2e/announcement-first-session.spec.ts › Announcement well (N-13) › Slack stays hidden until both an idle return and real task creation",
-   "error": "Error: expect(locator).toHaveAttribute(expected) failed"
+   "error": "Error: expect(locator).toHaveAttribute(expected) failed | Error: element(s) not found"
   },
   {
    "title": "[chromium] › tests/e2e/conference-room-typing-intro.spec.ts › Chat launch after onboarding wizard › a Cloud-provisioned company opens its first chat through the starter model",
@@ -1340,19 +1340,19 @@
   },
   {
    "title": "src/control-plane/durable-prp-control-plane.test.ts > DurablePrpControlPlane > reports an oversized semantic result without exposing its content or redispatching",
-   "error": "AssertionError: expected { persistenceFailed: false, …(#) } to match object { persistenceFailed: true, …(#) }"
+   "error": "AssertionError: expected { persistenceFailed: false, …(3) } to match object { persistenceFailed: true, …(1) }"
   },
   {
    "title": "src/drivers/acpx/antigravity-auth.test.ts > Antigravity setup-only Google authentication (agy acp --login) > relays a validated callback URL to agy acp --login, converts the CLI token to canonical acp_token.json, and caches verification",
-   "error": "AssertionError: expected { PATH: '/usr/bin:/bin', …(#) } to match object { …(#) }"
+   "error": "AssertionError: expected { PATH: '/usr/bin:/bin', …(12) } to match object { …(5) }"
   },
   {
    "title": "src/drivers/acpx/antigravity-models.test.ts > Antigravity prompt-free account model discovery > returns account models from agy acp session/new after process retirement with no ambient auth",
-   "error": "AssertionError: expected { …(#) } to match object { detached: true, env: { …(#) } }"
+   "error": "AssertionError: expected { …(4) } to match object { detached: true, env: { …(4) } }"
   },
   {
    "title": "src/drivers/acpx/antigravity-swarm-route.test.ts > Antigravity swarm route selection > launches on the CLI's own default channel unless the deployment pins stable, with private state and log, self-update off and no registry credentials",
-   "error": "AssertionError: expected { HOME: '/private/home', …(#) } to deeply equal { HOME: '/private/home', …(#) }"
+   "error": "AssertionError: expected { HOME: '/private/home', …(3) } to deeply equal { HOME: '/private/home', …(3) }"
   },
   {
    "title": "src/drivers/opencode/mcp-bridge.test.ts > repeated identical tool input rejections > corrects the second identical rejection with the expected properties and stops the third",
@@ -1360,7 +1360,7 @@
   },
   {
    "title": "src/drivers/re2-schema-patterns.test.ts > compacts tools/list schemas below agy's MCP budget while preserving property names, enum/const literals, and full call validation",
-   "error": "AssertionError: expected # to be less than #"
+   "error": "AssertionError: expected 36760 to be less than 36500"
   },
   {
    "title": "the CLI route pins Google's 1.5.19 archives for macOS and both Linux targets",
@@ -1373,238 +1373,275 @@
  ],
  "intermittent": [
   {
+   "title": "@paperclipai/adapter-utils src/sandbox-callback-bridge-request-commands.fork.integration.test.ts > what a request on the file bridge costs in commands > one after the other: a read costs a poll and a write, and the queue is empty after each",
    "file": "packages/adapter-utils/src/sandbox-callback-bridge-request-commands.fork.integration.test.ts",
-   "title": "a read costs a poll and a write",
    "error": "AssertionError: expected [ 'poll', 'write', 'poll', …(#) ] to deeply equal [ 'poll', 'write', 'poll', …(#) ]",
+   "at": "expect(bridge.spent()).toEqual([\"poll\", \"write\", \"poll\", \"write\", …",
    "since": "2026-12-22",
-   "seen": "the cut's own run 51223510889"
+   "seen": "51135696833, 51140058580, 51143370653, 51146776667 and 3 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/issue-agent-participation-candidates-perf.test.ts > issue-agent-participation-candidates perf & parity > avoids per-issue lateral storms across mid-volume updated, priority-boundary, and >3000 datasets while preserving exact parity",
    "file": "server/src/__tests__/issue-agent-participation-candidates-perf.test.ts",
-   "title": "avoids per-issue lateral storms",
    "error": "AssertionError: expected [ …(#) ] to include 'activity_log_company_agent_issue_idx'",
+   "at": "expect(usedIndexes).toContain(\"activity_log_company_agent_issue_…",
    "since": "2026-12-22",
-   "seen": "the cut's own run 51223510889"
+   "seen": "51034799339, 51037556169, 51049228121, 51049316943 and 166 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a conversation lost only when the program starts: the person reads that the last turn could not be saved, where that is so (true)",
    "file": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts",
-   "title": "a conversation lost only when the program starts",
    "error": "AssertionError: [\"native_session_recovery_failed: resume_failed\",\"native_session_interrupted\"]: expected 'failed' to be 'succeeded' // Object.is equality",
+   "at": "expect(next!.row.status, JSON.stringify([next!.row.error, next!.…",
    "since": "2026-12-22",
-   "seen": "the cut's own run 51223510889"
+   "seen": "51078967948, 51081191858, 51096346980, 51107699574 and 39 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/warm-turn-prepare-cache.test.ts > WarmTurnPrepareCache fail-closed validation and fast path > caches Turn 1 cold prepare and hits in <50ms on Turn 2 while skipping heavy subsystems",
    "file": "server/src/__tests__/warm-turn-prepare-cache.test.ts",
-   "title": "caches Turn 1 cold prepare",
    "error": "AssertionError: expected # to be less than #",
-   "at": "expect(turn2.elapsedMs).toBeLessThan(150)",
+   "at": "expect(turn2.elapsedMs).toBeLessThan(150);",
    "since": "2026-12-22",
-   "seen": "the cut's own run 51223510889"
+   "seen": "51064415342, 51124715550, 51140058580, 51223510889"
   },
   {
+   "title": "@paperclipai/server src/services/heartbeat/recovery.test.ts > heartbeat recovery module ownership > sweeps fresh plugin task pending_cleanup leases ahead of older capped leases without waiting for backoff",
    "file": "server/src/services/heartbeat/recovery.test.ts",
-   "title": "sweeps fresh plugin task pending_cleanup",
    "error": "AssertionError: expected '#' to be '#' // Object.is equality",
-   "at": "expect(retriedIds[0]).toBe(freshId)",
+   "at": "expect(retriedIds[0]).toBe(freshId);",
    "since": "2026-12-22",
-   "seen": "the cut's own run 51223510889"
+   "seen": "51034799339, 51037556169, 51049316943, 51049511796 and 138 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts > native runner restart recovery: checkpoint-cost > keeps checkpoint SQL independent of streamed output volume with a real Postgres writer",
    "file": "server/src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts",
-   "title": "keeps checkpoint SQL independent",
    "error": "AssertionError: expected # to be greater than #",
-   "at": "expect(checkpointWrites).toBeGreaterThan(0)",
+   "at": "expect(checkpointWrites).toBeGreaterThan(0); // The collector …",
    "since": "2026-12-22",
-   "seen": "the cut's own run 51223510889"
+   "seen": "51077412210, 51092367530, 51092472242, 51092625564 and 107 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts > the GitHub bridge of a run that has ended > lets the server's stop of the box through at its first try, and the waiting message starts",
    "file": "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
-   "title": "lets the server's stop of the box through at its first try, and the waiting message starts",
    "error": "AssertionError: expected [ 'failed', +# ] to deeply equal [ 'succeeded', # ]",
+   "at": "{ timeout: 120_000, interval: 500 }).toEqual([\"succeeded\", 1]);",
    "since": "2026-12-23",
-   "seen": "#3764, #3776, #3760"
+   "seen": "51243787969, 51250901809, 51257187077"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts > the next run after setup failed > the server's own next run answers in a new conversation when the unsaved folder stays behind",
    "file": "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
-   "title": "the server's own next run answers in a new conversation when the unsaved folder stays behi",
    "error": "AssertionError: expected '#' not to be '#' // Object.is equality",
-   "at": "expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id)",
+   "at": "expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id);",
    "since": "2026-12-23",
-   "seen": "the plain line under load, 1 of 10; #3645, #3760"
+   "seen": "51193709655, 51198022179, 51243787969"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > holds only a bounded number of 40 large results while the file store is late, and answers the others at once",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "title": "holds only a bounded number of 40 large results while the file store is late, and answers ",
    "error": "to have a length of # but got",
-   "at": "expect(ran).toHaveLength(count)",
+   "at": "await vi.waitFor(() => expect(ran).toHaveLength(count), { timeou…",
    "since": "2026-12-23",
-   "seen": "the plain line, 8 of 8 rounds: the test's own time limit, so the numbers in the error vary; repair is written"
+   "seen": "51192781793, 51193012693, 51193709655, 51200747518 and 12 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > holds only a bounded number of 40 large results while the file store is late, and answers the others at once",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "title": "holds only a bounded number of 40 large results while the file store is late, and answers ",
    "error": "{ held: #, uploads: # } to deeply equal { held: #, uploads: # }",
-   "at": "expect({ held: held(), uploads: store.upl",
+   "at": "await vi.waitFor(() => expect({ held: held(), uploads: store.upl…",
    "since": "2026-12-23",
-   "seen": "the plain line, 8 of 8 rounds: the test's own time limit, so the numbers in the error vary; repair is written"
+   "seen": "51250901809"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts > a large result of a completed tool call > saves the results of one company while another company's burst fills its own share",
    "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
-   "title": "saves the results of one company while another company's burst fills its own share",
    "error": "{ held: # } to deeply equal { held: # }",
-   "at": "expect({ held: held() }).toEqual({ held:",
+   "at": "await vi.waitFor(() => expect({ held: held() }).toEqual({ held: …",
    "since": "2026-12-23",
-   "seen": "the plain line, 8 of 8 rounds: the test's own time limit, so the numbers in the error vary; repair is written"
+   "seen": "51192781793, 51193012693, 51193709655, 51200747518 and 15 more"
   },
   {
+   "title": "@paperclipai/adapter-utils src/sandbox-callback-bridge-request-commands.fork.integration.test.ts > what a request on the file bridge costs in commands > one after the other: a write is read once more, by one command, and the queue is empty after each",
    "file": "packages/adapter-utils/src/sandbox-callback-bridge-request-commands.fork.integration.test.ts",
-   "title": "one after the other: a write is read once more, by one command, and the queue is empty aft",
    "error": "AssertionError: expected [ 'poll', 'read', 'write', …(#) ] to deeply equal [ 'poll', 'read', 'write', …(#) ]",
+   "at": "expect(bridge.spent()).toEqual(words.flatMap(() => [\"poll\", \"read\"…",
    "since": "2026-12-23",
-   "seen": "#3790, #3760: the last write is counted late"
+   "seen": "51133520302, 51186738237, 51193012693, 51214742365 and 1 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/photon/channel.integration.test.ts > iMessage Photon channel control plane > a lost active-reconnect retirement reply preserves queued Photon admission and idempotent retry",
    "file": "server/src/__tests__/photon/channel.integration.test.ts",
-   "title": "a lost active-reconnect retirement reply preserves queued Photon admission and idempotent ",
    "error": "Error: Photon receiver is no longer current",
+   "at": "if (!(await runtimeCallbackEndpoint(tx, endpointId, context, [\"v…",
    "since": "2026-12-23",
-   "seen": "#3645, #3760"
+   "seen": "51072331256, 51243787969"
   },
   {
+   "title": "[fork-parallel] › tests/e2e/back-after-signout.fork.journey.ts › Back shows a kept page at once to the person who is signed in, and to nobody after a sign-out",
    "file": "tests/e2e/back-after-signout.fork.journey.ts",
-   "title": "Back shows a kept page at once to the person who is signed in, and to nobody after a sign-",
    "error": "Error: expect(received).toBe(expected) // Object.is equality",
+   "at": "await expect.poll(() => seen.some(line => line.startsWith(\"text after\")), { timeout: 10_000 }).toBe(true);",
    "since": "2026-12-23",
-   "seen": "#3654, #3790, #3775"
+   "seen": "51118522864, 51240833758"
   },
   {
+   "title": "[chromium] › tests/e2e/disconnect-resilience.spec.ts › a restored title draft cannot overwrite an edit made after its cached base",
    "file": "tests/e2e/disconnect-resilience.spec.ts",
-   "title": "a restored title draft cannot overwrite an edit made after its cached base",
    "error": "Error: expect(locator).toHaveAttribute(expected) failed",
+   "at": "await expect(editor).toHaveAttribute(\"aria-invalid\", \"true\", { timeout: 30_000 });",
    "since": "2026-12-23",
-   "seen": "53 runs"
+   "seen": "51065501172, 51090736059, 51187649715, 51192781793 and 1 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts > a warm owner whose idle close failed",
    "file": "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
-   "title": "a warm owner whose idle close failed",
-   "error": "Error: ENOTEMPTY: directory not empty, rmdir '/tmp/pv-Bb#TkR/t/native-restart-runtime-EgnnVy/idle-close-state/#/runner'",
+   "error": "Error: ENOTEMPTY: directory not empty, rmdir '/tmp/pv-",
    "since": "2026-12-23",
-   "seen": "clean-up of the folder, all cases pass; 9 other runs"
+   "seen": "51243710386"
   },
   {
+   "title": "@paperclipai/server src/__tests__/pause-stops-every-run.integration.test.ts > a Stop that fails on one run still reaches the agent's other runs > a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged run when its terminal write succeeds",
    "file": "server/src/__tests__/pause-stops-every-run.integration.test.ts",
-   "title": "a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged ",
    "error": "AssertionError: expected undefined to match object { …(#) }",
+   "at": "expect(intent).toMatchObject({ ...budgetScope, deliveredAt: expe…",
    "since": "2026-12-23",
-   "seen": "68 other runs"
+   "seen": "51058605870, 51077412210, 51104720738, 51121546593 and 2 more"
   },
   {
+   "title": "@paperclipai/server src/services/peer-ipc.test.ts > peer-ipc multi-process mesh and cross-process run control (embedded Postgres) > cancels a live run owned by Peer B (worker) from Peer A (web) in <50ms after persisting durable DB state",
    "file": "server/src/services/peer-ipc.test.ts",
-   "title": "cancels a live run owned by Peer B (worker) from Peer A (web) in <50ms after persisting du",
    "error": "AssertionError: expected # to be less than #",
-   "at": "expect(abortedAtMs - startedMs).toBeLessThan(50)",
+   "at": "expect(abortedAtMs - startedMs).toBeLessThan(50);",
    "since": "2026-12-23",
-   "seen": "131 other runs"
+   "seen": "51058506893, 51059468205, 51065501172, 51066006023 and 13 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/heartbeat-startup-fresh-dispatch.fork-split.integration.test.ts > queued dispatch during controller startup > claims a new task while another agent's saved messages wait",
    "file": "server/src/__tests__/heartbeat-startup-fresh-dispatch.fork-split.integration.test.ts",
-   "title": "claims a new task while another agent's saved messages wait",
    "error": "Error: Maintenance child shutdown timed out: \":#,\"hostname\":\"runnervmee#he\",\"inProgress\":#,\"violations\":#,\"kinds\":{\"wake_request_deferred\":{\"gone\":#,\"alive\":#,\"",
+   "at": "return await Promise.race([promise, delay(ms, undefined, { signal:…",
    "since": "2026-12-23",
-   "seen": "6 of 6 alone; 23 other runs"
+   "seen": "51070656432, 51243710386"
   },
   {
+   "title": "@paperclipai/adapter-utils src/sandbox-callback-bridge-request-commands.fork.integration.test.ts > what a request on the file bridge costs in commands > a large request is still read by itself, and arrives whole",
    "file": "packages/adapter-utils/src/sandbox-callback-bridge-request-commands.fork.integration.test.ts",
-   "title": "a large request is still read by itself, and arrives whole",
    "error": "AssertionError: expected [ 'poll', 'size', 'read' ] to deeply equal [ 'poll', 'size', 'read', 'write' ]",
+   "at": "expect(bridge.spent()).toEqual([\"poll\", \"size\", \"read\", \"write\"]);",
    "since": "2026-12-23",
-   "seen": "#3790, #3760: the last write is counted late"
+   "seen": "51243862092"
   },
   {
+   "title": "@paperclipai/server src/__tests__/missing-server-telemetry-emissions.test.ts > missing server telemetry emissions > returns finalizeNativeRun and projectCommittedRun without awaiting emitAgentTaskRun when leaving retryable_failure",
    "file": "server/src/__tests__/missing-server-telemetry-emissions.test.ts",
-   "title": "returns finalizeNativeRun and projectCommittedRun without awaiting",
    "error": "AssertionError: expected 'timed_out' to be 'returned'",
+   "at": "expect(outcome).toBe(\"returned\");",
    "since": "2026-12-23",
-   "seen": "#2174, #2499, #3796: a race against 250 ms"
+   "seen": "51081405333, 51085679827, 51122352218, 51127572734 and 4 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/native-tool-call-limit-continuation.fork.integration.test.ts > the Pi driver's per-run tool-call cap continues the task on the same session (fork) > takes the original Board route when the comment misses the cap commit",
    "file": "server/src/__tests__/native-tool-call-limit-continuation.fork.integration.test.ts",
-   "title": "takes the original Board route when the comment misses the cap commit",
    "error": "AssertionError: expected Set{} to deeply equal Set{",
+   "at": "expect(await deliveredQueuedCommentIds(db, { companyId, issueId, a…",
    "since": "2026-12-23",
-   "seen": "#3326, #3790 with #3792: green on the same commit (144 of 144)"
+   "seen": "51251887516"
   },
   {
+   "title": "@paperclipai/server src/__tests__/budget-policy-write-contention.test.ts > concurrent budget policy writes > saves every policy when several are written for one company at once",
    "file": "server/src/__tests__/budget-policy-write-contention.test.ts",
-   "title": "saves every policy when several are written for one company at once",
    "error": "AssertionError: expected [ { status: 'rejected'",
+   "at": "expect(results.filter(result => result.status === \"rejected\")).toE…",
    "since": "2026-12-23",
-   "seen": "#2344, #2434, #3062, #3790: serialization, 8 tries used up; green on the same commit"
+   "seen": "51034799339, 51050879859, 51053051455, 51056475999 and 20 more"
   },
   {
+   "title": "@paperclipai/ui src/pages/IssueDetail.agentChatPanel.test.tsx > AgentChat desktop side panel toggle > opens the drawer for a saved chat and closes it again",
    "file": "ui/src/pages/IssueDetail.agentChatPanel.test.tsx",
-   "title": "opens the drawer for a saved chat and closes it again",
    "error": "AssertionError: expected '' to contain 'Side panel for",
+   "at": "expect(panelText()).toContain(\"Side panel for PAP-9001\");",
    "since": "2026-12-23",
-   "seen": "51 other runs; #3463: green on the same commit, 6 of 6"
+   "seen": "51037556169, 51068907529, 51085679827, 51107007656 and 8 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts > a restored Boat box loses its idle Runner before suspension > the next turn respects the suspended cut: torn history",
    "file": "server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts",
-   "title": "the next turn respects the suspended cut: torn history",
    "error": "NativePredecessorRetirementUnprovenError: The previous run's session on this sandbox could not be retired (runner_state_identity_mismatch: remote_warm_session_u",
+   "at": "expect(copied, proof).toEqual([\"ready\", \"suspended\"]);",
    "since": "2026-12-23",
-   "seen": "#3774: alone 16 of 16 on the same commit"
+   "seen": "51250406858"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/chat-final-with-own-card.fork.integration.test.ts > the final text of a chat run that makes its own card or ends yielded > an answer waiting for its own new run survives a pause and a resume, carrying the opening",
    "file": "server/src/services/native-runtime/chat-final-with-own-card.fork.integration.test.ts",
-   "title": "an answer waiting for its own new run survives a pause",
    "error": "AssertionError: expected +# to be #",
-   "at": "expect(runs.length + waitingWake).toBe(1)",
+   "at": "expect(runs.length + waitingWake).toBe(1);",
    "since": "2026-12-23",
-   "seen": "the line itself: a pause before the card's run starts (SMA-17649), accepted"
+   "seen": "51053763974, 51053954195, 51066006023, 51068907529 and 9 more"
   },
   {
+   "title": "@paperclipai/server src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts > a moved task's run that its server hands over while it starts, on the real server > H: a start that gave its run to the next server writes no project on it",
    "file": "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts",
-   "title": "H: a start that gave its run to the next server writes no project on it",
    "error": "Error: timed out waiting for the shutdown to hand the run over",
+   "at": "if (Date.now() > deadline) throw new Error(`timed out waiting for …",
    "since": "2026-12-23",
-   "seen": "#3508, #3643, #3525, #3790: under full load only"
+   "seen": "51034799339, 51050879859, 51058605870, 51067098685 and 13 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts > a restored Boat box loses its idle Runner before suspension > the next turn respects the suspended cut: unconfirmed syncOut",
    "file": "server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts",
-   "title": "the next turn respects the suspended cut: unconfirmed syncOut",
    "error": "runner_remote_process_identity_unavailable",
+   "at": "expect(copied, proof).toEqual(fault === \"two lost GETs\" ? …",
    "since": "2026-12-23",
-   "seen": "#3796; the file is red under full load in 3 of 9 full runs of Dec 22 and 23, another case each time"
+   "seen": "51257187077"
   },
   {
+   "title": "@paperclipai/ui src/components/plugin-chat-embed/PluginChatTurnEmbeds.test.tsx > PluginChatTurnEmbeds > mounts only the latest turn live with hostInline context after availability check and collapses earlier turns",
    "file": "ui/src/components/plugin-chat-embed/PluginChatTurnEmbeds.test.tsx",
-   "title": "mounts only the latest turn live with hostInline context after availability check",
    "error": "AssertionError: expected null not to be null",
-   "at": "expect(mountedBrowser).not.toBeNull()",
+   "at": "expect(mountedBrowser).not.toBeNull();",
    "since": "2026-12-23",
-   "seen": "#3808 and #3814, neither touches it"
+   "seen": "51049228121, 51049316943, 51053954195, 51058078981 and 14 more"
   },
   {
+   "title": "@paperclipai/server src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts > warm Pi capture during hand-over > hands over the exact suspended tree: overlap",
    "file": "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
-   "title": "hands over the exact suspended tree: mapped overlap",
-   "error": "Error: Timed out waiting for idle capture",
-   "since": "2026-12-23",
-   "seen": "#3809 (workflow file and scripts only): a time limit under full load"
-  },
-  {
-   "file": "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
-   "title": "hands over the exact suspended tree: overlap",
    "error": "AssertionError: expected [ 'warm', 'suspended' ] to deeply equal [ 'warm' ]",
+   "at": "expect(captures).toEqual(scenario === \"overlap\" ? [\"warm\"] : [\"w…",
    "since": "2026-12-23",
-   "seen": "#3777 (a test only), run 51252992727"
+   "seen": "51252992727"
   },
   {
+   "title": "[fork-parallel] › tests/e2e/back-after-signout.fork.journey.ts › Back shows a kept page at once to the person who is signed in, and to nobody after a sign-out",
    "file": "tests/e2e/back-after-signout.fork.journey.ts",
-   "title": "Back shows a kept page at once to the person who is signed in, and to nobody after a sign-",
    "error": "Error: signed out on the page itself, then left: nothing of the kept page is shown",
+   "at": "expect.soft(seen, `${scenario}: nothing of the kept page is shown`).toEqual([\"returned hidden\"]);",
    "since": "2026-12-23",
-   "seen": "#3627, and two runs of other changes (51243862092)"
+   "seen": "51243862092"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts > run-event coalescing twins",
+   "file": "server/src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts",
+   "error": "Error: runner_prp_terminal_timeout",
+   "at": "}).catch((error) => { throw new Error(`${error instanceof Error ? …",
+   "since": "2026-12-23",
+   "seen": "51053763974, 51064415342, 51073319870, 51097461819 and 2 more"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts > the next run after setup failed > answers the first press of the person in a new conversation when the unsaved folder stays behind",
+   "file": "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
+   "error": "to match object { Object (sessionId) }",
+   "at": "expect(pin).toMatchObject({ sessionId: first.nativeSessionId });",
+   "since": "2026-12-23",
+   "seen": "51200895508"
+  },
+  {
+   "title": "src/live/runnerd-codex-transport.test.ts > refuses a reusable close checkpoint when the local provider snapshot is unreadable",
+   "file": "packages/paperclip-runner/src/live/runnerd-codex-transport.test.ts",
+   "error": "Error: EEXIST: file already exists, mkdir",
+   "at": "await mkdir(providerPath);",
+   "since": "2026-12-22",
+   "seen": "51104720738, 51118522864, 51127572734, 51140767289 and 3 more"
   }
  ],
  "byDesign": [],
