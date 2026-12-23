@@ -3655,8 +3655,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
           // A message a Pause saved is sent once its hold clears. While this hold's saved-work
           // recovery may still clear it, the person is not told to press Retry until it settles.
-          // Fork: nor is one who wrote after a Stop, while the stopped run's files are still being saved.
-          if ((followsStop || parseObject(wake.payload?.executionWait).savedAtPauseStop === true) && holdRecoveryInFlight(current)) return;
+          // Fork: nor is one who wrote after a Stop, while the stopped run's files are still being saved. They can have been saved
+          // since the message was refused above. It has not been tried on them yet: the next pass does that.
+          if ((followsStop || parseObject(wake.payload?.executionWait).savedAtPauseStop === true)
+              && (holdRecoveryInFlight(current) || holdRecoveryInFlight(action))) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
