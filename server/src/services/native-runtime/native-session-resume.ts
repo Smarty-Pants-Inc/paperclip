@@ -23,7 +23,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
-import { lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
+import { archiveWorkAt, lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -701,6 +701,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
   );
   // Fork: the newest state is the one of the run that worked last, not of the run made last. The window sorts plain
   // columns before anything reads a profile or an event.
+  // Physical reads without a receiving run are offline archive and migration checks, not live restores.
+  const archive = input.includeProgressBarrier && !input.currentRunId;
   const recent = db.$with("native_resume_recent").as(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(scope)
     .orderBy(sql`${heartbeatRuns.finishedAt} desc nulls first`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
@@ -716,7 +718,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
       hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
-      workedAt: lastWorkedAt().as("worked_at"),
+      workedAt: (archive ? archiveWorkAt() : lastWorkedAt()).as("worked_at"),
       claimedAt: sql<Date>`coalesce(${lastClaimAt()}, ${heartbeatRuns.createdAt})`.as("claimed_at"),
       begunAnew: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`.as("begun_anew"),
     })
@@ -769,6 +771,13 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
     notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.currentRunId),
       inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES, ...OWN_PROCESS_START_EVENT_TYPES]))))))) : undefined;
+  const madeInTime = sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`;
+  // With an open peer only the newest-made state, made in time, can be used. Recovery must see a
+  // refused barrier, not an empty history that might be mistaken for permission to start fresh.
+  const peerAllows = or(
+    notExists(db.select({ id: progress.id }).from(progress).where(not(inArray(progress.status, terminalStatuses)))),
+    and(sql`${barrier.id} = ${newestMade}`, madeInTime),
+  )!;
   const [run] = await db.with(recent, candidates, progress, barrier)
     .select({
       id: heartbeatRuns.id,
@@ -780,6 +789,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
+      ...(input.includeProgressBarrier && input.currentRunId ? { blockedByOpenPeer: sql<boolean>`not (${peerAllows})` } : {}),
       supersededByFreshContinuation: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
@@ -831,11 +841,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
         eq(barrier.hasCheckpoint, true),
-        or(sql`${barrier.id} = ${newestMade}`,
-          notExists(db.select({ id: progress.id }).from(progress).where(not(inArray(progress.status, terminalStatuses))))),
-        or(sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
-          startsNow && and(isNotNull(barrier.workedAt), startsNow,
-            notExists(db.select({ id: progress.id }).from(progress).where(not(inArray(progress.status, terminalStatuses)))))),
+        peerAllows,
+        or(madeInTime, startsNow && and(isNotNull(barrier.workedAt), startsNow)),
       ]),
       sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,
       sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,

@@ -32,17 +32,26 @@ export function lastWorkedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null>
   return sql<Date | null>`coalesce(${recordedWorkAt(run)}, ${run}.finished_at)`;
 }
 
+/** Offline preservation also reads old successful snapshots with no delivered-turn events. Their coordinator
+ * rows can have been restored in any order. Keep those epochs in their original creation order; a dated turn
+ * still wins over creation, and a failed or stopped attachment still needs its claim. Never used for live admission. */
+export function archiveWorkAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
+  return sql<Date | null>`coalesce(${lastDeliveredTurnAt(run)}, case when ${run}.status = 'succeeded'
+    then ${run}.created_at else coalesce(${lastClaimAt(run)}, ${run}.finished_at) end)`;
+}
+
 /**
  * Whether `otherRunId` worked after `runId`. With `ownTurn`, only a turn that `runId` itself delivered counts: a run that
  * has delivered none begins now, after everything that has ended. Compared in SQL: a Date drops the microseconds.
  */
 export async function workedAfter(db: Pick<Db, "select">, input: {
-  companyId: string; runId: string; otherRunId: string; ownTurn?: true;
+  companyId: string; runId: string; otherRunId: string; ownTurn?: true; archive?: true;
 }): Promise<boolean> {
   const own = sql.raw("own");
+  const workAt = input.archive ? archiveWorkAt : lastWorkedAt;
   const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.otherRunId),
-    sql`${lastWorkedAt()} > coalesce((select ${input.ownTurn ? lastDeliveredTurnAt(own) : lastWorkedAt(own)} from ${heartbeatRuns} own
+    sql`${workAt()} > coalesce((select ${input.ownTurn ? lastDeliveredTurnAt(own) : workAt(own)} from ${heartbeatRuns} own
       where own.company_id = ${input.companyId}::uuid and own.id = ${input.runId}::uuid),
       ${sql.raw(input.ownTurn ? "'infinity'" : "'-infinity'")}::timestamptz)`)).limit(1);
   return other !== undefined;

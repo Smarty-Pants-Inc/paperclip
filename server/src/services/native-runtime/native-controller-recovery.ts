@@ -590,8 +590,8 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   if (owner?.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt.getTime() > Date.now()) {
     return { kind: "waiting_for_owner", deadline: owner.leaseExpiresAt };
   }
-  if (source.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(source.status)
-    // Fork: the source must not have worked after a turn of this run. A run that has delivered none starts now.
+  if (source.blockedByOpenPeer || source.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(source.status)
+    // Recovery can already have prepared input and started a process. Neither is a delivered turn.
     || await workedAfter(db, { companyId: input.companyId, runId: input.currentRunId, otherRunId: source.id, ownTurn: true })) {
     return { kind: "missing_evidence", reason: "newer_progress_barrier" };
   }
