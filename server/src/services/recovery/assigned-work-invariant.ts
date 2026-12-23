@@ -293,6 +293,18 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   return { kind: "violation", reason: "no_pending_path", stale: false };
 }
 
+/**
+ * Fork: whether the sweep goes on with this held task, now or once a run or wake that is already there has ended. The verdict is the sweep's
+ * own. A run that just ended is judged as at the end of its settling time, so that no card comes and goes meanwhile.
+ */
+export function goesOnByItself(facts: AssignedWorkFacts, now: Date = new Date()): boolean {
+  if (!facts.activeRecoveryAction?.continuedBySweep) return false;
+  const verdict = evaluateAssignedWork(facts, now);
+  if (verdict.kind === "settling") return goesOnByItself(facts, verdict.recheckAt);
+  if (verdict.kind === "ok") return verdict.clause !== "waiting" && !waitingReason(facts, now);
+  return verdict.kind === "violation" && !verdict.stale;
+}
+
 /** The waits that name a pause. */
 export type PauseWait = Extract<WaitingReason, "company_paused" | "agent_paused">;
 

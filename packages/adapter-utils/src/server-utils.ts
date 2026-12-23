@@ -715,6 +715,8 @@ type PaperclipWakeBlockerStall = {
   };
   // Fork: this is the one-shot notice that the named blocker was cancelled.
   cancelledBlocker: boolean;
+  userCard: string | null; // Fork
+  over: boolean; // Fork
 };
 
 type PaperclipWakeBlockerSummary = {
@@ -1410,6 +1412,8 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       nextAction: text(action.nextAction),
     },
     cancelledBlocker: Boolean(stall.cancelledBlocker),
+    userCard: text(stall.userCard), // Fork
+    over: stall.over === true, // Fork
   };
 }
 
@@ -3393,6 +3397,27 @@ function renderPaperclipWakePromptBody(
       );
     } else if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
       lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
+    } else if (stall.over) {
+      // Fork: it ended while this wake waited. Neither the old instruction nor a card stands any more.
+      lines.push("", "## Stalled dependency", "",
+        `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label} had stopped, and that is over: nobody has to act on it. Read its present state, then go on with this issue.`);
+    } else if (stall.userCard) {
+      // Fork: the server found a card for this stop in the user's list. Asking them again in a comment tells them of one stop twice.
+      lines.push(
+        "",
+        "## Stalled dependency",
+        "",
+        `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits for a user's decision. The user already has a card for it, so do not ask them again.`,
+        `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
+        `- the user's card says: ${stall.userCard}`,
+        "",
+        "Choose one, then stop:",
+        `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+        `- Block this issue with ${label} as its blocker, if nothing else can move until the user acts. Do not name the user as its owner: that makes a second card.`,
+        `- Go on with work on this issue that does not need ${label}.`,
+        `Do not escalate this stop to the user in a comment or a question. Write to them only what the card does not say and what would change their decision, or to answer something they asked you here.`,
+        `Do not redo ${label}'s work yourself while it is assigned.`,
+      );
     } else lines.push(
       "",
       "## Stalled dependency",

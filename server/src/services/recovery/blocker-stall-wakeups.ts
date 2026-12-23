@@ -37,6 +37,10 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAutho
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
+import { readSetupWait, setupWaitLeftText } from "../setup-wait.fork.js";
+import { isPersonsCard, terminalBlockerRequiresAttention } from "../attention-source-eligibility.js";
+import { issueService } from "../issues.js";
+import { isProspectiveBlockedTransition } from "../routable-blocked.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -158,6 +162,7 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
     ownerAgentId: issueRecoveryActions.ownerAgentId,
     makerIssueId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerIssueId'`,
     makerRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerRunId'`,
+    setupWait: sql<unknown>`${issueRecoveryActions.evidence}->'setupWait'`, // Fork
     issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
     projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
   };
@@ -253,7 +258,7 @@ async function readCancelledBlockers(db: Db, filter: { companyId?: string | null
   return rows.map(({ cancelledAt, ...row }) => {
     const at = cancelledAt!.toISOString(), label = row.identifier ?? row.issueId;
     return { ...row, issueStatus: "cancelled", cancelledAt: at, actionId: `cancelled:${at}`, kind: "blocker_cancelled", cause: "blocker_cancelled",
-      status: "cancelled", ownerType: "none", ownerAgentId: null, makerIssueId: null, makerRunId: null,
+      status: "cancelled", ownerType: "none", ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null,
       // Only its dependents wait on it: a parent hears about its finished children elsewhere.
       parentId: null,
       nextAction: `${label} was cancelled. Remove it from this task's blockers if it is no longer needed, then continue the remaining work in this conversation.` };
@@ -361,15 +366,81 @@ async function waiterWorkspaceRefusesStart(db: Db, companyId: string,
   return remoteWorkspaceHoldRefusesStart(await readRemoteWorkspaceWriterHold(db, { companyId, authority }));
 }
 
+/**
+ * Fork: what the user's card for this stall says, or null when no card is up. An open action of a person is a card, and
+ * so is a task that stays blocked after its action was settled: the attention feed shows it for its named unblock owner,
+ * or because nothing moves it.
+ */
+async function userCardOf(db: Db, stall: StallRow): Promise<string | null> {
+  if (isPersonsCard(stall)) {
+    const wait = openSetupWait(stall);
+    return !wait ? stall.nextAction : (await quietStalls(db, [stall])).has(stall.issueId) ? null : setupWaitLeftText(wait);
+  }
+  const [task] = await db.select().from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
+  if (task?.status !== "blocked") return null;
+  const owner = task.unblockDescriptor?.owner;
+  if (owner && (owner === "board" || "userId" in owner) && isProspectiveBlockedTransition(task)) return task.unblockDescriptor!.action;
+  const attention = (await issueService(db).listBlockerAttention(stall.companyId, [task])).get(task.id);
+  if (!terminalBlockerRequiresAttention(attention)) return null;
+  return attention.state === "needs_attention" ? "Needs human attention." : "Choose the next owner or action.";
+}
+
+/** Fork: a stop whose action is settled in another way than "blocked", while its task is still blocked. */
+async function stillBlocked(db: Db, companyId: string, issueId: string, action: NonNullable<Partial<IssueBlockerStalledWakeContext>["recoveryAction"]>): Promise<StallRow | null> {
+  const [task] = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
+    projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId }).from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.status, "blocked"), isNull(issues.hiddenAt)));
+  return task ? { ...task, companyId, actionId: action.id, kind: action.kind, cause: action.cause, status: "resolved", ownerType: action.ownerType,
+    ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null, nextAction: "Find out what the task is blocked on." } : null;
+}
+
+/** Fork: the stopped tasks that the server starts again by itself. They have no card, and nobody has to act on them. */
+async function quietStalls(db: Db, stalls: readonly StallRow[]) {
+  const quiet = new Set<string>(), waiting = stalls.filter(openSetupWait);
+  if (!waiting.length) return quiet;
+  const { tasksWithQuietSetupWait } = await import("./quiet-setup-wait.fork.js");
+  for (const companyId of new Set(waiting.map(stall => stall.companyId)))
+    for (const id of await tasksWithQuietSetupWait(db, companyId, waiting.flatMap(stall => stall.companyId === companyId ? [stall.issueId] : []))) quiet.add(id);
+  return quiet;
+}
+function openSetupWait(stall: StallRow) {
+  const wait = readSetupWait(stall);
+  return wait && !wait.stoppedAt ? wait : null;
+}
+
+/** Fork: a queued notice is as old as its wake. Tell of the stop, and of the user's card, as they are at delivery. */
+async function currentStallNotice(db: Db, stall: StallRow, relation: IssueBlockerStallRelation, waiterId: string, agentId: string) {
+  const [waiter] = await db.select({ person: issues.responsibleUserId }).from(issues)
+    .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, waiterId)));
+  return stallNotice(stall, relation, await userCardOf(db, stall),
+    await mayReadStall(authorizationService(db), agentId, waiter?.person ?? null, stall));
+}
+
+function stallNotice(stall: StallRow, relation: IssueBlockerStallRelation, userCard: string | null, readable: boolean) {
+  return readable ? { ...stallContext(stall, relation), userCard } : redactedStallContext(stall, relation, userCard);
+}
+
+async function mayReadStall(access: ReturnType<typeof authorizationService>, agentId: string, onBehalfOfUserId: string | null, stall: StallRow) {
+  return (await access.decide({
+    actor: { type: "agent", agentId, companyId: stall.companyId, onBehalfOfUserId },
+    action: "issue:read",
+    resource: { type: "issue", companyId: stall.companyId, issueId: stall.issueId, projectId: stall.projectId,
+      parentIssueId: stall.parentId, assigneeAgentId: stall.assigneeAgentId, assigneeUserId: stall.assigneeUserId,
+      status: stall.issueStatus },
+  })).allowed;
+}
+
 /** What a waiter's agent may see of a stalled issue it cannot read: that it is stalled, nothing more. */
-function redactedStallContext(stall: StallRow, relation: IssueBlockerStallRelation): IssueBlockerStalledWakeContext {
+function redactedStallContext(stall: StallRow, relation: IssueBlockerStallRelation, userCard: string | null): IssueBlockerStalledWakeContext {
+  const withheld = "The user decides on it; its details are not available to you.";
   return {
     stalledIssueId: stall.issueId, stalledIssueIdentifier: null, stalledIssueTitle: "A task you cannot read",
     stalledIssueStatus: stall.issueStatus, relation,
     ...(stall.cancelledAt ? { cancelledBlocker: { cancelledAt: stall.cancelledAt } } : {}),
     recoveryAction: { id: stall.actionId, kind: stall.cancelledAt ? stall.kind : "", cause: "", status: stall.status, ownerType: stall.ownerType,
       nextAction: stall.cancelledAt ? "Remove it from this task's blockers if it is no longer needed, then continue the remaining work in this conversation."
-        : "Ask a user to act on it; its details are not available to you." },
+        : userCard ? withheld : "Ask a user to act on it; its details are not available to you." },
+    userCard: userCard && withheld,
   };
 }
 
@@ -448,7 +519,15 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   }
   const action = stall?.recoveryAction;
   // Maker references have just the two IDs. Also recheck older full snapshots.
-  if (!action || (action.ownerType && !(action.ownerType === "agent" && isAssignmentRefusal(action.cause)))) return snapshot ?? null;
+  if (!action || (action.ownerType && !(action.ownerType === "agent" && isAssignmentRefusal(action.cause)))) {
+    if (!action || !issueId || !agentId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return snapshot ?? null;
+    // Fork: a stop that is over keeps its notice, told as over and with no card and no old instruction: they went with it. Admission decides
+    // whether it still counts. A task that is still blocked has not ended its stop, although no action is open on it. One that goes on by itself has.
+    const relation = stall.relation === "blocker" ? "blocker" as const : "child" as const;
+    const now = (await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1, false))[0] ?? await stillBlocked(db, companyId, stall.stalledIssueId, action);
+    return now && !(await quietStalls(db, [now])).has(now.issueId) ? currentStallNotice(db, now, relation, issueId, agentId)
+      : { ...stall, recoveryAction: { ...action, nextAction: "The stop is over." }, userCard: null, over: true };
+  }
   if (!issueId || !agentId || !runId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
   const [current] = await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1);
   if (!current || current.actionId !== action.id || current.ownerType !== "agent") return null;
@@ -521,13 +600,6 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     stalled = [...stalled, ...cancelled];
   }
   const access = authorizationService(db);
-  const agentCanRead = async (agentId: string, onBehalfOfUserId: string | null, stall: StallRow) => (await access.decide({
-    actor: { type: "agent", agentId, companyId: stall.companyId, onBehalfOfUserId },
-    action: "issue:read",
-    resource: { type: "issue", companyId: stall.companyId, issueId: stall.issueId, projectId: stall.projectId,
-      parentIssueId: stall.parentId, assigneeAgentId: stall.assigneeAgentId, assigneeUserId: stall.assigneeUserId,
-      status: stall.issueStatus },
-  })).allowed;
   const agentAcceptsWakes = new Map<string, boolean>();
   const acceptsWakes = async (agentId: string) => {
     if (!agentAcceptsWakes.has(agentId)) {
@@ -548,8 +620,14 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     return gateInvokable.get(agentId)!;
   };
 
+  const quiet = await quietStalls(db, stalled);
   for (const stall of stalled) {
     result.stalls += 1;
+    if (quiet.has(stall.issueId)) {
+      result.deferred += 1;
+      retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+      continue;
+    }
     const cursorKey = `${stall.issueId}:${stall.actionId}:${target ? `gate:${target.waiterId}` : opts.issueId ?? "*"}`;
     let after = waiterCursors.get(cursorKey) ?? null;
     let scanned = 0;
@@ -654,11 +732,12 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           continue;
         }
         // A private stalled issue's details never reach an agent that cannot read it.
-        const readable = await agentCanRead(waiter.assigneeAgentId!, waiter.responsibleUserId, stall);
+        const readable = await mayReadStall(access, waiter.assigneeAgentId!, waiter.responsibleUserId, stall);
         if (maker && !readable) { result.failed += 1; continue; } // Revalidate the maker on the next recovery pass.
         // A reader of the origin run need not be able to read the refused task.
         const context = maker ? { stalledIssueId: stall.issueId, recoveryAction: { id: stall.actionId } }
-          : readable ? stallContext(stall, waiter.relation) : redactedStallContext(stall, waiter.relation);
+          // Fork: the card is looked up when the wake is handed over (currentBlockerStall), not here.
+          : stallNotice(stall, waiter.relation, null, readable);
         try {
           const wake = await enqueueWakeup(waiter.assigneeAgentId!, {
             source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
