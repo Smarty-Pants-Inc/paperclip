@@ -2671,10 +2671,11 @@ async function idleWarmRunnerMayReturn(sessionId: string): Promise<boolean> {
 
 /** Fork: ends a warm session whose close failed because a newer start has its sandbox and no Runner of this session is left there.
  * Its files are still in the sandbox, so its last turn is saved from them, once, without a Runner. True when it is saved. When it
- * can't be, the close stays failed, and the session is let go all the same (leftSandbox): nothing there will ever answer it. */
+ * can't be, the close stays failed, and the session is let go all the same (leftSandbox): nothing there will ever answer it.
+ * Once the retries of the close are over, only the database is asked (warmCloseFailureProvesOwnerGone): a command could wake the sandbox. */
 async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boolean> {
   const { sandboxLeaseDb: db, sandboxRunner, runId, ownerToken } = entry;
-  if (!db || !sandboxRunner || entry.released || entry.leftSandbox) return false;
+  if (!db || !sandboxRunner || entry.released || entry.leftSandbox || (entry.idleCloseRetries ?? 0) > WARM_IDLE_CLOSE_MAX_RETRIES) return false;
   try {
     if (!await newerStartHasSandbox(db, entry)) return false;
     const inspection = await inspectSandboxSessionRunner({ runner: sandboxRunner.runner,
