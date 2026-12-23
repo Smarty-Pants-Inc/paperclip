@@ -18,6 +18,7 @@ import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { finalizationEnded, stoppedExecutionProven } from "./superseded-review-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -43,7 +44,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
-import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
+import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
@@ -781,6 +782,8 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
 
 /** Why a continuation waits for a failed native writer's files (`failedWriterFilesWait`). */
 export const FAILED_WRITER_SAVE_PENDING = "failed_writer_save_pending" as const;
+/** The same for a stopped one, until the rescue of its files is written down. */
+export const STOPPED_WRITER_SAVE_PENDING = "stopped_writer_save_pending" as const;
 
 /**
  * Ours (fork). A failed native writer that still holds its task's dirty epoch has files on that workspace only.
@@ -796,7 +799,13 @@ async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.
   const waiting = (reason: string, retryAt: Date): FreshContinuationResult => ({ kind: "exact_recovery_pending", reason,
     progressAt, savedWorkSignature, retryAt: new Date(Math.max(now.getTime() + 1_000, Math.min(retryAt.getTime(), now.getTime() + input.step))) });
   const save = await failedWriterWorkspaceSave(tx, run);
-  if (save === "none") return null;
+  if (save === "none") {
+    // A stopped run's rescue is written down a moment after its Stop. From then on it is waited for like any other; this only covers
+    // that moment, and no longer than this fallback waits for anything.
+    if (input.waitBounded || !await stoppedWriterOwesSave(tx, run)) return null;
+    await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+    return waiting(STOPPED_WRITER_SAVE_PENDING, recheck);
+  }
   if (save === "owed") {
     // A result's files stay with their finalizer, and a run that may have done provider work with its own recovery.
     if (!await failedWriterSaveIsSystems(tx, run)) return null;
@@ -1591,6 +1600,25 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   return { kind: "continued", recoveryActionId: primaryId, delivery, isolation };
 }
 
+/** Fork: the files hold of a stopped run is written already closed as `blocked`, and its receipt still refuses every later
+ * run. Its own write sets the receipt and the close at one time; a hold that anybody ended later has another time. */
+function isFilesHoldClosedByTheSystem(hold: typeof issueRecoveryActions.$inferSelect, runId: string): boolean {
+  const kept = object(hold.evidence.automaticRecovery);
+  return hold.status === "resolved" && hold.outcome === "blocked" && hold.fingerprint === `native-workspace:${runId}`
+    && kept.policy === "preserve_without_replay_v1" && kept.replay === "blocked" && kept.runId === runId
+    && typeof kept.recordedAt === "string" && hold.resolvedAt?.getTime() === Date.parse(kept.recordedAt);
+}
+
+/** Fork: a stop can be proven long after the save of the run's files was given up. The cleanup that proves it looks at that
+ * hold once more. Every condition is checked again under the task's lock. */
+export async function settleStoppedFilesHold(db: Db, scope: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+  const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
+    eq(issueRecoveryActions.fingerprint, `native-workspace:${scope.runId}`), eq(issueRecoveryActions.status, "resolved"),
+    eq(issueRecoveryActions.outcome, "blocked"))).limit(1);
+  return hold ? settleHoldIntoAbandonedEpochContinuation(db, { ...scope, actionId: hold.id }) : false;
+}
+
 export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
   companyId: string; issueId: string; runId: string; actionId: string; now?: Date;
 }): Promise<boolean> {
@@ -1603,9 +1631,12 @@ export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
     if (!issue || !run) return false;
     const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
       eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.id, input.actionId))).for("update");
-    if (!hold || !["active", "escalated"].includes(hold.status) || isHumanGate(hold) || hold.evidence.runId !== run.id
+    const closed = Boolean(hold && isFilesHoldClosedByTheSystem(hold, run.id));
+    if (!hold || !(closed || ["active", "escalated"].includes(hold.status)) || isHumanGate(hold) || hold.evidence.runId !== run.id
       || hold.evidence.workspaceRestoreFailure === "restore_unsafe_archive"
       || readSystemRecovery(hold.evidence)?.state !== "exhausted") return false;
+    // Fork: nothing may start beside a Runner that can still write. Without the stop's proof this hold stays as it is.
+    if (closed && !(await finalizationEnded(tx, run) && await stoppedExecutionProven(tx, run))) return false;
     const [prior] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
       eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.id} <> ${hold.id}`,
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
