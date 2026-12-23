@@ -55,7 +55,8 @@ import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
 import { markIssueReadComment } from "../lib/issue-queued-comment-queue";
 
-type ChatDelivery = Pick<NonNullable<IssueComment["chatDeliveryIntent"]>, "mode" | "runId">;
+/** Steer is posted only to override an agent's Queue or Interrupt default; the server saves no intent for it. */
+type ChatDelivery = { mode: "steer" | NonNullable<IssueComment["chatDeliveryIntent"]>["mode"]; runId: string | null };
 export type QueuedInterruptWitness = {
   queueId: string; revision: string;
   target: { commentId: string; revision: string; targetRunId: string | null };

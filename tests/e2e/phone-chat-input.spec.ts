@@ -308,7 +308,7 @@ for (const viewport of phones) for (const theme of themes) {
       await assertRow(page, stop(page), true);
       await assertStatus(page);
       await selector(page).tap();
-      await expect.soft(page.getByTestId("composer-mobile-dialog")).toContainText("The current reply is unchanged.", { timeout: 500 });
+      await expect.soft(page.getByTestId("composer-mobile-dialog")).toContainText("Applies from your next message.", { timeout: 500 });
       await page.keyboard.press("Escape");
       // Legacy conversation sends appear directly in history, not in the task
       // queue strip. Exercise that shared-composer state on a real owned task,
@@ -386,7 +386,7 @@ for (const viewport of phones) for (const theme of themes) {
       expect.soft(await slider.inputValue()).toBe("0");
       expect.soft(await slider.getAttribute("aria-valuetext")).toBe("Default");
       await capture(page, info, "slider-default");
-      await expect.soft(sheet).toContainText("Earlier messages are unchanged.", { timeout: 500 });
+      await expect.soft(sheet).toContainText("Applies from your next message.", { timeout: 500 });
       await slider.press("Escape");
       await expect(sheet).toBeHidden();
       const level = page.getByTestId("task-chat-composer-level-label").last();
