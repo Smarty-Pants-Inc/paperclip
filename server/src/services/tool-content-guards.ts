@@ -1,4 +1,4 @@
-import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
+import { containsTransferCapabilityUrl, withPreBacktickAssignmentRule } from "@paperclipai/adapter-utils/command-redaction";
 import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -197,6 +197,13 @@ export function priorToolRequestIdentityHash(value: unknown) {
 }
 
 function containsSensitiveToolArguments(canonicalArguments: string, providerSecrets = true) {
+  // The classification is stored (it picks an HMAC or a plain request identity), so it keeps the masker's assignment
+  // rule from before backtick-quoted values were masked: a saved write's identity, and its replay, never move with what
+  // output hides. A backticked secret in tool arguments stays classified as before.
+  return withPreBacktickAssignmentRule(() => classifySensitiveToolArguments(canonicalArguments, providerSecrets));
+}
+
+function classifySensitiveToolArguments(canonicalArguments: string, providerSecrets: boolean) {
   try {
     const value: unknown = JSON.parse(canonicalArguments);
     // Wrapping preserves recursive redaction for root arrays and strings too.
@@ -485,7 +492,9 @@ function withholdShapeDigest<T extends { sha256: string; sizeBytes: number; reda
 /** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's, except
  * for a withheld 1Password item, whose hash and size describe its withheld shape. */
 export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
-  const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
+  // The hash is stored and compared as an earlier request identity, so it keeps the masker's rule from before backtick-
+  // quoted values were masked, as the identity classification does; the shown summary is masked with the current rule.
+  const redacted = isPlainObject(value) ? withPreBacktickAssignmentRule(() => redactEventPayload(value)) : value;
   const serialized = stableSerialize(redacted);
   const masked = maskProviderSecrets(redacted); // A masked summary is never complete arguments (redactedFields says so).
   const sanitized = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
@@ -522,7 +531,7 @@ export const WITHHELD_SHAPE_DIGEST = "withheld_shape_digest";
  */
 export function historicalToolRequestIdentities(value: unknown, storedSummary: { redactedFields?: string[] | null } | null | undefined): string[] {
   if (storedSummary?.redactedFields?.includes(WITHHELD_SHAPE_DIGEST)) return [];
-  const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
+  const redacted = isPlainObject(value) ? withPreBacktickAssignmentRule(() => redactEventPayload(value)) : value;
   return [...new Set([
     createHash("sha256").update(canonicalToolArguments(value)).digest("hex"),
     createHash("sha256").update(stableSerialize(redacted)).digest("hex"),

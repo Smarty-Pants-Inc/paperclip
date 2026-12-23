@@ -40,14 +40,33 @@ const COMMAND_CLI_SECRET_OPTION_RE = new RegExp(
     String.raw`]+(\2)`,
   "gi",
 );
-const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
-  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([^\r\n]*?)\2|(["'])([^"'` +
+// A quoted value may be in double, single or markdown backtick quotes (KEY=`value`), on one line.
+const assignmentRule = (quotes: string) => new RegExp(
+  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([^\r\n]*?)\2|([${quotes}])([^"'` +
     "`" +
     String.raw`\r\n]*)\4|((?:[^\s"'` +
     "`" +
     String.raw`\\]|\\+(?![\\"']))+))`,
   "gi",
 );
+const COMMAND_ENV_SECRET_ASSIGNMENT_RE = assignmentRule(`"'\``);
+const PRE_BACKTICK_ASSIGNMENT_RE = assignmentRule(`"'`);
+let preBacktickAssignments = false;
+
+/**
+ * Runs `read` with the assignment rule as it was before backtick-quoted values were masked. Only for a classification
+ * whose result is stored, such as a tool request's identity (HMAC or plain), so that a change in what output hides never
+ * moves an identity saved earlier. `read` must be synchronous: the rule is restored before this returns.
+ */
+export function withPreBacktickAssignmentRule<T>(read: () => T): T {
+  const previous = preBacktickAssignments;
+  preBacktickAssignments = true;
+  try {
+    return read();
+  } finally {
+    preBacktickAssignments = previous;
+  }
+}
 // A bare value ends before a backslash run that ends in a quote, and at an escaped line break or tab of the layer it
 // is in (serializedDepthAt, encodedBreakAt); matching resumes there, so it never takes the next line of a serialized
 // command, and a backslash run outside any serialized string stays in the value.
@@ -130,7 +149,8 @@ function redactDiagnosticEscapedAssignments(text: string, redactedValue: string)
 }
 
 function redactCommandAssignments(source: string, redactedValue: string): string {
-  const re = new RegExp(COMMAND_ENV_SECRET_ASSIGNMENT_RE.source, COMMAND_ENV_SECRET_ASSIGNMENT_RE.flags);
+  const rule = preBacktickAssignments ? PRE_BACKTICK_ASSIGNMENT_RE : COMMAND_ENV_SECRET_ASSIGNMENT_RE;
+  const re = new RegExp(rule.source, rule.flags);
   const depthAt = serializedDepthAt(source);
   let out = "";
   let copied = 0;
