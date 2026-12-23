@@ -860,6 +860,15 @@ export function normalizeSecretKey(input: string) {
     .slice(0, 120);
 }
 
+const ONEPASSWORD_OUTPUT_MASK = "<concealed by 1Password>";
+
+export function assertNotOnePasswordOutputMask(value: string | null | undefined) {
+  if (value !== ONEPASSWORD_OUTPUT_MASK) return;
+  throw unprocessable("value is the 1Password output mask; write the secret from op read on stdin", {
+    valueLength: Buffer.byteLength(value, "utf8"),
+  });
+}
+
 function deriveSecretNameFromExternalRef(externalRef: string) {
   const trimmed = externalRef.trim();
   const arnMatch = /^arn:[^:]+:secretsmanager:[^:]*:[^:]*:secret:(.+)$/i.exec(trimmed);
@@ -2637,8 +2646,12 @@ function createSecretService(db: Db | DbTransaction) {
       if (binding.type === "user_secret_ref") {
         throw unprocessable(`${key} must be a string, plain binding, or company secret reference`);
       }
-      if (binding.type === "plain" && binding.value.trim() === REDACTED_SENTINEL) {
-        throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
+      if (binding.type === "plain") {
+        if (binding.value.trim() === REDACTED_SENTINEL) {
+          throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
+        }
+        // Fork: refuse the 1Password output mask in adapter config secret fields before any write.
+        assertNotOnePasswordOutputMask(binding.value.trim());
       }
     }
   }
@@ -2744,6 +2757,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const existing = await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
@@ -2874,6 +2888,7 @@ function createSecretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const existing = instanceOwner ? null : await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
@@ -3096,6 +3111,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const secret = await getById(secretId);
     if (!secret) throw notFound("Secret not found");
     if (secret.status !== "active") throw unprocessable("Cannot rotate a non-active secret");
@@ -3693,6 +3709,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const definition = await resolveUserSecretDefinition(companyId, input);
     if (definition.status !== "active") {
       throw unprocessable("User secret definition is not active");
@@ -6482,6 +6499,8 @@ function createSecretService(db: Db | DbTransaction) {
     },
 
     remove: removeSecretInternal,
+
+    assertNotOnePasswordOutputMask,
 
     assertAdapterConfigPersistable,
 
