@@ -2713,6 +2713,11 @@ export interface ThreadBackboneEntry {
   /** Stable entry id — the anchor key settled turns attach after. */
   id: string;
   item: TaskChatItem;
+  /**
+   * Explicit order within one instant: a turn starting at this entry's `ms` comes before it only if the turn's rank
+   * is lower. Unset is 0, so a turn at the same instant follows the entry, as before.
+   */
+  rank?: number;
 }
 
 /**
@@ -2727,7 +2732,7 @@ export interface ThreadBackboneEntry {
 export function assembleThreadItems(
   entries: readonly ThreadBackboneEntry[],
   turnsByAnchor: ReadonlyMap<string, readonly TaskChatTurnItem[]>,
-  unanchored: readonly { turn: TaskChatTurnItem; startMs: number }[],
+  unanchored: readonly { turn: TaskChatTurnItem; startMs: number; rank?: number }[],
 ): TaskChatItem[] {
   const out: TaskChatItem[] = [];
   // A turn is normally placed at its opening, but its answer can be much later.
@@ -2739,17 +2744,19 @@ export function assembleThreadItems(
     const answerMs = response?.createdAtIso ? new Date(response.createdAtIso).getTime() : response?.atMs;
     return notices.reduce((at, notice) => answerMs != null && notice.ms >= at && notice.ms <= answerMs ? notice.ms : at, startMs);
   };
-  const pending = unanchored.map(({ turn, startMs }) => ({ turn, startMs: placement(turn, startMs) }));
+  const pending: { turn: TaskChatTurnItem; startMs: number; rank?: number }[] =
+    unanchored.map(({ turn, startMs, rank }) => ({ turn, startMs: placement(turn, startMs), rank }));
   const anchored = new Map<string, TaskChatTurnItem[]>();
   for (const entry of entries) for (const turn of turnsByAnchor.get(entry.id) ?? []) {
     const startMs = placement(turn, entry.ms);
     if (startMs > entry.ms) pending.push({ turn, startMs });
     else anchored.set(entry.id, [...(anchored.get(entry.id) ?? []), turn]);
   }
-  pending.sort((a, b) => a.startMs - b.startMs);
+  pending.sort((a, b) => a.startMs - b.startMs || (a.rank ?? 0) - (b.rank ?? 0));
   let next = 0;
   for (const entry of entries) {
-    while (next < pending.length && pending[next].startMs < entry.ms) {
+    while (next < pending.length && (pending[next].startMs < entry.ms ||
+      (pending[next].startMs === entry.ms && (pending[next].rank ?? 0) < (entry.rank ?? 0)))) {
       out.push(pending[next++].turn);
     }
     out.push(entry.item);
