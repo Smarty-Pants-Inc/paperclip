@@ -1,10 +1,11 @@
+// test-budget:allow-standalone-db: fork-only caught RED that closes the process-wide run admission and counts the locks of its own database; the owning suites are upstream files that fork cases may not extend
 // Fork: a run ended with an error and a person writes a message. The server's pass over stranded tasks looks at the task just
 // then: the message has set it to "todo" and its run isn't there yet. It booked a retry of the failed run beside the message's
 // own run, so the agent started twice for one message. Real pass, scheduler and PostgreSQL; the runs are written in.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -37,6 +38,9 @@ const support = await getEmbeddedPostgresTestSupport();
       createdAt: at, startedAt: at, finishedAt: new Date(at.getTime() + 500), contextSnapshot: { issueId, taskId: issueId } });
     return { companyId, agentId, issueId, runId };
   }
+  /** The pass has decided and waits for the task's lock, which the message holds. */
+  const passWaits = () => expect.poll(async () => Number((await db.execute(sql`select count(*)::int as waiting from pg_stat_activity
+    where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ waiting: number }>)[0]!.waiting), { timeout: 20_000 }).toBeGreaterThan(0);
   const retriesOf = (runId: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
 
   it("books no retry when the message's run begins while the pass waits for the task", async () => {
@@ -45,15 +49,35 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.transaction(async tx => {
       await tx.execute(sql`select id from issues where id = ${task.issueId} for update`);
       pass = heartbeatService(db).reconcileStrandedAssignedIssues({ companyId: task.companyId, issueId: task.issueId });
-      // The pass has decided and waits for the task's lock, which the message holds.
-      await expect.poll(async () => Number((await db.execute(sql`select count(*)::int as waiting from pg_stat_activity
-        where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ waiting: number }>)[0]!.waiting), { timeout: 20_000 }).toBeGreaterThan(0);
+      await passWaits();
       await tx.insert(heartbeatRuns).values({ companyId: task.companyId, agentId: task.agentId, scopeKind: "issue", issueId: task.issueId, invocationSource: "automation",
         triggerDetail: "system", responsibleUserId: PERSON, status: "running", startedAt: new Date(), contextSnapshot: { issueId: task.issueId, taskId: task.issueId, wakeReason: "issue_commented" } });
     });
     await pass;
     expect(await retriesOf(task.runId)).toEqual([]);
     expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.issueId, task.issueId)))).toHaveLength(2);
+  }, 60_000);
+
+  it.each([
+    { then: "nothing else begins", begins: false }, { then: "a message's run begins while the pass waits", begins: true },
+  ])("a card of an older run is accepted, a later run knew nothing of it, and the wake is lost: $then", async ({ begins }) => {
+    const task = await failedTask(begins ? "SNB" : "SNA"), { companyId, agentId, issueId } = task, ago = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+    // The run that asked has failed. Another one worked on the task after it, and only then came the answer.
+    await db.update(heartbeatRuns).set({ createdAt: ago(30), startedAt: ago(30), finishedAt: ago(29) }).where(eq(heartbeatRuns.id, task.runId));
+    const run = { companyId, agentId, scopeKind: "issue", issueId, invocationSource: "automation", triggerDetail: "system", responsibleUserId: PERSON } as const;
+    await db.insert(heartbeatRuns).values({ ...run, status: "succeeded", createdAt: ago(20), startedAt: ago(20), finishedAt: ago(19), contextSnapshot: { issueId, taskId: issueId } });
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+    await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId, sourceRunId: task.runId, kind: "request_confirmation", status: "accepted",
+      continuationPolicy: "wake_assignee", resolvedByUserId: PERSON, resolvedAt: ago(10), updatedAt: ago(10), payload: { version: 1, prompt: "Go on?" }, result: { version: 1, outcome: "accepted" } });
+    let pass!: Promise<unknown>;
+    await db.transaction(async tx => {
+      await tx.execute(sql`select id from issues where id = ${issueId} for update`);
+      pass = heartbeatService(db).reconcileStrandedAssignedIssues({ companyId, issueId });
+      await passWaits();
+      if (begins) await tx.insert(heartbeatRuns).values({ ...run, status: "running", startedAt: new Date(), contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } });
+    });
+    await pass;
+    expect((await retriesOf(task.runId)).map(retry => retry.status)).toEqual(begins ? [] : ["scheduled_retry"]);
   }, 60_000);
 
   it("still books the retry when no other run has begun", async () => {
