@@ -2872,10 +2872,12 @@ export function recoveryService(
   async function agentStopGate(
     issue: RecoveryIssue,
     agentId: string | null,
-    agent: Pick<typeof agents.$inferSelect, "lifecycleHolds"> | null,
+    agent: Pick<typeof agents.$inferSelect, "companyId" | "lifecycleHolds"> | null,
   ): Promise<StopGate> {
-    if (agent?.lifecycleHolds.includes("budget")) return "budget";
-    const block = agentId ? await readInvocationBudgetBlock(issue, agentId) : null;
+    // Another company's agent says nothing about money here, and its budget cannot be read for this company.
+    if (!agentId || agent?.companyId !== issue.companyId) return "agent_not_invokable";
+    if (agent.lifecycleHolds.includes("budget")) return "budget";
+    const block = await readInvocationBudgetBlock(issue, agentId);
     return block && await isBoardOwnedBudgetBlock(db, issue.companyId, block) ? "budget" : "agent_not_invokable";
   }
 
@@ -6381,6 +6383,7 @@ export function recoveryService(
               latestRun: participantLatestRun,
               notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
               recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+              stopGate: await agentStopGate(issue, agentId, agent), // Fork
             });
             if (updated) {
               result.escalated += 1;
@@ -6458,6 +6461,7 @@ export function recoveryService(
             latestRun: participantLatestRun,
             notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            stopGate: await agentStopGate(issue, agentId, agent), // Fork
           });
           if (updated) {
             result.escalated += 1;

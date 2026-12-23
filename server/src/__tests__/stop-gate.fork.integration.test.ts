@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, budgetPolicies, companies, companyMemberships, costEvents, createDb, authUsers, issueRecoveryActions,
+import { agents, budgetPolicies, companies, companyMemberships, costEvents, createDb, authUsers, heartbeatRuns, issueRecoveryActions,
   issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -88,10 +88,46 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(readStopGate(action.evidence)).toBe("agent_not_invokable");
   });
 
-  it("reads no gate from a record without one, or with an unknown one", () => {
-    expect(readStopGate(null)).toBeNull();
-    expect(readStopGate({ routingPolicy: "board_escalation_no_takeover_v1" })).toBeNull();
-    expect(readStopGate({ stopGate: null })).toBeNull();
-    expect(readStopGate({ stopGate: "something" })).toBeNull();
+  it.each([
+    { stop: "is paused before its first run", ranBefore: false, holds: ["manual"], gate: "agent_not_invokable" },
+    { stop: "is paused after a run without a verdict", ranBefore: true, holds: ["manual"], gate: "agent_not_invokable" },
+    { stop: "has used up its budget", ranBefore: false, holds: ["budget"], gate: "budget" },
+  ])("names the gate of a review whose reviewer $stop", async ({ ranBefore, holds, gate }) => {
+    const f = await assignedTask();
+    const reviewerId = randomUUID(), stageId = randomUUID();
+    await db.insert(agents).values({ id: reviewerId, companyId: f.companyId, name: "Reviewer", role: "engineer", adapterType: "process",
+      adapterConfig: { command: "true" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+      status: "paused", pauseReason: holds[0], pausedAt: new Date(), lifecycleHolds: holds });
+    await db.update(issues).set({ status: "in_review",
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [{ id: stageId, type: "review", approvalsNeeded: 1,
+        participants: [{ id: randomUUID(), type: "agent", agentId: reviewerId, userId: null }] }] },
+      executionState: { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerId, userId: null }, returnAssignee: { type: "agent", agentId: f.agentId, userId: null },
+        reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null } }).where(eq(issues.id, f.issueId));
+    if (ranBefore) await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: reviewerId, issueId: f.issueId, status: "succeeded",
+      startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000),
+      responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_assigned" } });
+    if (gate === "budget") await spendTheBudget({ ...f, agentId: reviewerId });
+    const action = await sweep(f);
+    expect(action).toMatchObject({ ownerType: "board", cause: "execution_review_participant_recovery" });
+    expect(readStopGate(action.evidence)).toBe(gate);
   });
+
+  it("takes no word on money from an agent of another company", async () => {
+    const f = await assignedTask(), other = await assignedTask();
+    await db.update(agents).set({ status: "paused", pauseReason: "budget", pausedAt: new Date(), lifecycleHolds: ["budget"] })
+      .where(eq(agents.id, other.agentId));
+    await db.update(issues).set({ assigneeAgentId: other.agentId }).where(eq(issues.id, f.issueId));
+    expect(readStopGate((await sweep(f)).evidence)).toBe("agent_not_invokable");
+  });
+
+  it.each([{ saved: "no gate", stopGate: undefined }, { saved: "a gate of a later release", stopGate: "something" }])(
+    "reads no gate from a saved record with $saved", async ({ stopGate }) => {
+      const f = await assignedTask("paused");
+      const action = await sweep(f);
+      const { stopGate: _written, ...older } = action.evidence;
+      await db.update(issueRecoveryActions).set({ evidence: { ...older, ...(stopGate ? { stopGate } : {}) } }).where(eq(issueRecoveryActions.id, action.id));
+      const [saved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+      expect(readStopGate(saved!.evidence)).toBeNull();
+    });
 });
