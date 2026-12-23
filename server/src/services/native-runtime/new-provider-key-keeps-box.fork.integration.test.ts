@@ -3,7 +3,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { companySecretBindings, environmentLeases, environments, plugins } from "@paperclipai/db";
+import { companySecretBindings, environmentLeases, environments, nativeHarnessBackups, plugins } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, PROVIDER, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createEffectiveRunConfigFingerprints } from "../effective-run-config-fingerprints.js";
@@ -125,6 +125,9 @@ describeEmbeddedPostgres("a new access key for the sandbox provider", () => {
 
   boxIt("a key of another organization does not see the box: the task goes on in a new one, from its last save", async () => {
     const box = await ask("Check March.");
+    // Before that save the server holds the task, as for any lost box, and does not go on without the turn.
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
+      .filter(save => save.status === "current").length, { timeout: 15_000 }).toBe(1);
     await secretService(t.db).rotate(key.id, { value: "key-of-others" });
     t.provider.resume = () => "expired";
     expect(await ask("Check April.")).not.toBe(box);
