@@ -34,6 +34,10 @@ export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
  * guard's continuation has no block of the agent behind it, so a failed start is repeated like any other run's. */
 export function beforeToolLimitTurn(run: Run) { return beforeCapTurn(run) && run.contextSnapshot?.livenessContinuationReason !== NATIVE_HISTORY_CUT_CODE; }
 
+/** A person's Stop on the run, also one that came after its turn had ended: {requestedAt, userId}. */
+const personStopSql = sql<{ userId?: string | null } | null>`coalesce(${heartbeatRuns.resultJson}->'personStop', ${heartbeatRuns.resultJson}->'personStopHeld',
+  case when ${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' then jsonb_build_object('userId', ${heartbeatRuns.resultJson}->>'cancelledByUserId') end)`;
+
 /** A continuation fenced for waiting input before its turn. Its receipt is written only once its executor has left, so the
  * executor itself lets go of the run: whoever owns a finalization holds back the next run of the task. */
 export function withdrawnBeforeTurn(run: Pick<Run, "resultJson">) {
@@ -64,30 +68,39 @@ async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, e
       and status = 'pending' and (dismissed_at is null or source_run_id = ${source}) limit 1`);
   if (question) return "hold";
   if (await hasUnstartedChildReport(tx, scope)) return "input";
+  // Input that only a run started otherwise may take along starts nothing itself: the continuation takes it.
   const [wake] = await tx.execute(sql`select 1 from ${agentWakeupRequests}
     where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
-      and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId} limit 1`);
+      and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId}
+      and coalesce(payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb limit 1`);
   return wake ? "input" : null;
 }
 
 /**
  * Input that waits at the limit is the continuation: its own run goes on where the stopped turn stood, and this note tells it so.
  * The words are those of the withdrawn continuation, whatever stopped the turn: a fixed sentence, because this run can act for another
- * person than the stopped one. Said to the next turn of the task only.
+ * person than the stopped one. Said to the next turn of the task only, in the same conversation, and never after a person's Stop.
  */
 export async function stoppedTurnNote(db: Db, input: { companyId: string; issueId: string | null; agentId: string | null | undefined; runId: string | null | undefined }) {
   if (!input.issueId || !input.agentId || !input.runId) return null;
   const runsOfTask = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.issueId, input.issueId),
     eq(heartbeatRuns.agentId, input.agentId), ne(heartbeatRuns.id, input.runId));
-  const [turn] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+  const [turn] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
+    stop: personStopSql, savedSessionId: sql<string | null>`(select saved.session_params_json->>'sessionId' from agent_task_sessions saved
+      where saved.company_id = ${input.companyId} and saved.agent_id = ${input.agentId} and saved.task_key = ${input.issueId}
+      order by saved.updated_at desc limit 1)` }).from(heartbeatRuns)
     .where(and(runsOfTask, sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-  if (!turn) return null;
+  // After /new or a reset the next turn knows nothing of the stopped one.
+  if (!turn || turn.stop || !turn.sessionId || turn.savedSessionId !== turn.sessionId) return null;
   const [withdrawn] = await db.select({ reason: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'livenessContinuationReason'`,
     instruction: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'livenessContinuationInstruction'` }).from(heartbeatRuns)
-    .where(and(runsOfTask, gt(heartbeatRuns.createdAt, turn.createdAt), eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, CAP_START_REFUSED)))
+    // The task's page withdraws the continuation itself when a comment is sent (scheduled_retry_superseded).
+    .where(and(runsOfTask, gt(heartbeatRuns.createdAt, turn.createdAt), eq(heartbeatRuns.status, "cancelled"),
+      inArray(heartbeatRuns.errorCode, [CAP_START_REFUSED, "scheduled_retry_superseded"])))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-  if (withdrawn?.instruction) return withdrawn;
+  // Another person or task may have held it meanwhile: say nothing of what blocks the task.
+  if (withdrawn?.instruction) return { ...withdrawn, instruction: withoutBlockClaim(withdrawn.instruction) };
   // Input that waited already when the limit was judged: no continuation was made at all (status-arbiter.ts).
   const summary = sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'summary'`;
   const [yielded] = await db.select({ historyCut: sql<boolean>`coalesce(${summary} ~ ${NATIVE_HISTORY_CUT_NOTICE.pattern}, false)` }).from(statusDecisions)
@@ -99,9 +112,10 @@ export async function stoppedTurnNote(db: Db, input: { companyId: string; issueI
       inArray(statusDecisions.reasonCode, [NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE, "native_child_completion_pending"])))
     .orderBy(desc(heartbeatRunEvents.sourceSeq)).limit(1);
   if (!yielded) return null;
-  return yielded.historyCut ? { reason: NATIVE_HISTORY_CUT_CODE, instruction: NATIVE_HISTORY_CUT_HINT }
-    : { reason: NATIVE_TOOL_CALL_LIMIT_CODE, instruction: NATIVE_TOOL_CALL_LIMIT_HINT };
+  return yielded.historyCut ? { reason: NATIVE_HISTORY_CUT_CODE, instruction: withoutBlockClaim(NATIVE_HISTORY_CUT_HINT) }
+    : { reason: NATIVE_TOOL_CALL_LIMIT_CODE, instruction: withoutBlockClaim(NATIVE_TOOL_CALL_LIMIT_HINT) };
 }
+const withoutBlockClaim = (instruction: string) => instruction.replace(/(?:;| and) nothing is blocked\./, ".");
 
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
@@ -128,7 +142,12 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       inArray(statusDecisions.reasonCode, CONTINUED_STOPS), eq(workAssessments.priorStatusVersion, issues.statusVersion),
       sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
-  const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
+  // A person can press Stop on the run they still see, after the continuation was decided. It is meant for what follows too.
+  // The attempt then ends as one that a person stopped, so nothing else starts the task either.
+  const [stopped] = await tx.select({ stop: personStopSql }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, source)));
+  if (stopped?.stop) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    ${JSON.stringify({ cancelledByActorType: "user", cancelledByUserId: stopped.stop.userId ?? null })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+  const ownsTask = !stopped?.stop && prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
   const [{ issueService, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup }] = await Promise.all([
@@ -269,5 +288,39 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     if ((result === "restored" || result === "handed_over") && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
     return true;
+  });
+}
+
+/** A person's Stop on a run that is over already is meant for its continuation, which the page can show a moment later. The mark
+ * on the run is what a start asks (capStart), wherever the continuation stands; the caller withdraws one that still waits. */
+export async function markStopOfFinishedRun(db: Db, stopped: Pick<Run, "id" | "companyId">, press: { pressedAt: string; userId: string | null }) {
+  const marked = await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    jsonb_build_object('personStop', ${JSON.stringify({ requestedAt: press.pressedAt, userId: press.userId })}::jsonb)` }).where(and(
+    eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.id, stopped.id), sql`${heartbeatRuns.resultJson}->'personStop' is null`,
+    sql`exists (select 1 from heartbeat_runs next where next.company_id = ${stopped.companyId}
+      and next.retry_of_run_id = ${stopped.id} and next.status in ('scheduled_retry', 'queued', 'running')
+      and coalesce(next.result_json->>'firstTurnDispatchCommitted', '') <> 'true'
+      and next.context_snapshot->>'livenessContinuationSourceRunId' = ${stopped.id}::text)`)).returning({ id: heartbeatRuns.id });
+  return marked.length > 0;
+}
+
+/** The Stop came between the decision to continue and the run's end: take the waiting continuation back at once, so that the page
+ * announces nothing that will not happen. */
+export async function withdrawContinuationOfStoppedRun(db: Db, source: Pick<Run, "id" | "companyId">, issueId: string) {
+  await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, source.companyId))).for("update");
+    const [stopped] = await tx.select({ stop: personStopSql }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, source.id)));
+    if (!stopped?.stop) return;
+    const [next] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, source.companyId),
+      eq(heartbeatRuns.retryOfRunId, source.id), eq(heartbeatRuns.status, "scheduled_retry"))).limit(1).for("update");
+    if (!next || !beforeCapTurn(next)) return;
+    const now = new Date(), message = "Cancelled by a user";
+    await notifyExecutionRunWork(tx as unknown as Db, { companyId: next.companyId, runId: next.id });
+    await notifyScheduledRetryCancellation(tx as unknown as Db, { companyId: next.companyId, runId: next.id });
+    await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: message, errorCode: "cancelled",
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ cancelledByActorType: "user", cancelledByUserId: stopped.stop.userId ?? null })}::jsonb` })
+      .where(eq(heartbeatRuns.id, next.id));
+    if (next.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: message })
+      .where(and(eq(agentWakeupRequests.companyId, next.companyId), eq(agentWakeupRequests.id, next.wakeupRequestId), eq(agentWakeupRequests.runId, next.id)));
   });
 }
