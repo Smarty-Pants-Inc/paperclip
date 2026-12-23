@@ -9,11 +9,14 @@ import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } fr
  * use the run's end or claim only if a delivery exists. A run with no delivery must still return null.
  */
 export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
-  // Silent datetime conversion rejects malformed dates without failing the whole conversation read.
-  return sql<Date | null>`(select coalesce(max((jsonb_path_query_first(turn.payload,
-      'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
-      '{}'::jsonb, true) #>> '{}')::timestamptz), ${run}.finished_at, ${lastClaimAt(run)})
+  // A waking sandbox's clock can lag or lead. The database bounds each delivery by the run's claim and
+  // the receipt of that delivery, never by a later closing event. Keep the fallback for undated records.
+  return sql<Date | null>`(select coalesce(max(case when stamp.emitted_at is not null then
+      greatest(${lastClaimAt(run)}, least(stamp.emitted_at, turn.created_at)) end), ${run}.finished_at, ${lastClaimAt(run)})
     from ${heartbeatRunEvents} turn
+    cross join lateral (select (jsonb_path_query_first(turn.payload,
+      'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
+      '{}'::jsonb, true) #>> '{}')::timestamptz as emitted_at) stamp
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
       and turn.event_type in ('turn.accepted', 'turn.started')
     having count(*) > 0)`;

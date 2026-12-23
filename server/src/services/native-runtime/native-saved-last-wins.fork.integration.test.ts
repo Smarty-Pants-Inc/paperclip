@@ -135,7 +135,7 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
 
   /** The turn runs and ends through the control plane port and the finalizer; a stop and a loss write what heartbeat writes. */
   async function end(f: Fixture, runId: string, begun: Awaited<ReturnType<typeof start>>, nickname: string, how: End,
-    beforeFinalizing?: () => Promise<unknown>) {
+    beforeFinalizing?: () => Promise<unknown>, runnerSkewMs = 0) {
     const db = ctx.db, { companyId, agentId, issueId } = f, row = await readRun(runId), adapterType = "paperclip_runner";
     const runner = row.runnerInstanceId!, { sessionId, execution } = begun, providerSessionId = begun.thread ?? `provider-${sessionId}`;
     const identity = { companyId, agentId, issueId, runId, sessionId };
@@ -151,7 +151,8 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       onCommittedEvent: observe, onDuplicateEvent: observe });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId: runner });
     let seq = 0;
-    const append = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>, emittedAt = new Date().toISOString()) => { seq += 1; return port.appendEvent({
+    const append = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
+      emittedAt = new Date(Date.now() + runnerSkewMs).toISOString()) => { seq += 1; return port.appendEvent({
       schema: "paperclip.prp.event.v2", schemaVersion: 2, sourceEventId: `${runner}:${runId}:${seq}`, sourceInstanceId: runner, sourceSeq: seq,
       sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn", eventType, priority: 0, emittedAt, payload }); };
     await append(begun.thread ? "session.resumed" : "session.started", { providerSessionId });
@@ -293,6 +294,21 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     await claim(f, w);
     return { f, y, w, begun: await start(f, w) };
   }
+  it.each([-10, 10])("keeps the newest answer when a waiting run's sandbox clock is off by %i minutes", async skew => {
+    const { f, w, begun } = await waitingStarted("before");
+    expect(begun.state).toBe("Y");
+    await end(f, w, begun, "W", "succeeded", undefined, skew * 60_000);
+    const n = await queue(f, "Three: count the amber coins.");
+    await claim(f, n);
+    const next = await start(f, n);
+    // A slow clock must not lose W's answer; a fast one must not keep it ahead of N's.
+    expect(next).toMatchObject({ sourceId: w, state: "W", sessionId: begun.sessionId });
+    await end(f, n, next, "N", "succeeded");
+    const m = await queue(f, "Four: count the red coins.");
+    await claim(f, m);
+    expect(await start(f, m)).toMatchObject({ sourceId: n, state: "N", sessionId: begun.sessionId });
+  }, 120_000);
+
   const recovery = (f: Fixture, runId: string, normalizedSessionId: string) => resolveNativeControllerRecovery(ctx.db, {
     companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, normalizedSessionId, currentRunId: runId });
 
