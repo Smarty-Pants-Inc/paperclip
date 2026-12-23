@@ -3,7 +3,8 @@ import fs from "node:fs";
 import { expect, test, type APIRequestContext, type APIResponse, type TestInfo } from "@playwright/test";
 
 async function json<T = Record<string, any>>(response: APIResponse): Promise<T> {
-  expect(response.ok(), `${response.status()}: ${await response.text()}`).toBe(true);
+  // The status only: a body can hold an agent's key, and the assertion message goes into the uploaded report.
+  expect(response.ok(), `${new URL(response.url()).pathname}: ${response.status()}`).toBe(true);
   return response.json();
 }
 
