@@ -18,6 +18,7 @@ import { agentRoutes } from "../../routes/agents.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { BROKEN_OFF_KEY, brokenOffTurnLimit, owesBrokenOffRecord, readBrokenOffTurn } from "./broken-off-turn.fork.js";
 import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
+import { registerNativeCancellationDelivery } from "./native-cancellation-delivery.js";
 import { brokenOffTurnPass, takeBrokenOffTurn } from "./broken-off-turn-work.fork.js";
 import { releasableRetainedOrphanCondition, RETAINED_ORPHAN_RELEASED_REASON, settleRetainedOrphanSandbox } from "../environment-retained-orphan-settlement.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -38,14 +39,21 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
 
+  /** With BROKEN_OFF_SHARED_WORK=1 every case runs as on servers that share their work. The variable of the product itself would hold up the first turn. */
   async function onTask(body: () => Promise<void>) {
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
     Object.assign(brokenOffTurnPass, { quietMs: 0, rescueMs: 0, busyMs: 1_000, ownSandboxMs: 12 * 24 * 60 * 60_000 });
     Object.assign(brokenOffTurnLimit, { maxBytes: 4 * 1024 ** 3 });
     resetBacklogContinuationPacingForTests(t.db);
+    // As index.ts: on servers that share their work, this carries out a person's Stop of a running turn.
+    const stops = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    await registerNativeCancellationDelivery(t.db, stops, { personStopRunCancellation: t.heartbeat }).ready;
+    if (process.env.BROKEN_OFF_SHARED_WORK) process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
     try { await body(); }
     finally {
+      if (process.env.BROKEN_OFF_SHARED_WORK) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+      await Promise.race([stops.stop(), new Promise(resolve => setTimeout(resolve, 10_000))]);
       t.provider.outage = false;
       // A turn that nobody ended must not hold the clean-up, or a failure would only show as a time limit.
       for (const box of t.boxes.values()) { box.halt(); box.cut(); }
