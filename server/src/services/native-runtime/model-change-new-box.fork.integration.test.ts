@@ -15,7 +15,11 @@ import { verifyNativeHarnessBackupStreamed } from "./native-session-executor.js"
 
 describeEmbeddedPostgres("a saved conversation after the model changed", () => {
   let t: Awaited<ReturnType<typeof sandboxConversation>>, controller: Awaited<ReturnType<typeof t.startController>>;
-  afterEach(async () => { await t?.close(); });
+  const RULE = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", ruleBefore = process.env[RULE];
+  afterEach(async () => {
+    if (ruleBefore === undefined) delete process.env[RULE]; else process.env[RULE] = ruleBefore;
+    await t?.close();
+  });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -92,8 +96,11 @@ describeEmbeddedPostgres("a saved conversation after the model changed", () => {
     ["another person", async () => { await settings(SECOND); return secondPerson(); }],
     ["another AI account", async () => { await settings({ ...SECOND, env: { ANTHROPIC_API_KEY: "second" } }); }],
     ["another provider", async () => { await settings({ model: "elsewhere/second" }); }],
+    // The keep rule ends that conversation before the save is asked for. Without the rule the save alone has to refuse it.
+    ["another provider, with the keep rule off", async () => { await settings({ model: "elsewhere/second" }); }, "off"],
     ["a Reset", async () => { await settings(SECOND); await controller.reset(); }],
-  ] as const)("begins anew in a new box when the model changed together with %s", async (_what, change) => {
+  ] as [string, () => Promise<string | void>, string?][])("begins anew in a new box when the model changed together with %s", async (_what, change, rule) => {
+    if (rule) process.env[RULE] = rule;
     await twoTurns();
     const by = await change();
     await t.loseBox();
@@ -119,6 +126,7 @@ describeEmbeddedPostgres("a saved conversation after the model changed", () => {
       for (const patch of [{ binding: { companyId: other } }, { binding: { agentId: other } }, { binding: { issueId: other } }, { binding: { agentKeyId: other } },
         { workspace: { cwd: "/elsewhere" } }, { workspace: { branchName: "elsewhere" } }, { session: { normalizedSessionId: other } },
         { provider: { conversationMode: true } }, { provider: { sessionContinuity: undefined } }, { provider: { model: "no route" } },
+        { provider: { model: "elsewhere/second" } },
         { provider: { kind: "codex" }, session: { driverKind: "codex_app_server" } }]) expect(await accepts(patch), JSON.stringify(patch)).toBe(false);
       expect(await accepts({}, other), "another Runner").toBe(false);
       // Without the record of the run that made it nothing says that only the model differs.
