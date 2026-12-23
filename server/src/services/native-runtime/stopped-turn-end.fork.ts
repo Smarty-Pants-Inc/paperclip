@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 
 /**
  * Fork: a person stopped this run's turn. The turn came to its own end after that, in the same run, and was saved after that end:
@@ -20,8 +21,8 @@ export async function stoppedTurnEndedAndSaved(db: Pick<Db, "select">, { company
       eq(environmentLeases.providerLeaseId, providerLeaseId)))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "cancelled"),
       sessionId ? eq(heartbeatRuns.nativeSessionId, sessionId) : undefined,
-      sql`${profile}#>>'{sessionCheckpoint,identity,runId}' = ${runId} and ${profile}#>>'{sessionCheckpoint,terminal,runTerminalState}' = 'cancelled'
-        and ${profile}#>>'{sessionCheckpoint,activeTurnId}' is null`,
+      sql`${profile}#>>'{sessionCheckpoint,identity,runId}' = ${runId} and ${profile}#>>'{sessionCheckpoint,activeTurnId}' is null`,
+      eq(nativeEffectiveRunTerminalStateSql(sql`${profile}->'sessionCheckpoint'`), "cancelled"),
       sql`${nativeHarnessBackups.createdAt} >= (select max(ended.created_at) from heartbeat_run_events ended where ended.company_id = ${companyId}::uuid
         and ended.run_id = ${runId}::uuid and ended.event_type in ('turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled'))`)).limit(1);
   return stopped !== undefined;
