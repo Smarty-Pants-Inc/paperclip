@@ -70,12 +70,13 @@ describeEmbeddedPostgres("a box whose finished turn could not be saved", () => {
       await expect.poll(held, { timeout: 20_000 }).toBe(false);
       if (retry.endsWith("works again")) t.provider.refuse = () => false;
     }
-    const said = t.say(WORDS, { refreshTools: true });
+    await t.say(WORDS, { refreshTools: true });
     if (retry === "comes once the next message has its run") {
+      // The wake may still be queued. Give it the same dispatch pass as drain(), without waiting for the turn to finish.
+      await t.heartbeat.resumeQueuedRuns();
       await expect.poll(async () => (await t.runs()).some(run => run.id !== second.id && run.status === "running"), { timeout: 20_000, interval: 5 }).toBe(true);
       fire();
     }
-    await said;
     for (let i = 0; i < 9 && (await t.drain()).at(-1)!.status !== "succeeded"; i++) await pass();
     expect(fired).toBe(retry !== "does not come");
     const last = (await t.runs()).at(-1)!;
@@ -85,6 +86,8 @@ describeEmbeddedPostgres("a box whose finished turn could not be saved", () => {
     expect(t.boxes.has(box!), "the only copy of the unsaved turn is kept").toBe(true);
     expect(await t.heard(WORDS), seen).toBe(1);
     expect(await t.answerCount()).toBe(3);
+    const request = (await t.turns()).find(turn => turn.text?.includes(WORDS));
+    expect(request?.text).toContain("Before repeating an external action, first check whether it took effect.");
     // A provider that works again may give out either sandbox: nothing is put to the model twice.
     if (!retry.endsWith("works again")) expect(t.boxes.size).toBe(2);
   }, 200_000);
