@@ -8371,6 +8371,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
         const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
         const withdrawn = await withdrawRetry(existing);
+        // The same Stop pressed again: the first one is written and told already.
+        if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
         // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
         if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
       }
