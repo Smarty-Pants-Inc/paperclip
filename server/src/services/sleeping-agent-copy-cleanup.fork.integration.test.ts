@@ -168,6 +168,38 @@ describe("cleanup of an agent-file copy whose sandbox may sleep", () => {
     expect(await Promise.all([first, second, later].map(run => exists(run.folder)))).toEqual([false, false, false]);
   });
 
+  it("leaves a copy alone when its run also held the sandbox that is cleaned, but the copy is in another one", async () => {
+    const moved = await warmRun();
+    refuseRemoval = true;
+    await setLease(moved, { status: "retained" });
+    await moved.close();
+    refuseRemoval = false;
+    expect((await row(moved)).receipt).toMatchObject({ sandboxCopyLeft: true, cleanup: { leaseId: moved.leaseId } });
+    // The run went on in a replacement sandbox, which a later run then used. Both sandboxes use the same paths.
+    providerLeaseId = `box-${randomUUID()}`;
+    await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: moved.runId, provider: "daytona",
+      providerLeaseId, leasePolicy: "reuse_by_environment", status: "expired", releasedAt: new Date(), cleanupStatus: "success" });
+    const later = await warmRun();
+    await setLease(later, { status: "retained" });
+    await later.close();
+    expect(await exists(later.folder)).toBe(false);
+    expect(await exists(moved.folder)).toBe(true);
+    expect((await row(moved)).receipt).toMatchObject({ sandboxCopyLeft: true });
+  });
+
+  it("sends no removal when the closing session is not in the sandbox that the copy recorded", async () => {
+    const run = await warmRun();
+    const [replacement] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: run.runId, provider: "daytona",
+      providerLeaseId: `box-${randomUUID()}`, leasePolicy: "reuse_by_environment", status: "retained" }).returning();
+    await setLease(run, { status: "expired", releasedAt: new Date(), cleanupStatus: "success" });
+    await db.update(copies).set({ receipt: sql`${copies.receipt} || ${JSON.stringify({ cleanup: { leaseId: replacement!.id, remoteCwd: box } })}::jsonb` })
+      .where(eq(copies.runId, run.runId));
+    await run.close();
+    expect(commands.filter(command => command.includes(`rm -rf -- '${run.folder}'`))).toEqual([]);
+    expect(await exists(run.folder)).toBe(true);
+    expect(await waiting(run)).toBe(false);
+  });
+
   it("ends the copy of a destroyed sandbox without a command", async () => {
     const run = await warmRun();
     refuseRemoval = true;

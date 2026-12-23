@@ -292,13 +292,15 @@ delay so one blocked copy does not prevent other copies from being cleaned.
 
 A warm session usually retires after its run's lease was retained or handed to
 the next run. That retirement still removes the sandbox copy, because it has just
-read it, as long as a lease of the company holds the sandbox. Once the lease has
+read it, as long as a lease of the company holds that sandbox. Once the lease has
 ended otherwise, cleanup removes the host projection and closes with
 `sandboxCopyLeft: true`: nothing waits for a sleeping sandbox, retries, or wakes
-it. The next cleanup of the same agent in the same running sandbox removes the
-copies marked this way too, and destroying the sandbox removes them with it. The
-mark is a record, not an obligation. A failed save or a failed collection never
-gets it, because its sandbox copy can hold the only copy of the changes.
+it. When a later session of the same agent closes in the same sandbox and removes
+its own copy, the same command removes up to 100 copies marked this way whose
+recorded lease was of that sandbox. A cleanup retry after a server restart removes
+only its own copy. Destroying the sandbox removes the copies with it. The mark is
+a record, not an obligation. A failed save or a failed collection never gets it,
+because its sandbox copy can hold the only copy of the changes.
 
 If releasing a run's instruction copy fails, the run records a cleanup warning
 and leaves the durable copy for the recovery sweep. Cleanup does not replace the

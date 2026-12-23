@@ -2,7 +2,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
@@ -759,13 +759,15 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
   async function removeFromSandbox(row: Copy, target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
     lease: typeof environmentLeases.$inferSelect | null, directoryLocked: boolean): Promise<boolean> {
     if (row.executionRoot !== sandboxCopyRoot(row, target.remoteCwd)) throw new Error("Agent directory cleanup path changed");
-    const left = !directoryLocked || target.transport !== "sandbox" || !lease?.provider || !lease.providerLeaseId ? []
+    const left = !directoryLocked || target.transport !== "sandbox" || target.leaseId !== lease?.id || !lease?.provider || !lease.providerLeaseId ? []
       : (await db.select().from(copies).where(and(
         eq(copies.companyId, row.companyId), eq(copies.agentId, row.agentId), ne(copies.runId, row.runId),
         inArray(copies.state, [...completed]), sql`${copies.receipt}->>'sandboxCopyLeft' = 'true'`,
-        inArray(copies.runId, db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(and(
+        // A run can have held more than one sandbox: the lease that the copy itself recorded must be of this one.
+        exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
           eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.provider, lease.provider),
-          eq(environmentLeases.providerLeaseId, lease.providerLeaseId)))),
+          eq(environmentLeases.providerLeaseId, lease.providerLeaseId), eq(environmentLeases.heartbeatRunId, copies.runId),
+          sql`${environmentLeases.id}::text = ${copies.receipt}->'cleanup'->>'leaseId'`))),
       )).limit(MAX_LEFT_COPIES)).filter(copy => copy.executionRoot === sandboxCopyRoot(copy, target.remoteCwd));
     const paths = [row, ...left].flatMap(copy => target.transport === "sandbox"
       ? [copy.executionRoot, sandboxTransferRoot(copy, target.remoteCwd)] : [copy.executionRoot]);
@@ -819,9 +821,10 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     let sandboxCopyLeft = false;
     if (remoteUnavailable && leaseEnded) {
       // This run's lease can no longer reach the sandbox, and a sleeping sandbox is never woken for a cleanup. Remove the
-      // copy only while the sandbox is awake and held. Otherwise it stays there: a later run's cleanup in the same sandbox
+      // copy only while that very sandbox is awake and held. Otherwise it stays there: a later close in the same sandbox
       // takes it along, or it goes with the sandbox. The host's part ends below, so there is nothing to wait or retry for.
-      sandboxCopyLeft = !keepRemote && !(sandboxJustRead && lease && cleanupTarget?.kind === "remote" && await sandboxHeld(lease)
+      sandboxCopyLeft = !keepRemote && !(sandboxJustRead && lease && cleanupTarget?.kind === "remote"
+        && cleanupTarget.leaseId === lease.id && await sandboxHeld(lease)
         && await removeFromSandbox(row, cleanupTarget, lease, directoryLocked).catch(() => false));
     } else if (remoteUnavailable) cleanupPending = !keepRemote;
     else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && cleanupTarget?.kind === "remote") {
