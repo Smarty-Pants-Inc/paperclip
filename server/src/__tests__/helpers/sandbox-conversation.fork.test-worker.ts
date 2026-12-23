@@ -16,6 +16,12 @@ export type Controller = {
   retry(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
+  /** Everything that the server does by itself, once. */
+  pass(): Promise<string[]>;
+  /** Starts all of the server's own passes, as its start does. Returns their names. */
+  work(): Promise<string[]>;
+  /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
+  serve(): Promise<string>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
 type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
@@ -56,10 +62,11 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
-  const heartbeat = heartbeatService(db, { pluginWorkerManager: { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
+  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
     call: (_plugin: string, method: string, params: unknown) => provider(method, params).catch((error: Error) => {
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
-    }) } as unknown as PluginWorkerManager });
+    }) } as unknown as PluginWorkerManager;
+  const heartbeat = heartbeatService(db, { pluginWorkerManager });
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
@@ -90,6 +97,75 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       return settled();
     },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
+    async work() {
+      const { createDeliveryWorkCoordinator } = await import("../../services/delivery-work-coordinator.js");
+      const { registerOwnershipReconciliationWork } = await import("../../services/native-runtime/native-finalization-reconciler.js");
+      const can = () => true, done: string[] = [];
+      const { crossProcessWorkEnabled, startCrossProcessWork } = await import("../../services/cross-process-work.js");
+      // As app.ts makes it: then a queue also hears what another server wrote.
+      const work = createDeliveryWorkCoordinator({ owner: db as object, enabled: true, crossProcessQueues: crossProcessWorkEnabled(), canRun: can, onError: (error: unknown, queue: unknown) =>
+        console.log("work", String(queue), String(error).slice(0, 160)) } as never);
+      // As the server's own start does it: across processes only a server that is written down may take a run.
+      const { registerControllerInstanceDb, registerControllerInstanceLeaseWork } = await import("../../services/controller-instance-lease.js");
+      if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await (await import("@paperclipai/db")).provisionProcessWorkClaims(db);
+      registerControllerInstanceDb(db);
+      await registerControllerInstanceLeaseWork(db, work).ready;
+      if (crossProcessWorkEnabled()) {
+        const { createRunStartHandover, registerRunStartHandover } = await import("../../services/run-start-handover.js");
+        const starts = createRunStartHandover({ db, coordinator: work, crossProcessWork: true, canDispatch: can });
+        registerRunStartHandover(starts);
+        await starts.ready; await starts.begin();
+        // A server that starts beside one that has just ended is let in a moment later.
+        for (let tries = 0; !starts.isReady() && tries < 100; tries++) await new Promise(resolve => setTimeout(resolve, 100));
+        if (!starts.isReady()) throw new Error("This server may not take runs");
+        // What another server writes down is heard here.
+        const { registerNativeCommandTopics } = await import("../../services/native-runtime/native-command-delivery.js");
+        registerNativeCommandTopics(db);
+        await startCrossProcessWork(db, process.env.DATABASE_URL!);
+      }
+      // The worker that carries out a written-down Stop, as index.ts registers it. Without it nobody delivers one.
+      const { registerNativeCancellationDelivery } = await import("../../services/native-runtime/native-cancellation-delivery.js");
+      await registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready;
+      const all = heartbeat as unknown as Record<string, (...args: unknown[]) => { ready?: Promise<unknown> }>;
+      const early = all.registerQueuedRunDispatchWork!(work, can);
+      done.push("registerQueuedRunDispatchWork");
+      for (const name of Object.keys(all).filter(name => /^register[A-Za-z]+Work$/.test(name) && !done.includes(name))) {
+        try {
+          const started = name === "registerRunDispatchWork" ? all[name]!(work, can, early) : name === "registerProviderLimitResumeWork" ? all[name]!(work, can, () => undefined) : all[name]!(work, can);
+          void Promise.resolve(started?.ready).catch(error => console.log("pass", name, String(error).slice(0, 160)));
+          done.push(name);
+        } catch (error) { console.log("not started", name, String(error).slice(0, 160)); }
+      }
+      void Promise.resolve(registerOwnershipReconciliationWork(db as never, work as never, can, { enabled: async () => true } as never).ready).catch(() => undefined);
+      return done;
+    },
+    async pass() {
+      const { deliverReconciledExecutions, settleUnrecoverableExecutions } = await import("../../services/execution-recovery-resolution.js");
+      const failed: string[] = [];
+      for (const [name, step] of Object.entries({
+        reap: () => heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 }), boxes: () => heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }),
+        settle: () => settleUnrecoverableExecutions(db, new Date()), deliver: () => deliverReconciledExecutions(db, heartbeat.wakeup),
+        retries: () => heartbeat.promoteDueScheduledRetries(), queue: () => heartbeat.resumeQueuedRuns() })) {
+        await Promise.race([Promise.resolve().then(step as () => Promise<unknown>), new Promise((_, no) => setTimeout(() => no(new Error("30 s")), 30_000))]).catch((error: Error) => { failed.push(`${name}: ${error.message.slice(0, 120)}`); });
+      }
+      return failed;
+    },
+    async serve() {
+      const [{ default: express }, { agentRoutes }, { issueRoutes }, { errorHandler }, { getStorageService }] = await Promise.all([
+        import("express"), import("../../routes/agents.js"), import("../../routes/issues.js"), import("../../middleware/error-handler.js"),
+        import("../../storage/index.js")]);
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", userId: owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never;
+        next();
+      });
+      app.use("/api", agentRoutes(db, { pluginWorkerManager }), issueRoutes(db, getStorageService(), { pluginWorkerManager }));
+      app.use(errorHandler);
+      const server = createServer(app);
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    },
   };
 }
 

@@ -1,0 +1,17 @@
+import { describe, expect, it } from "vitest";
+import { formatNoticeTimes } from "./notice-time.fork";
+
+// The zone is the machine's own, as in a browser: the expected words are made from local times.
+const answered = new Date(2026, 11, 23, 15, 40, 10), words = (when: string) => `Your agent no longer remembers its answer from ${when}. Remind it.`;
+
+describe("a moment that the server names in a notice", () => {
+  it("is today's time in the reader's zone", () => {
+    expect(formatNoticeTimes(words(answered.toISOString()), new Date(2026, 11, 23, 23, 59))).toBe(words("3:40 PM"));
+  });
+  it("names the day when it is not today", () => {
+    expect(formatNoticeTimes(words(answered.toISOString()), new Date(2026, 11, 24, 0, 1))).toBe(words("Dec 23, 3:40 PM"));
+  });
+  it("leaves every other text as it is", () => {
+    for (const text of ["It no longer remembers its last answer above.", words("2026-99-99T00:00:00Z"), `Reopened at ${answered.toISOString()}.`]) expect(formatNoticeTimes(text)).toBe(text);
+  });
+});
