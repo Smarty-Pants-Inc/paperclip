@@ -28730,6 +28730,14 @@ async function createRunnerdBackendWithinSessionClaim(
         if (!result.recovered && unsentAttachPending()) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`);
         }
+        // Fork: the Runner ended because something else in the sandbox held its port. The conversation was never asked,
+        // so nothing of it is put aside: this start fails, and a later one goes on.
+        if (!result.recovered && !result.failureClass && input.execution.provider.kind === "pi_rpc"
+          && /\brunner_ingress_bind_conflict\b/.test(result.reason ?? "")) {
+          const failure = new Error(`native_session_recovery_failed: ${result.reason}`, { cause: result.cause });
+          if (result.runnerExitConfirmed === true) Object.defineProperty(failure, "runnerExitConfirmed", { value: true });
+          throw failure;
+        }
         // Any other Boat command of this recovery (the Runner's stage, its
         // launch) whose result the add-on could not confirm is no proof either:
         // the run fails and keeps the saved conversation. Nothing is re-run.
