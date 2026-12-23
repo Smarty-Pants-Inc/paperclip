@@ -85,6 +85,7 @@ import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/wo
 import { handBackFailedReattachPreparation, handBackFailedResumePreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_RETIREMENT_BOUND_MS, RESUME_PREPARATION_RETRY_MS, dueHandedBackResumeAfterRetirement } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
+import { giveBackClaimOfStoppedStart } from "./native-runtime/stopped-before-runner.fork.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
@@ -4861,6 +4862,8 @@ export function heartbeatService(
             "Recovered durable native run cancellation",
             { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() } },
           );
+          // Fork: what kept the folder from being recorded above was this start's own claim. Without it the teardown below is due.
+          if (err.claim && await giveBackClaimOfStoppedStart(db, run, err.claim)) nativeOwnershipHeld = false;
           return;
         }
         if (err instanceof NativeSessionResumeScheduledError) {

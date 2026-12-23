@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, expect } from "vitest";
+import { afterEach, expect, vi } from "vitest";
 import { agents, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -21,7 +21,17 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
-import { nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
+import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
+
+/** Holds a Stop after it is written on the run, and before the server that prepares that run hears of it. */
+const held = vi.hoisted(() => ({ until: null as Promise<void> | null, reached: false }));
+vi.mock("./index.js", async original => {
+  const real = await original<typeof import("./index.js")>();
+  return { ...real, cancelNativeSession: async (...input: Parameters<typeof real.cancelNativeSession>) => {
+    if (held.until) { held.reached = true; await held.until; }
+    return real.cancelNativeSession(...input);
+  } };
+});
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -247,6 +257,46 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
     await draining;
     await expectNothingLeft(run);
   }), 120_000);
+
+  // The Stop is written on the run, and the server that prepares the run has not heard of it. The start is refused in that moment. The
+  // claim of its executor stayed standing for about 40 seconds more, and the next message waited for it.
+  boxIt("answers the next message at once when the start was refused before the server heard of the Stop", () => onTask(async () => {
+    const first = await firstTurn();
+    const { run, draining, release } = await preparing("while the pack is sent");
+    const thisRun = eq(nativeRunFinalizations.runId, run.id), claim = async () => (await t.db.select().from(nativeRunFinalizations).where(thisRun))[0]!;
+    let hear!: () => void;
+    held.reached = false;
+    held.until = new Promise<void>(resolve => { hear = resolve; });
+    let mine!: Awaited<ReturnType<typeof claim>>;
+    try {
+      const pressed = stop(run.id);
+      await expect.poll(() => held.reached, { timeout: 20_000 }).toBe(true);
+      mine = await claim();
+      expect(mine.leaseOwner).not.toBeNull();
+      release();
+      await Promise.race([draining, new Promise(resolve => setTimeout(resolve, 5_000))]);
+      const [refused] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect(refused!.resultJson?.nativeCancellation, "the start is refused before the Stop is handed on").toBeUndefined();
+      held.until = null;
+      hear();
+      expect((await pressed).status).toBe(200);
+    } finally { held.until = null; hear(); }
+    await draining;
+    expect.soft((await claim()).leaseOwner).toBeNull();
+    await expectNothingLeft(run);
+    // Only that executor's own claim, and only of a start that asked for no Runner.
+    const own = { leaseOwner: mine.leaseOwner!, attempt: mine.attempt }, stands = { phase: "observed", ...own, leaseExpiresAt: new Date(Date.now() + 60_000) };
+    for (const [what, row, event] of [["another controller's", { ...stands, leaseOwner: "another" }, false], ["a later try's", { ...stands, attempt: own.attempt + 1 }, false],
+      ["one that asked for a Runner", stands, true]] as const) await t.db.transaction(async tx => {
+      await tx.update(nativeRunFinalizations).set(row).where(thisRun);
+      if (event) await tx.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: run.id, agentId: t.agentId, seq: 1_000_000, eventType: PROCESS_START_REQUESTED });
+      expect(await giveBackClaimOfStoppedStart(tx as unknown as typeof t.db, run, own), what).toBe(false);
+      tx.rollback();
+    }).catch((error: Error) => { if (error.constructor.name !== "TransactionRollbackError") throw error; });
+    await t.say(NEXT);
+    expect.soft(await answered(NEXT), "ms until the message was heard").toBeLessThan(20_000);
+    await expectKept(first);
+  }), 300_000);
 
   // Who may go on in a task's conversation is not decided by this Stop. Another person's message finds the task as it would be
   // without the stopped start.

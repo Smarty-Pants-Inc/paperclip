@@ -605,6 +605,8 @@ class NativeResultPendingFinalizationError extends Error {
 }
 
 export class NativeCancellationPendingRecoveryError extends Error {
+  /** Fork: the coordinator claim under which this executor ended (stopped-before-runner.fork.ts). */
+  claim?: { leaseOwner: string; attempt: number };
   constructor() {
     super("native_cancellation_pending_recovery");
     this.name = "NativeCancellationPendingRecoveryError";
@@ -19410,6 +19412,7 @@ async function executePaperclipNativeSessionAttempt(
         findNativeFailedBeforeProviderTurn(error)
       ) {
         if (findNativeFailedBeforeProviderTurn(error)) retireFailedBeforeTurnSessionRoot(input.execution);
+        if (error instanceof NativeCancellationPendingRecoveryError) error.claim = { leaseOwner, attempt };
         // This is not a provider failure and must not overwrite the durable
         // result/coordinator state. The heartbeat boundary will either hand an
         // already-materialized result to the finalizer or retain the durable
