@@ -30,6 +30,27 @@ import { pinKeptRestart } from "./kept-restart-source.fork.js";
 import { retrySessionDecision } from "./retry-keeps-session.js";
 import { deliverConversationComments } from "../agent-conversations.js";
 import { issueService } from "../issues.js";
+import { prepareIssueMonitorUpdate, setTaskMonitorSchema, verifyIssueMonitorWake } from "../issue-monitors.js";
+
+async function startScheduledCheck({ db, companyId, issueId, agentId, heartbeat }: Task) {
+  const now = new Date(), due = new Date(now.getTime() + 60_000);
+  const nextCheckAt = due.toISOString();
+  const { monitor } = setTaskMonitorSchema.parse({ idempotencyKey: "check-ledger",
+    monitor: { nextCheckAt, notes: "Check the ledger." } });
+  await db.transaction(async tx => {
+    const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    const [issue] = await tx.select().from(issues).where(task).for("update");
+    const patch = prepareIssueMonitorUpdate(issue!, monitor, { type: "agent", agentId }, now);
+    await tx.update(issues).set(patch).where(task);
+  });
+  // The scheduler scans all tasks. Match this booking to the run that lost its transport.
+  expect((await heartbeat.tickIssueMonitors(due)).triggered).toBeGreaterThan(0);
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${issueId}:${nextCheckAt}`)));
+  expect(wake).toMatchObject({ reason: "issue_monitor_due", requestedByActorId: "heartbeat_scheduler" });
+  return wake!.runId;
+}
 
 // Save the actual completed Runner and the external test peer's durable thread.
 // The only copy the next launch can use is the one published by the writer.
@@ -223,6 +244,13 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
           comment ? sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}` : eq(agentWakeupRequests.reason, "issue_monitor_due")));
         const runId = wake!.runId!;
         expect(runId).toBeTruthy();
+        if (scheduled) {
+          // Verify the wake while the task is active. The failure below moves it to blocked.
+          const [run] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot, wakeupRequestId: heartbeatRuns.wakeupRequestId })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+          expect(run!.wakeupRequestId).toBe(wake!.id);
+          expect.soft(await verifyIssueMonitorWake(tx, { companyId, issueId, agentId, ...run! })).toBe(true);
+        }
         await tx.execute(sql`lock table agent_wakeup_requests in share mode`);
         locked();
         const waiting = async (mode: string) => (await tx.execute(sql`select 1 from pg_locks
@@ -244,16 +272,15 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       }).then(({ skip }) => skip);
       await Promise.race([ready, classified]);
     };
-    const requested = await t.heartbeat.wakeup(agentId, comment ? { source: "automation", triggerDetail: "system", reason: "issue_commented",
+    const requestedId = comment ? (await t.heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment.id, mutation: "comment" },
-      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" } }
-      : { source: "automation", triggerDetail: "system", reason: "issue_monitor_due", requestedByActorType: "system",
-        requestedByActorId: "issue-monitor", payload: { issueId },
-        contextSnapshot: { issueId, taskId: issueId, source: "issue.monitor", wakeReason: "issue_monitor_due" } });
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" },
+    }))!.id : await startScheduledCheck(t);
     const turns = await t.drain();
     await classified;
     const lost = turns.at(-1)!;
-    expect(lost.id).toBe(requested!.id);
+    expect(lost.id).toBe(requestedId);
     expect(lost).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId,
       resultJson: { firstTurnDispatchCommitted: true } });
     await db.transaction(async tx => {
