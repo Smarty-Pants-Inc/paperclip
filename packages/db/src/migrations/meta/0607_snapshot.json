@@ -1,5 +1,5 @@
 {
-  "id": "e8c44c9b-2fe5-4fa7-921f-54dc7ca709c4",
+  "id": "acd813ee-e8ab-40bb-99c4-4d3918f9dcb9",
   "prevId": "95e3e985-39e9-4442-aab8-2036aeabf09e",
   "version": "7",
   "dialect": "postgresql",
@@ -24364,6 +24364,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "runtime_receipt": {
+          "name": "runtime_receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -37453,12 +37459,6 @@
         },
         "parent_snapshot_id": {
           "name": "parent_snapshot_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "base_snapshot_id": {
-          "name": "base_snapshot_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
