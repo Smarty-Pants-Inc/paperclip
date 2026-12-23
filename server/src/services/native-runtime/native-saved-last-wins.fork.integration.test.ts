@@ -21,10 +21,13 @@ import { issueService } from "../issues.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
+import { pinKeptRestart } from "./kept-restart-source.fork.js";
 import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { taskSessionLinkReplaceable } from "./native-task-session-publication.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { untouchedWriter } from "./person-retry-checkpoint.fork.js";
+import { preTurnRetrySession } from "./pre-turn-session.js";
 import { resolveHeartbeatNativeRuntimeMode } from "./runtime-mode.js";
 
 type End = "succeeded" | "failed" | "cancelled" | "interrupted" | "lost unsaved";
@@ -338,6 +341,51 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     await recordNativeFinalizationFailure({ db: ctx.db, runId: y, error: new Error("native_finalization_interrupted"), projectRunStatus: true });
     expect(await readCoordinator(y)).toMatchObject({ phase: "terminal_failure", failureCode: "native_finalization_superseded" });
     expect(await decidedBy(f)).toBe(w);
+  }, 120_000);
+
+  // Three ways on after a refused start: the server's own continuation, a person's Retry, and the pin of the failed start.
+  it.each((["after", "before"] as const).flatMap(made => (["server", "person", "failed start"] as const).map(road => [made, road] as const)))(
+    "finds the run that worked before a refused start of a run made %s it: %s", async (made, road) => {
+      const { f, y, w, begun } = await waitingStarted(made), { companyId, agentId, issueId } = f;
+      expect(begun.state).toBe("Y");
+      // W's Runner never came up: the store refused its upload. It holds only the staged copy of Y's state.
+      const error = "Boat signed upload failed: the transfer was refused", errorCode = "native_session_interrupted";
+      await ctx.db.update(heartbeatRuns).set({ status: "failed", errorCode, error, finishedAt: new Date(), nativePhase: "terminal_failure" }).where(eq(heartbeatRuns.id, w));
+      await ctx.db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: errorCode, leaseOwner: null, leaseExpiresAt: null })
+        .where(eq(nativeRunFinalizations.runId, w));
+      await tick();
+      if (road === "server") {
+        const failed = await readRun(w);
+        expect(await pinKeptRestart(ctx.db, failed, failed.runnerProfileJson?.sessionCheckpoint, true)).toMatchObject({ writerId: y, uploads: [w] });
+      } else if (road === "person") {
+        expect(await untouchedWriter(ctx.db, { companyId, agentId, issueId, sourceId: w })).toMatchObject({ writerId: y, uploads: [w] });
+      } else {
+        expect(await preTurnRetrySession(ctx.db, { companyId, agentId, issueId, runId: w, retry: "task" })).toMatchObject({ lastRunId: y, sessionId: begun.sessionId });
+      }
+      const n = await queue(f, "Three: count the amber coins.");
+      await claim(f, n);
+      expect(await start(f, n)).toMatchObject({ sourceId: y, state: "Y", sessionId: begun.sessionId });
+    }, 120_000);
+
+  // The preparation of W fails before it has a conversation or a claim record of its own. Y was made first in the ordinary
+  // order, but claimed only after W was made.
+  it.each(["after", "before"] as const)("finds the run that worked when the preparation of a run made %s it failed", async made => {
+    const f = await seed(), z = await queue(f, "Zero: hello.");
+    await claim(f, z);
+    await end(f, z, await start(f, z), "Z", "succeeded");
+    const queued = made === "after" ? ["Y", "W"] : ["W", "Y"], ids: Record<string, string> = {};
+    for (const name of queued) ids[name] = await queue(f, name === "Y" ? "One: count the green coins." : "Two: count the blue coins.");
+    const y = ids.Y!, w = ids.W!;
+    await claim(f, y);
+    const begun = await start(f, y);
+    await end(f, y, begun, "Y", "succeeded");
+    await claim(f, w);
+    await ctx.db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed", error: "The folder could not be prepared", finishedAt: new Date(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, w));
+    await tick();
+    expect(await preTurnRetrySession(ctx.db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId: w, retry: "task" }))
+      .toMatchObject({ lastRunId: y, sessionId: begun.sessionId });
   }, 120_000);
 
   it("keeps the order when the servers' clocks differ by a second", async () => {
