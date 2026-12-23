@@ -1,3 +1,4 @@
+import { keepSandboxForHomeLeftOut, letHomeLeftOutGo } from "./home-left-out.fork.js";
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
@@ -2690,6 +2691,7 @@ function createSandboxEnvironmentDriver(
               const removeNow = seenDestroyed || (!pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentStopLease")
                 && !(input.adapterType === "paperclip_runner" && await replacedSandboxUnsaved(db, { ...reusableLease, metadata: {
                   ...reusableLease.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } })));
+              if (seenDestroyed) await letHomeLeftOutGo(db, reusableLease);
               const removed = removeNow && await destroyReusableSandboxLease({
                 environment: input.environment,
                 lease: reusableLease,
@@ -4013,6 +4015,8 @@ function createSandboxEnvironmentDriver(
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
       return null;
     }
+    // Fork: a sandbox that alone has folders of its agent's home is stopped, for a time.
+    if (await keepSandboxForHomeLeftOut(db, input.lease, input.ownedCleanupAttemptId)) return null;
     let cleanupStatus: "success" | "failed" = "success";
     let termination: ReturnType<typeof remoteTerminationReceipt>;
     const metadata = input.lease.metadata ?? {};
@@ -5097,6 +5101,7 @@ export function environmentRuntimeService(
     operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
+    if (input.operatorDiscard) await letHomeLeftOutGo(db, input.leaseRow);
     if (!input.operatorDiscard
       && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
     if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.leaseRow))) return null;
@@ -5677,6 +5682,9 @@ export function environmentRuntimeService(
       if (!hasStopOnlyCleanup(input.lease) && await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
         throw new Error("Unsaved files from an abandoned workspace are held on this sandbox; destructive cleanup is forbidden.");
       }
+      if (!hasStopOnlyCleanup(input.lease) && await keepSandboxForHomeLeftOut(db, input.lease, input.lease.metadata?.pendingCleanupAttemptId)) {
+        throw new Error("Folders of the agent's home are only in this sandbox; it is stopped, not destroyed.");
+      }
       if (input.lease.metadata?.legacyShutdownWorkspaceSettlement) {
         const current = await environmentsSvc.getLeaseById(input.lease.id);
         if (!current) throw new Error("Shutdown workspace source is unavailable.");
@@ -6111,6 +6119,7 @@ export function environmentRuntimeService(
 
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
       if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
+      if (input.operatorDiscard) await letHomeLeftOutGo(db, input.lease);
       // A pending-cleanup retry names the destroy claim it holds; it is checked against the current row.
       if (!input.operatorDiscard && await keepSandboxForUnsavedWarmSession(db, input.lease, input.failureReason ?? "destroy_run_lease",
         { ownedClaimAttemptId: input.ownedCleanupAttemptId })) return null;
