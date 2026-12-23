@@ -482,6 +482,15 @@ function withholdShapeDigest<T extends { sha256: string; sizeBytes: number; reda
     redactedFields: [...new Set([...summary.redactedFields, WITHHELD_SHAPE_DIGEST])] };
 }
 
+// A clipped JSON summary cannot be parsed for a long approval card. Keep the
+// complete masked text only for the lifetime of the original in-memory summary.
+// It must not become a field in the stored invocation, events or audit records.
+const fullPreviewText = new WeakMap<{ summary: string }, string>();
+
+export function redactedToolPreviewText(summary: { summary: string }): string {
+  return fullPreviewText.get(summary) ?? summary.summary;
+}
+
 /** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's, except
  * for a withheld 1Password item, whose hash and size describe its withheld shape. */
 export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
@@ -493,7 +502,7 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
   // A withheld 1Password item's hash and size describe its withheld shape: a hash or length of its content would let a
   // reader test guesses of a short note offline.
   const described = containsWithheldProviderItem(redacted) ? stableSerialize(masked) : serialized;
-  return {
+  const result = {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(described, "utf8"),
     sha256: createHash("sha256").update(described).digest("hex"),
@@ -502,6 +511,8 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
       ...(described === serialized ? [] : [WITHHELD_SHAPE_DIGEST]),
     ],
   };
+  if (redactedText.length > 4000 && isPlainObject(value)) fullPreviewText.set(result, redactedText);
+  return result;
 }
 
 /** A whole value that an invocation's arguments summary masks. The call's events write REDACTED_EVENT_VALUE in its place. */

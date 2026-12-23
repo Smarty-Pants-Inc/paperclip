@@ -128,6 +128,7 @@ async function launchedRunnerNeverAuthenticated(
   tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "nativeSessionId" | "runnerInstanceId">,
   binding: { companyId: string; issueId: string; runId: string },
+  allowContinuationRotation: boolean,
 ): Promise<boolean> {
   if (!run.nativeSessionId || !run.runnerInstanceId) return false;
   const [runnerEvidence] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -137,7 +138,8 @@ async function launchedRunnerNeverAuthenticated(
   )).limit(1);
   if (runnerEvidence) return false;
   return nativeRunnerNeverAuthenticated(tx, binding,
-    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId });
+    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId },
+    { allowContinuationRotation });
 }
 
 export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string): Promise<InheritedRunnerRetirement> {
@@ -178,8 +180,12 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
     if ((await nativeSessionProviderEvidence(tx, [run.id])).has(run.id)) return "not_applicable";
     const binding = { companyId: run.companyId, issueId: issue.id, runId: run.id };
     const ownCheckpoint = await hasNativeRunnerCheckpoint(tx, binding);
+    // A rotated continuation with a recorded pre-turn upload refusal needs the
+    // original reconciliation path, not an immediate retry in the same sandbox.
+    const refusedUpload = detail.beforeFirstTurn === true && typeof detail.transferRetryAfterMs === "number"
+      && run.errorCode === "native_session_interrupted" && /\bBoat (?:signed upload failed|private staging upload failed)/.test(run.error ?? "");
     if ((ownCheckpoint || await hasNativeExecutionStartEvidence(tx, run))
-      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))) return "not_applicable";
+      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding, !refusedUpload))) return "not_applicable";
 
     const predecessor = await settledPredecessorWithRunnerIdentity(tx, run);
     if (!predecessor) return "not_applicable";
