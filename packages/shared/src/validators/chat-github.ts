@@ -25,9 +25,10 @@ const githubReviewPolicyObject = z
       .max(GITHUB_REVIEW_EVENTS.length),
     issueOpened: z.boolean().optional(),
     issueOpenedInstructions: z.string().max(12000).optional(),
-    // Retired setting. Policies saved before it was removed still carry it, so it is accepted
-    // and then dropped by dropRetiredReviewPolicyKeys: it is never stored or acted on.
+    // Retired settings. Policies saved before they were removed still carry them, so they are
+    // accepted and then dropped by dropRetiredReviewPolicyKeys: never stored or acted on.
     returnFailuresToRegisteredTask: z.boolean().optional(),
+    release: z.unknown().optional(),
     checkName: z
       .string()
       .trim()
@@ -61,8 +62,8 @@ const githubReviewPolicyObject = z
     ]),
   })
   .strict();
-function dropRetiredReviewPolicyKeys<T extends { returnFailuresToRegisteredTask?: boolean }>(policy: T) {
-  const { returnFailuresToRegisteredTask: _retired, ...kept } = policy;
+function dropRetiredReviewPolicyKeys<T extends { returnFailuresToRegisteredTask?: boolean; release?: unknown }>(policy: T) {
+  const { returnFailuresToRegisteredTask: _retired, release: _retiredRelease, ...kept } = policy;
   return kept;
 }
 export const githubReviewPolicySchema = githubReviewPolicyObject.transform(dropRetiredReviewPolicyKeys);
