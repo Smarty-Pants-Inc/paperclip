@@ -133,7 +133,9 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     await leave(page);
     await context.route(`${origin}/api/**`, () => {});
     await back("signed in, no answer from the server");
-    expect(seen, "the kept page shows the text without an answer from the server").toContainEqual(expect.stringMatching(/^text after/));
+    const text = seen.find(line => line.startsWith("text after"));
+    expect(text, "the kept page shows the text without an answer from the server").toBeDefined();
+    expect(Number(/(\d+) ms/.exec(text!)![1]), "ms until the text is there").toBeLessThan(1_000);
     await expect.poll(() => seen, { message: "and shares its reads with the other tabs again", timeout: 10_000 }).toContain("spoke to the other tabs");
     await context.unroute(`${origin}/api/**`);
     const owner = await page.evaluate(() => localStorage.getItem("paperclip:browser-data-owner"));

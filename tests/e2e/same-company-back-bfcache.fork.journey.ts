@@ -107,3 +107,35 @@ test("a chat restored by Back shows by itself what was written while the person 
     await expect(page.getByText(later, { exact: true }).first()).toBeVisible({ timeout: 10_000 });
   } finally { await f.restore(); }
 });
+
+// The sidebar opens a chat inside the page that is there, so one chat can stand in two pages of the browser's memory. The older of
+// the two still holds what its message field held when the person left it, and it writes that down when it is left again.
+for (const [before, title] of [["", "an empty field"], ["Older words", "an older draft"]] as const) {
+  test(`a draft written later survives Back to a page of the same chat with ${title}`, async ({ page, request }) => {
+    const f = await twoChats(request);
+    try {
+      const field = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
+      await observe(page);
+      await open(page, f.first, f.company.id);
+      if (before) await field.fill(before);
+      await open(page, f.second, f.company.id);
+      const later = `Written later ${randomUUID()}`;
+      await page.getByRole("link", { name: "First", exact: true }).first().click();
+      await expect(page.getByText(f.first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      if (before) await expect(field).toHaveText(before);
+      await field.fill(later);
+      await page.goBack({ waitUntil: "commit" });
+      await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      expect(await back(page, f.first)).toEqual({ restored: true, reasons: [] });
+      await expect.soft(field, "the field of the older page after Back").toHaveText(later, { timeout: 5_000 });
+      // The person leaves this page as well, and opens the chat anew.
+      await page.goto(f.second.url);
+      await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      await page.goto(f.first.url);
+      await expect(page.getByText(f.first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      const kept = await field.textContent();
+      console.log("same-company-back", JSON.stringify({ utc: new Date().toISOString(), draftBefore: before, draftLater: later, kept }));
+      expect(kept, "the draft when the chat is opened again").toBe(later);
+    } finally { await f.restore(); }
+  });
+}

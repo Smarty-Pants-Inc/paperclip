@@ -91,6 +91,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "../lib/composer-draft";
+import { keepDraftAcrossBack } from "../lib/kept-page-draft.fork";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure, type SendOutcome } from "../lib/pending-send";
 import { useAutoResend } from "../hooks/useDurableSubmit";
@@ -4693,6 +4694,10 @@ function areIssueChatMessageRowPropsEqual(
   return true;
 }
 
+const savedAttachments = (draftKey: string): ComposerAttachmentItem[] => loadDraftAttachments(draftKey).map((item) => ({
+  ...item, size: item.size ?? 0, id: `receipt:${item.attachmentId}`, status: "attached",
+}));
+
 const IssueChatComposer = forwardRef<
   IssueChatComposerHandle,
   IssueChatComposerProps
@@ -4803,12 +4808,7 @@ const IssueChatComposer = forwardRef<
     ComposerAttachmentItem[]
   >(() =>
     draftKey
-      ? loadDraftAttachments(draftKey).map((item) => ({
-          ...item,
-          size: item.size ?? 0,
-          id: `receipt:${item.attachmentId}`,
-          status: "attached",
-        }))
+      ? savedAttachments(draftKey)
       : [],
   );
   const composerAttachmentsRef = useRef(composerAttachments);
@@ -4895,14 +4895,7 @@ const IssueChatComposer = forwardRef<
   useEffect(() => {
     if (!draftKey || (draftRecovery?.key === draftKey && !draftRecovery.persisted)) return;
     setBody(loadDraft(draftKey));
-    setComposerAttachments(
-      loadDraftAttachments(draftKey).map((item) => ({
-        ...item,
-        size: item.size ?? 0,
-        id: `receipt:${item.attachmentId}`,
-        status: "attached",
-      })),
-    );
+    setComposerAttachments(savedAttachments(draftKey));
   }, [draftKey]);
 
   // A server receipt for this exact request settles a restored submission.
@@ -5035,7 +5028,18 @@ const IssueChatComposer = forwardRef<
       if (retiredDraftKeyRef.current !== draftKey && !submittingRef.current) saveDraft(draftKey, bodyRef.current);
     };
     window.addEventListener("beforeunload", flushDraft);
-    return () => window.removeEventListener("beforeunload", flushDraft);
+    const stopKeeping = keepDraftAcrossBack(flushDraft, () => {
+      if (retiredDraftKeyRef.current === draftKey || submittingRef.current) return;
+      if (draftTimer.current) clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+      bodyRef.current = loadDraft(draftKey);
+      setBody(bodyRef.current);
+      if (composerAttachmentsRef.current.every((item) => item.status === "attached")) setComposerAttachments(savedAttachments(draftKey));
+    });
+    return () => {
+      window.removeEventListener("beforeunload", flushDraft);
+      stopKeeping();
+    };
   }, [draftKey]);
 
   useEffect(() => {
