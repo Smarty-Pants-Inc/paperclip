@@ -4,6 +4,7 @@ import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type S
 import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 import { preparedStatements } from "../prepared-statements.js";
+import { fixedLimit, pinnedColumn } from "../prepared-pins.js";
 
 type ScopeValue = string | ReturnType<typeof sql.placeholder>;
 type QueryScope = {
@@ -330,9 +331,9 @@ const nativeResponsePresentationPrecheckStatements = preparedStatements((db: Db,
 function selectSplitCandidates(db: Pick<Db, "select">, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
   const qb = new QueryBuilder();
   const candidates = splitCandidateQuery(scope, after, checkPendingEffects).as("candidate");
-  const ordered = qb.select().from(candidates).orderBy(asc(candidates.id)).limit(100).as("ordered_candidate");
+  const ordered = qb.select().from(candidates).orderBy(asc(candidates.id)).limit(fixedLimit(100)).as("ordered_candidate");
   return db.select({
-    id: ordered.id,
+    id: pinnedColumn("native.response-presentation", ordered.id),
     companyId: ordered.companyId,
     issueId: ordered.issueId,
     agentId: ordered.agentId,
