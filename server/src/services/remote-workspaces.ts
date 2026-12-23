@@ -1548,6 +1548,10 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       if (error instanceof Error && ["remote_workspace_archive_entry_limit", "remote_workspace_archive_manifest_too_large"].includes(error.message)) {
         throw unprocessable("Saved workspace manifest exceeds Files extraction limits", { code: "too_large" });
       }
+      // The restore leaves more of the disk free than the check above, so it can still refuse.
+      if (error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand") {
+        throw unprocessable("Insufficient temporary disk space for saved workspace Files", { code: "workspace_unavailable" });
+      }
       throw error;
     }
   };

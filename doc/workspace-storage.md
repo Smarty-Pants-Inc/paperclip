@@ -539,7 +539,9 @@ Two limits bound what a compressed archive can put on the server's disk:
   before expanding a compressed archive. If the listed file sizes would leave
   less than 5% of the disk's whole size free, or less than 256 MiB if that is
   more, it refuses the restore (`remote_workspace_archive_no_room_to_expand`).
-  So a disk with less than that free restores no compressed save. It does not
+  So a disk with less than that free restores no compressed save. Files then
+  still lists folders and opens files, which reads only parts of the archive, and
+  answers `changed_unavailable` for its list of changed files. The check does not
   reserve space: other writers, directories and block rounding can use that
   margin. A restore in a sandbox does not check.
 
