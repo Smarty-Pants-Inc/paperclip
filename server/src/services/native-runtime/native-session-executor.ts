@@ -26423,6 +26423,8 @@ async function createRunnerdBackendWithinSessionClaim(
     const backup = await loadInterruptedStartBackup();
     if (!backup && hasRunnerState) throw new Error("runner_harness_state_mismatch: resumed_unavailable");
     if (!backup || absent) return backup;
+    // Fork: the save was made from this very sandbox, so what lies here is the session itself. It can hold more than the save does.
+    const ownSession = backup.manifest.sourceProviderLeaseId === sandboxLeaseAcquisition?.providerLeaseId;
     for (const line of lines) {
       const [size, digest, path] = /^(\d+) ([0-9a-f]{64}) (.+)$/.exec(line)?.slice(1) ?? [];
       const name = path && posix.dirname(path) === remoteStateDirectory ? posix.basename(path) : null;
@@ -26432,6 +26434,10 @@ async function createRunnerdBackendWithinSessionClaim(
         await input.onLog?.("stderr", "[paperclip-runner] The sandbox holds session files that differ from the backup; keeping them.\n");
         return null;
       }
+    }
+    if (ownSession) {
+      await input.onLog?.("stdout", "[paperclip-runner] The sandbox still holds the session its save was made from; keeping it.\n");
+      return null;
     }
     return await moveInterruptedBootstrapSessionAside() ? backup : null;
   };

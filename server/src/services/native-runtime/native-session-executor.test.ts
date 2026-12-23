@@ -30833,6 +30833,8 @@ describe("runnerd provider runtime wiring", () => {
     { left: "a newer provider state, with the saved Runner state", claimed: true, backup: "matching", restores: false },
     { left: "a cut-off provider state", claimed: true, backup: "matching", restores: true },
     { left: "nothing", claimed: true, backup: "damaged", restores: true },
+    // Fork: the save was made here and doesn't hold all of the session. Nothing is moved.
+    { left: "the session the save was made from", claimed: true, backup: "matching", restores: false },
   ] as const)("restores the saved session after a restart cut the same run's start (left: $left, claimed: $claimed, backup: $backup)", async ({ left, claimed, backup, restores }) => {
     const remoteCwd = join(isolatedStateDirectory, "remote");
     const current: NativeExecutionInputV1 = { ...execution,
@@ -30885,6 +30887,13 @@ describe("runnerd provider runtime wiring", () => {
         await cp(file.sourcePath, file.targetPath, { recursive: true });
       }
     });
+    // The provider state is read out of the sandbox as a file.
+    const syncOut = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+      for (const operation of operations) for (const file of operation.files) {
+        confined(file.sourcePath);
+        await cp(file.sourcePath, file.targetPath);
+      }
+    });
     const onLog = vi.fn(async () => undefined);
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const db = leaseDb(current, {}, {}, updates), ordinarySelect = db.select.bind(db);
@@ -30902,7 +30911,7 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured: false,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
-        runner: { execute: remoteExecute, syncIn },
+        runner: { execute: remoteExecute, syncIn, syncOut },
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
@@ -30923,7 +30932,7 @@ describe("runnerd provider runtime wiring", () => {
     }));
     await writeFile(join(backupRoot, "manifest.json"), JSON.stringify(buildNativeHarnessBackupManifest({
       backupRoot, execution: current, runnerInstanceId: backup === "foreign" ? "another-runner" : runnerInstanceId,
-      sourceProviderLeaseId: "sandbox-previous",
+      sourceProviderLeaseId: left === "the session the save was made from" ? "sandbox-own" : "sandbox-previous",
       providerSessionIdentity: { providerSessionId: "retained-provider-thread", providerBackendSessionId: null, providerSessionIdentity: null },
     })));
     const storedBackup = join(isolatedStateDirectory, "stored-backup");
@@ -30965,6 +30974,13 @@ describe("runnerd provider runtime wiring", () => {
       await writeFile(join(providerHome, "sessions/first.jsonl"), "first and newer");
       if (left === "a newer cut-off session") await rm(join(remoteSession, "runner/codex-provider-state.json"));
     }
+    const onlyHere = join(remoteSession, "runner/pi-sessions/one/pi-home/scratch/pc/a");
+    if (left === "the session the save was made from") {
+      await cp(join(backupRoot, "runner"), join(remoteSession, "runner"), { recursive: true });
+      await cp(join(backupRoot, "codex-home"), providerHome, { recursive: true });
+      await mkdir(dirname(onlyHere), { recursive: true });
+      await writeFile(onlyHere, "nowhere else");
+    }
     if (backup === "damaged") {
       await cp(backupRoot, storedBackup, { recursive: true });
       await rm(join(backupRoot, "codex-home/sessions/second.jsonl"));
@@ -30988,6 +31004,11 @@ describe("runnerd provider runtime wiring", () => {
       expect(durableRestore).not.toHaveBeenCalled();
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8")).runId).toBe(current.binding.runId);
       expect(await readFile(join(providerHome, "sessions/first.jsonl"), "utf8")).toBe("first and newer");
+    } else if (left === "the session the save was made from") {
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(await readFile(onlyHere, "utf8")).toBe("nowhere else");
+      expect(syncIn).not.toHaveBeenCalled();
+      expect(await readdir(dirname(remoteSession))).toEqual([basename(remoteSession)]);
     } else if (left === "only the Runner directory" || left === "half the provider directory") {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow("runner_harness_state_mismatch: resumed_unavailable");
       expect(syncIn).not.toHaveBeenCalled();
