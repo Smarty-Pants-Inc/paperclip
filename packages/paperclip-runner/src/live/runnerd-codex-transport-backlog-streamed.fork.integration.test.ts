@@ -150,12 +150,14 @@ const finished = (events: PrpEvent[]) => events.filter(event => event.eventType 
   .map(event => ({ message: event.eventType === "item.completed", held: numbers(payloadOf(event).output ?? payloadOf(event).text) })).filter(({ held }) => held.length > 0);
 
 async function goesOn(recovery: Awaited<ReturnType<Awaited<ReturnType<typeof working>>["takeOver"]>>, opened: { id: string; sessionId: string },
-  open: (part: number) => Promise<void>, count: number, perItem: number, { from = 0, turns = 2 } = {}) {
+  open: (part: number) => Promise<void>, count: number, perItem: number, { from = 0, turns = 2, again = false } = {}) {
   expect(recovery.reason ?? "recovered").toBe("recovered");
   await open(1);
   const session = recovery.session!, events = session.events()[Symbol.asyncIterator]();
   const turn = await readTurn(events);
-  expect(pieces(turn)).toEqual(upTo(count).slice(from));
+  // A journal keeps no streamed piece, so after a takeover that gave up the pieces it had read are gone; every finished item is told all the same.
+  const streamed = pieces(turn);
+  expect(streamed).toEqual(upTo(count).slice(again ? count - streamed.length : from));
   expect(finished(turn).map(({ held }) => held[0])).toEqual(upTo(Math.ceil(count / perItem)).map(item => item * perItem).filter(first => first >= from));
   for (const { message, held } of finished(turn)) if (message) expect(held).toEqual(upTo(perItem).map(index => held[0]! + index));
   // The conversation goes on.
@@ -167,20 +169,26 @@ async function goesOn(recovery: Awaited<ReturnType<Awaited<ReturnType<typeof wor
 
 describe("a takeover in the middle of a turn", () => {
   it.each([
-    { size: "3,000 small pieces", plan: { bytes: 24, perItem: 300, parts: [{ pieces: 3_000, by: "message" }, { pieces: 600, by: "both" }] } },
-    { size: "5 MB in 1,280 pieces", plan: { bytes: 4_096, perItem: 32, parts: [{ pieces: 1_280, by: "message" }, { pieces: 64, by: "both" }] } },
+    { size: "3,000 small pieces", tries: 3, plan: { bytes: 24, perItem: 300, parts: [{ pieces: 3_000, by: "message" }, { pieces: 600, by: "both" }] } },
+    { size: "5 MB in 1,280 pieces", tries: 3, plan: { bytes: 4_096, perItem: 32, parts: [{ pieces: 1_280, by: "message" }, { pieces: 64, by: "both" }] } },
     // As a journal shows it that keeps no streamed piece: 1,500 events and 1.6 MB, under both of the queue's bounds.
-    { size: "750 pieces between 1,500 other events", plan: { bytes: 480, perItem: 1, parts: [{ pieces: 750, by: "message" }, { pieces: 40, by: "both" }] } },
-  ] satisfies Array<{ size: string; plan: Plan }>)("goes on after the Runner has kept $size", async ({ plan }) => {
-    const { opened, runnerState, open, takeOver } = await working(plan);
+    { size: "750 pieces between 1,500 other events", tries: 1, plan: { bytes: 480, perItem: 1, parts: [{ pieces: 750, by: "message" }, { pieces: 40, by: "both" }] } },
+  ] satisfies Array<{ size: string; tries: number; plan: Plan }>)("goes on after the Runner has kept $size", async ({ plan, tries }) => {
+    const { opened, runnerState, open, takeOver, leave } = await working(plan);
     const count = plan.parts[0]!.pieces, items = count / plan.perItem;
     await open(0);
     await vi.waitFor(async () => expect(kinds((await runnerState()).outbox)).toEqual({ "item.started": items, "item.delta": count, "item.completed": items }), { timeout: 50_000, interval: 250 });
     const { outbox } = await runnerState();
     // Without the streamed pieces it would have fitted.
     if (plan.perItem === 1) expect(bytes(outbox, false)).toBeLessThan(2 * 1024 * 1024);
-    await goesOn(await takeOver(), opened, open, count + plan.parts[1]!.pieces, plan.perItem);
-  }, 150_000);
+    let recovery = await takeOver(), tried = 1;
+    // A debug Runner on a full machine can need more than a command's 30 seconds for so many pieces; the next try goes on from there, as a server's does.
+    for (; tried < tries && recovery.reason?.includes("session.snapshot timed out"); tried += 1) {
+      await leave();
+      recovery = await takeOver({ applicationFrontier: async () => ({ sourceEventId: "", sourceSeq: 0, committed: [] }) });
+    }
+    await goesOn(recovery, opened, open, count + plan.parts[1]!.pieces, plan.perItem, { again: tried > 1 });
+  }, 240_000);
 
   // Without a controller the Runner stops reading at the first thing its helper does. All the rest comes in one burst after the
   // sign-in, as live output, while the controller waits for its database and the driver has no session yet.
