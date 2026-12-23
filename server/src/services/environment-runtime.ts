@@ -5360,9 +5360,12 @@ export function environmentRuntimeService(
               // A peer has no local session to inspect. Its empty registry is not proof the owner finished.
               if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId()
                 && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) continue;
-              const borrowedClose = borrowed && executor.warmNativeSessionHeldOnSandbox({
+              // Fork: a run that failed before its runtime was chosen has no session here, so the close it waits for is
+              // always an earlier run's. No release retry is recorded for such a run: the boot id is what brings the release
+              // back, at the end of the hold at the latest.
+              const borrowedClose = (borrowed || failedPreparationBorrow) && executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
-              });
+              }) || failedPreparationBorrow && runnerCleanupPending();
               if (!owed && (runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId }))) {
                 // Before the close starts, record on this exact lease, as read, that its close
