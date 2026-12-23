@@ -1,0 +1,431 @@
+import { createHash, randomUUID } from "node:crypto";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { expect, it } from "vitest";
+import {
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns,
+  issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db,
+} from "@paperclipai/db";
+import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
+import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { attentionService } from "../services/attention.js";
+import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { createHeartbeatRunPreparation, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
+import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { requestedRunCancellation } from "../services/run-cancellation.js";
+import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+import { decodeDurablePrpCheckpoint } from "../vendor/paperclip-runner/index.js";
+import { insertMigratedNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
+import { longTaskConversation } from "./helpers/long-task-conversation.js";
+
+function releaseFor(db: Db, companyId: string, issueId: string) {
+  const heartbeat = heartbeatService(db);
+  const preparation = createHeartbeatRunPreparation(db);
+  const state = createHeartbeatRunState(db);
+  const recover = async () => { await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId }); };
+  return createReleaseIssueExecution({
+    issueLock: createPostgresWakeQueueAdapter(db, {
+      getRoutineEnv: input => preparation.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
+      resolveResponsibleUserId: input => preparation.resolveResponsibleUserIdForRunSeed({
+        ...input, issueContext: input.issue,
+        routineEnvContext: input.routineEnvContext as Awaited<ReturnType<typeof preparation.getRoutineEnvForExecutionIssue>>,
+        source: input.source as WakeupOptions["source"], triggerDetail: input.triggerDetail as WakeupOptions["triggerDetail"],
+      }),
+      resolveSessionBeforeForWakeup: async input => {
+        const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+        return agent ? state.resolveSessionBeforeForWakeup(agent, input.taskKey) : null;
+      },
+    }),
+    recovery: { escalateStrandedAssignedIssue: recover, escalateStrandedRecoveryIssueInPlace: recover },
+  });
+}
+
+type Stop = {
+  dispatched?: boolean;
+  stamped?: boolean;
+  actor?: "agent" | "system";
+  pending?: boolean;
+  deadline?: boolean;
+  interrupt?: boolean;
+  event?: string;
+};
+
+const receipts: Array<Stop & { name: string }> = [
+  { name: "no stamp" },
+  { name: "before turn", stamped: true },
+  { name: "dispatched", dispatched: true },
+];
+
+describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
+  const h = createAttentionServiceHarness();
+
+  async function seed(stop: Stop = {}, settledCause?: string) {
+    const { db } = h;
+    const { companyId, workerId, reviewerId } = await h.seedCompany();
+    const userId = randomUUID(), other = randomUUID();
+    for (const id of [userId, other]) {
+      await db.insert(authUsers).values({ id, name: "Member", email: `${id}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: "owner" });
+    }
+    await db.update(companies).set({ defaultResponsibleUserId: other, defaultDecisionOwnerUserId: userId })
+      .where(eq(companies.id, companyId));
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "example/model" } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Draft", status: "in_progress", createdByAgentId: reviewerId,
+      responsibleUserId: userId, assigneeAgentId: workerId,
+    }).returning();
+    const issueId = issue!.id, runId = randomUUID();
+    const startedAt = new Date(Date.now() - 5000), pressedAt = new Date(startedAt.getTime() + 2000);
+    const finishedAt = new Date(pressedAt.getTime() + 1000), requestedAt = pressedAt.toISOString();
+    const actor = stop.actor === "agent" ? { cancelledByActorType: "agent", cancelledByAgentId: reviewerId }
+      : stop.actor === "system" ? { cancelledByActorType: "system" }
+      : { cancelledByActorType: "user", cancelledByUserId: userId, personStop: { userId, requestedAt, returned: [] },
+          ...(stop.interrupt ? { queuedCommentInterruptQueueId: randomUUID() } : {}) };
+    const types = ["lifecycle", "run.startup.reuse", ...Array<string>(20).fill("run.performance.span"), "lifecycle"];
+    if (stop.event) types.push(stop.event);
+    await db.insert(heartbeatRuns).values({
+      nextEventSeq: types.length + 1,
+      id: runId, companyId, agentId: workerId, responsibleUserId: userId,
+      status: stop.deadline ? "running" : "cancelled", errorCode: stop.deadline ? null : "cancelled",
+      ...(stop.deadline ? { issueId, executionControlDeadlineAt: pressedAt, runnerInstanceId: randomUUID() } : {}),
+      invocationSource: "automation", triggerDetail: "system", runtimeMode: "native", runtimeModeResolvedAt: startedAt,
+      nativeIssueId: issueId, nativePhase: "observed", startedAt, createdAt: startedAt, finishedAt: stop.deadline ? null : finishedAt,
+      contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_reopened_via_comment" },
+      resultJson: {
+        ...actor, cancellation: requestedRunCancellation(actor, "Cancelled"), stopReason: "cancelled",
+        startupCancellation: { requestedAt, beforeNativeSelection: false, errorCode: "cancelled" },
+        executionCancellation: { state: "requested", requestedAt },
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1", scope: "run", reasonCode: "cancellation_run_only",
+          effects: ["release_run_resources"], companyId, runId, issueId, intentAuditId: randomUUID(),
+          dispatched: stop.dispatched ?? false, recordedAt: requestedAt,
+          ...(stop.pending ? { dispatchState: "pending" }
+            : { dispatchState: "acknowledged", acknowledgementAuditId: randomUUID(), acknowledgedAt: finishedAt.toISOString() }),
+          ...(stop.stamped ? { beforeProviderTurn: true } : {}),
+        },
+      },
+    });
+    await db.insert(heartbeatRunEvents).values(types.map((eventType, index) => ({
+      companyId, runId, agentId: workerId, seq: index + 1, eventType, stream: "system",
+      sourceEventId: eventType === "workspace.ready" ? randomUUID() : null,
+    })));
+    await db.insert(nativeRunFinalizations).values({
+      companyId, issueId, runId,
+      ...(settledCause ? { phase: "terminal_failure", failureCode: settledCause, recoveryState: "blocked" } : { phase: "observed" }),
+    });
+    const task = and(eq(issues.id, issueId), eq(issues.companyId, companyId));
+    if (!settledCause) await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(task);
+
+    const heartbeat = heartbeatService(db);
+    const release = releaseFor(db, companyId, issueId);
+    const snapshot = async () => {
+      const [row] = await db.select({ status: issues.status, blockedAt: issues.blockedTransitionAt,
+        execution: issues.executionRunId, checkout: issues.checkoutRunId }).from(issues).where(task);
+      const holds = await db.select({ cause: issueRecoveryActions.cause, status: issueRecoveryActions.status,
+        outcome: issueRecoveryActions.outcome }).from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+      return { ...row, holds };
+    };
+    const settle = async () => {
+      if (stop.deadline) await reconcileAbandonedExecutionControl(db);
+      else await release({ companyId, runId, now: new Date() });
+      const released = await snapshot();
+      // Run the next recovery pass, not a second transaction at the same instant.
+      await settleUnrecoverableExecutions(db, new Date(Date.now() + 2000));
+      return { released, settled: await snapshot() };
+    };
+    const wakes = () => db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+      reason: agentWakeupRequests.reason }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, workerId)))
+      .orderBy(asc(agentWakeupRequests.requestedAt));
+    return { companyId, workerId, userId, other, issueId, runId, pressedAt, heartbeat, settle, wakes };
+  }
+
+  const clear = { status: "in_progress", blockedAt: null, execution: null, checkout: null, holds: [] };
+  it.each(receipts)("leaves no card and admits a later blocker wake: $name", async stop => {
+    const { companyId, workerId, userId, other, issueId, runId, heartbeat, settle, wakes } = await seed(stop);
+    const { released, settled } = await settle();
+    expect.soft(released).toEqual(clear);
+    expect.soft(settled).toEqual(clear);
+    for (const viewer of [userId, other]) {
+      for (const view of ["mine", "company"] as const) {
+        const feed = await attentionService(h.db).list(companyId, { userId: viewer, view });
+        const cards = feed.items.filter(item => item.relatedIssue?.id === issueId || item.subject.id === issueId
+          || (item.subject.metadata as Record<string, unknown> | undefined)?.sourceIssueId === issueId);
+        expect.soft(cards.map(item => item.sourceKind)).toEqual([]);
+      }
+    }
+    // Run the successor locally without a provider account.
+    await h.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
+    try {
+      const next = await heartbeat.wakeup(workerId, {
+        source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved", requestedByActorType: "system",
+        payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, source: "issue.blockers_resolved", wakeReason: "issue_blockers_resolved" },
+      });
+      expect(next?.id).toBeTruthy();
+      expect(next!.id).not.toBe(runId);
+      expect(await wakes()).toEqual([{ reason: "issue_blockers_resolved", status: "claimed", runId: next!.id }]);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  });
+
+  it.each(receipts)("does not promote saved comments just by releasing: $name", async stop => {
+    const { db } = h;
+    const { companyId, workerId, issueId, userId, runId, pressedAt, settle, wakes, heartbeat } = await seed(stop);
+    for (const offset of [-500, 500]) {
+      const requestedAt = new Date(pressedAt.getTime() + offset);
+      const [comment] = await db.insert(issueComments).values({
+        companyId, issueId, authorType: "user", authorUserId: userId, body: offset < 0 ? "First" : "Second", createdAt: requestedAt,
+      }).returning();
+      const commentId = comment!.id;
+      await db.insert(agentWakeupRequests).values({
+        companyId, agentId: workerId, requestedByActorType: "user", requestedByActorId: userId, requestedAt,
+        source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+        payload: { issueId, commentId, mutation: "comment", _paperclipWakeContext: {
+          issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+          source: "issue.comment", wakeReason: "issue_commented",
+        } },
+      });
+    }
+    const { released, settled } = await settle();
+    expect(released).toEqual(clear);
+    expect(settled).toEqual(clear);
+    const deferred = { status: "deferred_issue_execution", runId: null, reason: "issue_commented" };
+    expect(await wakes()).toEqual([deferred, deferred]);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await wakes()).toEqual([deferred, deferred]);
+    const runs = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)));
+    expect(runs).toEqual([{ id: runId }]);
+  });
+
+  it.each([
+    { event: "workspace.ready" }, { event: "adapter.invoke" }, { event: "tool.execution.started" },
+    { event: "provider.event" }, { event: "turn.completed" }, { event: "session.started", stamped: true },
+    { interrupt: true }, { actor: "agent" }, { actor: "system" }, { pending: true },
+  ] satisfies Stop[])("keeps reconciliation for %j", async stop => {
+    const { released, settled } = await (await seed(stop)).settle();
+    const cause = "native_continuation_requires_reconciliation";
+    expect(released).toMatchObject({ status: "blocked", holds: [{ cause, status: "active" }] });
+    expect(settled).toMatchObject({ status: "blocked", holds: [{ cause, status: "resolved", outcome: "blocked" }] });
+  });
+
+  it.each(receipts.filter(stop => !stop.dispatched).flatMap(stop => [
+    { ...stop, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation" },
+    { ...stop, kind: "workspace_validation", cause: "native_workspace_finalization_failed" },
+  ]))("starts a wake waiting on a settled $kind exactly once: $name", async stop => {
+    const { db } = h;
+    const { companyId, issueId, runId, workerId, heartbeat } = await seed(stop, stop.cause);
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: stop.kind, cause: stop.cause, status: "resolved", outcome: "restored",
+      ownerType: "system", returnOwnerAgentId: workerId, resolvedAt: new Date(),
+      fingerprint: (stop.kind === "workspace_validation" ? "native-workspace:" : "native-continuation:") + runId,
+      evidence: { runId, sourceRunId: runId }, nextAction: "Resume saved work.",
+    }).returning();
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId: workerId, requestedByActorType: "system", source: "automation", triggerDetail: "system",
+      reason: "issue_blockers_resolved", status: "deferred_issue_execution",
+      payload: { issueId, executionWait: { recoveryActionId: hold!.id, reason: "execution_recovery" },
+        _paperclipWakeContext: { issueId, taskId: issueId, source: "issue.blockers_resolved", wakeReason: "issue_blockers_resolved" } },
+    }).returning();
+    const errors: unknown[] = [];
+    for (let pass = 0; pass < 3; pass++) {
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: error => { errors.push(error); } });
+      await heartbeat.drainActiveRunExecutions();
+    }
+    expect(errors).toEqual([]);
+    // A process that reports no task disposition can trigger its own recovery
+    // requests. Count starts for the original receipt, not those separate wakes.
+    const runs = await db.select({ id: heartbeatRuns.id, startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.wakeupRequestId, wake!.id)));
+    expect(runs).toEqual([{ id: expect.any(String), startedAt: expect.any(Date) }]);
+    const [promoted] = await db.select().from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id)));
+    expect(promoted).toMatchObject({ reason: "issue_execution_promoted", runId: runs[0]!.id });
+  }, 120_000);
+
+  it.each<Stop & { name: string }>([
+    ...receipts.filter(stop => !stop.dispatched), { name: "deadline", pending: true, deadline: true },
+  ])("holds a journaled Runner command without events: $name", async stop => {
+    const { companyId, issueId, runId, settle } = await seed(stop);
+    const identity = { runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
+      normalizedSessionId: "session-1", runId, turnId: `turn-${runId}`, itemId: `item-${runId}` };
+    const prepare = { schema: "paperclip.prp.command.v1", commandId: "command_prp_00000001", controllerSeq: 1, type: "run.prepare",
+      issuedAt: new Date().toISOString(), payload: {}, status: "completed", result: null };
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {}, connectionCount: 1,
+      commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0, lastLeaseId: null,
+      lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
+        runnerDigest: `sha256:${createHash("sha256").update("runner").digest("hex")}`, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: 1, eventCount: 0 })],
+      ["command:1", JSON.stringify(prepare)],
+    ]);
+    await h.db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId },
+      decodeDurablePrpCheckpoint(records)));
+    const { released, settled } = await settle();
+    expect(released).toMatchObject({ status: stop.deadline ? "in_progress" : "blocked", holds: [{ status: "active" }] });
+    expect(settled).toMatchObject({ status: "blocked", holds: [{ outcome: "blocked" }] });
+  });
+
+  it("keeps the hold if a checkpoint cannot be decoded", async () => {
+    const { companyId, issueId, runId, settle } = await seed();
+    await h.db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId, part: "cursor", material: {} });
+    expect((await settle()).released).toMatchObject({ status: "blocked", holds: [{ status: "active" }] });
+  });
+
+  it("ignores work recorded by another company and run", async () => {
+    const { companyId, workerId } = await h.seedCompany("ALT");
+    const [run] = await h.db.insert(heartbeatRuns).values({
+      companyId, agentId: workerId, status: "running", invocationSource: "automation", runtimeMode: "native",
+    }).returning();
+    await h.db.insert(heartbeatRunEvents).values({ companyId, runId: run!.id, agentId: workerId,
+      seq: 1, eventType: "turn.started", sourceEventId: randomUUID() });
+    expect(await (await seed()).settle()).toEqual({ released: clear, settled: clear });
+  });
+});
+
+describeEmbeddedPostgres("admission after a native startup Stop", () => {
+  const fixture = nativeRestartFixture();
+
+  async function started() {
+    const t = await longTaskConversation(fixture, { history: 0, bytes: 0, runs: 0, actionsPerRun: 0 });
+    const first = await t.send("Check the draft.");
+    expect(first.run.nativeSessionId).toBeTruthy();
+    return { ...t, first };
+  }
+
+  async function stopped(stop: Stop) {
+    const t = await started();
+    const { db, companyId, agentId, issueId, person, first } = t;
+    const runId = randomUUID(), now = new Date(), pressed = new Date(now.getTime() - 100);
+    const requestedAt = pressed.toISOString();
+    const actor = { cancelledByActorType: "user", cancelledByUserId: person };
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, id: runId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: first.run.nativeSessionId,
+      runtimeMode: "native", status: stop.deadline ? "running" : "cancelled", errorCode: stop.deadline ? null : "cancelled",
+      ...(stop.deadline ? { executionControlDeadlineAt: pressed, runnerInstanceId: randomUUID() } : {}),
+      invocationSource: "automation", responsibleUserId: person, contextSnapshot: { issueId, taskId: issueId },
+      startedAt: pressed, finishedAt: stop.deadline ? null : now,
+      resultJson: {
+        ...actor, cancellation: { ...requestedRunCancellation(actor, "Cancelled"), recordedAt: requestedAt },
+        startupCancellation: { requestedAt, beforeNativeSelection: false }, executionCancellation: { state: "requested", requestedAt },
+        personStop: { userId: person, requestedAt, returned: [] },
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", companyId, issueId, runId,
+          scope: "run", reasonCode: "cancellation_run_only", recordedAt: requestedAt,
+          dispatched: stop.dispatched ?? false, ...(stop.stamped ? { beforeProviderTurn: true } : {}),
+          intentAuditId: randomUUID(), ...(stop.deadline ? { dispatchState: "pending" }
+            : { dispatchState: "acknowledged", acknowledgementAuditId: randomUUID() }) },
+      },
+    }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", attempt: 1 });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    const release = async () => {
+      if (stop.deadline) {
+        await reconcileAbandonedExecutionControl(db);
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + 2000));
+      } else await releaseFor(db, companyId, issueId)({ companyId, runId, now: new Date() });
+    };
+    return { ...t, first, run: run!, release, pressed };
+  }
+
+  // This Runner uses the repository's unmanaged provider fixture. Compare
+  // actual provider opens, not a rule about who ought to share a session.
+  async function followUp(stop: Stop | null, other: boolean, saved = false, reset = false) {
+    const t = stop ? await stopped(stop) : await started();
+    const { db, issueId, companyId, agentId } = t;
+    const writer = other ? randomUUID() : t.person;
+    if (writer !== t.person) {
+      await db.insert(authUsers).values({ id: writer, name: "Member", email: `${writer}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: writer, status: "active", membershipRole: "owner" });
+    }
+    if ("release" in t && !saved) await t.release();
+    const createdAt = saved && "pressed" in t ? new Date(t.pressed.getTime() + 50) : new Date();
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorType: "user", authorUserId: writer, body: "Check the revision.", createdAt,
+    }).returning();
+    const commentId = comment!.id;
+    const context = { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+      source: "issue.comment", wakeReason: "issue_commented", ...(reset ? { forceFreshSession: true } : {}) };
+    const payload = { issueId, commentId, mutation: "comment" };
+    if (saved && "release" in t) {
+      const [wake] = await db.insert(agentWakeupRequests).values({
+        companyId, agentId, requestedAt: createdAt, requestedByActorType: "user", requestedByActorId: writer,
+        source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+        payload: { ...payload, _paperclipWakeContext: context },
+      }).returning();
+      await t.release();
+      await t.heartbeat.resumeRemoteStopComments(t.run, wake!.id);
+    } else {
+      await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: writer, payload, contextSnapshot: context });
+    }
+    await t.drain();
+    const runs = await t.runs();
+    expect(runs).toHaveLength(stop ? 3 : 2);
+    const next = runs.at(-1)!;
+    expect(next.status).toBe("succeeded");
+    expect(next.nativeSessionId).toBeTruthy();
+    expect(next.responsibleUserId).toBe(writer);
+    const replies = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      eq(issueComments.createdByRunId, next.id), eq(issueComments.authorAgentId, agentId)));
+    expect(replies).toHaveLength(1);
+    const notices = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      sql`${issueComments.presentation}->>'kind' = 'system_notice'`,
+      sql`${issueComments.conversationSessionGeneration} is not null`, sql`${issueComments.metadata}->>'sourceRunId' = ${next.id}`));
+    const turns = await t.turns();
+    expect(turns).toHaveLength(2);
+    return {
+      sameConversation: next.nativeSessionId === t.first.run.nativeSessionId,
+      resumed: next.sessionIdBefore === t.first.run.sessionIdAfter,
+      sameThread: turns[1]!.thread === turns[0]!.thread,
+      reset: next.contextSnapshot?.forceFreshSession === true,
+      explicit: !!next.contextSnapshot?.explicitUserContinuation,
+      newSession: notices.length > 0,
+    };
+  }
+
+  realProcessIt.each(["same", "other"] as const)("matches ordinary admission for the %s writer", async who => {
+    const other = who === "other";
+    const ordinary = await followUp(null, other);
+    expect(ordinary).toEqual({ sameConversation: true, resumed: true, sameThread: true, reset: false, explicit: false, newSession: false });
+    for (const stop of [{}, { stamped: true }, { deadline: true }]) {
+      expect.soft(await followUp(stop, other)).toEqual(ordinary);
+    }
+  }, 300_000);
+
+  realProcessIt.each(receipts.filter(stop => !stop.dispatched))("preserves the saved writer's request and reset: $name", async stop => {
+    for (const reset of [false, true]) {
+      const ordinary = await followUp(null, true, false, reset);
+      expect(ordinary.sameThread).toBe(!reset);
+      expect(await followUp(stop, true, true, reset)).toEqual(ordinary);
+    }
+  }, 300_000);
+
+  realProcessIt.each(receipts)("uses the responsible person's task conversation for a system wake: $name", async stop => {
+    const t = await stopped(stop);
+    await t.release();
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
+      payload: { issueId: t.issueId }, requestedByActorType: "system",
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, source: "issue.blockers_resolved", wakeReason: "issue_blockers_resolved" } });
+    await t.drain();
+    const runs = await t.runs();
+    expect(runs).toHaveLength(3);
+    expect(runs[2]).toMatchObject({ status: "succeeded", responsibleUserId: t.person, nativeSessionId: t.first.run.nativeSessionId });
+    expect(runs[2]!.contextSnapshot?.explicitUserContinuation).toBeUndefined();
+    const turns = await t.turns();
+    expect(turns).toHaveLength(2);
+    expect(turns[1]!.thread).toBe(turns[0]!.thread);
+  }, 180_000);
+});
