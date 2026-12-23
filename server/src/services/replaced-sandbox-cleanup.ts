@@ -10,6 +10,7 @@ import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provid
 import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
+import { logger } from "../middleware/logger.js";
 
 /** Failure reason of a replaced sandbox whose last hold or owner ended after the replacement. */
 export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
@@ -160,14 +161,17 @@ const CLOCKS_DIFFER_MS = 5 * 60_000;
 async function saveHasTurn(db: Db, companyId: string, stamp: NativeHarnessBackupStamp | undefined, turn: { at: number; runId: string; runCreatedAt: Date }): Promise<boolean> {
   if (!stamp) return false;
   const later = Date.parse(stamp.completedAt) - turn.at;
-  if (later < 0) return false;
   const [stored] = await db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
     eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256))).limit(1);
   const savedRunId = stored?.runId ?? runOfSaveOnThisServer(stamp);
-  if (savedRunId === turn.runId) return true;
   const [saved] = savedRunId ? await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, savedRunId))) : [];
-  return saved ? saved.createdAt > turn.runCreatedAt : later >= CLOCKS_DIFFER_MS;
+  if (!saved) return later >= CLOCKS_DIFFER_MS;
+  const ofThisRunOrLater = savedRunId === turn.runId || saved.createdAt > turn.runCreatedAt;
+  // It can be a save from the middle of that run. But when this is said of every sandbox, this server's clock is behind the database's.
+  if (ofThisRunOrLater && later < 0) logger.warn({ companyId, turnRunId: turn.runId, savedRunId, saveBeforeTurnMs: -later },
+    "a sandbox is kept: its last save is of the right run, but by the clocks it is older than the last turn");
+  return ofThisRunOrLater && later >= 0;
 }
 
 /**
