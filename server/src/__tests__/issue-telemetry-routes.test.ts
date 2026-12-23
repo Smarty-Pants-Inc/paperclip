@@ -30,7 +30,8 @@ const mockRunnerGoalService = vi.hoisted(() => ({
 }));
 
 function registerModuleMocks() {
-  vi.doMock("@paperclipai/shared/telemetry", () => ({
+  vi.doMock("@paperclipai/shared/telemetry", async (importOriginal) => ({
+    ...await importOriginal<typeof import("@paperclipai/shared/telemetry")>(),
     trackAgentTaskCompleted: mockTrackAgentTaskCompleted,
     trackErrorHandlerCrash: vi.fn(),
   }));

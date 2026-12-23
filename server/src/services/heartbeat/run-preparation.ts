@@ -2715,8 +2715,7 @@ export async function buildPaperclipWakePayload(input: {
   const inlineSource = (row: (typeof commentRows)[number]) => {
     if (row.deletedAt) return "";
     const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
-    // Masked before it is clipped (maskForProvider above).
-    return maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody);
+    return row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody;
   };
   // A carried message is still owed an answer. The newest board chat message
   // may take the rest of the budget, but not the room each carried message

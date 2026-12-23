@@ -850,6 +850,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .transpose()?;
     let resume_chat_result = argument(&args, "--resume-chat-result-file");
+    let mut wake_comment_pages = 1;
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -1252,10 +1253,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(Value::as_str)
                 .ok_or("wake comments response omitted content")?;
             let page: Value = serde_json::from_str(text)?;
-            if message.pointer("/result/success") != Some(&json!(true))
-                || page.get("complete") != Some(&json!(true))
-            {
-                return Err("expected one complete page of wake comments".into());
+            if message.pointer("/result/success") != Some(&json!(true)) {
+                return Err("expected a page of wake comments".into());
+            }
+            // Two long messages can need more than one page; read on as the tool's description asks.
+            if page.get("complete") != Some(&json!(true)) {
+                let cursor = page
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .ok_or("an incomplete page of wake comments omitted its cursor")?;
+                wake_comment_pages += 1;
+                send(json!({
+                    "id": "wake-comments-request", "method": "item/tool/call",
+                    "params": { "threadId": state.thread_id, "turnId": state.active_turn_id,
+                        "callId": format!("wake-comments-call-{wake_comment_pages}"), "tool": "read_current_wake_comments",
+                        "arguments": { "cursor": cursor } }
+                }))?;
+                continue;
             }
             log_call(call_log.as_deref(), "wake-comments:complete")?;
             let turn_id = state
