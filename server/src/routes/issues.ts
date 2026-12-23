@@ -4,6 +4,7 @@ import {
   resolvePluginAvailabilityRecipient,
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
+import { retryDeadlockVictim } from "../services/transient-lock-contention.js";
 import { boundedErrorFields } from "../lib/bounded-log.js";
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
@@ -22741,7 +22742,9 @@ export function issueRoutes(
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
-        const comment = await db.transaction(async (tx) => {
+        // Fork: ended by PostgreSQL as the victim of a deadlock, it has saved nothing, and is run again.
+        const comment = await retryDeadlockVictim(() => db.transaction(async (tx) => {
+          publications.length = 0;
           const txDb = tx as unknown as Db;
           const [lockedSelection] = await tx.select({
             assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
@@ -22809,7 +22812,7 @@ export function issueRoutes(
           if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
-        });
+        }));
         if (!comment && sendHold) {
           sendPausedCommentRefusal(res, issue.id, sendHold);
           return;
@@ -23478,7 +23481,8 @@ export function issueRoutes(
             dbOrTx,
           );
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
+        comment = needsFastResponse || swarmRequested ? await retryDeadlockVictim(() => db.transaction(async tx => { // Fork: as above.
+          fastResponseEnqueued = false;
           const saved = await add(tx as unknown as Db);
           // The swarm request commits with its comment or not at all.
           if (swarmRequested && actor.actorType === "user") {
@@ -23492,7 +23496,7 @@ export function issueRoutes(
             fastResponseEnqueued = true;
           }
           return saved;
-        }) : await add();
+        })) : await add();
       }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
