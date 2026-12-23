@@ -335,9 +335,32 @@ const WAITS_FOR_ONLY_COPY = "waitsForOnlyCopy";
  * Fork: the start itself waits, as a run does whose sandbox stops answering in the middle of its turn: failed starts, one a minute,
  * would hold back every automatic run of the company. The time counts from the first try of the first start that found the sandbox so,
  * and a server that starts again goes on with it; after a Stop the next message has all of it again. The answer is the sandbox when
- * it is back, "destroyed", or "over": the time is, or the need for it.
+ * it is back, "destroyed", or "over": the time is, or the need for it. A wait that ends in any other way, as with a Stop, leaves a
+ * sandbox that nobody goes on with, and one of the wakes can have started it.
  */
-export async function waitForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string; askedSince: number; isStillNeeded?: () => Promise<boolean>;
+export async function waitForOnlyCopy<Back extends object>(db: Db, input: Parameters<typeof askForOnlyCopy<Back>>[1]): Promise<Back | "destroyed" | "over"> {
+  try { return await askForOnlyCopy(db, input); }
+  catch (error) {
+    await oweStopAfterWake(db, input.lease);
+    throw error;
+  }
+}
+
+/**
+ * The receipt of an earlier stop says nothing about a sandbox that was woken since. Without it the lease is like that of any other
+ * sandbox that nobody uses: the ordinary idle expiry stops it, keeps its disk and writes a new receipt, and a message before that
+ * finds the sandbox as before. Nothing is written over a lease that a cleanup, a replacement or another run has taken.
+ */
+async function oweStopAfterWake(db: Db, lease: EnvironmentLease): Promise<void> {
+  await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "retained", updatedAt: new Date(),
+    metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'` })
+    .where(and(predecessor(lease, lease.companyId), eq(environmentLeases.status, "released"),
+      sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
+      sql`not (${environmentLeases.metadata} ?| array['reusableLeaseSuccessor', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`))
+    .returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+}
+
+async function askForOnlyCopy<Back extends object>(db: Db, input: { lease: EnvironmentLease; runId: string; askedSince: number; isStillNeeded?: () => Promise<boolean>;
   ask: () => Promise<Back | null>; isDestroyed: () => Promise<boolean> }): Promise<Back | "destroyed" | "over"> {
   const { lease, runId } = input, mark = lease.metadata?.[WAITS_FOR_ONLY_COPY] as { runId?: unknown; since?: unknown; by?: unknown } | undefined;
   const [before] = typeof mark?.by === "string" ? await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)

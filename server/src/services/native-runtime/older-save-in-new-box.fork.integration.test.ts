@@ -9,7 +9,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
-import { warmRetirementSaveWait } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, warmRetirementSaveWait } from "./native-session-executor.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
 const FORGOTTEN = "You don't remember";
@@ -396,6 +396,51 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       await turn("And May?");
       expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
       expect(await told()).toEqual([]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  /** Nobody writes for a while: the sandbox is stopped, and the session that could not be saved is closed. */
+  const idle = async (t: Awaited<ReturnType<typeof refusingSandboxTask>>, box: string) => {
+    await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, box));
+    await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(box); }, { timeout: 60_000, interval: 1_000 }).toBe(false);
+    await expect.poll(async () => {
+      const { closed, busy, failed } = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      return closed + busy + failed;
+    }, { timeout: 60_000, interval: 1_000 }).toBe(0);
+  };
+
+  boxIt.each(["nobody writes any more", "the person writes again"])("stops the sandbox that a wake has started when the person stops the wait, and %s", async then => {
+    const { t, box, turn, waits, told } = await twoTurns();
+    try {
+      await idle(t, box);
+      Object.assign(onlyCopyWait, { ms: 120_000, everyMs: 5_000 });
+      // The provider starts it and still says that it can't.
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      await t.say("Please go on.");
+      const run = t.drain();
+      await expect.poll(waits, { timeout: 30_000 }).toEqual(["not_responding"]);
+      expect(t.running.has(box), "the wake has started it").toBe(true);
+      await t.heartbeat.cancelRun((await t.runs()).at(-1)!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+      await run;
+      expect((await t.runs()).at(-1)!.status).toBe("cancelled");
+      t.provider.resume = undefined;
+      if (then === "the person writes again") {
+        await turn("And May?");
+        expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
+        expect(await told()).toEqual([]);
+        expect([...t.boxes.keys()]).toEqual([box]);
+        return;
+      }
+      // The time that a sandbox runs on for the next message is over.
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, box));
+      await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(box); }, { timeout: 30_000, interval: 1_000 }).toBe(false);
+      expect(t.boxes.has(box), "its disk is there").toBe(true);
+      const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box)).orderBy(asc(environmentLeases.createdAt));
+      expect(leases.at(-1)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      // The next message, however late, finds the last answer there.
+      await turn("And May?");
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
     } finally { await t.close(); }
   }, 240_000);
 
