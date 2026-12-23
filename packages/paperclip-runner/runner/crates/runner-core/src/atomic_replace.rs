@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::durable::DurableRunnerError;
+
 static EXDEV_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Number of EXDEV-triggered rename retries attempted by this process.
@@ -149,14 +151,15 @@ const DISK_STEADY: Duration = Duration::from_millis(500);
 /// fails, and just before it is back the path shows the disk below for a moment: a save succeeds there and is then covered
 /// for good. So a save counts only when its directory showed the same device before and after it, the one of the last save.
 /// Otherwise this waits until the device stands still and saves again, unless the file is there. Nothing goes on before the
-/// save is good; a disk that does not come back is the save's own error, as ever. The disk that is whole at last is another
-/// device too: that costs one such wait and no second save.
+/// save is good. A disk that does not come back is an error, also when the save had ended well just before it went: then
+/// nobody can say where the file is. The disk that is whole at last is another device too: that costs one such wait and no
+/// second save.
 #[cfg(unix)]
-pub(crate) fn save_on_a_returning_disk<E>(
+pub(crate) fn save_on_a_returning_disk(
     file: &Path,
     is_there: impl Fn() -> bool,
-    mut save: impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
+    mut save: impl FnMut() -> Result<(), DurableRunnerError>,
+) -> Result<(), DurableRunnerError> {
     use std::os::unix::fs::MetadataExt;
     let directory = file.parent().unwrap_or(file);
     let device = || fs::metadata(directory).ok().map(|metadata| metadata.dev());
@@ -179,7 +182,14 @@ pub(crate) fn save_on_a_returning_disk<E>(
             let mut since = Instant::now();
             while seen.is_none() || since.elapsed() < DISK_STEADY {
                 if started.elapsed() >= DISK_RETURN_BUDGET {
-                    return result;
+                    result?;
+                    return if is_there() {
+                        Ok(())
+                    } else {
+                        Err(DurableRunnerError::invalid(
+                            "the disk of the saved state went away and did not come back",
+                        ))
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 let now = device();
@@ -205,11 +215,11 @@ pub(crate) fn save_on_a_returning_disk<E>(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn save_on_a_returning_disk<E>(
+pub(crate) fn save_on_a_returning_disk(
     _file: &Path,
     _is_there: impl Fn() -> bool,
-    mut save: impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
+    mut save: impl FnMut() -> Result<(), DurableRunnerError>,
+) -> Result<(), DurableRunnerError> {
     save()
 }
 
@@ -264,6 +274,39 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.directory).unwrap();
         }
+    }
+
+    /// Fork: the save itself succeeds, and then its disk goes away for good. Nobody has seen the file on a disk that is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_whose_disk_does_not_come_back_is_an_error() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let (home, disk) = (
+            fixture.directory.join("home"),
+            fixture.directory.join("disk"),
+        );
+        fs::create_dir(&disk).unwrap();
+        symlink(&disk, &home).unwrap();
+        let file = home.join("state.json");
+        let save = |bytes: &[u8], and_then: &dyn Fn()| {
+            save_on_a_returning_disk(
+                &file,
+                || fs::read(&file).is_ok_and(|saved| saved == bytes),
+                || {
+                    fs::write(&file, bytes).unwrap();
+                    and_then();
+                    Ok(())
+                },
+            )
+        };
+        save(b"first", &|| ()).unwrap();
+        let outcome = save(b"second", &|| fs::remove_file(&home).unwrap());
+        assert!(!file.exists());
+        assert!(
+            outcome.is_err(),
+            "the Runner goes on as if this state were saved"
+        );
     }
 
     // Injected EXDEV and a fake clock exercise real temporary files and rename
