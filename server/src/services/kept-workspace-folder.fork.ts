@@ -93,7 +93,7 @@ export async function conversationFolderForStart(db: Db, input: { companyId: str
       recordedAt: new Date().toISOString() };
     await tx.update(environmentLeases).set({ updatedAt: new Date(),
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
-    }).where(inArray(environmentLeases.id, leases.map(lease => lease.id)));
+    }).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.id, leases.map(lease => lease.id))));
   });
   return { sessionId, directory, reason: "given_up" };
 }

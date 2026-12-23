@@ -44,7 +44,7 @@ export async function sayWhatFilesTheTurnHas(db: Db, input: { companyId: string;
         ] }] },
     }, tx);
     await tx.update(issueRecoveryActions).set({ evidence, updatedAt: new Date(), nextAction: lastSave
-      ? "Continued from the last save. Files changed since then may be missing." : unrecoverableSavedFilesNotice(owed.failure) }).where(eq(issueRecoveryActions.id, action.id));
+      ? "Continued from the last save. Files changed since then may be missing." : unrecoverableSavedFilesNotice(owed.failure) }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id)));
   });
 }
 
