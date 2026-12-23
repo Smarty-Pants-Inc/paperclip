@@ -535,7 +535,10 @@ export class PaperclipRunnerToolAuthority {
     this.#skillLibraryCache.close();
     this.#savedAnswers.close(); // Fork
     if (!this.#scriptAbortController.signal.aborted) {
-      this.#scriptAbortController.abort(new Error("Authority closed"));
+      const closed = new Error("Authority closed");
+      // Until its stack is read, an error keeps the frames it was made in: here the next turn, which keeps this one.
+      void closed.stack;
+      this.#scriptAbortController.abort(closed);
     }
     this.binding.assignedMcpTools?.close?.();
   }
