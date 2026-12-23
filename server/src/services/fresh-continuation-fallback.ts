@@ -198,6 +198,11 @@ export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as con
 /** `freshContinuation.session` when the continuation resumes the task's own session (see `nativeSessionUntouchedByRun`). */
 export const FRESH_CONTINUATION_SESSION_KEPT = "kept" as const;
 
+export function runRefusedBackup(run: { errorCode: string | null; error: string | null; resultJson?: unknown }) {
+  return (run.errorCode === "runner_harness_state_mismatch" || run.errorCode === "native_session_interrupted") &&
+    /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
+}
+
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
 export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined): boolean {
   return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
@@ -399,7 +404,7 @@ export function waitingPersonReceipt(companyId: string, issueId: string) {
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  sessionKept: boolean; reviewWakeId?: string; answerWakeId?: string }) {
+  sessionKept: boolean; reviewWakeId?: string; answerWakeId?: string; refusedBackup?: boolean }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, author: agentWakeupRequests.requestedByActorId })
@@ -420,6 +425,7 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const payload = object(head.payload);
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
     previousRunId: input.sourceRunId,
+    ...(input.refusedBackup ? { refusedBackupSourceRunId: input.sourceRunId } : {}),
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
@@ -1362,10 +1368,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: leave the stopped box retained after a second unanswered opening.
   const spent = signIn === "await_remote_stop" && signInWriter && await repeatedSignInMiss(tx,
     { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
-  const preTurnWriter = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
+  // A copy the new box is not authorized to restore cannot satisfy an exact
+  // resume. Neither a transient read error nor another mismatch says this.
+  const refusedBackup = runRefusedBackup(run);
+  const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
-  const restart = !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const keepAtSettlement = providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin;
+  const preTurnWriter = refusedBackup ? null : opening;
+  const restart = !refusedBackup && !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
+  const keepAtSettlement = !refusedBackup && (providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1396,7 +1406,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // on the decision that can let its own successor read the checkpoint.
   // Fork: verify the exact answer or confirmation against its durable
   // deferred receipt. Only the original person can keep this thread.
-  const [answer] = delivery === "saved_input" && savedInput && (preTurnWriter || signInWriter)
+  const [answer] = delivery === "saved_input" && savedInput && (opening || signInWriter)
     ? await tx.select({ id: agentWakeupRequests.id, person: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
       .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, companyId),
         eq(issueThreadInteractions.issueId, issue.id), inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]),
@@ -1409,12 +1419,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId))) : [];
   const otherAnswer = answer && answer.person !== run.responsibleUserId;
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
-    agentId: run.agentId, sourceRunId: run.id, sessionKept: keepAtSettlement && !otherAnswer, reviewWakeId: review?.id, answerWakeId: answer?.id }) : undefined;
+    agentId: run.agentId, sourceRunId: run.id, sessionKept: keepAtSettlement && !otherAnswer, reviewWakeId: review?.id, answerWakeId: answer?.id, refusedBackup }) : undefined;
   const originalPin = acceptedPin ?? (restart || (stage && untouched && (delivery === "recorded" || savedWake))
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined);
   // Fork: this task settled before the new worker. No older keep decision
   // exists for an intervening loss, so require the same proof as a Retry.
-  const held = !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
+  const held = !refusedBackup && !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
     !savedWakes.length && holds.some(hold => hold.status === "resolved" && hold.outcome === "blocked" &&
       hold.evidence.runId === run.id && readSystemRecovery(hold.evidence)?.state === "complete")
     ? await (await import("./native-runtime/person-retry-checkpoint.fork.js")).untouchedWriter(tx, {
@@ -1423,6 +1433,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const keptCheckpoint = held ? { ...held, stage: true, held: true } : originalPin;
   const sessionKept = (keepAtSettlement || Boolean(held)) && !otherAnswer;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
+    ...(refusedBackup ? { refusedBackup: true } : {}),
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
     // No pin is also a decision: only the restart rules may select a writer.
     ...(stage && untouched && !keptCheckpoint ? { restartStageUpload: true } : {}),
