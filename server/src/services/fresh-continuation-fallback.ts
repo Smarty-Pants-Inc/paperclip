@@ -1189,10 +1189,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // (b) Causes that are the person's.
   // A company pause whose saved work is preserved continues despite its stop code; a person's Stop never does.
   // Fork: the end of the last task that this one waited for is new work. A failure that says something about that one run
-  // only doesn't keep it from starting. A record that is still open does, unless it only tells that this run stopped, or how
-  // the saving of its files ended.
+  // only doesn't keep it from starting, and until then the task waits for those tasks, not for a person. A record that is
+  // still open does, unless it only tells that this run stopped, or how the saving of its files ended.
   const awaited = issue.status === "blocked" && !failureOwnsBlock(holds, issue, run) ? await awaitedTasks(tx, issue, run) : null;
-  const newWork = awaited !== null && awaited !== "open" && awaited.finishedAt > run.createdAt && FAILURES_OF_ONE_RUN.includes(run.errorCode)
+  const newWork = awaited !== null && (awaited === "open" || awaited.finishedAt > run.createdAt) && FAILURES_OF_ONE_RUN.includes(run.errorCode)
     && !holds.some(hold => {
       if (!["active", "escalated"].includes(hold.status)) return false;
       const saving = readSystemRecovery(hold.evidence)?.state;

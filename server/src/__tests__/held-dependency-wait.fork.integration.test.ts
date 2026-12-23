@@ -1,0 +1,488 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agentWakeupRequests,
+  agents,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  heartbeatRuns,
+  issueRecoveryActions,
+  issueRelations,
+  issues,
+  nativeRunFinalizations,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/index.js";
+import { attentionRoutes } from "../routes/attention.js";
+import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { ensureFreshContinuation, recordFreshContinuationCheck } from "../services/fresh-continuation-fallback.js";
+import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const suite = support.supported ? describe : describe.skip;
+
+/**
+ * A held task whose only open wait is a dependency blocker is the system's
+ * dependency_wait, not a person's decision. Its hold stays with the system and
+ * wakes nobody; once the blocker finishes the same hold continues the task.
+ */
+suite("a held native task waits for an open dependency blocker", () => {
+  const PERSON = "dependency-wait-person";
+  let db!: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-held-dependency-wait-");
+    db = createDb(temporary.connectionString);
+    await db.insert(authUsers).values({ id: PERSON, name: "Person", email: "person@held-dependency.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() });
+  }, 60_000);
+
+  afterAll(async () => {
+    if (db) await heartbeatService(db).drainActiveRunExecutions();
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
+  });
+
+  let seq = 0;
+  async function company() {
+    seq += 1;
+    const companyId = randomUUID(), workerId = randomUUID(), leadId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: `Dependency wait ${seq}`, issuePrefix: `DW${seq}`,
+      requireBoardApprovalForNewAgents: false, defaultDecisionOwnerUserId: PERSON });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: PERSON,
+      status: "active", membershipRole: "owner" });
+    await db.insert(agents).values([
+      { id: leadId, companyId, name: "Lead", role: "engineer", status: "idle", adapterType: "process",
+        adapterConfig: { command: "true" }, runtimeConfig: {}, permissions: {} },
+      { id: workerId, companyId, name: "Worker", role: "engineer", status: "running", adapterType: "codex_local",
+        adapterConfig: {}, runtimeConfig: {}, permissions: {}, reportsTo: leadId },
+    ]);
+    return { companyId, workerId, leadId };
+  }
+
+  async function waitingParent(companyId: string, leadId: string) {
+    const [parent] = await db.insert(issues).values({ companyId, title: "Ship the dependent work", status: "blocked",
+      assigneeAgentId: leadId, createdByUserId: PERSON, originKind: "manual" }).returning();
+    return parent!;
+  }
+
+  async function openBlocker(companyId: string, blockedIssueId: string) {
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Open prerequisite", status: "in_progress",
+      createdByUserId: PERSON, originKind: "manual" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker!.id, relatedIssueId: blockedIssueId, type: "blocks" });
+    return blocker!;
+  }
+
+  /** The worker's native run on the task stops before it finishes and releases its hold. */
+  async function cutOffRun(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert>,
+    errorCode = "native_session_interrupted") {
+    const issueId = randomUUID(), runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Write the dependent summary", status: "in_progress",
+      assigneeAgentId: workerId, createdByUserId: PERSON, originKind: "manual", ...task });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, invocationSource: "assignment",
+      triggerDetail: "system", status: "running", runtimeMode: "native", nativeIssueId: issueId, driverKind: "codex",
+      startedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId, taskId: issueId } });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+    await db.update(issues).set({ checkoutRunId: runId, executionRunId: runId, executionLockedAt: new Date() })
+      .where(eq(issues.id, issueId));
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode, suppressImmediateRecovery: true });
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold, "Paperclip holds the task for reconciliation").toMatchObject({
+      cause: "native_continuation_requires_reconciliation", status: "active",
+    });
+    return { issueId, runId, hold: hold! };
+  }
+
+  async function blockedTask(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert>) {
+    const [created] = await db.insert(issues).values({ companyId, title: "Write the dependent summary", status: "blocked",
+      assigneeAgentId: workerId, createdByUserId: PERSON, originKind: "manual", ...task }).returning();
+    return created!;
+  }
+
+  async function cutOffRunOn(companyId: string, workerId: string, issueId: string,
+    errorCode = "native_session_interrupted") {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, invocationSource: "assignment",
+      triggerDetail: "system", status: "running", runtimeMode: "native", nativeIssueId: issueId, driverKind: "codex",
+      startedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId, taskId: issueId } });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+    await db.update(issues).set({ checkoutRunId: runId, executionRunId: runId, executionLockedAt: new Date() })
+      .where(eq(issues.id, issueId));
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode, suppressImmediateRecovery: true });
+    const hold = await holdOf(issueId);
+    expect(hold, "Paperclip holds the task for reconciliation").toMatchObject({
+      cause: "native_continuation_requires_reconciliation", status: "active",
+    });
+    return { issueId, runId, hold };
+  }
+
+  function boardApp(companyId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
+      next();
+    });
+    app.use("/api", attentionRoutes(db));
+    app.use(errorHandler);
+    return app;
+  }
+
+  async function inboxItemsAbout(companyId: string, issueId: string) {
+    const found: Array<{ view: string; kind: string; id: string }> = [];
+    for (const view of ["mine", "company"]) {
+      const res = await request(boardApp(companyId)).get(`/api/companies/${companyId}/attention?view=${view}&all=true`);
+      expect(res.status).toBe(200);
+      for (const item of res.body.items as Array<Record<string, unknown>>) {
+        if (JSON.stringify(item).includes(issueId)) found.push({ view, kind: String(item.sourceKind), id: String(item.id) });
+      }
+    }
+    return found;
+  }
+
+  async function stallSweepWakesOf(companyId: string, leadId: string) {
+    await wakeWaitersOfStalledIssues(db, heartbeatService(db).wakeup as unknown as BlockerStallWakeup, { companyId });
+    return db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, leadId),
+      eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
+  }
+
+  async function holdOf(issueId: string) {
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    return hold!;
+  }
+
+  function boardActor(companyId: string, userId: string, role = "owner") {
+    return { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+      memberships: [{ companyId, membershipRole: role, status: "active" }] };
+  }
+
+  async function agentActingOn(companyId: string, agentId: string, issueId: string) {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment",
+      triggerDetail: "system", status: "running", nativeIssueId: issueId,
+      contextSnapshot: { issueId, taskId: issueId } });
+    return { type: "agent", source: "agent_jwt", companyId, agentId, runId };
+  }
+
+  function issueRouteApp(companyId: string, actor: Record<string, unknown>) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as any).actor = actor; next(); });
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    return app;
+  }
+
+  async function waitForDependencyWakeOutcome(companyId: string, issueId: string) {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const [issue] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+      const hold = await holdOf(issueId);
+      const wakes = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(
+        eq(agentWakeupRequests.companyId, companyId));
+      if (issue?.status !== "blocked" || hold.evidence.freshContinuation || wakes.length > 0) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error("the dependency wake did not settle");
+  }
+
+  /** A person moves the held task to blocked on a carrier task, the way the board route does. */
+  async function personBlocksOnCarrier(companyId: string, taskId: string, carrierId: string) {
+    const updated = await issueService(db).update(taskId, { status: "blocked", blockedByIssueIds: [carrierId],
+      actorUserId: PERSON }) as typeof import("@paperclipai/db").issues.$inferSelect & { changes?: unknown };
+    expect(updated.status).toBe("blocked");
+    await db.insert(activityLog).values({ companyId, actorType: "user", actorId: PERSON, action: "issue.updated",
+      entityType: "issue", entityId: taskId,
+      details: { status: "blocked", blockedByIssueIds: [carrierId], changes: updated.changes ?? {} } });
+    return updated;
+  }
+
+  it("keeps a task blocked before its failed run on dependency_wait, not another decision", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const blockedAt = new Date(Date.now() - 120_000);
+    const task = await cutOffRun(companyId, workerId, { status: "blocked", blockedTransitionAt: blockedAt, statusVersion: 5,
+      parentId: parent.id });
+    const blocker = await openBlocker(companyId, task.issueId);
+    expect(task.hold.evidence.nativeFailureBlock, "the release recorded no failure-block receipt on the already-blocked task").toBeUndefined();
+
+    expect(await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "recovery_refused" }))
+      .toEqual({ kind: "dependency_wait" });
+
+    await settleUnrecoverableExecutions(db, new Date());
+    const kept = await holdOf(task.issueId);
+    expect(kept).toMatchObject({ status: "active", ownerType: "system",
+      evidence: { freshContinuationCheck: { kind: "dependency_wait" } } });
+    expect(await inboxItemsAbout(companyId, task.issueId)).toEqual([]);
+    expect(await stallSweepWakesOf(companyId, leadId), "nobody waiting on the task is woken").toEqual([]);
+    expect(blocker.id).toBeDefined();
+  }, 60_000);
+
+  it("keeps a failure-owned block with an open blocker on dependency_wait, then continues once the blocker finishes", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const task = await cutOffRun(companyId, workerId, { parentId: parent.id });
+    const blocker = await openBlocker(companyId, task.issueId);
+    expect(task.hold.evidence.nativeFailureBlock, "the release owns the block it set").toMatchObject({ runId: task.runId });
+
+    const direct = await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "recovery_refused" });
+    expect(direct).toEqual({ kind: "dependency_wait" });
+
+    await settleUnrecoverableExecutions(db, new Date());
+    const kept = await holdOf(task.issueId);
+    expect(kept).toMatchObject({ status: "active", ownerType: "system",
+      evidence: { freshContinuationCheck: { kind: "dependency_wait" } } });
+    expect(await inboxItemsAbout(companyId, task.issueId)).toEqual([]);
+    expect(await stallSweepWakesOf(companyId, leadId), "nobody waiting on the task is woken").toEqual([]);
+
+    // The blocker finishes: the same system hold continues the task in a fresh run, with no person.
+    await issueService(db).update(blocker.id, { status: "done" });
+    const heartbeat = heartbeatService(db);
+    await heartbeat.wakeup(workerId, {
+      source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved", allowRunCoalescing: false,
+      payload: { issueId: task.issueId, resolvedBlockerIssueId: blocker.id, blockerIssueIds: [blocker.id], mutation: "blocker_done" },
+      requestedByActorType: "system", requestedByActorId: "issue_update",
+      contextSnapshot: { issueId: task.issueId, taskId: task.issueId, wakeReason: "issue_blockers_resolved",
+        source: "issue.update", resolvedBlockerIssueId: blocker.id, blockerIssueIds: [blocker.id] },
+    });
+    // Keep the worker's slot busy so the delivered continuation stays observable as a queued run.
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress",
+      assigneeAgentId: workerId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId: other!.id, status: "running",
+      contextSnapshot: { issueId: other!.id } });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId));
+    expect(successors).toHaveLength(1);
+    expect(successors[0]!.contextSnapshot).toMatchObject({ issueId: task.issueId, previousRunId: task.runId,
+      forceFreshSession: true, wakeReason: "issue_recovery_action_restored" });
+    expect(await issueService(db).getDependencyReadiness(task.issueId)).toMatchObject({ isDependencyReady: true });
+  }, 60_000);
+
+  it("keeps the hold with the system for longer than the half hour after which it hands others to a person", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const task = await cutOffRun(companyId, workerId, { parentId: parent.id });
+    await openBlocker(companyId, task.issueId);
+    for (const minutes of [0, 31, 95]) {
+      await settleUnrecoverableExecutions(db, new Date(Date.now() + minutes * 60_000));
+      expect(await holdOf(task.issueId), `after ${minutes} minutes`).toMatchObject({ status: "active", ownerType: "system",
+        evidence: { freshContinuationCheck: { kind: "dependency_wait" } } });
+    }
+    expect(await inboxItemsAbout(companyId, task.issueId)).toEqual([]);
+  }, 60_000);
+
+  it("leaves the task of a crashed run to the system while the task it waits for is open, then continues once", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000), statusVersion: 5 });
+    const carrier = await openBlocker(companyId, issue.id);
+    const personApp = issueRouteApp(companyId, boardActor(companyId, PERSON));
+    expect((await request(personApp).patch(`/api/issues/${issue.id}`).send({ status: "blocked", blockedByIssueIds: [carrier.id] })).status).toBe(200);
+
+    const task = await cutOffRunOn(companyId, workerId, issue.id, "native_provider_process_crashed");
+    // The second look comes after the half hour in which the server hands other held tasks to a person.
+    for (const minutes of [0, 31]) await settleUnrecoverableExecutions(db, new Date(Date.now() + minutes * 60_000));
+    expect(await holdOf(task.issueId)).toMatchObject({ status: "active", ownerType: "system",
+      evidence: { freshContinuationCheck: { kind: "dependency_wait" } } });
+    expect(await inboxItemsAbout(companyId, task.issueId)).toEqual([]);
+    expect(await stallSweepWakesOf(companyId, leadId), "nobody waiting on the task is woken").toEqual([]);
+
+    expect((await request(personApp).patch(`/api/issues/${carrier.id}`).send({ status: "done" })).status).toBe(200);
+    await waitForDependencyWakeOutcome(companyId, task.issueId);
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId))).toHaveLength(1);
+  }, 60_000);
+
+  it("releases a held task whose person-declared dependency block is done and has no person unblock owner", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const task = await cutOffRun(companyId, workerId, { parentId: parent.id });
+    const carrier = await openBlocker(companyId, task.issueId);
+    const blocked = await personBlocksOnCarrier(companyId, task.issueId, carrier.id);
+    expect(blocked.unblockDescriptor, "the person declared only the carrier dependency").toBeNull();
+
+    // The open carrier is the wait, not another decision, even though the person set the block.
+    expect(await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "recovery_refused" }))
+      .toEqual({ kind: "dependency_wait" });
+
+    await issueService(db).update(carrier.id, { status: "done" });
+    expect(await issueService(db).getDependencyReadiness(task.issueId)).toMatchObject({ isDependencyReady: true });
+
+    // Every blocker is done and no person is the unblock owner: the held task continues.
+    expect(await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued" });
+    const [released] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task.issueId));
+    expect(released?.status).toBe("todo");
+  }, 60_000);
+
+  it("keeps a person's re-block of the held task after its dependency is done", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const task = await cutOffRun(companyId, workerId, { parentId: parent.id });
+    const carrier = await openBlocker(companyId, task.issueId);
+    const blocked = await personBlocksOnCarrier(companyId, task.issueId, carrier.id);
+    await issueService(db).update(carrier.id, { status: "done" });
+
+    // A new status version asserting Blocked again is the person's decision, not the old dependency wait.
+    const reblocked = await issueService(db).update(task.issueId, { status: "blocked", actorUserId: PERSON });
+    expect(reblocked?.statusVersion).toBeGreaterThan(blocked.statusVersion);
+    expect(await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "person_owned", reason: "blocked_by_another_decision" });
+    const [kept] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task.issueId));
+    expect(kept?.status).toBe("blocked");
+  }, 60_000);
+
+  it("stays with the person who entered another action on the held task, when the task it waited for is done", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000),
+      statusVersion: 5 });
+    const carrier = await openBlocker(companyId, issue.id);
+    const task = await cutOffRunOn(companyId, workerId, issue.id);
+    const personApp = issueRouteApp(companyId, boardActor(companyId, PERSON));
+    const entered = await request(personApp).patch(`/api/issues/${issue.id}`)
+      .send({ unblockDescriptor: { owner: { userId: PERSON }, action: "Wait for the bank." } });
+    expect(entered.status, JSON.stringify(entered.body)).toBe(200);
+    expect((await request(personApp).patch(`/api/issues/${carrier.id}`).send({ status: "done" })).status).toBe(200);
+
+    expect(await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "person_owned", reason: "blocked_by_another_decision" });
+    const [kept] = await db.select({ status: issues.status, unblockDescriptor: issues.unblockDescriptor }).from(issues).where(eq(issues.id, issue.id));
+    expect(kept).toMatchObject({ status: "blocked", unblockDescriptor: { action: "Wait for the bank." } });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId))).toEqual([]);
+  }, 60_000);
+
+  it("continues at once when a person finishes the carrier of a held task", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000),
+      statusVersion: 5 });
+    const carrier = await openBlocker(companyId, issue.id);
+
+    const leadApp = issueRouteApp(companyId, await agentActingOn(companyId, leadId, parent.id));
+    const blocked = await request(leadApp).patch(`/api/issues/${issue.id}`)
+      .send({ status: "blocked", blockedByIssueIds: [carrier.id] });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    expect(blocked.body.status).toBe("blocked");
+
+    const task = await cutOffRunOn(companyId, workerId, issue.id);
+    expect(task.hold.evidence.nativeFailureBlock).toBeUndefined();
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await holdOf(task.issueId)).toMatchObject({ status: "active", ownerType: "system",
+      evidence: { freshContinuationCheck: { kind: "dependency_wait" } } });
+
+    const personApp = issueRouteApp(companyId, boardActor(companyId, PERSON));
+    const finished = await request(personApp).patch(`/api/issues/${carrier.id}`).send({ status: "done" });
+    expect(finished.status, JSON.stringify(finished.body)).toBe(200);
+    expect(finished.body.status).toBe("done");
+    await waitForDependencyWakeOutcome(companyId, task.issueId);
+
+    const [after] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task.issueId));
+    expect(after?.status, "the held task continues as soon as the person finishes its carrier").toBe("todo");
+    expect((await holdOf(task.issueId)).evidence.freshContinuation).toMatchObject({ sourceRunId: task.runId });
+
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId));
+    expect(successors).toHaveLength(1);
+    expect(successors[0]!.contextSnapshot).toMatchObject({ issueId: task.issueId, previousRunId: task.runId });
+  }, 60_000);
+
+  it("keeps the held task blocked while a second open blocker remains, then continues when the person finishes it", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000),
+      statusVersion: 5 });
+    const first = await openBlocker(companyId, issue.id);
+    const second = await openBlocker(companyId, issue.id);
+
+    const leadApp = issueRouteApp(companyId, await agentActingOn(companyId, leadId, parent.id));
+    const blocked = await request(leadApp).patch(`/api/issues/${issue.id}`)
+      .send({ status: "blocked", blockedByIssueIds: [first.id, second.id] });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    expect(blocked.body.status).toBe("blocked");
+
+    const task = await cutOffRunOn(companyId, workerId, issue.id);
+    await settleUnrecoverableExecutions(db, new Date());
+    const personApp = issueRouteApp(companyId, boardActor(companyId, PERSON));
+    expect((await request(personApp).patch(`/api/issues/${first.id}`).send({ status: "done" })).status).toBe(200);
+
+    const [stillHeld] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task.issueId));
+    expect(stillHeld?.status).toBe("blocked");
+    expect((await holdOf(task.issueId)).evidence.freshContinuation).toBeUndefined();
+
+    expect((await request(personApp).patch(`/api/issues/${second.id}`).send({ status: "done" })).status).toBe(200);
+    await waitForDependencyWakeOutcome(companyId, task.issueId);
+    const [released] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task.issueId));
+    expect(released?.status, "the held task continues when the person finishes the last open blocker").toBe("todo");
+  }, 60_000);
+
+  it("continues under the held task's own responsible person when a person without write access finishes the carrier", async () => {
+    const finisher = `dependency-wait-finisher-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: finisher, name: "Finisher", email: "finisher@held-dependency.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() });
+    const { companyId, workerId, leadId } = await company();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: finisher,
+      status: "active", membershipRole: "member" });
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000),
+      statusVersion: 5, visibility: "private", responsibleUserId: PERSON });
+    const carrier = await openBlocker(companyId, issue.id);
+
+    const ownerApp = issueRouteApp(companyId, boardActor(companyId, PERSON));
+    const blocked = await request(ownerApp).patch(`/api/issues/${issue.id}`)
+      .send({ status: "blocked", blockedByIssueIds: [carrier.id] });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    expect(blocked.body.status).toBe("blocked");
+
+    const task = await cutOffRunOn(companyId, workerId, issue.id);
+    expect(task.hold.evidence.nativeFailureBlock).toBeUndefined();
+    await settleUnrecoverableExecutions(db, new Date());
+    const finisherApp = issueRouteApp(companyId, boardActor(companyId, finisher, "member"));
+    expect((await request(finisherApp).patch(`/api/issues/${task.issueId}`).send({ status: "blocked" })).status).toBe(404);
+
+    const finished = await request(finisherApp).patch(`/api/issues/${carrier.id}`).send({ status: "done" });
+    expect(finished.status, JSON.stringify(finished.body)).toBe(200);
+    await waitForDependencyWakeOutcome(companyId, task.issueId);
+
+    const [after] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task.issueId));
+    expect(after?.status).toBe("todo");
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId));
+    expect(successors).toHaveLength(1);
+    expect(successors[0]!.responsibleUserId).toBe(PERSON);
+    expect(successors[0]!.responsibleUserId).not.toBe(finisher);
+  }, 60_000);
+
+  it("keeps the no-blocker person-owned control on the board and wakes its waiter once", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const task = await cutOffRun(companyId, workerId, { parentId: parent.id }, "cancelled");
+
+    expect(await ensureFreshContinuation(db, { companyId, runId: task.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "person_owned" });
+
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await holdOf(task.issueId)).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
+    expect(await inboxItemsAbout(companyId, task.issueId)).toContainEqual(expect.objectContaining({
+      view: "mine", kind: "blocker_attention" }));
+    expect(await stallSweepWakesOf(companyId, leadId)).toHaveLength(1);
+  }, 60_000);
+});

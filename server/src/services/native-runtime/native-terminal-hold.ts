@@ -184,6 +184,12 @@ export function systemHeldNativeTerminalHoldCondition() {
   )!;
 }
 
+/** Fork: a hold whose task only waits for another task has nothing to hand off. That can take longer than the bound. */
+export function nativeTerminalHoldHandOffCondition() {
+  return and(systemHeldNativeTerminalHoldCondition(),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait'`)!;
+}
+
 /** A committed cancellation can just release run resources. It gives the task no new direction. */
 export function runOnlyCancellationCondition(db: Db) {
   return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
@@ -204,6 +210,6 @@ export function runOnlyCancellationCondition(db: Db) {
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
   const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
-    .from(issueRecoveryActions).where(systemHeldNativeTerminalHoldCondition());
+    .from(issueRecoveryActions).where(nativeTerminalHoldHandOffCondition());
   return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
 }
