@@ -25,6 +25,7 @@ const companySnapshotSchema: z.ZodType<Company> = z.object({
   feedbackDataSharingConsentAt: z.coerce.date().nullable(),
   feedbackDataSharingConsentByUserId: z.string().nullable(),
   feedbackDataSharingTermsVersion: z.string().nullable(),
+  primaryAgentsCrossCompanyEnabled: z.boolean().default(true),
   logoAssetId: z.string().nullable(),
   logoUrl: z.string().nullable(),
   createdAt: z.coerce.date(),
@@ -35,6 +36,9 @@ const workspacePreferenceSnapshotSchema = z.object({
   userId: z.string().min(1),
   coordinatorWorkspaceEnabled: z.boolean(),
   timeZone: z.string().nullable().default(null),
+  reasoningDisplay: z.record(z.string(), z.enum(["inline", "folded"])).optional(),
+  // Fork: this server's default for "Show reasoning".
+  reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
   updatedAt: z.string().nullable().default(null),
 });
 

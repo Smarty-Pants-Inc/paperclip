@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { pinned } from "../prepared-pins.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
@@ -20,7 +21,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -105,6 +106,12 @@ const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
 const DEFERRED_WAKE_PENDING_BOUND_MS = 5 * 60_000;
 export { PENDING_CONTINUATION_BOUND_MS };
 const NON_TERMINAL_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
+// Fork: keep both live reads in sync with the sweep's status list. Literal
+// values let PostgreSQL prove the partial index predicate on generic plans.
+const liveRunStatusesSql = sql.join(
+  NON_TERMINAL_RUN_STATUSES.map(status => sql.raw(`'${status.replaceAll("'", "''")}'`)),
+  sql`, `,
+);
 const NATIVE_PENDING_RECOVERY_STATES = ["awaiting_evidence", "awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"];
 const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
@@ -284,6 +291,18 @@ function agentConfigDigest(agent: SweepAgentRow): string {
   })).digest("hex").slice(0, 16);
 }
 
+/** The stranded-hold run read: the fields the sweep's continuation decision reads, in JS (stranded-hold-continuation.ts). */
+export const strandedHoldRunColumns = { id: heartbeatRuns.id,
+  agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
+  finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+  contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+  executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+  providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
+  providerAccountRefusal: sql<unknown>`${heartbeatRuns.resultJson}->'providerAccountRefusal'`,
+  configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+  workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+  connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` };
+
 export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const now = () => deps.now?.() ?? new Date();
   const proveOwner = deps.proveOwner ?? ((stamp: LocalOwnerStamp) => proveOwnerGone(stamp, { ...currentProcessProbe(), readOnly: true }));
@@ -336,7 +355,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
     const hasAwaitingFirstInputCandidate = issueRows.some(
-      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel",
+      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel"
+        || issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND,
     );
     const pendingContinuationCondition = and(
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
@@ -357,7 +377,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.status, NON_TERMINAL_RUN_STATUSES), sql`${runIssue} = any(${idParam})`)),
+          // Fork: match the live index expression but still require issueId.
+          sql`${heartbeatRuns.status} in (${liveRunStatusesSql})`,
+          sql`coalesce(${runIssue}, ${heartbeatRuns.contextSnapshot}->>'taskId') = any(${idParam})`,
+          sql`${runIssue} is not null`)),
       // The newest run per task, read through the (company, issueId, created) index.
       database.execute<RunRow & { issue_id: string }>(sql`select requested.id as "issueId", latest.*
         from unnest(${idParam}) as requested(id)
@@ -376,6 +399,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
               'executionRecovery', r.result_json->'executionRecovery',
               'providerFailure', r.result_json->'providerFailure',
+              'providerAccountRefusal', r.result_json->'providerAccountRefusal',
               'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
               'connectionFailure', r.result_json->'connectionFailure') || case when r.result_json ? 'cancellation'
                 then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
@@ -474,7 +498,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         nextAttemptAt: sql<unknown>`${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}'`,
         activeAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'` })
         .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
-          sql`${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'`))
+          // Fork: validate the evidence instead of casting the indexed run key.
+          eq(heartbeatRuns.id, textAsUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
         .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
           inArray(heartbeatRuns.status, ["failed", "interrupted", "timed_out", "cancelled", "succeeded"]),
           workspaceRecoverySourceEligible(),
@@ -500,15 +525,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
 
     const strandedRunIds = [...actionMap.values()].filter(action => action.kind === STRANDED_KIND && action.ownerType === "board")
       .map(action => action.evidence?.latestRunId).filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
-    const strandedRuns = new Map<string, StrandedHoldRun>((strandedRunIds.length ? await database.select({ id: heartbeatRuns.id,
-      agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-      finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-      contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
-      executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
-      providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
-      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
-      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
+    const strandedRuns = new Map<string, StrandedHoldRun>((strandedRunIds.length ? await database.select(strandedHoldRunColumns)
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
@@ -782,21 +799,28 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     changed?: SQL },
     cursor: string | null, limit: number) {
     const at = now();
-    const liveRun = sql`exists (select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
-        and (r.context_snapshot->>'issueId') = ${issues.id}::text
-        and r.status in ('queued', 'running', 'scheduled_retry')
+    // Fork: send one target through the existing prepared point lookup.
+    // Keep the intersection when a caller supplies both filters.
+    if (scope.companyId && !scope.issueId && scope.issueIds?.length === 1 && scope.issueIds[0]
+      && !scope.createdAfter && !scope.changed && !cursor) {
+      scope = { ...scope, issueId: scope.issueIds[0], issueIds: undefined };
+    }
+    // Fork: share the indexed live check without admitting taskId-only runs.
+    const live = sql`select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
+        and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text
+        and r.context_snapshot->>'issueId' is not null
+        and r.status in (${liveRunStatusesSql})
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
-          and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz))`;
-    const liveUnstalledRun = sql`exists (select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
-        and (r.context_snapshot->>'issueId') = ${issues.id}::text
-        and r.status in ('queued', 'running', 'scheduled_retry')
-        and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
-          and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)
-        and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
+          and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)`;
+    const liveRun = sql`exists (${live})`;
+    const liveUnstalledRun = sql`exists (${live} and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
     // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
     const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
       ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
-      : issues.id;
+      // Fork: a check of two to five issues by id is one text for each number of them, and holds a pinned slot for each.
+      : scope.companyId && scope.issueIds && scope.issueIds.length <= 5 && !scope.createdAfter && !scope.changed && !cursor
+        ? sql<string>`${pinned("assigned-work.issue-list")} ${issues.id}`
+        : issues.id;
     return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,
@@ -839,16 +863,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending')`,
       // A credential or board-confirmation hold waits on a person; any active
       // hold on a blocked task is re-continued by the hold's owner.
+      // Fork: probe the run key with canonical evidence. Keep the exceptions
+      // for saved work still owed and recent board escalations; the full
+      // predicate checks the recovery deadline and the failed run's cause.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
         and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
-        -- except a saved-work recovery the queue still owes: the predicate
-        -- counts it pending for its bound and starts it once it is overdue
         and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
           and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
-        -- except a recent board escalation, which the predicate judges by its failed run's cause
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
-          where sr.company_id = ra.company_id and sr.id::text = ra.evidence->>'latestRunId'
+          where sr.company_id = ra.company_id and sr.id = ${textAsUuid(sql`ra.evidence->>'latestRunId'`)}
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
                 and ${setupFailureBeforeProviderWorkSql("sr")}))))

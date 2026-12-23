@@ -1,8 +1,10 @@
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
+import { readRunnerIngressSignInProgress } from "./native-session-executor.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   appendBoundedRecoveryHistory,
   persistedWarmLifecyclePolicy,
+  providerNeedsRestartOwner,
   PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
@@ -10,6 +12,7 @@ import {
 import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
+import type { RecoverableScanLease } from "../instance-scan-lease.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
@@ -91,7 +94,8 @@ import {
 
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
-import { carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
+import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
+import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -252,8 +256,9 @@ export async function claimNativeSessionResumptions(input: {
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
-      // A blocked task's stall notification needs the original admission check again.
-      const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator));
+      // A blocked task's stall notification, and a comment on one, need the original admission check again.
+      const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
+        || (answersCommentOnBlockedTask(run) && carriedOwnerWait(coordinator)));
       if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
@@ -300,7 +305,8 @@ export async function claimNativeSessionResumptions(input: {
         // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
         // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
         // keeps its own revalidation and its own end when obsolete.
-        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status")
+        // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
         waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
@@ -312,9 +318,10 @@ export async function claimNativeSessionResumptions(input: {
       const persistedInput = profile.nativeExecutionInput;
       const checkpoint = profile.sessionCheckpoint;
       const failureDetail = record(row.coordinator.failureDetail);
-      // Enforce persisted restart-only routing under the row lock: runs deferred for a live
-      // predecessor warm owner belong exclusively to claimNativeRestartRecoveries.
-      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+      // The timer can race the reaper after it clears the Runner PID. Leave a
+      // surviving provider or deferred predecessor exclusively to restart recovery.
+      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING
+        || await providerNeedsRestartOwner(run, coordinator.controllerHostHash, failureDetail)) {
         restartOnlyRouted = true;
         return false;
       }
@@ -524,6 +531,9 @@ export async function claimNativeSessionResumptions(input: {
       const controllerGeneration = crossProcessWorkEnabled() ? row.coordinator.controllerGeneration + 1 : undefined;
       const resumeClaim = sameRunResumeClaimEntry({ at: now, controllerBootId: stamp.bootId,
         providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail, controllerGeneration });
+      const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
+        signInProgress: record(row.coordinator.failureDetail).runnerIngressSignIn,
+      });
       const updated = await tx.update(nativeRunFinalizations).set({
         phase: "observed",
         leaseOwner,
@@ -535,7 +545,8 @@ export async function claimNativeSessionResumptions(input: {
         recoveryHistory: appendBoundedRecoveryHistory(recheckStall
           ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
-        failureDetail: null,
+        failureDetail: retainedRunnerIngressSignIn
+          ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,
         nextAttemptAt: null,
         updatedAt: now,
       }).where(and(
@@ -1119,6 +1130,7 @@ export function registerOwnershipReconciliationWork(
   canRun: () => boolean,
   options: {
     onReport?: (report: OwnershipReport) => void;
+    scanLease?: RecoverableScanLease;
     /** False while heartbeat scheduling is suppressed for this instance. */
     enabled?: () => Promise<boolean>;
   } = {},
@@ -1147,7 +1159,7 @@ export function registerOwnershipReconciliationWork(
     // full passes are throttled below without SQL.
     coalesceMs: 0,
     pausePassiveMaintenance: true,
-    run: async () => {
+    run: async signal => {
       if (!canRun()) return;
       if (options.enabled && !(await options.enabled())) {
         parked = true;
@@ -1160,6 +1172,18 @@ export function registerOwnershipReconciliationWork(
       if (lastPassAt !== null && Date.now() - lastPassAt < OWNERSHIP_REPORT_INTERVAL_MS) {
         nextRunAt = lastPassAt + OWNERSHIP_REPORT_INTERVAL_MS;
         return;
+      }
+      if (options.scanLease) {
+        const admitted = await options.scanLease.admit();
+        if (signal.aborted || !canRun()) return;
+        if (!admitted) {
+          // Keep the wake for takeover. A new holder reconstructs the
+          // whole report rather than trusting a previous settle watch.
+          pendingWake = true;
+          parked = true;
+          nextRunAt = options.scanLease.retryAt();
+          return;
+        }
       }
       if (watchOnly && !pendingWake && (graceDueAt === null || Date.now() < graceDueAt)) {
         // Bounded and cheap: indexed listings of the settling kinds only.
@@ -1209,6 +1233,7 @@ export function registerOwnershipReconciliationWork(
     nextRunAt: () => nextRunAt,
     onStop: () => { for (const unsubscribe of unsubscribers.splice(0)) unsubscribe(); },
   });
+  if (options.scanLease) unsubscribers.push(options.scanLease.subscribe(worker.wake));
   // Producers of the registered kinds that already publish settled work
   // signals. Kinds whose writers publish none are read on any of these
   // wakes and at startup (named in the report's coverage gaps).

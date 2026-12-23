@@ -3565,7 +3565,16 @@ impl CodexCommandExecutor {
                         // trustworthy success notification to replay. Terminate it
                         // conservatively so the controller cannot wait forever or
                         // mistake an unknown outcome for success.
-                        let restart_continuable = restart_lost_turn_is_continuable(&provider_label);
+                        // Pi reports the exact turn a restored process lost with a typed
+                        // recoverable error. An absent, rejected or different turn is not a
+                        // verified restart loss and receives no continuation.
+                        let restart_continuable = if provider_label == "pi_rpc" {
+                            previous_active_turn_id.is_some()
+                                && provider.restored_restart_lost_turn_id()
+                                    == previous_active_turn_id.as_deref()
+                        } else {
+                            restart_lost_turn_is_continuable(&provider_label)
+                        };
                         let result_ids = self.startup_terminal_result_ids.as_ref();
                         let pending_terminal_result = provider_label == "pi_rpc"
                             && result_ids.is_some_and(|(call_id, op)| {
@@ -4210,6 +4219,17 @@ impl CodexCommandExecutor {
                     && config.model.is_some()
                 {
                     next_state.config.model = config.model.clone();
+                }
+                // Fork: a kept Pi session can move to a successor provider pack, whose driver
+                // has its own path. On the same condition as the model (a fresh run, and no
+                // provider process), the next launch runs the controller's command. A relative
+                // path is not taken, so the profile check below refuses it like any other change.
+                if config.provider == "pi_rpc"
+                    && self.awaiting_new_run_attach
+                    && next_state.provider_process_generation > 0
+                    && config.command.is_absolute()
+                {
+                    next_state.config.command = config.command.clone();
                 }
             }
             if config != next_state.config {
@@ -6742,10 +6762,19 @@ impl CodexCommandExecutor {
                         .provider
                         .as_ref()
                         .and_then(|provider| provider.last_output_age_ms());
+                    let last_rpc_frames = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.recent_rpc_frames())
+                        .unwrap_or_default();
                     let stderr_tail = self
                         .provider
                         .as_mut()
                         .map(|provider| provider.recent_stderr_tail());
+                    let exit_path = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.exit_path_diagnostic(exit_code, signal));
                     self.provider = None;
                     if !success {
                         let state = self
@@ -6765,6 +6794,8 @@ impl CodexCommandExecutor {
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
+                                "lastRpcFrames": last_rpc_frames,
+                                "exitPath": exit_path,
                                 "processGeneration": process_generation,
                             }),
                         });

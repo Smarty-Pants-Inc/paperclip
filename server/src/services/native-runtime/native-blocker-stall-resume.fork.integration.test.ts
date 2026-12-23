@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, issueApprovals, heartbeatRunEvents,
   heartbeatRuns, issueAccessGrants, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
@@ -132,6 +132,17 @@ describe("same-run handover for a blocked task's stall notification", () => {
     wake: (await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))[0]!,
     owner: (await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!,
   });
+  // Deferred promotion renames only the receipt reason; the saved stall context stays.
+  const promote = async (tx: Db) => {
+    await tx.update(agentWakeupRequests).set({ reason: "issue_execution_promoted" })
+      .where(eq(agentWakeupRequests.id, requestId));
+    expect((await read(tx)).wake).toMatchObject({ reason: "issue_execution_promoted", status: "claimed", runId });
+  };
+  const revokeAccess = async (tx: Db, target: "blocker" | "co-blocker") => {
+    const revoked = await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(and(
+      eq(issueAccessGrants.issueId, target === "blocker" ? blocker : coBlocker), isNull(issueAccessGrants.revokedAt))).returning();
+    expect(revoked).toHaveLength(1);
+  };
 
   it.each(["agent", "person"])("withholds a saved private title if the %s loses access during handover", role => withWaiter(async tx => {
     const readable = async () => (await authorizationService(tx).decide({
@@ -148,6 +159,57 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: null }, run: { status: "cancelled" } });
   }));
 
+  it("keeps the native stall exception after deferred promotion renamed its notification", () => withWaiter(async tx => {
+    // Deferred promotion renames the receipt reason while leaving its
+    // idempotency key, payload and saved stall context intact.
+    await tx.update(agentWakeupRequests).set({ reason: "issue_execution_promoted" })
+      .where(eq(agentWakeupRequests.id, requestId));
+    expect((await read(tx)).wake).toMatchObject({ reason: "issue_execution_promoted", status: "claimed", runId });
+    expect((await due(tx)).map(claim => claim.runId)).toEqual([runId]);
+  }));
+
+  it.each(["blocker", "co-blocker"] as const)("denies a promoted stalled-blocker receipt at claim when access to the %s is revoked", target => withWaiter(async tx => {
+    await promote(tx);
+    const before = await read(tx);
+    expect(before.run.runnerProfileJson?.nativeExecutionInput).toMatchObject({ task: { prompt: savedPrompt } });
+    expect(await preparedRunInteractionDeliveryDenied(tx, before.run)).toBe(false);
+    await revokeAccess(tx, target);
+    expect(await preparedRunInteractionDeliveryDenied(tx, before.run)).toBe(true);
+    expect(await due(tx)).toEqual([]);
+    expect((await read(tx)).run.runnerProfileJson).toEqual(before.run.runnerProfileJson);
+    const bound = new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000);
+    expect(await due(tx, bound)).toEqual([]);
+    const after = await read(tx);
+    expect(after).toMatchObject({
+      issue: { status: "blocked", executionRunId: null },
+      run: { status: "cancelled", errorCode: "issue_dependencies_blocked", runnerProfileJson: before.run.runnerProfileJson },
+      wake: { status: "cancelled" },
+      owner: { phase: "terminal_failure", failureCode: "issue_dependencies_blocked", nextAttemptAt: null,
+        failureDetail: { obsoleteStallWakeId: requestId, providerEventsExist: false, providerSessionEstablished: false } },
+    });
+    const events = await tx.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(events.filter(event => event.payload?.reason === "obsolete_blocker_stall")).toHaveLength(1);
+    expect(events.filter(event => ["turn.accepted", "turn.started", "provider.event"].includes(event.eventType))).toEqual([]);
+  }));
+
+  it("refuses a stalled notification receipt recorded for another agent or another task", async () => {
+    await withWaiter(async tx => {
+      const otherAgentId = randomUUID();
+      await tx.insert(agents).values({ id: otherAgentId, companyId, name: "Other agent", status: "idle", role: "engineer",
+        adapterType: "process", adapterConfig: { command: "true" } });
+      await tx.update(agentWakeupRequests).set({ agentId: otherAgentId }).where(eq(agentWakeupRequests.id, requestId));
+      expect(await due(tx)).toEqual([]);
+      expect((await read(tx)).run.status).toBe("running");
+    });
+    await withWaiter(async tx => {
+      await tx.update(agentWakeupRequests).set({
+        payload: { issueId: coBlocker, stalledIssueId: blocker, recoveryAction: { id: action } },
+      }).where(eq(agentWakeupRequests.id, requestId));
+      expect(await due(tx)).toEqual([]);
+      expect((await read(tx)).run.status).toBe("running");
+    });
+  });
+
   it("checks the saved notification again when access changes after claim but before dispatch", () => withWaiter(async tx => {
     const [claim] = await due(tx);
     expect(claim?.runId).toBe(runId);
@@ -156,6 +218,31 @@ describe("same-run handover for a blocked task's stall notification", () => {
     await tx.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.issueId, blocker));
     expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(true);
     expect((await read(tx)).run.runnerProfileJson).toEqual(run.runnerProfileJson);
+  }));
+
+  it.each(["blocker", "co-blocker"] as const)("denies a promoted stalled-blocker receipt at dispatch when access to the %s is revoked", target => withWaiter(async tx => {
+    await promote(tx);
+    const [claim] = await due(tx);
+    expect(claim?.runId).toBe(runId);
+    const { run } = await read(tx);
+    expect(await preparedRunInteractionDeliveryDenied(tx, run)).toBe(false);
+    const reservation = await reserveRunBudget(tx, companyId, runId, null, {}, claim!.leaseOwner, agentId);
+    await revokeAccess(tx, target);
+    expect(await preparedRunInteractionDeliveryDenied(tx, (await read(tx)).run)).toBe(true);
+    let sent = false;
+    const result = await createPostgresRunDispatchAdapter(tx).dispatchResolvedInteractionIfCurrent({
+      companyId, runId, recoveryLeaseOwner: claim!.leaseOwner, reservationId: reservation.id,
+      expectedStatus: "running", enforceContinuationOwnership: false, now: new Date(),
+      dispatch: async () => { sent = true; },
+    });
+    expect(sent).toBe(false);
+    expect(result).toMatchObject({ dispatched: false, admissionBlockReason: "The saved notification is no longer permitted" });
+    const after = await read(tx);
+    expect(after.run.runnerProfileJson).toEqual(run.runnerProfileJson);
+    expect((after.run.usageJson as { budgetDispatch?: { handedOffAt?: string } }).budgetDispatch?.handedOffAt).toBeUndefined();
+    expect(after.owner).toMatchObject({ phase: "observed", leaseOwner: claim!.leaseOwner });
+    const events = await tx.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(events.filter(event => ["turn.accepted", "turn.started", "provider.event"].includes(event.eventType))).toEqual([]);
   }));
 
   it("withholds the saved co-blocker summary at claim even after its edge is gone", () => withWaiter(async tx => {

@@ -122,6 +122,9 @@ const runnerDigestPattern = /^sha256:[0-9a-f]{64}$/;
 export function isRunnerRecoveryMaintenanceCommand(type: string): boolean {
   return ["session.snapshot", "session.goal.get", "runner.drain", "runner.suspend", "runner.shutdown", "turn.stop"].includes(type);
 }
+// Fork: a one-use bootstrap ticket must outlive the controller's whole wait for the Runner it launched: 120 s, the
+// checkpoint flush and launch before it, and the last dial's 15 s handshake and sign-in after it. No longer than that.
+const maxBootstrapTicketTtlMs = 150_000;
 const orderIndependentResultTypes = new Set(["session.snapshot", "session.goal.get", "runner.drain", "semantic_tool.result"]);
 const attachBurstCoalescibleEventTypes = new Set([
   "session.started",
@@ -449,6 +452,8 @@ export interface DurablePrpCheckpoint {
   readonly records: ReadonlyMap<string, string>;
   /** Atomic write set relative to the last successful callback for this run. */
   readonly changedRecords: ReadonlyMap<string, string>;
+  /** A delivery or duplicate-result save still wakes recovery even without a header write. */
+  readonly deliveryChanged?: boolean;
   readonly removedRecords: readonly string[];
   /** First write for a run, or retry after a failed write, replaces the checkpoint atomically. */
   readonly reset: boolean;
@@ -652,6 +657,8 @@ interface IncrementalCheckpointSnapshot {
   readonly maxEventSourceSeq: number;
   readonly headerJson: string;
   readonly cursorJson: string;
+  readonly delivery: DeliverySnapshot;
+  readonly deliveryRevision: number;
   readonly ackedSourceSeq: number;
   readonly replayDeliveries: number;
   readonly recoveryEvidence: DurablePrpCheckpoint["recoveryEvidence"];
@@ -705,6 +712,14 @@ function computeSnapshotDelta(current: IncrementalCheckpointSnapshot, previous?:
   const written: CheckpointRecord[] = [];
   if (reset) {
     const records = materializeSnapshotRecords(current, written);
+    // A retry can reset an already captured delta. Refresh the rollback copy
+    // from that same snapshot, never from the possibly newer working store.
+    if (current.deliveryRevision > 0) {
+      const header = JSON.parse(current.headerJson) as CheckpointHeader;
+      header.state.commandDeliveryCounts = current.delivery.commandDeliveryCounts;
+      header.state.duplicateCommandResults = current.delivery.duplicateCommandResults;
+      records.set("header", JSON.stringify(header));
+    }
     return { changedRecords: new Map(records), removedRecords: [], reset: true, records, written };
   }
   const changedRecords = new Map<string, string>();
@@ -747,6 +762,7 @@ function buildCheckpointWithDelta(
       return materialized();
     },
     changedRecords: delta.changedRecords,
+    deliveryChanged: previous !== undefined && snapshot.deliveryRevision !== previous.deliveryRevision,
     removedRecords: delta.removedRecords,
     reset: delta.reset,
     recoveryEvidence: snapshot.recoveryEvidence,
@@ -821,6 +837,75 @@ function detectEventArrayDelta(
     }
   }
   return null;
+}
+
+type DeliverySnapshot = Pick<StoredCoreState, "commandDeliveryCounts" | "duplicateCommandResults"> & {
+  cursor: Record<string, unknown>;
+};
+
+// Snapshot once, not once per event. Only infer deliveries for commands still in
+// the journal: eviction can leave gaps and a restored run can have custom IDs.
+function captureDelivery(state: StoredCoreState, includeInCursor = true): DeliverySnapshot {
+  const commandDeliveryCounts = { ...state.commandDeliveryCounts };
+  const { duplicateCommandResults } = state;
+  // While the header alone is current (for example, the first welcome),
+  // leave the cursor untouched. Once dispatch moves ahead, keep it current.
+  const ids = Object.keys(commandDeliveryCounts);
+  if (!includeInCursor || (!ids.length && !duplicateCommandResults)) {
+    return { commandDeliveryCounts, duplicateCommandResults, cursor: {} };
+  }
+  // A previous release can leave holes. Zero in the exceptions means absent,
+  // not a stored count. Only use this shorthand for exact, positive counts.
+  const last = state.commands.findLastIndex(command => Object.hasOwn(commandDeliveryCounts, command.commandId));
+  const exceptions: [string, number][] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i <= last; ++i) {
+    const { commandId } = state.commands[i]!;
+    if (!Object.hasOwn(commandDeliveryCounts, commandId)) {
+      exceptions.push([commandId, 0]);
+      continue;
+    }
+    const count = commandDeliveryCounts[commandId]!;
+    if (!Number.isSafeInteger(count) || count <= 0) break;
+    seen.add(commandId);
+    if (count !== 1) exceptions.push([commandId, count]);
+  }
+  const cursor = seen.size === ids.length
+    ? { deliveredThrough: state.commands[last]?.controllerSeq ?? 0,
+        ...(exceptions.length ? { deliveryExceptions: Object.fromEntries(exceptions) } : {}), duplicateCommandResults }
+    : { commandDeliveryCounts, duplicateCommandResults };
+  return { commandDeliveryCounts, duplicateCommandResults, cursor };
+}
+
+function serializeCursor(state: StoredCoreState, eventCount: number, delivery: DeliverySnapshot): string {
+  return JSON.stringify({ ackedSourceSeq: state.ackedSourceSeq, replayDeliveries: state.replayDeliveries,
+    commandCount: state.commands.length, eventCount, ...delivery.cursor });
+}
+
+function restoreDelivery(state: StoredCoreState, cursor: Record<string, unknown>): void {
+  const { deliveredThrough, deliveryExceptions, commandDeliveryCounts, duplicateCommandResults } = cursor;
+  if (deliveredThrough === undefined && commandDeliveryCounts === undefined
+      && duplicateCommandResults === undefined && deliveryExceptions === undefined) return;
+  const invalid = () => new Error("native_runner_checkpoint_invalid");
+  if (typeof duplicateCommandResults !== "number" || !Number.isSafeInteger(duplicateCommandResults)
+      || duplicateCommandResults < 0) throw invalid();
+  state.duplicateCommandResults = duplicateCommandResults;
+  if (commandDeliveryCounts !== undefined) {
+    if (deliveredThrough !== undefined || deliveryExceptions !== undefined || !isRecord(commandDeliveryCounts)) throw invalid();
+    state.commandDeliveryCounts = commandDeliveryCounts as Record<string, number>;
+    return;
+  }
+  if (typeof deliveredThrough !== "number" || !Number.isSafeInteger(deliveredThrough) || deliveredThrough < 0
+      || (deliveryExceptions !== undefined && !isRecord(deliveryExceptions))) throw invalid();
+  const delivered = state.commands.filter(command => command.controllerSeq <= deliveredThrough);
+  if ((delivered.at(-1)?.controllerSeq ?? 0) !== deliveredThrough) throw invalid();
+  const counts = Object.fromEntries(delivered.map(command => [command.commandId, 1]));
+  for (const [id, count] of Object.entries(deliveryExceptions ?? {})) {
+    if (!Object.hasOwn(counts, id) || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw invalid();
+    if (count === 0) delete counts[id];
+    else counts[id] = count;
+  }
+  state.commandDeliveryCounts = counts;
 }
 
 function serializeCheckpointHeader(
@@ -1075,8 +1160,7 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
     }
   }
   records.set("header", headerJson);
-  records.set("cursor", JSON.stringify({ ackedSourceSeq: state.ackedSourceSeq, replayDeliveries: state.replayDeliveries,
-    commandCount: commands.length, eventCount: recoveryEventCount }));
+  records.set("cursor", serializeCursor(state, recoveryEventCount, captureDelivery(state)));
   return {
     runnerVersion, runnerDigest, runId, records,
     ...(cache ? { changedRecords: records, removedRecords: [], reset: true } : checkpointChanges(records, runId)),
@@ -1237,6 +1321,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     || state.committedEvents.some((event, index) => eventKeys[index] !== `event:${event.sourceSeq}`)) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  if (v2) restoreDelivery(state, cursor);
   return { state, runnerVersion: header.runnerVersion, runnerDigest: header.runnerDigest };
 }
 
@@ -1284,7 +1369,8 @@ export function inspectUnclaimedBootstrapCheckpoint(
   } catch { return null; }
 }
 
-function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach"): boolean {
   const history = state.bootstrapHistory;
   const matches = (candidate: DurableRecoveryIdentity | undefined) => candidate !== undefined
     && (Object.keys(expected) as Array<keyof DurableRecoveryIdentity>).every(key => candidate[key] === expected[key]);
@@ -1299,17 +1385,22 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
       || state.replayDeliveries !== 0 || state.duplicateCommandResults !== 0
-      || state.commands.length < 2 || state.commands[0]?.type !== "run.prepare"
-      || state.commands[1]?.type !== "session.open"
-      || state.commands.some(command => command.status !== "pending" || command.result !== null));
+      || state.commands.some(command => command.status !== "pending" || command.result !== null)
+      // Fork: the retired follower must have only an undelivered attach and optional shutdown commands.
+      // The original bootstrap check never admits an attach.
+      || (opening === "attach"
+        ? state.commands[0]?.type !== "run.attach" || Object.keys(state.commandDeliveryCounts).length !== 0 ||
+          state.commands.slice(1).some(command => !["runner.drain", "runner.suspend", "runner.shutdown"].includes(command.type))
+        : state.commands.length < 2 || state.commands[0]?.type !== "run.prepare" || state.commands[1]?.type !== "session.open"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(
   records: ReadonlyMap<string, string>, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach" = "prepare",
 ): boolean {
   try {
     if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
-    return isUnauthenticatedBootstrapState(checkpointState(records).state, expected);
+    return isUnauthenticatedBootstrapState(checkpointState(records).state, expected, opening);
   } catch { return false; }
 }
 
@@ -2783,6 +2874,7 @@ class DurableCoreStore {
   #externallyPersisted = false;
   #headerDirty = true;
   #commandsDirty = true;
+  #deliveryRevision = 0;
   #eventsFullRebuild = true;
   #eventDeltas: StoreEventDelta[] = [];
   #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
@@ -2929,13 +3021,20 @@ class DurableCoreStore {
     this.#headerDirty = true;
   }
 
+  saveDelivery(): void {
+    ++this.#deliveryRevision;
+    this.save({ eventsUnchanged: true, commandsUnchanged: true, headerUnchanged: true });
+  }
+
   consumeCheckpointDirty(): {
+    deliveryRevision: number;
     header: boolean;
     commands: boolean;
     eventsFullRebuild: boolean;
     eventDeltas: readonly StoreEventDelta[];
   } {
     const result = {
+      deliveryRevision: this.#deliveryRevision,
       header: this.#headerDirty,
       commands: this.#commandsDirty,
       eventsFullRebuild: this.#eventsFullRebuild,
@@ -3114,18 +3213,31 @@ export interface TransportCloseReason {
 
 /** A transport-neutral JSON peer used by hosted PRP integrations. */
 export interface PrpWireConnection {
-  sendJson(value: unknown): void;
+  /** Returns false when the transport is closed and dropped the frame. */
+  sendJson(value: unknown): void | boolean;
   /** Sends text that is already the JSON of the value; a wire without it is sent the parsed value. */
-  sendText?(text: string): void;
+  sendText?(text: string): void | boolean;
   close(code?: number): void;
   onJson(listener: (value: unknown) => void): void;
   onClose(listener: (reason: TransportCloseReason) => void): void;
+}
+
+export type PrpAuthStage =
+  | "auth_hello_received"
+  | "challenge_sent"
+  | "auth_response_received"
+  | "welcome_sent";
+
+/** Read-only authentication progress for an attached PRP peer; names only. */
+export interface PrpAuthProgress {
+  readonly stage: PrpAuthStage | null;
 }
 
 /** Read-only authentication state for an attached PRP peer. */
 export interface PrpWireAttachment {
   isAuthenticated(): boolean;
   whenAuthenticated?: Promise<void>;
+  authProgress?(): PrpAuthProgress;
 }
 
 /** Read surface retained for live transports that project durable PRP state. */
@@ -3186,13 +3298,13 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     if (data.length > 0) this.#consume(data);
   }
 
-  sendJson(value: unknown): void {
-    this.sendText(JSON.stringify(value));
+  sendJson(value: unknown): boolean {
+    return this.sendText(JSON.stringify(value));
   }
 
-  sendText(text: string): void {
+  sendText(text: string): boolean {
     if (this.#closed) {
-      return;
+      return false;
     }
     const length = Buffer.byteLength(text);
     const header: number[] = [0x81];
@@ -3212,6 +3324,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     for (let index = 0; index < header.length; index += 1) frame[index] = header[index]!;
     frame.write(text, header.length);
     this.socket.write(frame);
+    return true;
   }
 
   close(_code?: number): void {
@@ -3294,6 +3407,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
 class AuthorityConnection {
   pendingChallenge: PendingChallenge | null = null;
   secureChannel: SecureChannel | null = null;
+  authStage: PrpAuthStage | null = null;
   lease: ConnectionLeaseRecord | null = null;
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
@@ -3333,12 +3447,15 @@ class AuthorityConnection {
     if (!this.#closed) this.wire.onJson(this.#onJson);
   }
 
-  sendJson(value: unknown): void {
-    if (this.#closed) return;
-    if (this.secureChannel === null) { this.wire.sendJson(value); return; }
+  /** Returns false when the connection closed before the frame could be handed to the wire. */
+  sendJson(value: unknown): boolean {
+    if (this.#closed) return false;
+    if (this.secureChannel === null) return this.wire.sendJson(value) !== false;
     const text = encryptSecureText(this.secureChannel, value);
-    if (this.wire.sendText !== undefined) this.wire.sendText(text);
-    else this.wire.sendJson(JSON.parse(text));
+    const sent = this.wire.sendText !== undefined
+      ? this.wire.sendText(text)
+      : this.wire.sendJson(JSON.parse(text));
+    return sent !== false;
   }
 
   close(code?: number): void {
@@ -3630,12 +3747,8 @@ export class DurablePrpControlPlane {
       const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
       const cmdSection = this.#buildCommandSection(state.commands);
       const evtSection = this.#buildEventSection(state.committedEvents);
-      const cursorJson = JSON.stringify({
-        ackedSourceSeq: state.ackedSourceSeq,
-        replayDeliveries: state.replayDeliveries,
-        commandCount: state.commands.length,
-        eventCount: evtSection.events.size,
-      });
+      const delivery = captureDelivery(state, dirty.deliveryRevision > 0);
+      const cursorJson = serializeCursor(state, evtSection.events.size, delivery);
       const snapshot: IncrementalCheckpointSnapshot = {
         runnerVersion,
         runnerDigest,
@@ -3649,6 +3762,8 @@ export class DurablePrpControlPlane {
         latestUsage: evtSection.latestUsage,
         maxEventSourceSeq: evtSection.maxEventSourceSeq,
         headerJson,
+        delivery,
+        deliveryRevision: dirty.deliveryRevision,
         cursorJson,
         ackedSourceSeq: state.ackedSourceSeq,
         replayDeliveries: state.replayDeliveries,
@@ -3775,17 +3890,14 @@ export class DurablePrpControlPlane {
       }
     }
 
-    const cursorJson = (state.ackedSourceSeq === prev.ackedSourceSeq
+    const delivery = dirty.deliveryRevision !== prev.deliveryRevision || headerDirty
+      ? captureDelivery(state, dirty.deliveryRevision > 0) : prev.delivery;
+    const cursorJson = (delivery === prev.delivery && state.ackedSourceSeq === prev.ackedSourceSeq
       && state.replayDeliveries === prev.replayDeliveries
       && state.commands.length === prev.commandEntries.length
       && events.size === prev.events.size)
       ? prev.cursorJson
-      : JSON.stringify({
-        ackedSourceSeq: state.ackedSourceSeq,
-        replayDeliveries: state.replayDeliveries,
-        commandCount: state.commands.length,
-        eventCount: events.size,
-      });
+      : serializeCursor(state, events.size, delivery);
 
     const snapshot: IncrementalCheckpointSnapshot = {
       runnerVersion,
@@ -3800,6 +3912,8 @@ export class DurablePrpControlPlane {
       latestUsage,
       maxEventSourceSeq,
       headerJson,
+      delivery,
+      deliveryRevision: dirty.deliveryRevision,
       cursorJson,
       ackedSourceSeq: state.ackedSourceSeq,
       replayDeliveries: state.replayDeliveries,
@@ -3860,6 +3974,8 @@ export class DurablePrpControlPlane {
     }
     return {
       ...headerState,
+      commandDeliveryCounts: snapshot.delivery.commandDeliveryCounts,
+      duplicateCommandResults: snapshot.delivery.duplicateCommandResults,
       ...(runAttachTemplate !== undefined ? { runAttachTemplate } : {}),
       ...(staged ? { stagedRunAttachment: staged } : {}),
       ackedSourceSeq: snapshot.ackedSourceSeq,
@@ -4047,10 +4163,11 @@ export class DurablePrpControlPlane {
   }
 
   /** `owned`: the caller built `value` for this send and shares nothing the plane changes later (the journal's command payload is
-   * immutable once queued), so it is not cloned before the checkpoint wait. */
-  #sendJson(connection: AuthorityConnection, value: unknown, owned = false): void {
+   * immutable once queued), so it is not cloned before the checkpoint wait. `onDispatched` runs only when the frame is actually
+   * handed to the wire, never when it is merely queued behind a checkpoint write or dropped by a closed connection. */
+  #sendJson(connection: AuthorityConnection, value: unknown, owned = false, onDispatched?: () => void): void {
     if (!this.#persistCheckpoint) {
-      connection.sendJson(value);
+      if (connection.sendJson(value)) onDispatched?.();
       this.#noteCommandSent(value);
       return;
     }
@@ -4059,7 +4176,10 @@ export class DurablePrpControlPlane {
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
-      .then(() => { connection.sendJson(frame); this.#noteCommandSent(frame); })
+      .then(() => {
+        if (connection.sendJson(frame)) onDispatched?.();
+        this.#noteCommandSent(frame);
+      })
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
           this.#checkpointFlushFailed(connection, checkpointFailure);
@@ -4610,7 +4730,7 @@ export class DurablePrpControlPlane {
         "Warm transition recovery requires its explicit one-use bootstrap capability.",
       );
     }
-    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 60_000) {
+    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > maxBootstrapTicketTtlMs) {
       throw new Error("Durable PRP bootstrap TTL is invalid.");
     }
     this.#pruneCredentials();
@@ -4675,7 +4795,7 @@ export class DurablePrpControlPlane {
       input.transitionId !== proof.transition.receipt.transitionId ||
       !Number.isInteger(ttlMs) ||
       ttlMs < 1_000 ||
-      ttlMs > 60_000
+      ttlMs > maxBootstrapTicketTtlMs
     ) {
       throw new Error(
         "Warm transition bootstrap snapshot proof is not authorized.",
@@ -5142,6 +5262,7 @@ export class DurablePrpControlPlane {
     return {
       isAuthenticated: () => connection.secureChannel !== null,
       whenAuthenticated: connection.whenAuthenticated,
+      authProgress: () => ({ stage: connection.authStage }),
     };
   }
 
@@ -5297,10 +5418,12 @@ export class DurablePrpControlPlane {
     if (!this.#admitEnvelopeVersion(connection, envelope)) return;
     const kind = envelope.kind;
     if (connection.secureChannel === null && kind === "auth_hello") {
+      connection.authStage = "auth_hello_received";
       this.#authHello(connection, envelope);
       return;
     }
     if (connection.secureChannel === null && kind === "auth_response") {
+      connection.authStage = "auth_response_received";
       await this.#authResponse(connection, envelope);
       return;
     }
@@ -5754,7 +5877,7 @@ export class DurablePrpControlPlane {
       version: selectedVersion,
       kind: "auth_challenge",
       payload: { ...challengePayload, serverProof },
-    });
+    }, false, () => { connection.authStage = "challenge_sent"; });
   }
 
   async #authResponse(
@@ -6046,7 +6169,7 @@ export class DurablePrpControlPlane {
               }
             : {}),
       },
-    });
+    }, false, () => { connection.authStage = "welcome_sent"; });
   }
 
   #wireCommand(
@@ -6126,7 +6249,7 @@ export class DurablePrpControlPlane {
     }
     this.#store.state.commandDeliveryCounts[command.commandId] =
       (this.#store.state.commandDeliveryCounts[command.commandId] ?? 0) + 1;
-    this.#store.save({ eventsUnchanged: true, commandsUnchanged: true });
+    this.#store.saveDelivery();
     this.#sendJson(connection,
       this.#controlEnvelope(
         connection,
@@ -6224,7 +6347,7 @@ export class DurablePrpControlPlane {
         return { deferredCheckpoint: false };
       }
       this.#store.state.duplicateCommandResults += 1;
-      this.#store.save();
+      this.#store.saveDelivery();
       this.#ackTerminalCommandResult(connection, command);
       this.#releaseServingLifecycle(connection, command);
       if (!this.#isTerminalLifecycleCommand(command) || connection.terminalLifecycleCommandId === null) {

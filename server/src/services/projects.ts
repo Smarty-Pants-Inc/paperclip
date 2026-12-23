@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
@@ -40,6 +41,7 @@ import {
   type PluginManagedProjectResolution,
 } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../errors.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
@@ -656,7 +658,7 @@ async function ensureSinglePrimaryWorkspace(
     );
 }
 
-export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean } = {}) {
+export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean; companyId?: string } = {}) {
   const createProject = async (
     companyId: string,
     data: Omit<typeof projects.$inferInsert, "companyId"> & { goalIds?: string[] },
@@ -1042,14 +1044,22 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       data: Partial<typeof projects.$inferInsert> & { goalIds?: string[] },
     ): Promise<ProjectWithGoals | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
+      // A request names the company it was authorized for; a project of another company is then not found.
+      const target = and(eq(projects.id, id), options.companyId ? eq(projects.companyId, options.companyId) : undefined);
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
+      // With tasks.privacy set, the company's privacy lock comes before the project's row, as a task's create and move take them.
+      if (data.visibility !== undefined && newPrivateRootsDisabled()) {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('issue-privacy-tree:' || ${projects.companyId}::text, 0))
+          from ${projects} where ${target}`);
+      }
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, visibility: projects.visibility, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
         .from(projects)
-        .where(eq(projects.id, id)).for("update")
+        .where(target).for("update")
         .then((rows) => rows[0] ?? null);
       if (!existingProject) return null;
+      if (projectData.visibility === "private" && existingProject.visibility !== "private") assertNewPrivateRootAllowed("project");
       projectData.executionWorkspacePolicy = withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy);
       const currentStorage = parseProjectExecutionWorkspacePolicy(existingProject.executionWorkspacePolicy)?.storageProviderPluginId;
       if (projectData.executionWorkspacePolicy !== undefined) {
@@ -1097,13 +1107,16 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         const [updated] = await tx.update(projects).set(updates).where(eq(projects.id, id)).returning();
         if (updated?.visibility === "private" && updates.visibility === "private") {
           const protectedRows = await tx.execute(sql`with recursive protected_tasks as (
-            select i.id from issues i where i.project_id = ${id} and i.company_id = ${updated.companyId}
+            select i.id, i.channel_id is not null and i.visibility <> 'private' as withdraw_path from issues i
+              where i.project_id = ${id} and i.company_id = ${updated.companyId}
             union
-            select i.id from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
+            select i.id, i.channel_id is not null and i.visibility <> 'private' from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
           ) update issues i set visibility = 'private', privacy_root_issue_id = coalesce(i.privacy_root_issue_id, i.id),
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from protected_tasks p where i.id = p.id returning i.id`);
+            from protected_tasks p where i.id = p.id returning i.id, p.withdraw_path`);
+          await recordTaskContentWithdrawn(tx, { companyId: updated.companyId,
+            issueIds: protectedRows.map(row => row.withdraw_path ? String(row.id) : null) });
           // Assignment access stays with the task after unassignment.
           if (protectedRows.length) await tx.execute(sql`insert into issue_access_grants (issue_id, subject_type, subject_id, source)
             select i.id, principal.kind, principal.id, 'assignment' from issues i

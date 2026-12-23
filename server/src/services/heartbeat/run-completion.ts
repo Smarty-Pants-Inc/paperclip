@@ -7,13 +7,29 @@ import { NativeProviderStateIncompatibleError, providerFailureFromError } from "
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
+import {
+  findNativePredecessorRetirementUnproven,
+  NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
+  PREDECESSOR_RETIREMENT_FALLBACK_KEY,
+  readPredecessorRetirementFallback,
+  type PredecessorRetirementFallback,
+} from "../native-runtime/predecessor-retirement.js";
+import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
+import {
+  hasPortableTaskOwnershipUnverifiedError,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+} from "../plugin-task-ownership.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { endUnstartedNativeCoordinator } from "../native-runtime/native-failed-workspace-recovery.js";
-import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
+import { hasNativeExecutionStartEvidence, type NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isRemoteRecoveryLeaseMismatchError, NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import {
+  hasDeterministicStagedAttachmentRefusal,
+  readNativeStagedAttachmentError,
+  STAGED_ATTACHMENT_REFUSAL_ACTION,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
@@ -24,6 +40,7 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
+import { piModelRefusedBeforeTurn } from "../native-runtime/failed-before-provider-turn.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -36,6 +53,7 @@ import { measureRunPhase } from "../execution-preparation-timing.js";
 import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "../native-runtime/native-turn-start-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
@@ -92,11 +110,13 @@ import { isConversation, settleConversationTurn } from "../agent-conversations.j
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
-import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { writeExecutionControl } from "../execution-control-notifications.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { notifyExecutionRunWork, writeExecutionControl } from "../execution-control-notifications.js";
+import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
@@ -174,9 +194,18 @@ interface RunCompletionOutput {
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
+  completeNativeLog?: () => Promise<boolean>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
+}
+
+/**
+ * Fork: an open object log has no size to record, and its row has none since the log was begun. A read of the ended run can have
+ * completed the log meanwhile, so an unknown size must not replace the one that the read recorded.
+ */
+function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | null; sha256?: string | null } | null) {
+  return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
 }
 
 interface RunCompletionSession {
@@ -226,6 +255,9 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
    * started, so the failure keeps the native hold.
    */
   nativeDispatchMayHaveStarted?: boolean;
+  nativeRestartRecovery?: NativeRestartRecoveryClaim;
+  nativeLeaseOwner?: string;
+  nativeResumeClaim?: { leaseOwner: string; attempt: number };
   goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
   previousSessionDisplayId: string | null;
   taskSession: TaskSession;
@@ -322,6 +354,7 @@ function findWorkspaceValidationFailure(error: unknown) {
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
+  if (nativeTurnStartRefusalMessage(error)) return NATIVE_TURN_START_REFUSED;
   if (findProjectAccessDeniedError(error)) return PROJECT_ACCESS_DENIED;
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
   const gitAuthCode = findGitAuthenticationFailureCode(error);
@@ -829,14 +862,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     let sealedExcerpts: Pick<RunCompletionOutput, "stdoutExcerpt" | "stderrExcerpt"> | undefined;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
+      // Fork: a log that lacks committed events is not closed.
+      const whole = await output.completeNativeLog?.() ?? true;
       if (outcome === "succeeded" && handle.store === "s3_segments" && handle.logRef === canonicalLogRef &&
           handle.attemptId && output.excerptAttemptId === handle.attemptId && runLogExcerptsInS3Enabled()) {
         sealedExcerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
       }
       const excerpts = sealedExcerpts;
-      logSummary = await measureRunPhase("completion.output", () => excerpts
-        ? runLogStore.finalize(handle, { excerpts })
-        : runLogStore.finalize(handle));
+      logSummary = await measureRunPhase("completion.output", () => !whole
+        ? runLogStore.finalize(handle, { leaveOpen: true })
+        : excerpts
+          ? runLogStore.finalize(handle, { excerpts })
+          : runLogStore.finalize(handle));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -978,8 +1015,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       ...fields,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const deferFailedStatusBroadcast = outcome === "failed";
@@ -1795,10 +1831,150 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     });
   }
 
+  async function settleStagedAttachmentRefusalCoordinator(input: {
+    run: Pick<Run, "id" | "companyId" | "agentId">;
+    issueId: string;
+    message: string;
+    err: unknown;
+    identityRedactor: FailHeartbeatRunInput["identityRedactor"];
+    nativeRestartRecovery?: NativeRestartRecoveryClaim;
+    nativeLeaseOwner?: string;
+    nativeResumeClaim?: { leaseOwner: string; attempt: number };
+  }): Promise<Run | null> {
+    const claim = input.nativeRestartRecovery;
+    const resumeClaim = input.nativeResumeClaim;
+    const leaseOwner = input.nativeLeaseOwner;
+    const ownerMatch = claim
+      ? and(
+          eq(nativeRunFinalizations.phase, "observed"),
+          eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner),
+          eq(nativeRunFinalizations.controllerGeneration, claim.controllerGeneration),
+          eq(nativeRunFinalizations.attempt, claim.providerAttempt),
+        )
+      : resumeClaim
+        ? and(
+            eq(nativeRunFinalizations.phase, "observed"),
+            eq(nativeRunFinalizations.leaseOwner, resumeClaim.leaseOwner),
+            eq(nativeRunFinalizations.attempt, resumeClaim.attempt),
+          )
+        : leaseOwner
+          ? and(
+              eq(nativeRunFinalizations.phase, "observed"),
+              eq(nativeRunFinalizations.leaseOwner, leaseOwner),
+            )
+          : and(
+              inArray(nativeRunFinalizations.phase, ["observed", "retryable_failure"]),
+              isNull(nativeRunFinalizations.leaseOwner),
+            );
+    const diagnostic = readNativeStagedAttachmentError(input.err);
+    const detailPatch = input.identityRedactor.redact({
+      message: input.message,
+      originalFailureCode: "runner_harness_state_mismatch",
+      recoverable: false,
+      ...(diagnostic ? { stagedAttachment: diagnostic } : {}),
+      recoveryOwner: { kind: "board" },
+      nextAction: STAGED_ATTACHMENT_REFUSAL_ACTION,
+    });
+    const now = new Date();
+    return db.transaction(async (tx) => {
+      const [task] = await tx
+        .select({
+          id: issues.id,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          executionRunId: issues.executionRunId,
+          checkoutRunId: issues.checkoutRunId,
+        })
+        .from(issues)
+        .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.run.companyId)))
+        .for("update");
+      await notifyExecutionRunWork(tx as unknown as Db, {
+        companyId: input.run.companyId,
+        runId: input.run.id,
+        issueId: input.issueId,
+      });
+      await notifyNativeFinalizationWork(tx as unknown as Db, {
+        companyId: input.run.companyId,
+        runId: input.run.id,
+        issueId: input.issueId,
+      });
+      await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.accounting, input.run.companyId);
+      const [settled] = await tx
+        .update(nativeRunFinalizations)
+        .set({
+          phase: "terminal_failure",
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          nextAttemptAt: null,
+          controlDeadlineAt: null,
+          recoveryState: "blocked",
+          failureCode: "runner_harness_state_mismatch",
+          failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify(detailPatch)}::jsonb`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(nativeRunFinalizations.companyId, input.run.companyId),
+            eq(nativeRunFinalizations.runId, input.run.id),
+            isNull(nativeRunFinalizations.resultId),
+            ownerMatch,
+          ),
+        )
+        .returning({ runId: nativeRunFinalizations.runId, attempt: nativeRunFinalizations.attempt });
+      if (!settled) return null;
+      const [updatedRun] = await tx
+        .update(heartbeatRuns)
+        .set({
+          nativePhase: "terminal_failure",
+          nativePhaseUpdatedAt: now,
+          executionControlDeadlineAt: null,
+        })
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, input.run.companyId),
+            eq(heartbeatRuns.id, input.run.id),
+            eq(heartbeatRuns.status, "failed"),
+          ),
+        )
+        .returning();
+      const stillOwnsTask =
+        task?.assigneeAgentId === input.run.agentId &&
+        ["in_progress", "in_review"].includes(task.status) &&
+        (!task.executionRunId || task.executionRunId === input.run.id) &&
+        (!task.checkoutRunId || task.checkoutRunId === input.run.id);
+      if (stillOwnsTask) {
+        await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
+          companyId: input.run.companyId,
+          sourceIssueId: input.issueId,
+          kind: "active_run_watchdog",
+          ownerType: "board",
+          ownerAgentId: null,
+          returnOwnerAgentId: input.run.agentId,
+          cause: "runner_harness_state_mismatch",
+          fingerprint: createHash("sha256")
+            .update(`${input.run.id}:runner_harness_state_mismatch`)
+            .digest("hex"),
+          evidence: {
+            runId: input.run.id,
+            coordinatorAttempt: settled.attempt,
+            sourceFailureCode: "runner_harness_state_mismatch",
+            ...(diagnostic ? { stagedAttachment: diagnostic } : {}),
+            recoveryDisposition: "runner_harness_state_mismatch",
+          },
+          nextAction: STAGED_ATTACHMENT_REFUSAL_ACTION,
+          wakePolicy: null,
+          maxAttempts: 3,
+          supersedeOnIdentityChange: true,
+        });
+      }
+      return updatedRun ?? null;
+    });
+  }
+
   async function failRun(input: FailHeartbeatRunInput): Promise<{ preserveFailedWorkspace: true } | undefined> {
     const { run, agent, issueId, issueRef, signal, output, session, readFailureReportSecrets, runId, err, identityRedactor, requiredWorkspaceRestoreEvidence,
-      legacyAdapterEntered, nativeDispatchMayHaveStarted, goalCheckpointSession, previousSessionDisplayId, taskSession,
-      predecessorRetirementFallback, configFreshnessResultMetadata } = input;
+      legacyAdapterEntered, nativeDispatchMayHaveStarted, nativeRestartRecovery, nativeLeaseOwner, nativeResumeClaim,
+      goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback, configFreshnessResultMetadata } = input;
     const { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata } = session;
     const { handle, outputProgressState, flushOutputProgress } = output;
     // A process adapter may throw while its owned Stop is joining the
@@ -1833,6 +2009,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // its named failure instead of being flattened to `adapter_failed`.
     const nativeCoordinator = await db
       .select({
+        issueId: nativeRunFinalizations.issueId,
         phase: nativeRunFinalizations.phase,
         resultId: nativeRunFinalizations.resultId,
         failureCode: nativeRunFinalizations.failureCode,
@@ -1840,7 +2017,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         recoveryHistory: nativeRunFinalizations.recoveryHistory,
       })
       .from(nativeRunFinalizations)
-      .where(eq(nativeRunFinalizations.runId, run.id))
+      // Fork: upstream reads this row by run id only; also match the run's company.
+      .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
       .limit(1)
       .then((rows) => rows[0] ?? null)
       .catch(() => null);
@@ -1849,6 +2027,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       nativeCoordinator.resultId === null
         ? nativeCoordinator.failureCode
         : null;
+    const stagedAttachmentRefusal = nativeTerminalFailureCode === null && hasDeterministicStagedAttachmentRefusal(err);
     // A same-run exact-checkpoint retry can fail closed before the executor
     // claims a provider attempt, for example when the interrupted attempt left
     // its checkpoint unresumable. The refusal alone hides why the run retried,
@@ -1868,11 +2047,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
+    const nonRetryablePreflightCode = nonRetryablePreflightFailureCode(err);
+    const predecessorRetirementUnproven =
+      nativeTerminalFailureCode === null && Boolean(findNativePredecessorRetirementUnproven(err));
+    const pluginTaskResumeRefusal =
+      run.runtimeMode === "native" && nativeTerminalFailureCode === null
+        ? classifyPluginTaskResumeRefusal(err)
+        : null;
+    const portableTaskOwnershipUnverified =
+      run.runtimeMode === "native" && nativeTerminalFailureCode === null && hasPortableTaskOwnershipUnverifiedError(err);
+    const turnStartRefusal = nativeTurnStartRefusalMessage(err);
     const failureErrorCode =
       (err instanceof NativeTurnPromptExceedsCommandBoundError ? err.code : null) ??
+      nonRetryablePreflightCode ??
       (workspaceValidationFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationFailure) : null) ??
       configurationIncompleteFailure?.code ??
-      nonRetryablePreflightFailureCode(err) ??
       recordedResponsibleUserDenialCode ??
       nativeTerminalFailureCode ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
@@ -1880,6 +2069,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       workspaceStorageRetryCode ??
       permanentWorkspaceProviderCode ??
       remoteWorkspacePreparationTimeout?.code ??
+      (predecessorRetirementUnproven ? NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE : null) ??
+      (pluginTaskResumeRefusal === "permanent" ? "runner_harness_state_mismatch" : null) ??
+      (pluginTaskResumeRefusal === "transient" ? "native_session_interrupted" : null) ??
+      (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
+      (stagedAttachmentRefusal ? "runner_harness_state_mismatch" : null) ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without
@@ -1888,11 +2082,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? describeRefusedExactResume(interruptedExactResume, thrownMessage)
       // A refused /swarm explains itself in one plain sentence (its provider failure); the
       // Runner's command JSON stays in the run's log and recovery history, not in the error.
+      : failureErrorCode === NATIVE_TURN_START_REFUSED && turnStartRefusal ? turnStartRefusal
       : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
         ? redactFailureText(providerFailure.message.trim())
       : !storageUnavailable ? thrownMessage
         : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
-    const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode) ? thrownFailureCause : null;
+    // Fork: the workspace recovery reads this cause, also now that the failure has its own code.
+    const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode)
+      || (predecessorRetirementUnproven && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) ? thrownFailureCause : null;
     logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
       errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
 
@@ -1904,7 +2101,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+        const whole = await output.completeNativeLog?.() ?? true;
+        logSummary = await measureRunPhase("completion.output", () => whole
+          ? runLogStore.finalize(handle)
+          : runLogStore.finalize(handle, { leaveOpen: true }));
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
@@ -1966,7 +2166,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             refusal: thrownMessage,
           } } : {}),
           ...requiredWorkspaceRestoreEvidence,
-          ...(workspaceValidationFailure?.resultJson ??
+          ...((!nonRetryablePreflightCode ? workspaceValidationFailure?.resultJson : null) ??
             configurationIncompleteFailure?.resultJson ??
             {}),
           ...(stoppedDuringFailure ? controllerLeaseLossResultJson(signal) : {}),
@@ -1983,8 +2183,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         },
       }),
       ...fields,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const failedRunReportOptions = {
@@ -2019,7 +2218,34 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       return;
     }
 
-    const failedRun = failedRunWrite.run;
+    let failedRun = failedRunWrite.run;
+    let settledStagedAttachmentCoordinator = false;
+    if (
+      stagedAttachmentRefusal &&
+      failureOutcome === "failed" &&
+      failedRunWrite.updated &&
+      nativeCoordinator !== null &&
+      nativeCoordinator.resultId === null &&
+      nativeCoordinator.phase !== "terminal_failure"
+    ) {
+      const settledRun = await settleStagedAttachmentRefusalCoordinator({
+        run,
+        issueId: nativeCoordinator.issueId,
+        message,
+        err,
+        identityRedactor,
+        nativeRestartRecovery,
+        nativeLeaseOwner,
+        nativeResumeClaim,
+      }).catch((settlementError) => {
+        logger.warn({ err: settlementError, runId: run.id }, "failed to settle staged attachment refusal coordinator");
+        return null;
+      });
+      if (settledRun) {
+        failedRun = settledRun;
+        settledStagedAttachmentCoordinator = true;
+      }
+    }
     let broadcastFailedRun: Run | null =
       deferFailedStatusBroadcast && failedRunWrite.updated ? failedRun : null;
     // The terminal write deferred this report: send it once, with the wait decision.
@@ -2039,7 +2265,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
-        Boolean(nonRetryablePreflightFailureCode(err)) ||
+        Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
         runnerRevisionWaitOutcome === "scheduled" ||
@@ -2116,7 +2342,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             // Native recovery owns the original heartbeat run through
             // exhaustion. A terminal coordinator must not spawn a generic
             // retryOfRunId chain for the same provider work.
-            suppressImmediateRecovery: retirementDecided || nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
+            suppressImmediateRecovery: retirementDecided || nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator
+              || storageWait?.outcome === "scheduled"
               || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
               || runnerRevisionWait?.outcome === "retry_exhausted" || workspaceStorageWait?.outcome === "scheduled"
               || workspaceStorageWait?.outcome === "retry_exhausted" || nativeRetry?.outcome === "scheduled",
@@ -2169,15 +2396,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         let taskSessionSaved = false;
         let taskSessionSaveFailure: { error: unknown } | null = null;
         try {
-          // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
-          // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
-          // run's own wake asked for a fresh session.
-          // A refused crash resume never opened a turn. Re-publishing the pointer
+          // A failed startup leaves the saved session alone unless this wake asked to reset it.
+          // A refused exact resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          // Fork: a system replacement that failed before native selection
+          // cannot publish either an empty pointer or the prior writer's id.
+          const recovery = parseObject(livenessRun.resultJson?.executionRecovery);
+          const unpublishedReplacement = agent.adapterType === "paperclip_runner" && taskSession && !goalCheckpointSession.current
+            && livenessRun.contextSnapshot?.source === "execution.reconciled" && livenessRun.contextSnapshot.forceFreshSession === true
+            && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
+            && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
+          // Fork: a rejected model never wrote the inherited thread or its settings.
+          const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-            && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
+            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
@@ -2266,7 +2499,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (
       failureOutcome === "failed" &&
       failedRun?.runtimeMode === "native" &&
-      nativeTerminalFailureCode !== null &&
+      (nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator) &&
       !(
         nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE &&
         (runnerRevisionWaitOutcome === "scheduled" || runnerRevisionWaitOutcome === "retry_exhausted")
@@ -2319,7 +2552,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
     // A lost controller lease takes the code below and its own retry, so only a
     // `storage_unavailable` failure carries the storage wait's text.
-    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : withoutSqlStatementText(redactCurrentUserText(
+    const turnStartRefusal = nativeTurnStartRefusalMessage(outerErr);
+    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : turnStartRefusal ?? withoutSqlStatementText(redactCurrentUserText(
       identityRedactor.redact(outerErr instanceof Error
         ? outerErr.message
         : "Unknown setup failure"),
@@ -2427,11 +2661,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? outerErr : null;
     const repositoryBusy = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findTemporaryRepositoryError(outerErr) : null;
-    const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
-      && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
+    const runnerRevisionMismatch = !providerDispatchStarted && isRunnerRevisionMismatch(outerErr);
     const remoteWorkspaceGitNetworkFailure = !providerDispatchStarted && isRemoteWorkspaceGitNetworkFailedError(outerErr);
     const pluginWorkspaceLifecycleChanged = !providerDispatchStarted && isPluginWorkspaceLifecycleChangedError(outerErr);
     const remoteWorkspaceAuthorityChanged = !providerDispatchStarted && isRemoteWorkspaceAuthorityChangedError(outerErr);
+    const portableTaskOwnershipUnverified = !providerDispatchStarted && hasPortableTaskOwnershipUnverifiedError(outerErr);
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -2458,6 +2692,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       repositoryBusy?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceGitScanFailure?.code ??
+      nonRetryablePreflightCode ??
       (workspaceValidationSetupFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationSetupFailure) : null) ??
       configurationIncompleteSetupFailure?.code ??
       (unresolvedBaseRefSetupFailure ||
@@ -2465,12 +2700,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ? CONFIGURATION_INCOMPLETE_FAILURE_CODE
         : null) ??
       recordedResponsibleUserDenialCode ??
-      nonRetryablePreflightCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
       (remoteWorkspaceGitNetworkFailure ? "provider_transport_failed" : null) ??
       (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
+      (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       pluginTaskFailureCode ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
@@ -2520,7 +2755,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           retryable: isTransientWorkspacePreparationCode(workspaceGitScanFailure.code),
         },
       } : null) ??
-      workspaceValidationSetupFailure?.resultJson ??
+      (!nonRetryablePreflightCode ? workspaceValidationSetupFailure?.resultJson : null) ??
       configurationIncompleteSetupFailure?.resultJson ??
       (unresolvedBaseRefSetupFailure
         ? buildUnresolvedWorkspaceBaseRefResultJson(
@@ -2541,6 +2776,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
       ...(failureCause ? { failureCause } : {}),
+      // Fork: spend the last resume attempt at the original save deadline, not a second later.
+      ...(setupFailureErrorCode === reusableSandboxResumeFailure?.code && reusableSandboxResumeFailure.retryNotBefore
+        ? { errorFamily: "transient_upstream", retryNotBefore: reusableSandboxResumeFailure.retryNotBefore.toISOString() } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
       } : {}),

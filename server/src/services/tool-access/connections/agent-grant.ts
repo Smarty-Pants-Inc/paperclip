@@ -5,6 +5,7 @@ import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEv
 import type { CreateToolConnection } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import { connectionActorUserId } from "../actor.js";
+import { retireConnectionIntentGrants } from "../connection-intent-policies.js"; // Fork: remove delegated grants atomically.
 import type { ActorInfo } from "../types.js";
 
 type ConnectionGrant = typeof connectionGrants.$inferSelect;
@@ -61,6 +62,7 @@ export async function reauthorizeAgentGrant(
   const accountChanged = Boolean(next.externalId && previousExternalId && next.externalId !== previousExternalId);
   const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== current.createdByUserId);
   if (accountChanged || authorizerChanged) {
+    await retireConnectionIntentGrants(tx, grant.companyId, [grant.id], "all"); // Fork: only delegations end here.
     await tx.delete(connectionGrantDelegations).where(and(
       eq(connectionGrantDelegations.companyId, grant.companyId),
       eq(connectionGrantDelegations.grantId, grant.id),
@@ -209,6 +211,8 @@ export function createAgentGrantStore(db: Db) {
       const removed = existing.filter((row) => !requested.includes(row.agentId)).map((row) => row.id);
       const added = requested.filter((agentId) => !existing.some((row) => row.agentId === agentId));
       if (removed.length > 0) {
+        // Fork: a replacement ends only the omitted agents' delegations.
+        await retireConnectionIntentGrants(tx, input.companyId, [grant.id], existing.filter(row => removed.includes(row.id)).map(row => row.agentId));
         await tx.delete(connectionGrantDelegations).where(and(
           eq(connectionGrantDelegations.companyId, input.companyId),
           inArray(connectionGrantDelegations.id, removed),

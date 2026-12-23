@@ -7,9 +7,28 @@ import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
+import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
+import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
 
 export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
 export const DELETED_RUN_CONTENT_RESET_REASON = "the previous run's content was deleted";
+export const PERSON_CHANGED_RESET_REASON = "this run acts for a different person than the saved conversation";
+export const CONVERSATION_PERSON_RESET_REASON = "the saved conversation also ran for a different person";
+export const CREDENTIAL_CHANGED_RESET_REASON = "the AI account's credential changed";
+
+/**
+ * Why a saved conversation's AI identity (`grant:person:secret:epoch`) does not continue on this run's. Names the reason only;
+ * which runs reset is decided elsewhere. Only the person differs: the person reason. The identity is the same but the
+ * conversation is not offered to this person (another person's turns ran in it): the conversation reason. Otherwise the
+ * grant, the secret or the epoch changed.
+ */
+export function nameCredentialIdentityReset(stored: unknown, runtime: { identity: string; sessionIdentity: string }): string {
+  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) return CONVERSATION_PERSON_RESET_REASON;
+  const onlyPerson = sharedGrantOtherPerson(stored, runtime.sessionIdentity) !== null
+    || (runtime.sessionIdentity.endsWith(":0") && sharedGrantOtherPerson(stored, runtime.identity) !== null);
+  return onlyPerson ? PERSON_CHANGED_RESET_REASON : CREDENTIAL_CHANGED_RESET_REASON;
+}
 
 type FreshSessionReason =
   | "task_row_missing"
@@ -59,10 +78,14 @@ export async function describeFreshSessionSelection(db: Db, input: {
     ? reasons.find((reason): reason is string => typeof reason === "string" && (
         reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
         admission.taskSessionAvailable === false
-      ))
+      )) ?? (typeof admission.personResetReason === "string" ? admission.personResetReason : undefined)
     : undefined;
-  const resetRecorded = [admission, parseObject(parseObject(result.configFreshness).session)].some(session =>
-    session.credentialIdentityResetRunId === run.id || (session.reset === true && !reportedResetReason));
+  const recorded = [admission, parseObject(parseObject(result.configFreshness).session)];
+  // A credential reset names its own reason. A record without one (an older run) stays unnamed.
+  const credentialResetReason = recorded.flatMap(session => session.credentialIdentityResetRunId === run.id
+    && typeof session.credentialIdentityResetReason === "string" ? [session.credentialIdentityResetReason] : [])[0];
+  const resetRecorded = recorded.some(session => session.credentialIdentityResetRunId === run.id
+    ? credentialResetReason === undefined : (session.reset === true && !reportedResetReason));
   if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
       profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
   // Bootstrap/harness-ready evidence used by the selector is not proof that
@@ -159,7 +182,13 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason: reportedResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  // Fork: what the native check refused, where runtime selection could name it.
+  const refusedReason = reason === "checkpoint_rejected" && typeof admission.refusedReason === "string" ? admission.refusedReason : undefined;
+  // Fork: the last turn could not be saved. That is the cause behind each general reason.
+  const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
+  const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
+    issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
+  return { freshWithPriorConversation: true, reason: unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 
