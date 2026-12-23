@@ -8,6 +8,7 @@ import { isReviewedChatRun, refusedInboundChatMessages } from "./durable-chat-wa
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
+import { lockedRun, lockRunRow, type LoadedRun } from "./heartbeat/loaded-run.js";
 
 export const INTERACTION_DELIVERY_DENIED = "agent_interaction_delivery_denied";
 const DENIALS_KEY = "interactionPermissionDenials";
@@ -435,7 +436,7 @@ const queuedRunWakes = (db: Executor, run: Run) => db.select(INTERACTION_WAKE_CO
 const queuedRunCommentIds = (run: Run, wakes: Wake[]) => [...new Set([...commentIds(run.contextSnapshot), ...wakes.flatMap(wake =>
   [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
+export async function recheckQueuedRunInteractions(db: Db, run: Run, loaded?: LoadedRun | null): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
@@ -447,12 +448,12 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
   return db.transaction(async tx => {
     const [issue] = issueId ? await tx.select({ status: issues.status }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update") : [];
+    const runScope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
     const [wakes, currentRows] = await Promise.all([
       queuedRunWakes(tx, run).for("update"),
-      tx.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update"),
+      lockRunRow(tx, runScope, loaded),
     ]);
-    const current = currentRows[0];
+    const current = await lockedRun(tx, runScope, currentRows, loaded);
     if (!current || current.status !== "queued") return { run: current ?? run, denied: false, denials: {} };
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };

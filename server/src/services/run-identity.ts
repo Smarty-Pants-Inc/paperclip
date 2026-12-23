@@ -764,10 +764,13 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
         options?.readScope === "project_execution" ? runIdentityProjectFields :
         options?.readScope === "github_credentials" || options?.readScope === "request_authentication" ? {
         ...getTableColumns(heartbeatRuns),
-        contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-          then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
-            'taskId', ${heartbeatRuns.contextSnapshot}->'taskId', 'projectId', ${heartbeatRuns.contextSnapshot}->'projectId',
-            'executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') else null end`,
+        // PostgreSQL unpacks a saved context, which can be megabytes, for every use of its column. Joining an empty object
+        // hands on one unpacked value; OFFSET 0 keeps the planner from putting the column back in its place.
+        contextSnapshot: sql<Record<string, unknown> | null>`(select case when jsonb_typeof(unpacked.context) = 'object'
+          then jsonb_build_object('issueId', unpacked.context->'issueId',
+            'taskId', unpacked.context->'taskId', 'projectId', unpacked.context->'projectId',
+            'executionPolicy', unpacked.context->'executionPolicy') else null end
+          from (select ${heartbeatRuns.contextSnapshot} || '{}'::jsonb as context offset 0) unpacked)`,
         runnerProfileJson: sql<Record<string, unknown> | null>`null`,
         resultJson: sql<Record<string, unknown> | null>`null`,
         stdoutExcerpt: sql<string | null>`null`, stderrExcerpt: sql<string | null>`null`,

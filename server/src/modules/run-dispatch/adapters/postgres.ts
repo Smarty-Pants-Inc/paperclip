@@ -18,6 +18,7 @@ import { notifyScheduledRetryCancellation } from "../../../services/scheduled-re
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
+import { lockedRun as runUnderLock, lockRunRow } from "../../../services/heartbeat/loaded-run.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
@@ -1729,19 +1730,16 @@ export function createPostgresRunDispatchAdapter(
         const fastPathOutcome = await db.transaction(
           async (rawTx) => {
             const tx = rawTx as unknown as Db;
+            const runScope = and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId));
             const [lockedIssueRows, lockedRunRows] = await Promise.all([
               tx
                 .select(stalenessIssueFields)
                 .from(issues)
                 .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
                 .for("update"),
-              tx
-                .select()
-                .from(heartbeatRuns)
-                .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-                .for("update"),
+              lockRunRow(tx, runScope, input.loaded),
             ]);
-            const lockedRun = lockedRunRows[0] ?? null;
+            const lockedRun = await runUnderLock(tx, runScope, lockedRunRows, input.loaded);
             if (!lockedRun) return { kind: "missing" as const };
             if (lockedRun.status !== "queued") return { kind: "lost_race" as const };
             const precheckContext = parseObject(lockedRun.contextSnapshot);

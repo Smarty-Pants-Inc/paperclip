@@ -1,3 +1,4 @@
+import type { LoadedRun } from "../../../services/heartbeat/loaded-run.js";
 import type { GateDecision } from "../domain/policy.js";
 import type {
   CancelStaleQueuedRunOutcome,
@@ -41,6 +42,8 @@ export type CancelStaleQueuedRunInput = {
   now: Date;
   expectedStatus: "queued" | "running";
   issueId?: string;
+  /** The run as the caller has just loaded it. It saves a second read of the wide row when nothing wrote it since. */
+  loaded?: LoadedRun | null;
 };
 
 export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
