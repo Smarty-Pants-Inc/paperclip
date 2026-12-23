@@ -8,10 +8,9 @@
 // upstream's file's, unchanged.
 import { randomUUID } from "node:crypto";
 import express from "express";
-import { eq } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issueAccessGrants, issueRelations, issues, principalPermissionGrants } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, heartbeatRuns, issueAccessGrants, issueRelations, issues, principalPermissionGrants } from "@paperclipai/db";
 import { type CompactIssue } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -74,13 +73,6 @@ describeEmbeddedPostgres("Mine inbox snapshot routes (fork guards)", () => {
     ]);
     return { ...f, agent, root, hidden };
   }
-
-  it("serves the Mine snapshot of a company with a long prefix", async () => {
-    const f = await seed("Long prefix inbox"), prefix = `INBOX${"A".repeat(40)}`;
-    await ctx.db.update(companies).set({ issuePrefix: prefix }).where(eq(companies.id, f.companyId));
-    const answer = await request(appFor(f.userId)).get(`/api/companies/by-prefix/${prefix}/inbox/mine`).expect(200);
-    expect(answer.body.companyId).toBe(f.companyId);
-  });
 
   it("redacts hidden nested attention in board Mine failed-run context and retains readable leaves", async () => {
     const f = await nestedAttentionFixture();

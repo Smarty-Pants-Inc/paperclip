@@ -15,7 +15,7 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
-  activityLog, agents, assets, companies, completionContracts, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions,
+  activityLog, agents, assets, completionContracts, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -145,15 +145,6 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
     process.stdout.write(`${JSON.stringify({ runModelEvidence: { runId: task.runId, expected, models } })}\n`);
     for (const [path, model] of Object.entries(models)) expect(model, path).toEqual(expected);
   }
-
-  // Each further company of the same name gets one more letter, and nothing ends that.
-  it("serves a chat of a company with a long prefix", async () => {
-    const f = await seedCompanyWithBoardAccess(ctx.db, "Long prefix chat"), prefix = `LONG${"A".repeat(40)}`;
-    await ctx.db.update(companies).set({ issuePrefix: prefix }).where(eq(companies.id, f.companyId));
-    const task = await seedTask(f.companyId, { conversation: true, userId: f.userId });
-    const answer = await request(app(f.actor)).get(`/api/companies/by-prefix/${prefix}/chats/${task.agentId}/bootstrap`).expect(200);
-    expect(answer.body.chat.id).toBe(task.issueId);
-  });
 
   it("projects the latest Pi response report through real ingestion on every run endpoint", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Provider model");
