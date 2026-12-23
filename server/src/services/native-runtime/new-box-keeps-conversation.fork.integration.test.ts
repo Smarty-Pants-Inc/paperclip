@@ -1,14 +1,17 @@
 // Fork: a start that takes a new box goes on with the same conversation, at whichever try it gets that far. Real queue,
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
+import { randomUUID } from "node:crypto";
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, environments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 
 const WORDS = "Check April too.";
 
@@ -137,5 +140,70 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect((await t.runs())[1]!.status).toBe("cancelled");
     t.provider.refuse = () => false;
     await expectSameConversation(first);
+  }, 280_000);
+
+  /** The save of an ended run whose box is given up: which changes to the real rows still let it into another box. */
+  async function onlyAFinalStopLetsTheSaveGo(run: Awaited<ReturnType<typeof t.runs>>[number]) {
+    const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, run.id));
+    const { sourceProviderLeaseId, runnerInstanceId, normalizedSessionId, manifestSha256, completedAt } =
+      lease!.metadata!.nativeHarnessBackup as Record<string, string>;
+    const allowed = (sha = manifestSha256!) => retiredSourceAuthorizesNativeBackupRestore(t.db, { companyId: t.companyId,
+      currentRunId: randomUUID(), normalizedSessionId: normalizedSessionId!, manifestSha256: sha,
+      manifest: { sourceProviderLeaseId: sourceProviderLeaseId!, runnerInstanceId: runnerInstanceId!, normalizedSessionId: normalizedSessionId! } });
+    const row = (values: Record<string, unknown>) => t.db.update(environmentLeases).set(values).where(eq(environmentLeases.id, lease!.id));
+    expect.soft(await allowed(), "the box as it was given up").toBe(true);
+    for (const failureReason of ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done"]) {
+      await row({ failureReason });
+      expect.soft(await allowed(), failureReason).toBe(true);
+    }
+    await row({ failureReason: "another reason" });
+    expect.soft(await allowed(), "another reason").toBe(false);
+    await row({ metadata: { ...lease!.metadata, remoteExecutionTermination:
+      remoteTerminationReceipt(lease!, { providerLeaseId: lease!.providerLeaseId, state: "destroyed" }) } });
+    expect.soft(await allowed(), "a destroyed box").toBe(true);
+    const { remoteExecutionTermination: _receipt, ...unproven } = lease!.metadata!;
+    await row({ failureReason: lease!.failureReason, metadata: unproven });
+    expect.soft(await allowed(), "a stop without its receipt").toBe(false);
+    await row({ metadata: lease!.metadata });
+    expect.soft(await allowed(`sha256:${"0".repeat(64)}`), "a save with another checksum").toBe(false);
+    const { id: _id, ...ended } = run;
+    const [open] = await t.db.insert(heartbeatRuns).values({ ...ended, status: "running", finishedAt: null }).returning();
+    expect.soft(await allowed(), "another open run of the session").toBe(false);
+    await t.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, open!.id));
+    const [work] = await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: run.id, seq: 1_000_000,
+      eventType: "turn.started", createdAt: new Date(Date.parse(completedAt!) + 1) }).returning();
+    expect.soft(await allowed(), "provider work after the save").toBe(false);
+    await t.db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, work!.id));
+    expect.soft(await allowed(), "the box as it was given up, again").toBe(true);
+  }
+
+  boxIt("keeps the conversation when the provider ended the turn and this server gave the box of the other one up", async () => {
+    t.provider.destroyOnlyStops = true;
+    const other = await t.otherServer();
+    await t.cutNextTurn();
+    const saying = t.say("Check March.", {}, other.wakeup);
+    // The other server stands still between the end of its run and the release of the box, with no transaction open.
+    const inTransaction = async () => (await t.db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+      where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`)).length > 0;
+    await expect.poll(async () => {
+      if ((await t.runs())[0]?.status !== "cancelled") return false;
+      other.child.kill("SIGSTOP");
+      if (!await inTransaction()) return true;
+      other.child.kill("SIGCONT");
+      return false;
+    }, { timeout: 60_000, interval: 1 }).toBe(true);
+    const [first] = await t.runs();
+    expect(first!.resultJson?.cancellation).toMatchObject({ source: "unknown", expected: false });
+    expect(await saves(), "the ended turn is saved").toEqual([{ runId: first!.id, status: "current" }]);
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    expect(await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first!.id))).toMatchObject([{
+      status: "expired", failureReason: "paperclip_runner_destroy_after_turn", metadata: { remoteExecutionTermination: { state: "stopped" } } }]);
+    await onlyAFinalStopLetsTheSaveGo(first!);
+    other.child.kill("SIGCONT");
+    await saying;
+    // The next run is the server's own; the person's message comes after it.
+    const [, next] = await t.drain();
+    expect.soft(next, next?.error ?? "the server's own next run").toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+    await expectSameConversation(first!);
   }, 280_000);
 });
