@@ -25,6 +25,7 @@ import { offlineMigrationExecutionWhere } from "../offline-migration-execution.j
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
   NATIVE_WARM_OWNER_WEDGED } from "./native-recovery-wait-codes.js";
+import { readWarmOwnerAnswer } from "./warm-owner-answer.fork.js";
 import { endRefusedWait, endSaidWait, refusedWaitReason, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
@@ -508,14 +509,16 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
   // Fork: only where the person had read that the run waits. A refused run says why it did not start.
   if (input.refusedBy) await endRefusedWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, input.refusedBy);
   else await endSaidWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "save_not_finished");
+  const holder = input.refusedBy ? null : await readWarmOwnerAnswer(tx, { companyId: input.companyId, waitingForOwner: { ...owner, since: waitingSince } });
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
+    // Fork: with what the holder answered, if it did.
     message: input.refusedBy ? `native continuation stopped waiting: not let in again for ${timeout.waitedSeconds} s (${input.refusedBy}); the task keeps its session`
       : `native continuation stopped waiting: the controller holding this session did not hand it over in ${
-      timeout.waitedSeconds} s; the task keeps its session`,
+      timeout.waitedSeconds} s (${holder!.text}); the task keeps its session`,
     payload: { code: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, retryReasonCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
       ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId, waitedSeconds: timeout.waitedSeconds,
-      ...(input.refusedBy ? { refusedBy: input.refusedBy } : {}) } });
+      ...(input.refusedBy ? { refusedBy: input.refusedBy } : {}), ...(holder?.answer ? { ownerAnswer: holder.answer } : {}) } });
   // Fork: the owner of a refused run was perhaps never asked for: it is not named as wedged.
   if (input.refusedBy) return timeout;
   // Repeated timeouts on one task within the hour name the owner once, for whoever watches for a wedged controller.

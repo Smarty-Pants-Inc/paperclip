@@ -26,7 +26,7 @@ import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { buildNativeHarnessBackupManifestStreamed, cancelNativeSession, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
-  scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS } from "./native-session-executor.js";
+  scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS, warmOwnerAnswerDelay } from "./native-session-executor.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
@@ -265,6 +265,10 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const requestHandover = (ownerRunId: string) => db.transaction(tx => notifyDeliveryWork(tx,
         DELIVERY_QUEUES.nativeWarmOwnerHandover,
         warmOwnerHandoverHint({ companyId, runId: ownerRunId, controllerBootId: currentControllerBootId() })));
+      warmOwnerAnswerDelay.ms = 300;
+      /** What this server told the waiting run of a session that it did not hand over. */
+      const answered = async (ownerRunId: string) => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, ownerRunId)))[0]!
+        .failureDetail?.warmOwnerAnswer;
       // The session's next run, in this same process.
       const continueSession = async () => {
         const nextId = randomUUID();
@@ -310,6 +314,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
               const [own] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
               return (own!.failureDetail as Record<string, unknown> | null)?.warmSessionClosed !== undefined;
             }, 1_000)).rejects.toThrow("Timed out waiting for a record of the close");
+            expect(await answered(runId)).toMatchObject({ state: "run_ending", controllerBootId: currentControllerBootId() });
             collected();
           }
           await ended;
@@ -368,6 +373,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
             expect(await waitsOn()).toBe(runId);
             await requestHandover(runId);
             await expect(waitEnds(1_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+            expect(await answered(runId)).toMatchObject({ state: "stop_unproven", controllerBootId: currentControllerBootId() });
             const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
             await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: { ...lease!.metadata,
               remoteExecutionTermination: remoteTerminationReceipt(lease!, { providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, leaseId));
@@ -385,7 +391,11 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
             controllerGeneration: settled!.controllerGeneration + 1 }).where(eq(nativeRunFinalizations.runId, runId));
           await requestHandover(askedId);
           // A lost Runner saved nothing, so nobody may take the session for closed.
-          if (lost || claimedAgain) return void await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+          if (lost || claimedAgain) {
+            await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+            expect(await answered(askedId)).toMatchObject({ state: lost ? "close_failed" : "not_held", ...(lost ? { failedCloses: 1 } : {}) });
+            return;
+          }
         }
         await waitEnds(5_000);
         if (scenario === "opened again") {

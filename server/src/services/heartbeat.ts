@@ -32,6 +32,7 @@ import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, runOnlyWaited, waiterEnd, type WaiterEnd, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
+import { readWarmOwnerAnswer } from "./native-runtime/warm-owner-answer.fork.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
@@ -4923,6 +4924,9 @@ export function heartbeatService(
           // every re-check, with how long, instead of the plain wait line.
           const unansweredHandoverSeconds = waitingForRetainedOwner && !waitingForRetiredRunnerStop
             ? unansweredWarmOwnerHandoverSeconds(coordinator?.failureDetail) : null;
+          // Fork: with what the holder answered. A failed read costs only these words.
+          const holderAnswer = unansweredHandoverSeconds !== null
+            ? await readWarmOwnerAnswer(db, { companyId: run.companyId, waitingForOwner: coordinator?.failureDetail?.waitingForOwner }).catch(() => null) : null;
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
@@ -4930,7 +4934,7 @@ export function heartbeatService(
             message:
               waitingForRetiredRunnerStop ? "native continuation waiting to confirm the previous runner process stopped"
                 : unansweredHandoverSeconds !== null
-                ? `native continuation still waiting: the controller holding this session has not handed it over in ${unansweredHandoverSeconds} s`
+                ? `native continuation still waiting: the controller holding this session has not handed it over in ${unansweredHandoverSeconds} s${holderAnswer ? ` (${holderAnswer.text})` : ""}`
                 : waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
                 : retryReasonCode === "semantic_result_missing"
                 ? "provider turn completed without a semantic result; same-run disposition recovery persisted"

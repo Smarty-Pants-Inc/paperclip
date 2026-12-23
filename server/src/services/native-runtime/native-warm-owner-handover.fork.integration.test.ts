@@ -41,7 +41,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
       return actual.createNativeSessionBackend(input, { ...options, codexTransportFactory: () => state.transport as ProviderTransport });
     } };
 });
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory, warmOwnerAnswerDelay } from "./native-session-executor.js";
 import { deferNativeControllerRecovery, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
@@ -364,6 +364,73 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await expect(waiting.waitOnOwner(silentOwner)).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
       expect(await states()).toEqual(["saving_last_turn", "save_not_finished"]);
     } finally { ownerWaitLine.afterMs = afterMs; await owner.release(); }
+  }, 45_000);
+
+  // A holder that is asked and can't hand the session over within a few seconds says what it knows. Its silence hid from everybody
+  // whether it was still saving, could not close the session, or held nothing at all.
+  const holderSays = async (waiting: Awaited<ReturnType<typeof idleOwnerWithWaitingSuccessor>>["waiting"]) => {
+    const [row] = await waiting.db.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, waiting.ownerRunId));
+    return row!.detail?.warmOwnerAnswer as Record<string, unknown> | undefined;
+  };
+  /** The last line of the waiting run's log once its wait on that holder is over. */
+  const lastLine = async (waiting: Awaited<ReturnType<typeof idleOwnerWithWaitingSuccessor>>["waiting"]) => {
+    await waiting.db.update(nativeRunFinalizations).set({ phase: "observed", failureCode: null }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+    await waiting.waitedSince(waiting.ownerBootId, 11 * 60_000);
+    await expect(waiting.waitOnOwner(waiting.ownerBootId)).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+    const events = await waiting.db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, waiting.successorRunId), eq(heartbeatRunEvents.eventType, "lifecycle"))).orderBy(heartbeatRunEvents.seq);
+    return events.at(-1)!.message;
+  };
+
+  it("answers that it closes the session, and since when, while the close takes long", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-ANSWER-CLOSING", 900_000);
+    const { waiting } = owner, transport = state.transport as ProviderTransport, close = transport.close.bind(transport);
+    let goOn = () => {};
+    const held = new Promise<void>(resolve => { goOn = resolve; });
+    transport.close = async () => { await held; await close(); };
+    warmOwnerAnswerDelay.ms = 1_500;
+    try {
+      const asked = Date.now();
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(async () => expect(await holderSays(waiting)).toMatchObject({ state: "closing", controllerBootId: waiting.ownerBootId }), { timeout: 10_000, interval: 100 });
+      const since = Date.parse(String((await holderSays(waiting))!.since));
+      expect(since).toBeGreaterThanOrEqual(asked);
+      expect(since).toBeLessThan(asked + 3_000);
+      expect(await waiting.waitFromOtherController(), "the answer lets nobody go on").toBeInstanceOf(Date);
+      expect(await lastLine(waiting)).toMatch(/did not hand it over in \d+ s \(it holds the session and has been closing it since .*\); the task keeps its session/);
+    } finally { goOn(); warmOwnerAnswerDelay.ms = 5_000; await owner.release(); }
+  }, 45_000);
+
+  it("answers that it does not hold the session and knows of no close", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-ANSWER-NOTHING", 900_000);
+    const { waiting } = owner;
+    warmOwnerAnswerDelay.ms = 300;
+    try {
+      // The conversation belongs to a session this process never saw.
+      await waiting.db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, waiting.ownerRunId));
+      await waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint({
+        companyId: environment.current.companyId, runId: waiting.ownerRunId, controllerBootId: randomUUID() })));
+      await new Promise(resolve => setTimeout(resolve, 900));
+      expect(await holderSays(waiting), "a request to another server is not answered here").toBeUndefined();
+      await owner.release();
+      await waiting.db.update(nativeRunFinalizations).set({ failureDetail: null }).where(eq(nativeRunFinalizations.runId, waiting.ownerRunId));
+      await waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint({
+        companyId: environment.current.companyId, runId: waiting.ownerRunId, controllerBootId: waiting.ownerBootId })));
+      await vi.waitFor(async () => expect(await holderSays(waiting)).toMatchObject({ state: "not_held" }), { timeout: 10_000, interval: 100 });
+    } finally { warmOwnerAnswerDelay.ms = 5_000; await owner.release(); }
+  }, 45_000);
+
+  it("writes no answer when it hands the session over", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-ANSWER-DONE", 900_000);
+    const { waiting } = owner;
+    warmOwnerAnswerDelay.ms = 3_000;
+    try {
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 10_000, interval: 100 });
+      await new Promise(resolve => setTimeout(resolve, 3_500));
+      expect(await holderSays(waiting)).toBeUndefined();
+      expect(await waiting.waitFromOtherController()).toBeNull();
+    } finally { warmOwnerAnswerDelay.ms = 5_000; await owner.release(); }
   }, 45_000);
 
   it("says nothing about a wait that was over within five seconds", async () => {
