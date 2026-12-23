@@ -188,6 +188,16 @@ export function buildNoRunningExecutionNoticeSeed(input: {
   };
 }
 
+/** Fork: the run could not be set up, and the assigned-work sweep tries the task again without a person. */
+export function buildWaitingForSetupNoticeSeed(card: { title: string; message: string }): StrandedRecoveryNoticeSeed {
+  return {
+    body: card.message,
+    title: card.title,
+    tone: "warning",
+    nextAction: "Paperclip tries again by itself.",
+  };
+}
+
 export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   status: "todo" | "in_progress";
   workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
