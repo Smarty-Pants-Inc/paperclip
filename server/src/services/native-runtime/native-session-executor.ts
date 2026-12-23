@@ -17,6 +17,7 @@ import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -15347,7 +15348,13 @@ async function executePaperclipNativeSessionAttempt(
 ): Promise<AdapterExecutionResult> {
   const attemptDiagnosticLeases: NativeDiagnosticLease[] = [];
   const ownRunDiagnosticLease = ownDiagnosticLease;
-  ownDiagnosticLease = lease => { attemptDiagnosticLeases.push(lease); ownRunDiagnosticLease?.(lease); };
+  // Fork: a Runner lost in the middle of the turn is named, with its open tool call, in the failed turn and its continuation.
+  const runnerLoss = createNativeRunnerLossObservation();
+  ownDiagnosticLease = lease => {
+    attemptDiagnosticLeases.push(lease);
+    lease.onRunnerReplaced(runnerLoss.runnerReplaced);
+    ownRunDiagnosticLease?.(lease);
+  };
   assertAntigravityExecutionAdmissible({
     execution: input.execution, useRunnerd: input.useRunnerd, backend: input.backend,
     restartRecovery: input.restartRecovery, remoteTarget: input.runnerExecutionTarget?.kind === "remote",
@@ -16896,6 +16903,7 @@ async function executePaperclipNativeSessionAttempt(
             });
           });
         }
+        runnerLoss.observe(event);
         await observeAccountingEvent(event);
         await toolTrace.observe(event);
         if (event.eventType === "item.completed" &&
@@ -17150,6 +17158,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         await input.onPersistedNativeLog?.(cursor, formatNativeRunLogEvent(event));
         if (!firstTokenRecorded) observeDeliverableText(event);
+        runnerLoss.observe(event);
         await observeAccountingEvent(event);
         await liveQuestions.observe(event);
         await projectSessionGoalEvent(event);
@@ -18406,6 +18415,10 @@ async function executePaperclipNativeSessionAttempt(
                 return null;
               });
             },
+            describeTurnLoss: () => {
+              const lost = runnerLoss.evidence();
+              return lost ? nativeRunnerLostTurnMessage(lost) : null;
+            },
             getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
               companyId: input.execution.binding.companyId,
               runId: input.execution.binding.runId,
@@ -19387,6 +19400,12 @@ async function executePaperclipNativeSessionAttempt(
       }
       const now = new Date();
       const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+      const runnerLost = sandboxDiskFullObserved ? null : runnerLoss.evidence();
+      if (runnerLost) await input.db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeRunnerLost: runnerLost })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`))
+        .catch(() => undefined);
       // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
       // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
       // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
@@ -20625,11 +20644,14 @@ async function executePaperclipNativeSessionAttempt(
   // Disk diagnostics only explain an otherwise unclassified failure; do not replace a provider limit.
   const sandboxDiskFull = terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
     && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+  const runnerLost = !sandboxDiskFull && terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
+    ? runnerLoss.evidence() : null;
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
-    errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE : terminalFailureOutcome.errorMessage,
+    errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE
+      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : terminalFailureOutcome.errorMessage,
     ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
     // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
@@ -20639,6 +20661,7 @@ async function executePaperclipNativeSessionAttempt(
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
+      ...(runnerLost ? { nativeRunnerLost: runnerLost } : {}),
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
       ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
       ...(acceptedOutcome ? { providerFailureAfterAcceptedResult: {
