@@ -1309,6 +1309,30 @@ describe("HarnessDriverBackend", () => {
       expect(seen.outcome).toBe("waiting");
     });
 
+    it("doesn't cut the next turn when the Stop came just after the end of the one before", async () => {
+      const { provider, session, read } = await opened();
+      provider.send(prpEvent(2, "turn.completed", { status: "completed" }));
+      await expect(read.next()).resolves.toMatchObject({ value: { eventType: "turn.completed" } });
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      await session.startTurn({ message: { role: "user", text: "Go on." } });
+      const seen = watch(read.next());
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(seen.outcome).toBe("waiting");
+      // Its own Stop is still waited for no longer than two minutes.
+      await session.interrupt!({ turnId: "turn-2", reason: "person_stop" });
+      await vi.advanceTimersByTimeAsync(121_000);
+      expect(seen.outcome).toBe("native_stopped_turn_unanswered");
+    });
+
+    it("gives the next turn its own time when it begins before the stopped one's end was read", async () => {
+      const { session, read } = await opened();
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      await session.startTurn({ message: { role: "user", text: "Go on." } });
+      const seen = watch(read.next());
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(seen.outcome).toBe("waiting");
+    });
+
     it("reads an ending that came in while the last event was still being written down", async () => {
       const { provider, session, read } = await opened();
       await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });

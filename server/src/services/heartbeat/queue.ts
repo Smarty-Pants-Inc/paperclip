@@ -339,6 +339,9 @@ const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredSc
   parkedAgentTasksQuery(db, holdScopeParameters(shape)).prepare(`heartbeat_parked_agent_tasks_${shape}`),
 );
 
+/** Fork: what a message's wait says once it was refused while the files of the run before it were being saved. */
+const WAITS_FOR_FILES = "workspace_repair_required";
+
 /** A person's saved request that waits on a hold that has since resolved, in dispatch order. */
 function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: string; agentId?: string }, cutoff: HoldReadCutoff) {
   return db.select({ wake: agentWakeupRequests, action: issueRecoveryActions })
@@ -356,7 +359,8 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       // Fork: a hold that turned out to hold nothing also releases a message that waited for the stopped run's proof or its box.
       // No other pass would: those look at messages behind a hold that still stands.
       sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery' or (${issueRecoveryActions.outcome} = 'false_positive'
-        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup')))`,
+        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup'))
+        or (${agentWakeupRequests.payload}->'executionWait'->>'reason' = ${WAITS_FOR_FILES} and ${issueRecoveryActions.evidence}->>'savedPersonWakeNoticeCommentId' is null))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(...wakeDispatchOrder).limit(50);
@@ -3628,8 +3632,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueId = action.sourceIssueId;
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
-      resolvedPersonQueues.add(key);
+      // Fork: a message that was written after a Stop and refused once waits here in silence while the files are being saved. When
+      // nothing saves them any more, it is tried once again, and its person is told. Any other message with this wait is left alone.
+      const waitsForFiles = parseObject(hinted.payload?.executionWait).reason === WAITS_FOR_FILES;
+      if (waitsForFiles && holdRecoveryInFlight(action)) continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
+      if (waitsForFiles && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
+      resolvedPersonQueues.add(key);
       if (!pick) continue;
       const { wake, predatesStop, followsStop } = pick;
       try {
@@ -3661,7 +3670,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && (holdRecoveryInFlight(current) || holdRecoveryInFlight(action))) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+            eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+            // Fork: it may wait for something else by now that ends by itself, such as the sandbox's own end.
+            waitsForFiles ? sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = ${WAITS_FOR_FILES}` : undefined));
           if (!pending) return;
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",

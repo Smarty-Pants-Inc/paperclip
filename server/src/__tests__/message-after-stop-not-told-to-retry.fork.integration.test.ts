@@ -87,6 +87,7 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
           metadata: { owningService: "workspace_recovery", preservationOperationIds: [savedId] } }]);
       await db.update(issueRecoveryActions).set({ evidence: saved }).where(eq(issueRecoveryActions.id, actionId));
     };
+    const write = (evidence: Record<string, unknown>, createdAt = stoppedAt) => db.update(issueRecoveryActions).set({ evidence, createdAt }).where(eq(issueRecoveryActions.id, actionId));
     const pass = () => heartbeat.resumeDeferredExecutionReceipts({ companyId });
     /** The pass that comes a while later: a message is tried again only when its last try is some time ago. */
     const later = async () => {
@@ -97,7 +98,7 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
     const told = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), sql`${issueComments.body} like '%press Retry%'`))).length;
     const next = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId))))
       .filter(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(wordsId)).map(run => run.status);
-    return { companyId, agentId, issueId, runId, actionId, saved, save, pass, later, told, next };
+    return { companyId, agentId, issueId, runId, actionId, saving, saved, save, write, pass, later, told, next };
   }
 
   it("is not told to press Retry when the files are saved right after it was refused, and is answered at the next try", async () => {
@@ -120,6 +121,21 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
     await task.later();
     expect(await task.next()).toEqual(["queued"]);
     expect(await task.told()).toBe(0);
+  }, 60_000);
+
+  it.each(["its time is over", "nobody took it up", "it stood still at its first try"])("is told so, once, when nothing saves the files any more: %s", async how => {
+    const task = await stoppedTask();
+    await task.pass();
+    for (let n = 0; n < 3; n++) await task.later();
+    expect(await task.next()).toEqual([]);
+    expect(await task.told(), "while the files are being saved").toBe(0);
+    const { systemRecovery, ...saving } = task.saving, longAgo = new Date(Date.now() - 31 * 60_000);
+    if (how === "its time is over") await task.write({ ...saving, systemRecovery: { ...systemRecovery, firstFailureAt: Date.now() - 600_000, deadlineAt: Date.now() - 1 } });
+    else await task.write({ ...saving, systemRecoveryActiveAt: longAgo.getTime(), ...(how === "nobody took it up" ? {} : { systemRecovery }) }, longAgo);
+    for (let n = 0; n < 3; n++) await task.pass();
+    for (let n = 0; n < 2; n++) await task.later();
+    expect(await task.next()).toEqual([]);
+    expect(await task.told()).toBe(1);
   }, 60_000);
 
   it("is told so, once, when the files are saved and it is refused all the same", async () => {
