@@ -1,5 +1,6 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
+import type { StopGate } from "./stop-gate.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -2866,6 +2867,18 @@ export function recoveryService(
     return Boolean(await readInvocationBudgetBlock(issue, agentId));
   }
 
+  /** Fork: which gate stops a task whose agent cannot run. A hard budget stop also pauses the agent, so a
+   * money stop is found here first, before the budget itself is checked. */
+  async function agentStopGate(
+    issue: RecoveryIssue,
+    agentId: string | null,
+    agent: Pick<typeof agents.$inferSelect, "lifecycleHolds"> | null,
+  ): Promise<StopGate> {
+    if (agent?.lifecycleHolds.includes("budget")) return "budget";
+    const block = agentId ? await readInvocationBudgetBlock(issue, agentId) : null;
+    return block && await isBoardOwnedBudgetBlock(db, issue.companyId, block) ? "budget" : "agent_not_invokable";
+  }
+
   async function reconcileUnassignedBlockingIssues(opts?: { companyId?: string }) {
     const candidates = await db
       .select({
@@ -3246,6 +3259,7 @@ export function recoveryService(
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
+    stopGate?: StopGate | null;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
@@ -3295,6 +3309,8 @@ export function recoveryService(
         }),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
+        // Fork: always written, so a later stop of the same task clears an earlier gate.
+        stopGate: input.stopGate ?? null,
       },
       evidenceOnCreate: refusal
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
@@ -4427,6 +4443,7 @@ export function recoveryService(
     fingerprint: string;
     attemptCount: number;
     terminalReason: string;
+    stopGate?: StopGate | null;
     legacyEpisode?: LegacyDispositionEpisode;
   }) {
     const action = await ensureDispositionRepairAction({
@@ -4451,6 +4468,7 @@ export function recoveryService(
           latestRunStatus: input.latestRun?.status ?? null,
           latestRunErrorCode: input.latestRun?.errorCode ?? null,
           terminalReason: input.terminalReason,
+          stopGate: input.stopGate ?? null, // Fork
           sourceAttemptCount: input.attemptCount,
           sourceMaxAttempts: input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS,
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
@@ -4751,6 +4769,7 @@ export function recoveryService(
         terminalReason: !ownerInvokable
           ? "owner_not_invokable"
           : "owner_budget_blocked",
+        stopGate: await agentStopGate(current, ownerAgentId, ownerAgent), // Fork
       });
       return escalated ? "escalated" : "skipped";
     }
@@ -4817,6 +4836,7 @@ export function recoveryService(
     comment?: string;
     notice?: StrandedRecoveryNoticeSeed | null;
     recoveryCause?: StrandedRecoveryCause;
+    stopGate?: StopGate | null;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
     workspaceWait?: StrandedWorkspaceRetry;
     refusals?: StagedRunEvent[];
@@ -4900,6 +4920,7 @@ export function recoveryService(
       previousStatus: input.previousStatus,
       latestRun: input.latestRun,
       recoveryCause,
+      stopGate: input.stopGate,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
     }, tx);
     if (!recoveryAction) return null;
@@ -5811,6 +5832,7 @@ export function recoveryService(
             issue,
             previousStatus: issue.status as StrandedPreviousStatus,
             latestRun,
+            stopGate: await agentStopGate(issue, agentId, agent), // Fork
             comment:
               `${agent && agent.companyId === issue.companyId ? agent.name : "The assigned agent"} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
               "It is still assigned to them. To continue, resume or fix the agent, or assign the task to someone else.",
@@ -6001,6 +6023,7 @@ export function recoveryService(
               issue.status === "in_review"
                 ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
                 : undefined,
+            stopGate: "budget", // Fork
             // Name the actual gate: unpriced or unrecorded usage is not spend over the limit.
             comment:
               `Paperclip cannot safely continue automatic recovery because the budget does not allow new work: ${budgetBlock.reason} ` +
