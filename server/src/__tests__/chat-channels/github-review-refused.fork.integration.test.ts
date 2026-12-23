@@ -67,6 +67,24 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
     expect(titles(f).at(-1)).toEqual(["completed", "The model refused this review"]);
   }, 60_000);
 
+  it("behind many newer runs of the task it still says that the model refused the review", async () => {
+    const f = await reviewCheckWorkerFixture(), context = { issueId: f.session.issueId, taskId: f.session.issueId, wakeReason: "issue_commented" };
+    await db.update(heartbeatRuns).set({ resultJson: WENT_ON, nativeIssueId: f.session.issueId }).where(eq(heartbeatRuns.id, f.run.id));
+    await goingOn(f, "failed", f.run.id, REFUSED);
+    await db.insert(heartbeatRuns).values(Array.from({ length: 300 }, (_, index) => ({ companyId: f.companyId, agentId: f.assignedAgentId, status: "failed", runtimeMode: "native" as const, nativeIssueId: f.session.issueId,
+      resultJson: WENT_ON, createdAt: new Date(Date.now() + 60_000 + index), contextSnapshot: context })));
+    await follow(f, reaches => reaches("error"));
+    expect(titles(f)).toEqual([["completed", "The model refused this review"]]);
+  }, 60_000);
+
+  it("a review that began as a legacy run and was refused in its third one", async () => {
+    const f = await reviewCheckWorkerFixture(), context = { issueId: f.session.issueId, taskId: f.session.issueId };
+    const [second] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "failed", retryOfRunId: f.run.id, contextSnapshot: context }).returning();
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "failed", runtimeMode: "native", nativeIssueId: f.session.issueId, retryOfRunId: second!.id, resultJson: REFUSED, contextSnapshot: context });
+    await follow(f, reaches => reaches("error"));
+    expect(titles(f)).toEqual([["completed", "The model refused this review"]]);
+  }, 60_000);
+
   it("other work on the same task is not the review: neither its refusal nor its failure changes what the check says", async () => {
     const later = (f: Fixture, reason: Record<string, unknown>, status: "failed" | "running" = "failed") => db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status, runtimeMode: "native",
       resultJson: reason, createdAt: new Date(Date.now() + 60_000), contextSnapshot: { issueId: f.session.issueId, taskId: f.session.issueId, wakeReason: "issue_commented" } });

@@ -1,4 +1,4 @@
-// Fork: the check of a failed review reads its task's newest runs. That read must go by the task's index, also in a table of many runs.
+// Fork: the check of a failed review reads its task's runs since then. That read must go by the task's index, also in a table of many runs.
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -41,7 +41,7 @@ describe("reads after a refusal, in a large company (fork)", () => {
       removed: nodes.reduce((sum, node) => sum + Number(node["Rows Removed by Filter"] ?? 0), 0) };
   };
 
-  it("the runs of a review's task come from the task's index, newest first", async () => {
+  it("the runs of a review's task come from the task's index, from the review's own run on", async () => {
     const { companyId, agentId, issueId } = await company();
     const [first] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", runtimeMode: "native", nativeIssueId: issueId, createdAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId } }).returning();
     const [second] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", runtimeMode: "native", nativeIssueId: issueId, retryOfRunId: first!.id, contextSnapshot: { issueId } }).returning();
@@ -49,7 +49,7 @@ describe("reads after a refusal, in a large company (fork)", () => {
       select ${companyId}::uuid, ${agentId}::uuid, 'failed', 'automation', now() - make_interval(secs => n), jsonb_build_object('issueId', md5((n % 4000)::text)) from generate_series(1, 20000) n`);
     await db.execute(sql`analyze heartbeat_runs`);
     expect((await runsOfReview(db, companyId, issueId, first!.id)).map(run => run.id)).toEqual([second!.id, first!.id]);
-    expect(await reads("heartbeat_runs", () => runsOfReview(db, companyId, issueId, first!.id))).toEqual({ nodes: ["heartbeat_runs_company_native_issue_created_idx"], removed: 0 });
+    expect(await reads("heartbeat_runs", () => runsOfReview(db, companyId, issueId, first!.id))).toEqual({ nodes: ["heartbeat_runs_pkey", "heartbeat_runs_company_native_issue_created_idx"], removed: 0 });
   }, 120_000);
 
   it("the day's changes of an entry are counted over an index of the last day", async () => {

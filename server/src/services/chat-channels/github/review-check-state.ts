@@ -1,6 +1,6 @@
 import { githubRetryDecisionPending } from "./retry-decision.fork.js";
 import { createHash } from "node:crypto";
-import { and, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
@@ -15,7 +15,7 @@ type PublishedAssessmentShape = "base" | "issue" | "exclude" | "issue_exclude";
 // Its grace runs from the durable finish time, never from a worker restart.
 const LOSS_GRACE_MS = 10_000;
 const RETRY_CHAIN_LIMIT = 16;
-/** Fork: how many of the task's newest runs are read for the review's own. An older review is not said to be refused. */
+/** Fork: how many of the task's runs since the review's first are read for the review's own. What goes on from it comes soon after it. */
 const TASK_RUNS_LIMIT = 200;
 
 const publishedAssessmentCandidatesStatements = preparedStatements((db, shape: PublishedAssessmentShape) =>
@@ -137,20 +137,27 @@ const owedContinuationsStatement = preparedStatement((db) =>
 );
 
 // By the task's own column: only a native run has a typed refusal, and heartbeat_runs_company_native_issue_created_idx finds these
-// few rows, newest first. A read by the task in the context depends on a much larger index, and walks the whole table without it.
+// few rows, from the review's run on. A read by the task in the context depends on a much larger index, and walks the whole table without it.
 const taskRunsStatement = preparedStatement((db) =>
   db.select({ id: heartbeatRuns.id, earlierRunId, reason: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationReasonCode'` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), eq(heartbeatRuns.nativeIssueId, sql.placeholder("issueId"))))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(TASK_RUNS_LIMIT)
+    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), eq(heartbeatRuns.nativeIssueId, sql.placeholder("issueId")),
+      sql`${heartbeatRuns.createdAt} >= (select review_run.created_at from heartbeat_runs review_run where review_run.id = ${sql.placeholder("runId")} and review_run.company_id = ${sql.placeholder("companyId")})`))
+    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(TASK_RUNS_LIMIT)
     .prepare("github_review_check_task_runs"),
 );
 
 /** Fork: the review's own run and what goes on from it, newest first. Other work on the same task, such as a person's message
  * there, is not the review. */
 export async function runsOfReview(db: Db, companyId: string, issueId: string, runId: string) {
-  const runs = await taskRunsStatement(db).execute({ companyId, issueId }), own = new Set([runId]);
-  for (const run of [...runs].reverse()) if (run.earlierRunId && own.has(run.earlierRunId)) own.add(run.id);
-  return runs.filter(run => own.has(run.id));
+  const runs = await taskRunsStatement(db).execute({ companyId, issueId, runId }), read = new Set(runs.map(run => run.id)), own = new Set([runId]);
+  for (const run of runs) {
+    // A run between them that was not a native one is not among these: it is looked up by its id.
+    let earlier = run.earlierRunId;
+    for (let hop = 0; earlier && !own.has(earlier) && !read.has(earlier) && hop < RETRY_CHAIN_LIMIT; hop++)
+      earlier = (await runRetryOfStatement(db).execute({ runId: earlier, companyId }))[0]?.retryOfRunId ?? null;
+    if (earlier && own.has(earlier)) own.add(run.id);
+  }
+  return runs.filter(run => own.has(run.id)).reverse();
 }
 
 // The live runs of the review's task that retry an earlier run. Their status
