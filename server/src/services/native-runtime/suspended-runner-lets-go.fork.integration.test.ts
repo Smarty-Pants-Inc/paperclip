@@ -6,7 +6,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -129,5 +129,44 @@ describeEmbeddedPostgres("a warm conversation whose Runner confirms its last eve
     const [last] = await Promise.all([answered(90), asked]);
     expect(last).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect(await t.runs()).toHaveLength(2);
+  }, 300_000);
+
+  // Last in this file: its refused closes stand in the company that these cases share.
+  // The settings of the environment change after a close that failed with the last turn in no save. The next message gets another
+  // sandbox. The one with the only copy is stopped and keeps its disk, whether its server still held the session or had let it go.
+  boxIt("never loses the sandbox with the only copy of the last turn when the settings change after a failed close", async () => {
+    const first = await firstTurn(), [lost] = t.boxes.keys();
+    let refused = 0;
+    t.provider.refuse = ({ providerLeaseId, direction, to }) => providerLeaseId === lost && direction === "out" && to.includes("/failover-backups/") && ++refused > 0;
+    await t.say("Check May.");
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    await expect.poll(() => refused, { timeout: 30_000 }).toBeGreaterThan(0);
+    await freezeRunner();
+    const closing = closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    await answerOnceAskedToSuspend();
+    process.stdout.write(`CLOSE ${JSON.stringify(await closing)} HELD ${JSON.stringify(idleWarmNativeSessionOwners())}\n`);
+    expect((await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.runId), "only the first turn is saved").toEqual([first.id]);
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    await t.say(WORDS);
+    for (const end = Date.now() + 90_000; Date.now() < end && await t.heard(WORDS) === 0;) {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.drain();
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    const runs = await t.drain(), last = runs.at(-1)!, turns = await t.turns();
+    const seen = `${runs.map(run => `${run.status} ${run.errorCode ?? "-"} ${run.nativeSessionId?.slice(0, 6)} ${run.error ?? ""}`).join("\n")}\nbefore ${turns.map(turn => turn.before)}`;
+    process.stdout.write(`SEEN ${seen}\n`);
+    expect.soft(t.boxes.has(lost!), "the sandbox with the only copy is there").toBe(true);
+    expect.soft(last, seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect.soft(await t.heard(WORDS), seen).toBe(1);
+    expect.soft(turns.at(-1)!.before, "goes on from the last saved turn").toBe(1);
+    for (let i = 0; i < 3; i++) {
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb,
+        '{reusableSandboxKeptAfterReplacement,recordedAt}', to_jsonb(${new Date(Date.now() - 6 * 60_000).toISOString()}::text), false)` })
+        .where(eq(environmentLeases.providerLeaseId, lost!));
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+    expect({ runs: t.running.has(lost!), there: t.boxes.has(lost!) }).toEqual({ runs: false, there: true });
   }, 300_000);
 });
