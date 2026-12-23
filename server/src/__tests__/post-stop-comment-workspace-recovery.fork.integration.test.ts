@@ -87,7 +87,7 @@ describe("a person's message after a startup Stop starts a run once the task's r
    * ones the native executor and its Runner write on that path (no Runner runs here): the run's Stop record,
    * its coordinator, the prepared remote workspace it holds and its setup's workspace operation.
    */
-  async function stoppedPiStartup(options: { chat?: boolean; beforeBlock?: (f: Stopped) => Promise<void> } = {}): Promise<Stopped> {
+  async function stoppedPiStartup(options: { chat?: boolean; personBlocked?: Record<string, unknown>; beforeBlock?: (f: Stopped) => Promise<void> } = {}): Promise<Stopped> {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID();
     const providerLeaseId = `bx_${runId.slice(0, 8)}`;
@@ -151,13 +151,20 @@ describe("a person's message after a startup Stop starts a run once the task's r
       eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`)));
     expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { replay: "blocked" } } });
     await options.beforeBlock?.({ companyId, agentId, issueId, runId, holdId: hold!.id } as Stopped);
-    // The executor's terminal failure path: the task is blocked under that hold, with its status receipt.
-    const blocked = await issueService(db).update(issueId, { status: "blocked" });
-    await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence,
-      nativeFailureBlock: { runId, statusVersion: blocked!.statusVersion } } }).where(eq(issueRecoveryActions.id, hold!.id));
-    await persistActivity(db, { companyId, actorType: "system", actorId: "execution-recovery", action: "issue.updated",
-      entityType: "issue", entityId: issueId, runId,
-      details: { status: "blocked", previousStatus: "in_progress", reason: CAUSE, unblockOwner: "board" } });
+    let blocked: Pick<typeof issues.$inferSelect, "statusVersion"> | null | undefined;
+    if (options.personBlocked) {
+      // A person blocked the task first. The terminal failure path then leaves that block alone, and the hold gets no receipt.
+      await app(PERSON).patch(`/api/issues/${issueId}`).send(options.personBlocked).expect(200);
+      [blocked] = await db.select().from(issues).where(eq(issues.id, issueId));
+    } else {
+      // The executor's terminal failure path: the task is blocked under that hold, with its status receipt.
+      blocked = await issueService(db).update(issueId, { status: "blocked" });
+      await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence,
+        nativeFailureBlock: { runId, statusVersion: blocked!.statusVersion } } }).where(eq(issueRecoveryActions.id, hold!.id));
+      await persistActivity(db, { companyId, actorType: "system", actorId: "execution-recovery", action: "issue.updated",
+        entityType: "issue", entityId: issueId, runId,
+        details: { status: "blocked", previousStatus: "in_progress", reason: CAUSE, unblockOwner: "board" } });
+    }
     // The recovery worker adopts the save.
     const source = { companyId, issueId, runId, actionId: hold!.id };
     await adoptSystemRecovery(db, source);
@@ -967,6 +974,39 @@ describe("a person's message after a startup Stop starts a run once the task's r
       await waitForReal(async () => expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]), { timeout: 10_000 });
     });
 
+    // The hold's own block is a minute old, so nothing but its version tells it from the person's.
+    for (const [name, change] of [["with a reason", BLOCK], ["with no reason", { status: "blocked" }]] as const) for (const order of ["before", "after"] as const) {
+      it(`on a task, a person's block ${name}, over the hold's own and ${order} the message, is never lifted`, async () => {
+        const f = await stoppedPiStartup();
+        const send = () => comment(f, PERSON, "Only April, please.");
+        const first = order === "after" ? await send() : null;
+        await db.update(issues).set({ blockedTransitionAt: sql`${issues.blockedTransitionAt} - interval '1 minute'` }).where(eq(issues.id, f.issueId));
+        await db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} - interval '1 minute'` }).where(eq(activityLog.entityId, f.issueId));
+        await decide(f, change);
+        const block = await taskOf(f);
+        const commentId = first ?? await send();
+        await completeSave(f);
+        await passes(f);
+        await callback(f);
+        expect(await laterRuns(f)).toEqual([]);
+        expect(await taskOf(f)).toMatchObject({ status: "blocked", statusVersion: block.statusVersion, unblockDescriptor: block.unblockDescriptor });
+        expect(await lifts(f)).toEqual([]);
+        await expectRecordsKept(f, { [commentId]: "Only April, please." });
+      });
+    }
+
+    it("on a task, a person's block set before the stopped run's failure is recorded is never lifted, although the hold is the only one", async () => {
+      const f = await stoppedPiStartup({ personBlocked: BLOCK });
+      const commentId = await comment(f, PERSON, "Only April, please.");
+      await completeSave(f);
+      await passes(f);
+      await callback(f);
+      expect(await laterRuns(f)).toEqual([]);
+      expect(await taskOf(f)).toMatchObject({ status: "blocked", statusVersion: f.blockVersion, unblockDescriptor: { owner: "board" } });
+      expect(await lifts(f)).toEqual([]);
+      await expectRecordsKept(f, { [commentId]: "Only April, please." });
+    });
+
     it("on a task, a person's block during the save, and then a second message: both wait until the task is reopened", async () => {
       const f = await stoppedPiStartup();
       await savedWhileRepairing(f);
@@ -1253,6 +1293,26 @@ describe("a person's message after a startup Stop starts a run once the task's r
         await callback(f);
         await passes(f);
         expect(await commentRuns(f, commentId)).toHaveLength(1);
+      });
+    }
+
+    for (const chat of [true, false]) {
+      it(`${chat ? "in a chat" : "on a task"}, a person's block while the run is queued: the claim drops the run before it starts, and the block and the message stay`, async () => {
+        const f = await stoppedPiStartup({ chat });
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        await completeSave(f);
+        await passes(f);
+        expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]);
+        await decide(f, BLOCK);
+        const block = await taskOf(f);
+        await start(f);
+        await callback(f);
+        await passes(f);
+        const [dropped, ...more] = await commentRuns(f, commentId);
+        expect(more).toEqual([]);
+        expect(dropped).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { savedReceiptReturned: true } });
+        expect(await taskOf(f)).toMatchObject({ status: "blocked", statusVersion: block.statusVersion, unblockDescriptor: { owner: "board" } });
+        expect(await wakeOf(f, wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
       });
     }
 
