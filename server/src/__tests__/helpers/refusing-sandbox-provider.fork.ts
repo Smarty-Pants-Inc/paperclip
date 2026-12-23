@@ -6,6 +6,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -89,6 +90,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
+    if (existsSync(shared + "/hold-next-start")) {
+      renameSync(shared + "/hold-next-start", shared + "/held");
+      return;
+    }
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
@@ -224,6 +229,15 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
   const storage = createMaintenanceS3Boundary();
+  /** True: this request to the storage gets no answer of use. A number is the answer: 404 for a file that is gone. */
+  const control: { refuse?: (method: string, path: string) => boolean | number } = {};
+  const [answer] = storage.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
+  storage.server.removeAllListeners("request").on("request", (req: IncomingMessage, res: ServerResponse) => {
+    const refused = control.refuse?.(req.method!, req.url!);
+    if (!refused) return answer!(req, res);
+    res.statusCode = refused === true ? 503 : refused;
+    res.end();
+  });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -238,6 +252,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
+  return control;
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
@@ -273,6 +288,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
+    /** True: the provider gives no answer to this command, and it never ran. */
+    loseCommand?: (args: string[]) => boolean;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
     resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | undefined } = { refuse: () => false, answers: () => true };
@@ -311,6 +328,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    if (provider.loseCommand?.(args)) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command got no answer" });
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
@@ -489,6 +507,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
