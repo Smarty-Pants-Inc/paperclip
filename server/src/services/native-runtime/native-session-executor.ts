@@ -714,10 +714,11 @@ const nativeSessionStartups = new Map<string, NativeSessionStartup>();
 const providerWorkMayPrecede = (provider: string, restart: { kind: string } | null | undefined) =>
   Boolean(restart) && !(provider === "pi_rpc" && restart?.kind === "bootstrap_incomplete");
 
-/** Fork: Pi's start waits for a sandbox's disk that is still coming back, but only where a person's Stop reaches that start. */
-export const piStartWaitsForDisk = (target: AdapterExecutionTarget | null | undefined, restart: { kind: string } | null | undefined) =>
+/** Fork: Pi's start waits for a sandbox's disk that is still coming back, but only where a person's Stop reaches that start. A run that a
+ * restart took up again can get a new Runner: that start then counts as the run's first, but a provider may have worked in the run (`workMayPrecede`). */
+export const piStartWaitsForDisk = (target: AdapterExecutionTarget | null | undefined, restart: { kind: string } | null | undefined, workMayPrecede?: boolean) =>
   target?.kind === "remote" && target.transport === "sandbox" && target.sandboxLeaseAcquisition?.diskRestoring === true
-    && !providerWorkMayPrecede("pi_rpc", restart);
+    && workMayPrecede !== true && !providerWorkMayPrecede("pi_rpc", restart);
 
 /** Fork: the signal with which a person's Stop ends this run's provider start, taken when the start goes to the driver. */
 function handStartToDriver(runId: string): AbortSignal | undefined {
@@ -22847,7 +22848,7 @@ export async function registeredPendingPiAttach(plane: DurablePrpControlPlane, b
     receipt.commandType === "run.attach" && receipt.status === "pending" && runnerdStateHasNoTurnCommand(record(state));
 }
 
-function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: string) {
+export function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: string) {
   return posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
     createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
 }
@@ -28278,7 +28279,8 @@ async function createRunnerdBackendWithinSessionClaim(
           piProxyPath: posix.join(activeRemoteProviderPackRoot, "dist/cli/pi-rpc-command.sh"),
           // Fork (pi_rpc): a conversation that moved to a successor pack starts that pack's driver, when this runnerd can.
           runnerTakesPiDriverCommand: () => remoteNativeArtifacts?.takesPiDriverCommand() === true,
-          sandboxDiskRestoring: () => piStartWaitsForDisk(remoteTarget, input.restartRecovery),
+          sandboxDiskRestoring: () => piStartWaitsForDisk(remoteTarget, input.restartRecovery,
+            nativeSessionStartups.get(input.execution.binding.runId)?.providerWorkMayPrecede),
           piResourcesDirectory: posix.join(activeRemoteProviderPackRoot, expectedProviderPackManifest.payload.pi_rpc.resources.path),
         } : {}),
         ...(openCodeLaunchArtifacts ? {

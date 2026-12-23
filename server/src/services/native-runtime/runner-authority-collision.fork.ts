@@ -8,7 +8,7 @@ import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { personStoppedStart } from "./stopped-start.fork.js";
+import { startEndedByStop } from "./stopped-start-proof.fork.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
@@ -18,6 +18,9 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
 type Run = { db: Db; execution: NativeExecutionInput };
+/** What names a start, also before its input is written. */
+type RunName = { db: Db; execution: { binding: Pick<NativeExecutionInput["binding"], "companyId" | "agentId" | "issueId" | "runId">;
+  provider: Pick<NativeExecutionInput["provider"], "kind">; session: Pick<NativeExecutionInput["session"], "normalizedSessionId"> } };
 
 /** The delivered crash decision chooses B, never a filename or an incoming wake. The saved
  * provider session predates B; its presence isn't an accepted turn. Require B's own failed
@@ -108,23 +111,16 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
 /** Fork: a person's Stop ended the start of the run before this one, before there was a session. Its Runner stopped in order: it was told
  * to open the conversation, to drain and to suspend, and nothing else. The conversation is as the run before it left it. Require that very
  * run, directly before this one, on the same Runner, lease and session, without a turn, an event of work or a result. */
-async function stoppedStartIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId || typeof live.runId !== "string") return null;
   const { companyId, agentId, issueId } = execution.binding, runId = live.runId;
-  const [before] = await db.select({ run: heartbeatRuns, phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
-    leaseOwner: nativeRunFinalizations.leaseOwner }).from(heartbeatRuns)
+  const [before] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
       ne(heartbeatRuns.id, execution.binding.runId))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (!before || before.run.id !== runId || !personStoppedStart(before.run) || before.run.resultJson?.providerStartEndedByStop !== true
-    || before.run.runtimeMode !== "native" || before.run.driverKind !== "pi_rpc"
-    || before.run.nativeSessionId !== prior.normalizedSessionId || before.run.runnerInstanceId !== prior.runnerInstanceId
-    || before.phase !== "terminal_failure" || before.resultId || before.leaseOwner) return null;
-  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
-  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
-    eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
-  if (event || result) return null;
+  if (before?.id !== runId) return null;
+  const stopped = await startEndedByStop(db, { companyId, agentId, issueId, normalizedSessionId: prior.normalizedSessionId, runId });
+  if (!stopped || stopped.runnerInstanceId !== prior.runnerInstanceId) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor) return null;
   const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
@@ -148,7 +144,7 @@ async function stoppedStartIdentity({ db, execution }: Run, prior: DurableRecove
 /** Fork: another server than the one that ran the conversation's last turn asks the sandbox how that turn's Runner ended. Since then a start that
  * a person's Stop ended has put its own state there, and the asked one lies in its archive. Returns that archived state, or null. */
 export async function stateBeforeStoppedStart(input: { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string;
-  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: Run }): Promise<Record<string, unknown> | null> {
+  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: RunName }): Promise<Record<string, unknown> | null> {
   const prior = Object.fromEntries(fields.map(key => [key, input.prior[key]])) as Record<(typeof fields)[number], string>;
   if (input.live.runId === prior.runId || input.live.lifecycle !== "suspended" || !await stoppedStartIdentity(input.current, prior, input.live)) return null;
   const archived = posix.join(posix.dirname(input.stateDirectory), "authority-epochs", `epoch-${keyOf(prior)}`, "runner-state.json");

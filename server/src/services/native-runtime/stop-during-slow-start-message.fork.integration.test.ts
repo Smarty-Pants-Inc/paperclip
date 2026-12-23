@@ -2,11 +2,13 @@
 // one database share the work, as in production: the Stop is pressed on the one that starts Pi, or on the other. Real routes, queue, PostgreSQL,
 // executor, Runner and sandbox files; the provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { authUsers, companyMemberships, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { authUsers, companyMemberships, environmentLeases, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
@@ -117,6 +119,59 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     if (who === "the other server") { const end = endWork; endWork = async () => {}; await end(); } else await second!.endSharing();
     expect(await heardOnce("Only April, please.", "the same")).toBe(who);
   }, 400_000);
+
+  // After an update a server takes the message that has neither the conversation's files nor those of the stopped start. What it knows is in the
+  // database and in the sandbox. The first run answers: none fails on the way.
+  const outcome = async () => (await t.runs()).map(run => run.status);
+  boxIt.each([["was started after the Stop", "at once"], ["was started after the Stop", "when all has ended"], ["ran already when it was pressed", "at once"],
+    ["ran already when it was pressed", "when all has ended"]] as const)("goes on in the same conversation when a server without files takes the message: it %s, the message comes %s", async (since, when) => {
+    await slowStart("the same", "is whole");
+    const early = since.startsWith("ran") ? await t.otherServer({ sharesWork: true }) : null;
+    await as(t.owner).stop();
+    if (when === "at once") await as(t.owner).write("Only April, please.");
+    const end = endWork;
+    endWork = async () => {};
+    await end();
+    const other = early ?? await t.otherServer({ sharesWork: true });
+    if (when !== "at once") { await allEnded(); void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined); }
+    expect(await heardOnce("Only April, please.", "the same")).toBe("the other server");
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+  }, 500_000);
+
+  /** The sandbox of the stopped start is stopped, and nothing holds the task any more. */
+  const allEnded = () => expect.poll(async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, slow))).some(lease => lease.cleanupStatus === "success")
+    && !(await t.holds()).some(hold => ["active", "escalated"].includes(hold.status)), { timeout: 120_000, interval: 250 }).toBe(true).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
+
+  // The database alone is no proof, and neither is the sandbox. Without both a new conversation answers, in the first run.
+  boxIt.each(["the database doesn't say that the start did nothing", "the Runner's state in the sandbox isn't what that start left"])("begins a new conversation on a server without files when %s", async what => {
+    await slowStart("the same", "is whole");
+    const noNote = what.startsWith("the database");
+    if (noNote) {
+      await t.db.execute(sql`create function no_note() returns trigger language plpgsql as $$ begin raise exception 'the note is refused'; end $$`);
+      await t.db.execute(sql`create trigger no_note before update on heartbeat_runs for each row when (new.result_json ? 'providerStartEndedByStop') execute function no_note()`);
+    }
+    try {
+      await as(t.owner).stop();
+      const end = endWork;
+      endWork = async () => {};
+      await end();
+      const other = await t.otherServer({ sharesWork: true });
+      await allEnded();
+      if (!noNote) for (const box of t.boxes.values()) {
+        const files = box.outside("/box"), states = (await readdir(files, { recursive: true })).filter(name => /\/sessions\/[0-9a-f]{64}\/runner\/runner-state\.json$/.test(name));
+        expect(states).toHaveLength(1);
+        const path = join(files, states[0]!), state = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+        expect(state).toMatchObject({ runId: slow, lifecycle: "suspended" });
+        await writeFile(path, JSON.stringify({ ...state, lastControllerCommandSeq: Number(state.lastControllerCommandSeq) + 1 }));
+      }
+      void t.say("Only April, please.", {}, other.wakeup).catch(() => undefined);
+      await heardOnce("Only April, please.", "a new");
+      expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
+    } finally {
+      await t.db.execute(sql`drop trigger if exists no_note on heartbeat_runs`);
+      await t.db.execute(sql`drop function if exists no_note()`);
+    }
+  }, 500_000);
 
   boxIt("goes on in the same conversation after two such Stops in a row", async () => {
     await slowStart("another", "is whole");

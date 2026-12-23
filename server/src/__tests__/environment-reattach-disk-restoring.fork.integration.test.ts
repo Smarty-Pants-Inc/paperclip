@@ -57,4 +57,6 @@ it.each([
     sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "box-1", ...(diskRestoring ? { diskRestoring } : {}) } }) as never;
   expect(piStartWaitsForDisk(target(true), kind ? { kind } : undefined)).toBe(waits);
   expect(piStartWaitsForDisk(target(), kind ? { kind } : undefined)).toBe(false);
+  // The run was taken up again, and its Runner is then replaced: that start alone would count as the run's first.
+  expect(piStartWaitsForDisk(target(true), { kind: "bootstrap_incomplete" }, true)).toBe(false);
 });
