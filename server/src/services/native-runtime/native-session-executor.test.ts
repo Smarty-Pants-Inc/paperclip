@@ -12991,6 +12991,10 @@ describe("native session same-turn steering", () => {
     await expect(steering).resolves.toEqual({ turnId: "provider-turn-1" });
     expect(steer).toHaveBeenCalledOnce();
     expect(forgetSignIns).toHaveBeenCalledOnce();
+    forgetSignIns.mockRejectedValueOnce(new Error("the sandbox did not confirm"));
+    await expect(steerNativeSession({ runId: execution.binding.runId, message: "From a third person.", correlationId: "queued-comment-3" }))
+      .rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+    expect(steer, "the message stays in line").toHaveBeenCalledOnce();
     state.release?.();
     await running;
   });
@@ -17032,6 +17036,9 @@ describe("native warm session supervision", () => {
         firstBroker: true, secondBroker: true, projectless: false, local, brokerReady,
         firstMode: "managed", secondMode: "managed", managedGitHub: true,
       }))),
+      // Fork: the sandbox does not confirm that it forgot the sign-in held for the first run; the second must not get it.
+      { firstBroker: true, secondBroker: true, projectless: false, local: false, forgets: false,
+        firstMode: "managed", secondMode: "managed", managedGitHub: true },
       ...[
         { firstBroker: false, secondBroker: false },
         { firstBroker: false, secondBroker: true },
@@ -17101,6 +17108,7 @@ describe("native warm session supervision", () => {
       secondDuplex: false,
       instructionFiles: false,
       loseBridge: false,
+      forgets: true,
       ...scenario,
     })),
   )(
@@ -17121,6 +17129,7 @@ describe("native warm session supervision", () => {
       secondDuplex,
       instructionFiles,
       loseBridge,
+      forgets,
     }) => {
       let brokerLost = false;
       const activate = githubAccess.activate.mockReset().mockImplementation(() => vi.fn());
@@ -17133,6 +17142,7 @@ describe("native warm session supervision", () => {
           duplexRequested: creation === 1 ? firstDuplex : secondDuplex,
           activate,
           stop,
+          forgetSignIns: async () => { if (!forgets) throw new Error("the sandbox did not confirm"); },
         };
       });
       const replacesProvider =
@@ -17140,7 +17150,7 @@ describe("native warm session supervision", () => {
         (!managedGitHub && (firstBroker || secondBroker)) ||
         firstMode !== secondMode ||
         firstNetwork !== secondNetwork ||
-        firstDuplex !== secondDuplex || loseBridge;
+        firstDuplex !== secondDuplex || loseBridge || !forgets;
       const stateBase = await mkdtemp(
         join(tmpdir(), "paperclip-runnerd-warm-authority-"),
       );

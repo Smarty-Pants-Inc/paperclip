@@ -17220,6 +17220,10 @@ async function executePaperclipNativeSessionAttempt(
     void prestartedWakePromise.catch(() => undefined);
   };
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
+    // Fork: this run may act for someone else. A sandbox that does not confirm that it forgot the GitHub sign-in of the run before is not
+    // taken up again: a new session continues the conversation.
+    const heldAccess = warmNativeSessions.get(warmSessionId)?.githubAccess;
+    const signInForgotten = await (heldAccess?.forgetSignIns?.() ?? Promise.resolve()).then(() => true, () => false);
     const entry = warmNativeSessions.get(warmSessionId);
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     let usedCachedEntryDescription = false;
@@ -17234,6 +17238,7 @@ async function executePaperclipNativeSessionAttempt(
       !canReuseNativeProcess(input, entry.processConfigDigest) ||
       Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input) ||
       entry.githubAccess?.ready === false ||
+      (!signInForgotten && entry.githubAccess === heldAccess) ||
       (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget))
     ) : true;
     const previousWarmApps = entry?.warmAttachState?.assignedMcpHandle.forInitialAuthority;
@@ -18875,7 +18880,9 @@ async function executePaperclipNativeSessionAttempt(
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
                   claim: { leaseOwner, generation: controllerGeneration },
-                  forgetGitHubSignIns: async () => { await githubAccess?.forgetSignIns(); } };
+                  forgetGitHubSignIns: async () => { await githubAccess?.forgetSignIns().catch(() => {
+                    throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The sandbox did not confirm that it forgot the GitHub sign-in.");
+                  }); } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.

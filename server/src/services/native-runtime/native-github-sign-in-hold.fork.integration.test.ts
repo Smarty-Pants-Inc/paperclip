@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { afterEach, describe, expect, it } from "vitest";
-import { createNativeGitHubAccess, gitHubSignInHoldMs } from "./native-github-access.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createNativeGitHubAccess, GitHubSignInNotForgotten, gitHubSignInHoldMs } from "./native-github-access.js";
 
 const scope = { companyId: "company-a", agentId: "agent-a", issueId: "task-a" };
 const HOLD_MS = 4_000;
@@ -192,14 +192,70 @@ describe("a GitHub sign-in held in the sandbox for a moment", () => {
     expect(Date.now() - from).toBeLessThan(1_000);
   }, 60_000);
 
-  it("is waited out when the sandbox cannot be told to forget it", async () => {
-    let who = "for-the-first";
-    const b = await box({ signInHoldMs: HOLD_MS, answer: () => own(who), refuse: script => script.includes("held-epoch") });
-    b.access.activate({ ...scope, runId: "run-1" });
-    expect(await b.api()).toBe("for-the-first");
-    who = "for-the-second";
+  it("lets nothing follow until the sandbox has confirmed, also after the time is over", async () => {
+    let answers = false;
+    const b = await box({ signInHoldMs: HOLD_MS, answer: ({ runId }) => own(runId), refuse: script => !answers && script.includes("held-epoch") });
+    const release = b.access.activate({ ...scope, runId: "run-1" });
+    expect(await b.api()).toBe("run-1");
+    await sleep(HOLD_MS + 200);
+    // Four messages that wait together share the three tries.
+    const refused = await Promise.allSettled(Array.from({ length: 4 }, () => b.access.forgetSignIns()));
+    expect(refused.map(one => one.status === "rejected" && one.reason instanceof GitHubSignInNotForgotten)).toEqual([true, true, true, true]);
+    expect(b.forgets()).toBe(3);
+    release();
+    b.access.pause();
+    b.access.activate({ ...scope, runId: "run-2" });
+    await expect(b.access.queueCleared).rejects.toBeInstanceOf(GitHubSignInNotForgotten);
+    answers = true;
     await b.access.forgetSignIns();
-    expect(await b.api()).toBe("for-the-second");
+    expect(await b.api()).toBe("run-2");
+  }, 60_000);
+
+  it("is asked for again after one failed try", async () => {
+    let fails = 1;
+    const b = await box({ signInHoldMs: 30_000, answer: ({ runId }) => own(runId), refuse: script => script.includes("held-epoch") && fails-- > 0 });
+    const release = b.access.activate({ ...scope, runId: "run-1" });
+    expect(await b.api()).toBe("run-1");
+    release();
+    b.access.pause();
+    b.access.activate({ ...scope, runId: "run-2" });
+    await b.access.queueCleared;
+    expect(b.forgets()).toBe(2);
+    expect(await b.api()).toBe("run-2");
+  }, 60_000);
+
+  it("is forgotten in a slow sandbox too, which confirms the first try while the second is under way", async () => {
+    const b = await box({ signInHoldMs: 30_000, answer: ({ runId }) => own(runId), before: script => script.includes("held-epoch") ? sleep(6_500).then(() => {}) : undefined });
+    const release = b.access.activate({ ...scope, runId: "run-1" });
+    expect(await b.api()).toBe("run-1");
+    release();
+    const from = performance.now();
+    b.access.activate({ ...scope, runId: "run-2" });
+    await b.access.queueCleared;
+    expect(performance.now() - from).toBeLessThan(10_000);
+    expect(b.forgets()).toBe(2);
+    expect(await b.api()).toBe("run-2");
+  }, 60_000);
+
+  it("is still held when it was handed out while the sandbox was forgetting an earlier one, whatever the server's clock says", async () => {
+    let letGo = () => {}, slowOnce = true, who = "first";
+    const confirmation = new Promise<void>(resolve => { letGo = resolve; });
+    const b = await box({ signInHoldMs: 30_000, answer: ({ repository }) => own(`${who}-${repository}`), before: script => {
+      if (!script.includes("held-epoch") || !slowOnce) return undefined;
+      slowOnce = false;
+      return confirmation;
+    } });
+    b.access.activate({ ...scope, runId: "run-1" });
+    expect(await b.api()).toBe("first-acme/one");
+    const forgetting = b.access.forgetSignIns();
+    const back = vi.spyOn(Date, "now").mockImplementation(() => performance.timeOrigin + performance.now() - 3_600_000);
+    try { expect(await b.api("acme/two")).toBe("first-acme/two"); } finally { back.mockRestore(); }
+    letGo();
+    await forgetting;
+    who = "second";
+    await b.access.forgetSignIns();
+    expect(b.forgets()).toBe(2);
+    expect(await b.api("acme/two")).toBe("second-acme/two");
   }, 60_000);
 
   it("is in no file of the sandbox", async () => {
