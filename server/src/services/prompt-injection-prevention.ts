@@ -376,6 +376,8 @@ export function promptInjectionPreventionService(db: Db, options: {
       await tx.insert(budgetReservations).values({ companyId: context.companyId, promptInjectionInvocationId: invocation.id, agentId: current.agentId,
         projectId: current.projectId, amountCents: unitsToCents(amount), providerStartedAt: invocation.startedAt });
       await queueBudgetEvaluation(tx, { companyId: context.companyId, agentId: current.agentId, projectId: current.projectId });
+      // A stop during the writes must roll back the hold before the next caller can see it.
+      signal?.throwIfAborted();
       return { invocation };
     }, { isolationLevel: "read committed" });
     if (admission.reason) return { status: "unavailable", reason: admission.reason };

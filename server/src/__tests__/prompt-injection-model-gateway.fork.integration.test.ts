@@ -9,7 +9,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb,
+import { agents, authUsers, budgetEvaluationWork, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb,
   principalPermissionGrants, promptInjectionInvocations, toolCallEvents, toolConnections, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -251,6 +251,16 @@ async function oneInLine(tx: Transaction) {
     const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
       where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`);
     expect(row!.waiting).toBe(1);
+  }, { timeout: 8_000 });
+}
+
+async function waitForReservationQueue(tx: Transaction, companyId: string, count: number) {
+  const lock = `budget_reservation:${companyId}`;
+  await vi.waitFor(async () => {
+    const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
+      where locktype = 'advisory' and not granted and objsubid = 1
+      and (classid::bigint << 32 | objid::bigint) = hashtextextended(${lock}, 0)`);
+    expect(row!.waiting).toBe(count);
   }, { timeout: 8_000 });
 }
 
@@ -564,12 +574,7 @@ describe("prompt injection checks through a model gateway", () => {
           const lock = `budget_reservation:${companyId}`;
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`);
           followers.resolve();
-          await vi.waitFor(async () => {
-            const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
-              where locktype = 'advisory' and not granted and objsubid = 1
-              and (classid::bigint << 32 | objid::bigint) = hashtextextended(${lock}, 0)`);
-            expect(row!.waiting).toBe(5);
-          }, { timeout: 8_000 });
+          await waitForReservationQueue(tx, companyId, 5);
         });
       });
     } finally {
@@ -631,17 +636,51 @@ describe("prompt injection checks through a model gateway", () => {
     expect(await traces(companyId)).toEqual(firstOnly);
   }, 30_000);
 
+  it("leaves the last cent for a live call when a read stops during the invocation insert", async () => {
+    const source = await reader();
+    const { companyId } = source;
+    const read = await resourceReader(source);
+    await setBudget(companyId);
+    const caller = new AbortController();
+    let stopped: Promise<string> | undefined;
+    let live: Promise<string> | undefined;
+    price = 0.01;
+    try {
+      await db.transaction(async tx => {
+        // Hold up the insert, not the reads. Queue the live call behind the stopped
+        // read's reservation lock so it sees the very next admission decision.
+        await tx.execute(sql`lock table prompt_injection_invocations in share mode`);
+        stopped = read(caller.signal);
+        await oneInLine(tx);
+        caller.abort();
+        live = source.read(FALSE_ALARM);
+        await waitForReservationQueue(tx, companyId, 1);
+      });
+      expect(await stopped).toBe("AbortError");
+      expect({ live: await live, ...await traces(companyId) }).toEqual({
+        live: "read", requests: 1, invocations: 1, holds: ["settled"], charges: [1],
+      });
+      // Only the live call's reservation and charge queued budget work.
+      expect(await db.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, companyId))).toHaveLength(2);
+    } finally {
+      await Promise.allSettled([stopped, live]);
+      price = null;
+    }
+  }, 30_000);
+
   it.each([
-    ["on during a wait", "AbortError"], ["off", RESOURCE_TEXT], ["not set up", RESOURCE_TEXT],
+    ["on during a wait", "AbortError"], ["on with a missing connection", "AbortError"],
+    ["off", RESOURCE_TEXT], ["not set up", RESOURCE_TEXT],
   ] as const)("ends a read that stops while its settings load, with the checks %s, as '%s'", async (checks, ending) => {
     const source = await reader();
     const { app, companyId, binding, url } = source;
     const read = await resourceReader(source);
     if (checks === "off") await request(app).put(url).send({ ...binding, enabled: false, model: MODEL }).expect(200);
     else if (checks === "not set up") await request(app).put(url).send({ enabled: false, connectionId: null, grantId: null, model: MODEL }).expect(200);
+    else if (checks === "on with a missing connection") await deleteConnection(companyId, binding.connectionId);
     else await rateLimit(source.read, "120");
     const before = await traces(companyId);
-    expect(before.requests).toBe(ending === "AbortError" ? 1 : 0);
+    expect(before.requests).toBe(checks === "on during a wait" ? 1 : 0);
     const caller = new AbortController();
     let stopped: Promise<string> | undefined;
     await db.transaction(async tx => {

@@ -60,9 +60,12 @@ in memory by company, connection, grant and model, for OpenRouter and gateways.
 
 Each classification makes at most one provider request, with a 10-second deadline
 that cancels the request. Client disconnects and existing active-run cancellation
-signals also cancel classification; a stopped caller does not receive a regex
-fallback result. Approved actions retain their own lifetime after the originating
-run ends. The complete serialized request body, including policy, input, model,
+signals also cancel classification; a caller that stops during classification
+gets no regex fallback. If a read finds the checks off or not set up when it
+starts, it behaves as usual even if its caller stops meanwhile. Approved actions
+retain their own lifetime after the originating run ends.
+
+The complete serialized request body, including policy, input, model,
 and API options, must fit in 256 KiB; larger inputs use built-in detection without
 truncating a prefix for the model. Output is capped at 4,096 tokens, including model reasoning. Caller
 cancellation propagates after accounting settlement. Existing argument checks,
