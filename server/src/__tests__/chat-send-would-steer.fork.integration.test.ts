@@ -105,7 +105,7 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
       authorType: "user" as const, authorUserId: f.userId, body: `opening ${index}`, createdAt: new Date(Date.now() - 90_000 + index) })));
     // A run the two-message opening batch woke, which has already replied once: a later Send still joins it.
     await ctx.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
-      wakeCommentId: a, wakeCommentIds: [a, b], carriedQuestionCommentIds: [a, b] } }).where(eq(heartbeatRuns.id, f.runId));
+      wakeCommentId: b, wakeCommentIds: [a, b], carriedQuestionCommentIds: [a, b] }, driverKind: "pi_rpc" }).where(eq(heartbeatRuns.id, f.runId));
     await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
       authorAgentId: f.agentId, createdByRunId: f.runId, body: "On the first one: done.", createdAt: new Date(Date.now() - 30_000) });
     const observed = await readThenSend(f);
