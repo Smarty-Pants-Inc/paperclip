@@ -42,6 +42,25 @@ export function lastStartedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date> {
 }
 
 /**
+ * Whether a run of the query came after `runId`: it started later. A late event of an earlier run does not make it a
+ * follower. While either has not ended and has no claim record, the one made later came after.
+ */
+export function cameAfter(runId: string): SQL<boolean> {
+  const own = sql.raw("own");
+  return sql<boolean>`(select case when ${heartbeatRuns}.finished_at is not null and coalesce(${lastClaimAt(own)}, own.finished_at) is not null
+      then ${lastStartedAt()} > ${lastStartedAt(own)}
+      else (${heartbeatRuns}.created_at, ${heartbeatRuns}.id) > (own.created_at, own.id) end
+    from ${heartbeatRuns} own where own.company_id = ${heartbeatRuns}.company_id and own.id = ${runId}::uuid)`;
+}
+
+/** A run made after `runId` that has not ended or left no record of its work. Its place is unknown, so it still counts as the newer one. */
+export function openedAfterMade(runId: string): SQL<boolean> {
+  return sql<boolean>`((${heartbeatRuns}.created_at, ${heartbeatRuns}.id) > (select made.created_at, made.id from ${heartbeatRuns} made
+    where made.company_id = ${heartbeatRuns}.company_id and made.id = ${runId}::uuid)
+    and (${heartbeatRuns}.finished_at is null or ${recordedWorkAt()} is null))`;
+}
+
+/**
  * Whether `otherRunId` worked after `runId`. With `ownTurn`, only a turn that `runId` itself delivered counts: a run that
  * has delivered none begins now, after everything that has ended. Compared in SQL: a Date drops the microseconds.
  */
@@ -54,5 +73,12 @@ export async function workedAfter(db: Pick<Db, "select">, input: {
     sql`${lastWorkedAt()} > coalesce((select ${input.ownTurn ? lastDeliveredTurnAt(own) : lastWorkedAt(own)} from ${heartbeatRuns} own
       where own.company_id = ${input.companyId}::uuid and own.id = ${input.runId}::uuid),
       ${sql.raw(input.ownTurn ? "'infinity'" : "'-infinity'")}::timestamptz)`)).limit(1);
+  return other !== undefined;
+}
+
+/** `cameAfter` for two known runs. */
+export async function startedAfter(db: Pick<Db, "select">, input: { companyId: string; runId: string; otherRunId: string }): Promise<boolean> {
+  const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.otherRunId), cameAfter(input.runId))).limit(1);
   return other !== undefined;
 }
