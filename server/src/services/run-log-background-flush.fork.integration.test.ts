@@ -9,6 +9,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setInterval as cadence } from "node:timers/promises";
@@ -128,8 +130,9 @@ async function startRun(options: { chat?: boolean; tenant?: { companyId: string;
       sourceSeq: sent, sourceKind: "runner", runId, normalizedSessionId: binding.sessionId, turnId: "turn-1", itemId: "item-1",
       priority: 2, emittedAt: new Date().toISOString(), ...shape } as PrpEvent;
   };
-  async function controller(settings: { backgroundMs?: number; deaf?: boolean; others?: Array<typeof binding> } = {}) {
+  async function controller(settings: { backgroundMs?: number; endpoint?: string; deaf?: boolean; others?: Array<typeof binding> } = {}) {
     const child = startProcess("run-log-controller.fork.ts", {
+      ...(settings.endpoint ? { PAPERCLIP_STORAGE_S3_ENDPOINT: settings.endpoint } : {}),
       ...(settings.backgroundMs === undefined ? {} : { PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS: String(settings.backgroundMs) }),
       RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, chat: options.chat, deaf: settings.deaf, others: settings.others }),
     });
@@ -166,6 +169,27 @@ async function startRun(options: { chat?: boolean; tenant?: { companyId: string;
   return { runId, issueId, binding, event, controller };
 }
 
+/** A gate on the real HTTP path. Pass every byte through; the test can hold a
+ * publication until the intended input or page has actually arrived. */
+async function gateUploads(runId: string, beforePut: (head: boolean) => Promise<void>) {
+  const proxy = createServer(async (req, res) => {
+    const target = new URL(req.url!, objects.endpoint);
+    if (req.method === "PUT" && target.pathname.includes(`/${runId}/`)) {
+      await beforePut(target.pathname.endsWith("/head.json"));
+    }
+    const upstream = request(target, { method: req.method, headers: req.headers }, reply => {
+      res.writeHead(reply.statusCode!, reply.headers);
+      reply.pipe(res);
+    });
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  onTestFinished(() => { proxy.close(); proxy.closeAllConnections(); });
+  return `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+}
+
 /** What a person reads: the run's log, through the server's own route. */
 async function readLog(runId: string) {
   let content = "", offset = 0;
@@ -189,12 +213,12 @@ const committedRows = (runId: string) => db.select({ seq: heartbeatRunEvents.sou
   .where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
 
 /** A page on the run's task, or an older client, which never names the runs it shows and receives them all. */
-async function openPage(runId: string, options: { older?: boolean; company?: string } = {}) {
+async function openPage(runId: string, options: { older?: boolean; company?: string; renewOnResync?: boolean } = {}) {
   const socket = new WebSocket(`${apiUrl.replace("http:", "ws:")}/api/companies/${options.company ?? companyId}/events/ws`,
     { headers: { origin: apiUrl, cookie } });
   onTestFinished(() => { socket.terminate(); });
   await once(socket, "open");
-  const seen: Array<{ type: string; payload?: { runId?: string; seq?: number; chunk?: string; truncated?: boolean } }> = [];
+  const seen: Array<{ type: string; revision?: number; payload?: { runId?: string; seq?: number; chunk?: string; truncated?: boolean } }> = [];
   const waiting = new Set<() => void>();
   socket.on("message", data => { seen.push(JSON.parse(String(data)) as typeof seen[number]); for (const wake of [...waiting]) wake(); });
   socket.on("close", () => { for (const wake of [...waiting]) wake(); });
@@ -212,13 +236,26 @@ async function openPage(runId: string, options: { older?: boolean; company?: str
   });
   const openedAt = Date.now();
   let revision = 0;
-  const show = (runIds: string[]) => socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: ++revision, runIds }));
+  let interests: string[] = [];
+  const show = (runIds: string[]) => {
+    interests = runIds;
+    socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: ++revision, runIds }));
+  };
+  // A current page renews its interests on a delivery gap. Only actual live
+  // pieces count towards progress, never a history read or a subscription.
+  if (options.renewOnResync) socket.on("message", () => {
+    if (seen.at(-1)?.type === "live.resync") show(interests);
+  });
   if (!options.older) {
     socket.send(JSON.stringify({ type: "live.hello", version: 1, capabilities: ["run-interests"] }));
     show([runId]);
     await until(() => seen.find(message => message.type === "live.subscribed"));
   }
   return { openedAt, until, show,
+    async sync() {
+      show(interests);
+      await until(() => seen.find(m => m.type === "live.subscribed" && m.revision === revision));
+    },
     row: (of: string, seq: number) => seen.find(message => message.type === "heartbeat.run.event"
       && message.payload?.runId === of && message.payload.seq === seq),
     logPieces: (of = runId) => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === of) };
@@ -647,6 +684,124 @@ describe("the log of a run that nobody watches", () => {
     const off = await play(), on = await play(LONG_MS);
     console.info("first new text", { off, on });
     expect(on.ticks).toBeLessThanOrEqual(off.ticks + 2);
+  }, 180_000);
+
+  it("shows new text to a joining page while the same run keeps filling uploads", async () => {
+    async function play(backgroundMs?: number) {
+      const run = await startRun(), clock = await startRun();
+      // This load keeps a full segment arriving during each upload. If the
+      // input falls behind on a busy host, keep the publication open for it.
+      let sent = 0, streaming = false, need = 0, resume: (() => void) | undefined;
+      let arrived!: () => void, release!: () => void;
+      const uploading = new Promise<void>(resolve => { arrived = resolve; });
+      const joined = new Promise<void>(resolve => { release = resolve; });
+      const endpoint = await gateUploads(run.runId, async head => {
+        if (!streaming) return;
+        if (!head) {
+          need ||= sent + 132; // 132 * 8,000 > 1 MiB
+          arrived();
+        } else if (need) {
+          await joined;
+          if (streaming && sent < need) await new Promise<void>(resolve => { resume = resolve; });
+          need = 0;
+          resume = undefined;
+        }
+      });
+      const controller = await clock.controller({ backgroundMs, endpoint, others: [run.binding] });
+      const send = (shape: Shape) => controller.tell({ do: "event", event: run.event(shape) });
+      objects.slowDown(run.runId, 500);
+      await send(text("first"));
+      await controller.tell({ do: "line", text: "tick\n" });
+      await objects.published(clock.runId, publication => publication.end > 0);
+
+      const piece = { eventType: "item.delta", payload: { kind: "agentMessage", text: "x".repeat(8_000) } };
+      sent = 1;
+      streaming = true;
+      const pump = (async () => {
+        for await (const _ of cadence(10)) {
+          if (!streaming) break;
+          await send(piece);
+          if (++sent >= need) resume?.();
+        }
+      })();
+      async function observe() {
+        // Join during an upload, not just after a publication when the writer may be idle.
+        await uploading;
+        await controller.emit(text("witness"));
+        const page = await openPage(run.runId, { renewOnResync: true });
+        page.show([run.runId, clock.runId]);
+        // A piece sent before the controller hears the watch would give a false pass.
+        // The other run's marker on this socket fences that notification.
+        if (backgroundMs) await page.until(() => page.logPieces(clock.runId).find(p => p.payload?.chunk === ""));
+        const through = sent + 1; // also exclude an input already in flight
+        let end = objects.publications(run.runId).at(-1)?.end ?? 0;
+        release();
+        // Count actual publications, not seconds on the host. Keep feeding through
+        // both the current and next upload, then three more and a socket fence.
+        for (let i = 0; i < 5; i++) {
+          end = (await objects.published(run.runId, publication => publication.end > end)).end;
+        }
+        await page.sync();
+        const fresh = page.logPieces().filter(p => p.payload?.chunk && p.payload.seq! > through);
+        return { through, sent, firstFresh: fresh[0]?.payload?.seq, fresh: fresh.length };
+      }
+      try {
+        return await Promise.race([observe(), pump.then(() => { throw new Error("stream ended early"); })]);
+      } finally {
+        streaming = false;
+        release();
+        resume?.();
+        await pump;
+        await controller.finish(true);
+      }
+    }
+    const off = await play(), on = await play(LONG_MS);
+    console.info("joining a continuous stream", JSON.stringify({ off, on }));
+    expect(off.fresh).toBeGreaterThan(0);
+    expect(on.fresh).toBeGreaterThan(0);
+  }, 240_000);
+
+  it("makes a joining page reread the entire upload even with nothing waiting behind it", async () => {
+    async function play(backgroundMs?: number) {
+      const run = await startRun(), witness = await startRun();
+      // Hold just the publication PUT at the wire, after the initial writer claim.
+      // Nothing else is sent to this run until the page has read it twice.
+      let armed = false, arrived!: () => void, release!: () => void;
+      const uploading = new Promise<void>(resolve => { arrived = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      const endpoint = await gateUploads(run.runId, async head => {
+        if (!armed || !head) return;
+        armed = false;
+        arrived();
+        await resume;
+      });
+      onTestFinished(release);
+      const controller = await run.controller({ backgroundMs, endpoint, others: [witness.binding] });
+      armed = true;
+      const batch = Array.from({ length: 10 }, (_, i) => text(`${i}:${"y".repeat(30_000)}`));
+      for (const piece of batch) await controller.emit(piece);
+      await uploading;
+      await controller.tell({ do: "event", event: witness.event(text("witness")) });
+      const page = await openPage(run.runId);
+      const delivered = page.until(() => page.logPieces().find(p => p.payload?.seq === batch.length
+        && (backgroundMs ? p.payload.chunk === "" && p.payload.truncated : p.payload.chunk)))
+        .then(async () => ({ published: objects.publications(run.runId).length, log: await readLog(run.runId) }));
+      page.show([run.runId, witness.runId]);
+      // With the setting on, see the watch reach this controller before releasing
+      // the PUT. Unset sends the actual text after storage instead of a marker.
+      if (backgroundMs) await page.until(() => page.logPieces(witness.runId).find(p => p.payload?.chunk === ""));
+      const first = await readLog(run.runId);
+      release();
+      const { published, log } = await delivered;
+      console.info("joining an active upload", { backgroundMs, first: first.events.length, published, refreshed: log.events.length });
+      expect(first.events).toHaveLength(0);
+      expect(published).toBe(1);
+      expect(log.events.map(event => event.sourceSeq)).toEqual(batch.map((_, i) => i + 1));
+      expect(log.events.map(event => event.payload)).toEqual(batch.map(piece => piece.payload));
+      await controller.finish(true);
+    }
+    await play();
+    await play(LONG_MS);
   }, 180_000);
 
   it("asks a late page to reread quiet output after the write, even without another piece", async () => {
