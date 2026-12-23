@@ -74,12 +74,16 @@ import { isRequestHeld, retryInstructionText, statusSentences, unshownStatusText
 
 type QueueAction = "steer" | "interrupt" | "discard" | null;
 
+function canReorder(entries: IssueQueuedCommentEntry[]) {
+  return !entries.some(entry => entry.source?.kind === "interaction");
+}
+
 export function reorderQueuedMessageEntries(
   entries: IssueQueuedCommentEntry[],
   activeId: string,
   overId: string,
 ) {
-  if (entries.some((entry) => entry.source?.kind === "interaction")) return null;
+  if (!canReorder(entries)) return null;
   const from = entries.findIndex((entry) => entry.comment.id === activeId);
   const to = entries.findIndex((entry) => entry.comment.id === overId);
   if (from < 0 || to < 0 || from === to) return null;
@@ -280,8 +284,9 @@ export type QueuedRowActions = {
   busy: boolean;
   /** Resolves to null when it is done or already under way, else to the words the message shows. */
   run: (commentId: string, action: "steer" | "interrupt" | "discard") => Promise<string | null>;
-  /** Puts the message before the one above it. Null when the strip would not let it be dragged there. */
-  moveUp: (commentId: string) => (() => Promise<string | null>) | null;
+  /** Puts the message before the one above it (-1), or after the one below it (1). Null when the strip would not let it
+   * be dragged there. */
+  move: (commentId: string, by: -1 | 1) => (() => Promise<string | null>) | null;
   /** While the opt-in timer runs for this message: when it goes into the running reply, and how the person keeps it back. */
   countdown: (commentId: string) => { deadline: number; cancel: () => void } | null;
 };
@@ -829,11 +834,11 @@ function TaskChatQueuedMessageQueue({
     }
   }
 
-  /** Fork: what dragging a row up by one does, for a message in the log. */
-  async function moveRowUp(commentId: string): Promise<string | null> {
+  /** Fork: what dragging a row by one place does, for a message in the log. */
+  async function moveRow(commentId: string, by: -1 | 1): Promise<string | null> {
     const { queueId, revision, entries: current } = latestQueue.current;
-    const above = current[current.findIndex(entry => entry.comment.id === commentId) - 1];
-    const next = above && reorderQueuedMessageEntries(current, commentId, above.comment.id);
+    const other = current[current.findIndex(entry => entry.comment.id === commentId) + by];
+    const next = other && reorderQueuedMessageEntries(current, commentId, other.comment.id);
     if (!queueId || !next || reordering || pending) return "Not possible right now. The order is as before.";
     setReordering(true);
     setVisibleError(null);
@@ -982,8 +987,8 @@ function TaskChatQueuedMessageQueue({
 
   const runRowActionRef = useRef(runRowAction);
   runRowActionRef.current = runRowAction;
-  const moveRowUpRef = useRef(moveRowUp);
-  moveRowUpRef.current = moveRowUp;
+  const moveRowRef = useRef(moveRow);
+  moveRowRef.current = moveRow;
   const rowActionsBusy = Boolean(pending || reordering);
   const canInterrupt = Boolean(onInterrupt);
   useLayoutEffect(() => onRowActions?.({
@@ -994,9 +999,11 @@ function TaskChatQueuedMessageQueue({
       return entry ? queuedMessageDeliveryAction({ queue, entry, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply,
         countingDown: autoSteerDeadlines.has(commentId), canInterrupt }) : null;
     },
-    moveUp: commentId => {
-      const above = queue.entries[queue.entries.findIndex(({ comment }) => comment.id === commentId) - 1];
-      return queue.queueId && above && reorderQueuedMessageEntries(queue.entries, commentId, above.comment.id) ? () => moveRowUpRef.current(commentId) : null;
+    move: (commentId, by) => {
+      // Don't build a reordered copy for every action on every message. Move only on selection.
+      const index = queue.entries.findIndex(({ comment }) => comment.id === commentId);
+      return queue.queueId && index >= 0 && queue.entries[index + by] && canReorder(queue.entries)
+        ? () => moveRowRef.current(commentId, by) : null;
     },
     countdown: commentId => {
       const deadline = autoSteerDeadlines.get(commentId);

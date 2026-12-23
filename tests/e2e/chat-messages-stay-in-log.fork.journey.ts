@@ -1,10 +1,28 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { json, send, setup } from "./agent-chat.shared";
 
 test.setTimeout(150_000);
 
 const log = (page: Page) => page.getByTestId("task-chat-scroller");
 const tray = (page: Page) => page.getByTestId("task-chat-queued-messages");
+/** A waiting message's actions are in its menu; the menus stand in the order their messages are drawn. */
+const menus = (page: Page) => page.getByRole("button", { name: "Message actions" });
+async function choose(page: Page, menu: Locator, item: string | RegExp) {
+  await menu.click();
+  await page.getByRole("menuitem", { name: item }).click();
+}
+/** What each waiting message offers, from the top. */
+async function offered(page: Page) {
+  const all: string[][] = [];
+  for (let index = 0; index < await menus(page).count(); index += 1) {
+    await menus(page).nth(index).click();
+    all.push(await page.getByRole("menuitem").allInnerTexts());
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menuitem")).toHaveCount(0);
+  }
+  return all;
+}
+const painted = (page: Page) => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
 /** Keeps every place a text was drawn in, frame by frame: "log", "tray", "none" once it had been drawn, "twice", or "out of order". */
 async function watchPlaces(page: Page, texts: string[]) {
   await page.evaluate(texts => {
@@ -85,11 +103,8 @@ test("a waiting message can be edited and deleted where it stands, and a file st
     await send(page, "Never mind the room.");
     await expect(log(page).getByText("Never mind the room.")).toBeVisible({ timeout: 5_000 });
 
-    const edit = page.getByRole("button", { name: "Edit message" });
-    const remove = page.getByRole("button", { name: "Delete message" });
-    await expect(edit).toHaveCount(2, { timeout: 20_000 });
-    await log(page).getByText("Book the small room.").hover();
-    await edit.first().click();
+    await expect(menus(page)).toHaveCount(2, { timeout: 20_000 });
+    await choose(page, menus(page).first(), "Edit message");
     const box = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
     await expect(box).toContainText("Book the small room.");
     await box.press("ControlOrMeta+a");
@@ -99,14 +114,13 @@ test("a waiting message can be edited and deleted where it stands, and a file st
     await expect(log(page).getByText("Book the large room.")).toBeVisible({ timeout: 20_000 });
     await expect(log(page).getByText("Book the small room.")).toHaveCount(0);
 
-    await log(page).getByText("Never mind the room.").hover();
     const chat = await json(await request.get(f.chatPath));
     const stored = async () => {
       const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
       return queue.entries.map((entry: { comment: { body: string } }) => entry.comment.body);
     };
     expect(await stored()).toEqual(["Book the large room.", "Never mind the room."]);
-    await remove.last().click();
+    await choose(page, menus(page).last(), "Delete message");
     await expect(log(page).getByText("Never mind the room.")).toHaveCount(0, { timeout: 20_000 });
     // The server let go of it as well, so it stays gone, and the other one still waits.
     await expect.poll(stored).toEqual(["Book the large room."]);
@@ -146,7 +160,7 @@ for (const width of [393, 1280]) {
       expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
       await inOrder(page, texts);
       await expect(tray(page)).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(0);
+      await expect(menus(page)).toHaveCount(0);
       await page.reload();
       await expect(log(page).getByText(texts[1]!, { exact: true })).toBeVisible({ timeout: 30_000 });
       await inOrder(page, texts);
@@ -215,49 +229,52 @@ for (const width of [393, 1280]) test(`a waiting message can be moved before the
     await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
     const [first, second, third] = ["Sent first.", "Sent second.", "Sent third."] as const;
     for (const text of [first, second, third]) await send(page, text);
-    const up = page.getByRole("button", { name: "Move message up" });
-    await expect(up, "the first one has no place above it").toHaveCount(2, { timeout: 20_000 });
+    await expect(menus(page)).toHaveCount(3, { timeout: 20_000 });
+    expect((await offered(page)).map(items => [items.includes("Move earlier"), items.includes("Move later")]),
+      "the first one has no place above it, the last none below it").toEqual([[false, true], [true, true], [true, false]]);
     const chat = await json(await request.get(f.chatPath));
     const stored = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries
       .map((entry: { comment: { body: string } }) => entry.comment.body);
     const drawn = () => drawnTexts(page, [first, second, third]);
-    // The page shows the new place at once, before the server has answered.
+    // The page keeps the server's order until the server has answered.
     const order = /\/api\/issues\/[^/]+\/queued-comments\/order$/;
     let answer = () => {};
     const answered = new Promise<void>(resolve => { answer = resolve; });
     await page.route(order, async route => { await answered; await route.continue(); });
-    if (width > 500) await log(page).getByText(third).hover();
-    await up.last().click();
-    await expect.poll(drawn).toEqual([first, third, second]);
+    await choose(page, menus(page).last(), "Move earlier");
+    await painted(page);
+    expect(await drawn(), "not moved before the server has it").toEqual([first, second, third]);
     expect(await stored(), "the server has not been asked yet").toEqual([first, second, third]);
     answer();
     await expect.poll(stored).toEqual([first, third, second]);
+    await expect.poll(drawn).toEqual([first, third, second]);
     await page.unroute(order);
-    await expect(up.first()).toBeEnabled();
-    expect(await drawn()).toEqual([first, third, second]);
     // A move that fails says so, and the message stands where it stood.
     await page.route(order, route => route.abort());
-    if (width > 500) await log(page).getByText(third).hover();
-    await up.first().click();
+    await choose(page, menus(page).nth(1), "Move earlier");
     await expect(page.getByRole("alert").filter({ hasText: "Couldn’t move it. The order is as before." })).toBeVisible();
     await expect.poll(drawn).toEqual([first, third, second]);
     await page.unroute(order);
-    if (width > 500) await log(page).getByText(third).hover();
-    await up.first().click();
+    await choose(page, menus(page).nth(1), "Move earlier");
     await expect.poll(stored).toEqual([third, first, second]);
     await expect.poll(drawn).toEqual([third, first, second]);
+    await choose(page, menus(page).first(), "Move later");
+    await expect.poll(stored).toEqual([first, third, second]);
+    await expect.poll(drawn).toEqual([first, third, second]);
+    await choose(page, menus(page).nth(1), "Move earlier");
+    await expect.poll(drawn).toEqual([third, first, second]);
     await page.reload();
-    await expect(up).toHaveCount(2, { timeout: 30_000 });
+    await expect(menus(page)).toHaveCount(3, { timeout: 30_000 });
     await inOrder(page, [third, first, second]);
     // The one on top is now the one that can be answered next.
-    await expect(page.getByRole("button", { name: "Stop this reply and answer this message now" })).toHaveCount(1);
+    expect((await offered(page)).map(items => items.includes("Stop this reply and answer this message now"))).toEqual([true, false, false]);
   } finally {
     await f.restore();
   }
 });
 
-// With a /new among the waiting messages the server names them all, also those behind it. A move shows at once there too.
-test("a waiting message moves at once also while messages wait behind a new session", async ({ page, request }) => {
+// With a /new among the waiting messages the server names them all, also those behind it. A move there shows the server's order too.
+test("a waiting message moves once the server has it, also while messages wait behind a new session", async ({ page, request }) => {
   const f = await setup(request);
   try {
     await page.goto(f.route);
@@ -271,20 +288,18 @@ test("a waiting message moves at once also while messages wait behind a new sess
     const bodies = new Map<string, string>((await json(await request.get(`/api/issues/${chat.id}/comments`))).map((c: { id: string; body: string }) => [c.id, c.body]));
     const stored = async () => ((await queue()).waitingCommentIds as string[]).map(id => bodies.get(id)!).filter(body => body !== "/new");
     const drawn = () => drawnTexts(page, [first, second, third, after]);
-    const up = page.getByRole("button", { name: "Move message up" });
-    await expect(up).toHaveCount(2, { timeout: 20_000 });
+    await expect(menus(page)).toHaveCount(3, { timeout: 20_000 });
     const order = /\/api\/issues\/[^/]+\/queued-comments\/order$/;
     let answer = () => {};
     const answered = new Promise<void>(resolve => { answer = resolve; });
     await page.route(order, async route => { await answered; await route.continue(); });
-    await log(page).getByText(third).hover();
-    await up.last().click();
-    await expect.poll(drawn).toEqual([first, third, second, after]);
+    await choose(page, menus(page).last(), "Move earlier");
+    await painted(page);
+    expect(await drawn(), "not moved before the server has it").toEqual([first, second, third, after]);
     expect(await stored(), "the server has not been asked yet").toEqual([first, second, third, after]);
     answer();
     await expect.poll(stored).toEqual([first, third, second, after]);
-    await expect(up.first()).toBeEnabled();
-    expect(await drawn()).toEqual([first, third, second, after]);
+    await expect.poll(drawn).toEqual([first, third, second, after]);
   } finally {
     await f.restore();
   }
@@ -298,7 +313,7 @@ test("waiting messages stand in the order the server delivers them", async ({ pa
     await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
     const texts = ["Sent first.", "Sent second.", "Sent third."];
     for (const text of texts) await send(page, text);
-    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(3, { timeout: 20_000 });
+    await expect(menus(page)).toHaveCount(3, { timeout: 20_000 });
     await inOrder(page, texts);
     const chat = await json(await request.get(f.chatPath));
     const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
@@ -307,13 +322,12 @@ test("waiting messages stand in the order the server delivers them", async ({ pa
       queueId: queue.queueId, revision: queue.revision, orderedCommentIds: [...ids].reverse(),
     } }));
     await page.reload();
-    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(3, { timeout: 30_000 });
+    await expect(menus(page)).toHaveCount(3, { timeout: 30_000 });
     const served = [...texts].reverse();
     await inOrder(page, served);
     // Delivery changes the bubble, not its place: the first one is answered now, the others still wait.
     const places = await watchPlaces(page, served);
-    await log(page).getByText(served[0]!, { exact: true }).hover();
-    await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
+    await choose(page, menus(page).first(), "Stop this reply and answer this message now");
     const handingOver = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).executionWait?.reason === "interrupt_handoff";
     await expect.poll(handingOver, { timeout: 20_000 }).toBe(true);
     await page.waitForTimeout(3_000);

@@ -6887,15 +6887,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       const countdown = queuedRowActions.countdown(item.id);
       return {
-        always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
-          : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
-          onSend={() => run(item.id, "interrupt")} /> : undefined,
-        onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
-          onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
-          onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
-          onMoveUp={(onReorderQueuedComments && queuedRowActions.moveUp(item.id)) || undefined}
-          onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
-          onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />,
+        always: <>
+          {countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
+            : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
+              onSend={() => run(item.id, "interrupt")} /> : null}
+          <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
+            onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
+            onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
+            onMoveUp={(onReorderQueuedComments && queuedRowActions.move(item.id, -1)) || undefined}
+            onMoveDown={(onReorderQueuedComments && queuedRowActions.move(item.id, 1)) || undefined}
+            onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
+            onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />
+        </>,
       };
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,

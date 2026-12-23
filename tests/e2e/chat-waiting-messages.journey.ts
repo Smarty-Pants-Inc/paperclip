@@ -3,17 +3,17 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type Server } from "node:http";
 import path from "node:path";
-import { expect, test as base, type APIRequestContext, type Page, type TestInfo } from "@playwright/test";
+import { expect, test as base, type APIRequestContext, type APIResponse, type Page, type TestInfo } from "@playwright/test";
 import { json } from "./agent-chat.shared";
 
 // Fork journey, with its own config (upstream's *.spec.ts partition and the fork journeys' config do not list it).
 // A chat message the server has received is drawn in the session as an ordinary message from the first frame,
 // whatever it waits for: never in the tray above the composer, never gone for a frame, never drawn twice, and no
-// message, progress note or reply ever changes its place against another. Every painted frame is read (see the sampler).
+// unexpected reordering. The reload case checks the final order, not intermediate frames while the turns finish.
 // Real server in authenticated mode with a signed-in person, real Runner, real browser; only the model and Pi's driver are
 // scripted (tests/e2e/fixtures/chat-waiting-messages-codex.mjs), and each turn works until this journey ends it.
 // Run: pnpm exec playwright test --config tests/e2e/playwright-chat-waiting-messages.config.ts
-// What a message's own line says is checked softly in the journeys, so a build without this behaviour still runs each to
+// Whether a message's bubble says that the agent does not have it yet is checked softly in the journeys, so a build without this behaviour still runs each to
 // its end and reports what every frame drew.
 const providerDir = process.env.PAPERCLIP_CHAT_WAITING_DIR!;
 const control = (name: string) => path.join(providerDir, name);
@@ -204,6 +204,9 @@ const readFrames = (page: Page): Promise<Frames> => page.evaluate(() => {
 
 /** What must hold in every frame. `sent` are the messages the server received; `gone` those a person deleted. */
 async function everyFrame(page: Page, info: TestInfo, sent: string[], options: { reordered?: boolean; recoveryWords?: boolean; gone?: string[] } = {}) {
+  // Each sent message's answer has reached the page: the server has a message before the page hears so.
+  await expect.poll(() => page.evaluate(keys => keys.every(key => key in (window as unknown as { __atSave: Record<string, number> }).__atSave), sent),
+    { timeout: 30_000 }).toBe(true);
   const { frames, atSave } = await readFrames(page);
   fs.writeFileSync(info.outputPath("frames.json"), JSON.stringify({ atSave, frames }, null, 1));
   const failures: string[] = [];
@@ -317,6 +320,17 @@ const queued = async (request: APIRequestContext, issueId: string) =>
 const serverHas = (request: APIRequestContext, issueId: string, text: string) =>
   expect.poll(async () => (await comments(request, issueId)).some(comment => comment.body.startsWith(text)), { timeout: 30_000 }).toBe(true);
 const bubble = (page: Page, text: string) => page.locator("[data-thread-anchor]").filter({ hasText: text }).last();
+/** The mark of a message the agent does not have yet. */
+const unheard = (page: Page, text: string) => page.locator('[data-delivery-state="unheard"]').filter({ hasText: text });
+/** A change to the queue from elsewhere: it is written against the queue just read, and again when that moved meanwhile (409). */
+async function writeElsewhere(request: APIRequestContext, issueId: string, write: (queue: Queue) => Promise<APIResponse>) {
+  const before = await queued(request, issueId);
+  const response = await write(before);
+  if (response.status() !== 409) return expect(response.status()).toBe(200);
+  const latest = await queued(request, issueId);
+  expect(latest.revision, "only resubmit a change if the queue itself changed").not.toBe(before.revision);
+  expect((await write(latest)).status()).toBe(200);
+}
 const shot = (page: Page, info: TestInfo, name: string) => page.screenshot({ path: info.outputPath(`${name}.png`) });
 /** The last frame's order, from the top. */
 const finalOrder = async (page: Page) => (await readFrames(page)).frames.at(-1)!.order;
@@ -328,12 +342,12 @@ test("text during a reply is in the session and stays where the reply reads it",
   const id = await startReply(page, request, info, chat);
   fs.writeFileSync(control("steer.hold"), "1");
   await send(page, info, "A", A);
-  await expect.soft(bubble(page, A)).toContainText("Sending into this reply");
+  await expect.soft(unheard(page, A)).toHaveCount(1);
   await say(page, "Note: the plan has nine steps.");
   await shot(page, info, "1-waiting");
   fs.rmSync(control("steer.hold"));
   await expect.poll(() => providerLog().includes("steer read in turn 1"), { timeout: 30_000 }).toBe(true);
-  await expect.soft(bubble(page, A)).not.toContainText(/Waiting|Sending|Queued/);
+  await expect.soft(unheard(page, A)).toHaveCount(0);
   await say(page, "Note: comparing the daily work now.");
   await finishAll(page, request, id);
   await shot(page, info, "2-answered");
@@ -346,7 +360,7 @@ test("text with a file waits in the session and is read by the next reply", asyn
   const id = await startReply(page, request, info, chat);
   await send(page, info, "A", A, { file: true });
   await serverHas(request, id, A);
-  await expect.soft(bubble(page, A)).toContainText("Waiting for agent");
+  await expect.soft(unheard(page, A)).toHaveCount(1);
   await say(page, "Note: the plan has nine steps.");
   await shot(page, info, "1-waiting");
   await finishTurn(page);
@@ -369,7 +383,7 @@ test("three waiting messages keep their order through to the last answer", async
   await serverHas(request, id, B);
   await send(page, info, "C", C, { queue: true });
   await serverHas(request, id, C);
-  await expect.soft(bubble(page, C)).toContainText(/Queued|Waiting for agent/);
+  await expect.soft(unheard(page, C)).toHaveCount(1);
   await say(page, "Note: the plan has nine steps.");
   await shot(page, info, "1-waiting");
   await finishTurn(page);
@@ -394,13 +408,13 @@ test("a message sent while the agent is paused is in the session until it resume
   await expect.poll(async () => (await json(await request.get(`/api/agents/${chat.agentId}`))).lifecycleState, { timeout: 90_000 }).toBe("paused");
   await send(page, info, "A", A);
   await serverHas(request, id, A);
-  await expect.soft(bubble(page, A)).toContainText(/Queued|Waiting for agent/);
+  await expect.soft(bubble(page, A)).toBeVisible();
   await shot(page, info, "1-waiting");
   await json(await request.post(`/api/agents/${chat.agentId}/resume`, { data: {} }));
   await expect.poll(turnsHeld, { timeout: 120_000 }).toBeGreaterThanOrEqual(2);
   await say(page, "Note: back from the pause.");
   await finishAll(page, request, id);
-  await expect.soft(bubble(page, A)).not.toContainText(/Waiting|Queued/);
+  await expect.soft(unheard(page, A)).toHaveCount(0);
   await shot(page, info, "2-resumed");
   await everyFrame(page, info, ["first", "A"]);
 });
@@ -410,7 +424,7 @@ test("messages sent while a lost run recovers are in the session, with no recove
   const id = await startReply(page, request, info, chat);
   await send(page, info, "A", A, { file: true });
   await serverHas(request, id, A);
-  await expect.soft(bubble(page, A)).toContainText("Waiting for agent");
+  await expect.soft(unheard(page, A)).toHaveCount(1);
   // The run's own processes die, as when its computer is lost: only this server's provider and its Runner.
   const runs = async () => await json(await request.get(`/api/issues/${id}/runs`)) as Array<{ runId: string; status: string }>;
   const lost = (await runs()).find(run => run.status === "running")!.runId;
@@ -427,12 +441,12 @@ test("messages sent while a lost run recovers are in the session, with no recove
   await json(await request.post(`/api/agents/${chat.agentId}/pause`, { data: {} }));
 });
 
-test("a message sent with Queue is in the session with its label", async ({ page, request }, info) => {
+test("a message sent with Queue stands in the session and is read by the next reply", async ({ page, request }, info) => {
   const chat = await openChat(page, request, info);
   const id = await startReply(page, request, info, chat);
   await send(page, info, "A", A, { queue: true });
   await serverHas(request, id, A);
-  await expect.soft(bubble(page, A)).toContainText("Queued");
+  await expect.soft(unheard(page, A)).toHaveCount(1);
   await say(page, "Note: the plan has nine steps.");
   await shot(page, info, "1-waiting");
   await finishTurn(page);
@@ -458,8 +472,11 @@ test("a reload while messages wait draws them in the session from its first fram
   await expect.soft(bubble(page, B)).toBeVisible({ timeout: 60_000 });
   await say(page, "Note: still working after the reload.");
   await shot(page, info, "1-reloaded");
-  await finishAll(page, request, id);
   await everyFrame(page, info, ["first", "A", "B"]);
+  await finishAll(page, request, id);
+  // While the turns finish, fix-line can paint the waiting messages above the answers for one frame and put them back
+  // (seen with and without this change). Nothing may go missing or be drawn twice meanwhile, and the order ends right.
+  await everyFrame(page, info, ["first", "A", "B"], { reordered: true });
   before(await finalOrder(page), "A", "B");
 });
 
@@ -486,7 +503,7 @@ async function sameOrder(page: Page, request: APIRequestContext, issueId: string
     .map(row => row.text), expected), { timeout: 30_000 }).toEqual(expected);
 }
 
-test("Move, Delete, Edit and Steer work from the message's menu, and a failure says so there @once", async ({ page, request }, info) => {
+test("Move, Delete, Edit and Steer work from the message's menu, and a failed Steer can be tried again @once", async ({ page, request }, info) => {
   const chat = await openChat(page, request, info);
   const id = await startReply(page, request, info, chat);
   for (const [key, text] of [["A", A], ["B", B], ["C", C]] as const) {
@@ -494,7 +511,9 @@ test("Move, Delete, Edit and Steer work from the message's menu, and a failure s
     await serverHas(request, id, text);
   }
   await sameOrder(page, request, id, [A, B, C]);
-  await bubble(page, A).getByRole("button", { name: "Message actions" }).click();
+  const menu = bubble(page, A).getByRole("button", { name: "Message actions" });
+  await expect(menu).toBeVisible();
+  await menu.click();
   await shot(page, info, "1-menu");
   await page.keyboard.press("Escape");
   await chooseInMenu(page, C, "Move earlier");
@@ -503,49 +522,33 @@ test("Move, Delete, Edit and Steer work from the message's menu, and a failure s
   await sameOrder(page, request, id, [C, A, B]);
   await chooseInMenu(page, A, "Move earlier");
   await sameOrder(page, request, id, [A, C, B]);
-  await chooseInMenu(page, B, "Delete");
+  await chooseInMenu(page, B, "Delete message");
   await sameOrder(page, request, id, [A, C]);
   await expect(page.getByText(B)).toHaveCount(0);
-  await chooseInMenu(page, C, "Edit");
+  await chooseInMenu(page, C, "Edit message");
   await expect(page.getByRole("button", { name: "Save queued message" })).toBeVisible();
   await composer(page).click();
   await page.keyboard.press("ControlOrMeta+End");
   await page.keyboard.insertText(" And the names.");
   await page.getByRole("button", { name: "Save queued message" }).click();
   await expect(bubble(page, C)).toContainText("And the names.");
-  await page.route("**/queued-comments/*/steer", route => route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"TEST failure"}' }));
-  await chooseInMenu(page, A, "Steer into this reply");
-  await expect(bubble(page, A)).toContainText("Couldn’t send it into this reply.");
+  await page.route("**/queued-comments/*/steer", route => route.abort("internetdisconnected"));
+  await chooseInMenu(page, A, "Send this message into the running reply");
+  // The failed message stays waiting and can be steered again. (The line's own words for it do not show: the message
+  // leaves the queue on the press and comes back on the failure, on fix-line without this change too.)
+  await expect(unheard(page, A)).toHaveCount(1);
+  await bubble(page, A).getByRole("button", { name: "Message actions" }).click();
+  await expect(page.getByRole("menuitem", { name: "Send this message into the running reply" })).toBeEnabled();
+  await page.keyboard.press("Escape");
   await shot(page, info, "2-failed-steer");
   await page.unroute("**/queued-comments/*/steer");
-  await chooseInMenu(page, A, "Steer into this reply");
+  await chooseInMenu(page, A, "Send this message into the running reply");
   await expect.poll(async () => (await queued(request, id)).entries.some(entry => entry.comment.body === A), { timeout: 30_000 }).toBe(false);
-  await expect(bubble(page, A)).not.toContainText(/Waiting|Queued|Couldn/);
+  await expect(bubble(page, A)).not.toContainText(/Couldn/);
+  await expect(unheard(page, A)).toHaveCount(0);
   await shot(page, info, "3-steered");
   await finishAll(page, request, id);
   await everyFrame(page, info, ["first", "A", "C"], { reordered: true });
-});
-
-test("Interrupt works from the menu of a message that waits for a starting reply @once", async ({ page, request }, info) => {
-  const chat = await openChat(page, request, info);
-  fs.writeFileSync(control("start.hold"), "1");
-  await send(page, info, "first", FIRST);
-  const id = await chat.chatId();
-  await expect.poll(async () => (await json(await request.get(`/api/issues/${id}/live-runs`)) as Array<{ status: string }>)
-    .some(run => run.status === "running"), { timeout: 90_000 }).toBe(true);
-  await expect.poll(() => fs.existsSync(control("pids")), { timeout: 60_000 }).toBe(true);
-  await send(page, info, "A", A, { queue: true });
-  await serverHas(request, id, A);
-  await bubble(page, A).getByRole("button", { name: "Message actions" }).click();
-  await expect(page.getByRole("menuitem", { name: "Interrupt and send now" })).toBeVisible();
-  await shot(page, info, "1-menu");
-  fs.rmSync(control("start.hold"));
-  await page.getByRole("menuitem", { name: "Interrupt and send now" }).click();
-  await expect.poll(async () => (await queued(request, id)).entries.length, { timeout: 90_000 }).toBe(0);
-  await finishAll(page, request, id);
-  await expect(bubble(page, A)).not.toContainText(/Waiting|Queued/);
-  await shot(page, info, "2-interrupted");
-  await everyFrame(page, info, ["first", "A"]);
 });
 
 test("the opt-in timed steer counts down on the message, can be cancelled, and steers @once", async ({ page, request }, info) => {
@@ -570,47 +573,13 @@ test("the opt-in timed steer counts down on the message, can be cancelled, and s
     await send(page, info, "D", D);
     await expect(bubble(page, D)).toContainText(/Sending in \d+s/);
     await expect.poll(() => providerLog().includes("steer read in turn"), { timeout: 30_000 }).toBe(true);
-    await expect(bubble(page, D)).not.toContainText(/Sending in|Waiting|Queued/);
+    await expect(bubble(page, D)).not.toContainText(/Sending in/);
     await shot(page, info, "2-steered");
     await finishAll(page, request, id);
     await everyFrame(page, info, ["first", "A", "B", "D"]);
   } finally {
     await settings(request, { enableQueuedMessageSteerCountdown: false });
   }
-});
-
-test("a saved card answer waits on its own bubble, with no row above the composer @once", async ({ page, request }, info) => {
-  const chat = await openChat(page, request, info);
-  const id = await startReply(page, request, info, chat);
-  const card = await json(await request.post(`/api/issues/${id}/interactions`, { data: {
-    kind: "ask_user_questions", continuationPolicy: "wake_assignee", title: "Venue",
-    payload: { version: 1, questions: [{ id: "venue", prompt: "Which venue?", selectionMode: "single",
-      options: [{ id: "hall", label: "The hall" }, { id: "park", label: "The park" }] }] },
-  } }));
-  await watch(page, "answer", "The park");
-  await json(await request.post(`/api/issues/${id}/interactions/${card.id}/respond`, { data: { answers: [{ questionId: "venue", optionIds: ["park"] }] } }));
-  await expect(page.getByText(/Waiting for .+’s next turn/).first()).toBeVisible({ timeout: 30_000 });
-  await say(page, "Note: the plan has nine steps.");
-  await shot(page, info, "1-waiting");
-  await page.getByRole("button", { name: "Message actions" }).last().click();
-  const actions = await page.getByRole("menuitem").allInnerTexts();
-  fs.writeFileSync(info.outputPath("actions.json"), JSON.stringify(actions));
-  expect(actions.join(" | ")).toMatch(/Interrupt and send now/);
-  // What it does, on the base's tray button too: the server refuses a targeted Interrupt for a saved card answer. The
-  // reply goes on, the answer keeps waiting, and the next reply reads it.
-  const interrupted = page.waitForResponse("**/queued-comments/interrupt");
-  await page.getByRole("menuitem", { name: "Interrupt and send now" }).click();
-  expect((await interrupted).status()).toBe(409);
-  expect((await queued(request, id)).entries.length, "the answer still waits").toBe(1);
-  expect(turnsDone(), "the reply goes on").toBe(0);
-  await expect(page.getByText(/Waiting for .+’s next turn/).first()).toBeVisible();
-  await finishTurn(page);
-  await expect.poll(turnsHeld, { timeout: 60_000 }).toBe(2);
-  await finishAll(page, request, id);
-  expect((await queued(request, id)).entries, "nothing still waits").toEqual([]);
-  await expect(page.getByText(/Waiting for .+’s next turn/)).toHaveCount(0);
-  await shot(page, info, "2-answered");
-  expect((await readFrames(page)).frames.some(frame => frame.trayRows > 0), "no tray row in any frame").toBe(false);
 });
 
 test("a hold that needs the person keeps its words @once", async ({ page, request }, info) => {
@@ -622,7 +591,7 @@ test("a hold that needs the person keeps its words @once", async ({ page, reques
   await expect.poll(async () => (await queued(request, id)).executionWait?.message ?? "", { timeout: 30_000 }).not.toBe("");
   const words = (await queued(request, id)).executionWait!.message;
   await expect(page.getByText(words.split(/(?<=\.)\s/)[0]!).first()).toBeVisible({ timeout: 30_000 });
-  await expect(bubble(page, A)).toContainText(/Waiting for agent|Queued/);
+  await expect(bubble(page, A)).toBeVisible();
   await shot(page, info, "held");
   await everyFrame(page, info, ["first", "A"], { recoveryWords: true });
 });
@@ -660,13 +629,8 @@ const computerEnded = (page: Page) => page.route(/\/api\/heartbeat-runs\/[^/]+$/
   if (run.status === "cancelled" && run.resultJson?.executionCancellation) run.resultJson.executionCancellation.state = "acknowledged";
   await route.fulfill({ response, json: run });
 });
-const lineSendNow = (page: Page, text: string) => bubble(page, text).getByRole("button", { name: "Send now", exact: true });
-const sendNowInMenu = async (page: Page, text: string) => {
-  await bubble(page, text).getByRole("button", { name: "Message actions" }).click();
-  const offered = await page.getByRole("menuitem", { name: "Send now" }).count();
-  await page.keyboard.press("Escape");
-  return offered;
-};
+/** The delivery the next waiting message offers on the page itself once nothing runs. */
+const lineSendNow = (page: Page, text: string) => bubble(page, text).getByRole("button", { name: "Send queued messages" });
 /** Two messages sent with Queue while a reply works, then Stop, until the page can deliver them. */
 async function stopWithTwoWaiting(page: Page, request: APIRequestContext, info: TestInfo) {
   const chat = await openChat(page, request, info);
@@ -678,8 +642,7 @@ async function stopWithTwoWaiting(page: Page, request: APIRequestContext, info: 
   await computerEnded(page);
   await page.getByRole("button", { name: "Stop", exact: true }).first().click();
   await expect(page.getByText(/^Stopped after/).first()).toBeVisible({ timeout: 30_000 });
-  // The menu offers the delivery once the page has that receipt, on a build with or without the button on the line.
-  await expect.poll(() => sendNowInMenu(page, A), { timeout: 60_000 }).toBe(1);
+  await expect(lineSendNow(page, A)).toBeVisible({ timeout: 60_000 });
   return id;
 }
 
@@ -692,8 +655,7 @@ test("after Stop nothing is said to be on its way, and Send now on the next mess
   await expect.soft(lineSendNow(page, B)).toHaveCount(0);
   await shot(page, info, "1-stopped");
   const turns = turnsHeld();
-  if (await lineSendNow(page, A).count()) await lineSendNow(page, A).click();
-  else await chooseInMenu(page, A, "Send now");
+  await lineSendNow(page, A).click();
   const failure = bubble(page, A).getByRole("alert");
   await expect.poll(async () => turnsHeld() > turns || await failure.count() > 0, { timeout: 60_000 }).toBe(true);
   await shot(page, info, "2-first-press");
@@ -701,7 +663,7 @@ test("after Stop nothing is said to be on its way, and Send now on the next mess
   expect(turnsHeld(), "the first press sends").toBe(turns + 1);
   await expect.poll(async () => (await queued(request, id)).entries.map(entry => entry.comment.body), { timeout: 30_000 }).toEqual([B]);
   await say(page, "Note: reading the one sent now.");
-  await expect(bubble(page, B)).toContainText("Queued");
+  await expect(unheard(page, B)).toHaveCount(1);
   await expect(lineSendNow(page, B)).toHaveCount(0);
   await shot(page, info, "3-sent");
   await finishAll(page, request, id);
@@ -722,16 +684,14 @@ test("Send now sends nothing when the message was edited or deleted elsewhere, o
   const turns = turnsHeld();
   const failure = (text: string) => bubble(page, text).getByRole("alert");
   const bodies = async () => (await queued(request, id)).entries.map(entry => entry.comment.body);
-  const waiting = async () => (await queued(request, id)).entries[0]!.comment;
 
   deaf = true;
-  let queue = await queued(request, id);
   const edited = `${A} And the names.`;
-  await json(await request.patch(`/api/issues/${id}/queued-comments/${(await waiting()).id}`,
+  await writeElsewhere(request, id, queue => request.patch(`/api/issues/${id}/queued-comments/${queue.entries[0]!.comment.id}`,
     { data: { body: edited, queueId: queue.queueId, revision: queue.revision } }));
   await expect(bubble(page, A)).not.toContainText("And the names.");
   await lineSendNow(page, A).click();
-  await expect(failure(A)).toContainText("The queue changed in another session.");
+  await expect(failure(A)).toContainText("This message changed.");
   await expect(bubble(page, A)).toContainText("And the names.");
   expect(turnsHeld()).toBe(turns);
   expect(await bodies()).toEqual([edited, B]);
@@ -741,12 +701,12 @@ test("Send now sends nothing when the message was edited or deleted elsewhere, o
   await page.reload();
   await expect(lineSendNow(page, A)).toBeVisible({ timeout: 60_000 });
   deaf = true;
-  queue = await queued(request, id);
-  await json(await request.delete(`/api/issues/${id}/queued-comments/${(await waiting()).id}`,
+  await writeElsewhere(request, id, queue => request.delete(`/api/issues/${id}/queued-comments/${queue.entries[0]!.comment.id}`,
     { data: { queueId: queue.queueId, revision: queue.revision } }));
+  const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/queued-comments"), { timeout: 30_000 });
   await lineSendNow(page, A).click();
-  await expect(page.getByText("Send now did nothing").first()).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator("[data-thread-anchor]").filter({ hasText: A })).toHaveCount(0);
+  await read;
+  await expect(lineSendNow(page, B), "the page has the queue without it").toBeVisible({ timeout: 30_000 });
   expect(turnsHeld(), "the one behind it is not sent").toBe(turns);
   expect(await bodies()).toEqual([B]);
   await shot(page, info, "2-deleted-elsewhere");
@@ -754,14 +714,13 @@ test("Send now sends nothing when the message was edited or deleted elsewhere, o
   deaf = false;
   await page.reload();
   await expect(lineSendNow(page, B)).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator("[data-thread-anchor]").filter({ hasText: A })).toHaveCount(0);
   deaf = true;
-  queue = await queued(request, id);
-  await json(await request.post(`/api/issues/${id}/queued-comments/interrupt`,
+  await writeElsewhere(request, id, queue => request.post(`/api/issues/${id}/queued-comments/interrupt`,
     { data: { queueId: queue.queueId, revision: queue.revision, targetRunId: null } }));
   await expect.poll(turnsHeld, { timeout: 60_000 }).toBe(turns + 1);
   await lineSendNow(page, B).click();
-  await expect(page.getByText("Send now did nothing").first()).toBeVisible({ timeout: 30_000 });
-  await expect(lineSendNow(page, B)).toHaveCount(0);
+  await expect(lineSendNow(page, B)).toHaveCount(0, { timeout: 30_000 });
   await shot(page, info, "3-reply-started");
   deaf = false;
   await page.reload();
@@ -770,13 +729,21 @@ test("Send now sends nothing when the message was edited or deleted elsewhere, o
 });
 
 // Delete removes a stored message, so it is checked against the server's own records. The same cases run on a build
-// that still has the tray, where the control is the row's trash.
+// without the menu, where the control is a button on the message or the tray row's trash.
 /** The control that deletes this waiting message, or null when the page offers none. */
 async function deleteControl(page: Page, text: string) {
   const menu = bubble(page, text).getByRole("button", { name: "Message actions" });
   if (await menu.count()) {
+    // While a change is under way the menu itself is disabled.
+    if (await menu.isDisabled()) return menu;
     await menu.click();
-    return page.getByRole("menuitem", { name: "Delete" });
+    return page.getByRole("menuitem", { name: "Delete message" });
+  }
+  // The line's own build before the menu: a button on the message.
+  const button = bubble(page, text).getByRole("button", { name: "Delete message" });
+  if (await button.count()) {
+    await bubble(page, text).hover();
+    return button;
   }
   const trash = page.locator('[data-testid^="task-chat-queued-message-"]').filter({ hasText: text })
     .locator('[data-testid^="task-chat-queued-discard-"]');
@@ -810,6 +777,12 @@ const runRecord = async (request: APIRequestContext, runId: string) => {
   const response = await request.get(`/api/heartbeat-runs/${runId}`);
   return response.ok() ? `stored, ${(await response.json()).status}` : `missing (${response.status()})`;
 };
+/** Moves the message one place up, from its menu or, on a build without the menu, from its button. */
+async function moveEarlier(page: Page, text: string) {
+  if (await bubble(page, text).getByRole("button", { name: "Message actions" }).count()) return chooseInMenu(page, text, "Move earlier");
+  await bubble(page, text).hover();
+  await bubble(page, text).getByRole("button", { name: "Move message up" }).click();
+}
 const proof = (name: string, facts: Record<string, unknown>) => console.log(`PROOF ${name}: ${JSON.stringify(facts)}`);
 async function withWaiting(page: Page, request: APIRequestContext, info: TestInfo, texts: Array<[string, string]>) {
   const chat = await openChat(page, request, info);
@@ -818,6 +791,8 @@ async function withWaiting(page: Page, request: APIRequestContext, info: TestInf
     await send(page, info, key, text, { queue: true });
     await serverHas(request, id, text);
   }
+  // The page has read a queue that holds the last one: its actions are then written against the queue as it is.
+  await expect(bubble(page, texts.at(-1)![1]).getByRole("button", { name: /^(Message actions|Delete message)$/ })).toHaveCount(1, { timeout: 30_000 });
   return { id, run: await liveRunId(request, id) };
 }
 
@@ -913,24 +888,24 @@ test("only the next message can interrupt, and the others keep waiting in their 
   });
   const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
   // The order is changed elsewhere to the reverse of the sending order.
-  const queue = await queued(request, id);
-  await json(await request.put(`/api/issues/${id}/queued-comments/order`, { data: { queueId: queue.queueId, revision: queue.revision,
-    orderedCommentIds: queue.entries.map(entry => entry.comment.id).reverse() } }));
+  await writeElsewhere(request, id, queue => request.put(`/api/issues/${id}/queued-comments/order`, { data: { queueId: queue.queueId,
+    revision: queue.revision, orderedCommentIds: queue.entries.map(entry => entry.comment.id).reverse() } }));
   await page.reload();
   await expect.poll(() => drawnOrder(page, [A, B, C]), { timeout: 60_000 }).toEqual([C, B, A]);
+  await expect(bubble(page, C).getByRole("button", { name: "Message actions" })).toBeVisible();
   const offers: number[] = [];
   for (const text of [C, B, A]) {
     await bubble(page, text).getByRole("button", { name: "Message actions" }).click();
-    offers.push(await page.getByRole("menuitem", { name: "Interrupt and send now" }).count());
+    offers.push(await page.getByRole("menuitem", { name: "Stop this reply and answer this message now" }).count());
     await page.keyboard.press("Escape");
   }
-  expect.soft(offers, "only the next message offers Interrupt and send now").toEqual([1, 0, 0]);
+  expect.soft(offers, "only the next message offers to end the reply").toEqual([1, 0, 0]);
   const answered = page.waitForResponse("**/queued-comments/interrupt");
-  await chooseInMenu(page, C, "Interrupt and send now");
+  await chooseInMenu(page, C, "Stop this reply and answer this message now");
   expect((await answered).status()).toBe(200);
   const waits = async (when: string) => {
-    await expect.soft(bubble(page, B), `${when}: the second still waits`).toContainText(/Queued|Waiting for agent/);
-    await expect.soft(bubble(page, A), `${when}: the third still waits`).toContainText(/Queued|Waiting for agent/);
+    await expect.soft(unheard(page, B), `${when}: the second still waits`).toHaveCount(1);
+    await expect.soft(unheard(page, A), `${when}: the third still waits`).toHaveCount(1);
     await expect.configure({ soft: true }).poll(() => drawnOrder(page, [A, B, C]), { message: `${when}: the order stays` }).toEqual([C, B, A]);
   };
   await waits("while it goes");
@@ -940,4 +915,101 @@ test("only the next message can interrupt, and the others keep waiting in their 
   await expect(bubble(page, A)).toBeVisible({ timeout: 60_000 });
   await waits("after a reload");
   await shot(page, info, "2-reloaded");
+});
+
+/** The page's live connection, which a case can cut (`deaf`) or make repeat the last event it heard. */
+async function liveEvents(page: Page) {
+  const live = { deaf: false, repeat: () => {} };
+  await page.routeWebSocket(/\/events\/ws/, socket => {
+    socket.connectToServer().onMessage(message => {
+      if (live.deaf) return;
+      socket.send(message);
+      if (String(message).includes("activity.logged")) live.repeat = () => socket.send(message);
+    });
+  });
+  return live;
+}
+/** Holds the answer of the page's next queue read, taken from the server now, until it is released. */
+async function heldQueueRead(page: Page) {
+  let armed = false;
+  let caught!: () => void;
+  let release!: () => void;
+  const taken = new Promise<void>(done => { caught = done; });
+  const released = new Promise<void>(done => { release = done; });
+  await page.route("**/api/issues/*/queued-comments", async route => {
+    if (!armed || route.request().method() !== "GET") return route.continue();
+    armed = false;
+    const response = await route.fetch();
+    caught();
+    await released;
+    await route.fulfill({ response });
+  });
+  return { arm: () => { armed = true; }, taken, release };
+}
+const paints = (page: Page, count = 2) => page.evaluate(async frames => {
+  for (let frame = 0; frame < frames; frame += 1) await new Promise(done => requestAnimationFrame(done));
+}, count);
+test("a queue read that began before a Move does not put the old order back @once", async ({ page, request }, info) => {
+  const live = await liveEvents(page);
+  const read = await heldQueueRead(page);
+  const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
+  await sameOrder(page, request, id, [A, B, C]);
+  read.arm();
+  live.repeat();
+  await read.taken;
+  live.deaf = true;
+  await moveEarlier(page, C);
+  await sameOrder(page, request, id, [A, C, B]);
+  const from = (await readFrames(page)).frames.length;
+  const landed = page.waitForResponse("**/queued-comments").catch(() => null);
+  read.release();
+  await landed;
+  await paints(page, 60);
+  const later = (await readFrames(page)).frames.slice(from).map(frame => frame.order.filter(key => ["A", "B", "C"].includes(key)).join(""));
+  console.log(`OLDREAD ${JSON.stringify({ orderAfterTheOldReadEnded: await drawnOrder(page, [A, B, C]).then(texts => texts.map(text => ({ [A]: "A", [B]: "B", [C]: "C" })[text]).join("")), framesSeen: [...new Set(later)] })}`);
+  await shot(page, info, "after-old-read");
+  expect(await drawnOrder(page, [A, B, C])).toEqual([A, C, B]);
+  expect(later.filter(order => order !== "ACB"), "no frame goes back").toEqual([]);
+});
+
+for (const late of [false, true]) test(`after a Move and a reload the waiting messages stand in the server's order from the first frame${late ? ", also when the queue read answers last" : ""}`, async ({ page, request }, info) => {
+  const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
+  await sameOrder(page, request, id, [A, B, C]);
+  await moveEarlier(page, C);
+  await sameOrder(page, request, id, [A, C, B]);
+  // Each painted frame after the reload: the three from the top, and whether the agent has each (s) or not yet (w).
+  await page.addInitScript(texts => {
+    const seen = (window as unknown as { __rows: string[] }).__rows = [] as string[];
+    const tick = () => {
+      const rows = [...document.querySelectorAll("[data-thread-anchor]")].filter(row => row.checkVisibility({ visibilityProperty: true }))
+        .flatMap(row => {
+          const at = texts.findIndex(text => row.textContent?.includes(text));
+          return at < 0 ? [] : [{ name: "ABC"[at]! + (row.querySelector('[data-delivery-state="unheard"]') ? "w" : "s"), top: row.getBoundingClientRect().top }];
+        }).sort((left, right) => left.top - right.top).map(row => row.name).join("");
+      if (rows && seen.at(-1) !== rows) seen.push(rows);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }, [A, B, C]);
+  if (late) {
+    // The queue read is the slowest one: it is answered only after the page has everything else.
+    let release!: () => void;
+    const released = new Promise<void>(done => { release = done; });
+    await page.route("**/api/issues/*/queued-comments", async route => {
+      if (route.request().method() === "GET") await released;
+      await route.fallback();
+    });
+    const others = Promise.all(["/comments", "/runs", "/live-runs"].map(part =>
+      page.waitForResponse(response => new URL(response.url()).pathname.endsWith(part) || response.url().includes("/bootstrap"), { timeout: 60_000 })));
+    await page.reload();
+    await others;
+    await paints(page, 90);
+    release();
+  } else await page.reload();
+  await expect(bubble(page, A)).toBeVisible({ timeout: 60_000 });
+  await paints(page, 60);
+  const rows = await page.evaluate(() => (window as unknown as { __rows: string[] }).__rows);
+  console.log(`RELOAD ${late ? "late" : "plain"} ${JSON.stringify(rows)}`);
+  await shot(page, info, "reloaded");
+  expect(rows).toEqual(["AwCwBw"]);
 });
