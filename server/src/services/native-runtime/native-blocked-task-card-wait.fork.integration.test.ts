@@ -10,6 +10,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 
 const WORDS = "Take April as well";
@@ -106,8 +107,8 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeReason: "task_retry" } }).where(eq(heartbeatRuns.id, second.id));
       expect(await due(db), "a Retry with the answer").toMatchObject([{ runId: second.id }]);
     });
-    await branch(async db => {
-      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+    /** The run is refused at every look, and ends at the bound of its wait. */
+    const endsRefused = async (db: Db) => {
       const look = async (minutes: number) => {
         expect(await due(db, minutes)).toEqual([]);
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
@@ -116,7 +117,16 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
       };
       expect(await look(5)).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
       expect(await look(11)).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
-    });
+    };
+    const pause = (db: Db) => db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+    await branch(async db => { await pause(db); await endsRefused(db); });
     expect(await due(t.db), "the answer still stands").toMatchObject([{ runId: second.id }]);
+    // The preparation fails before the provider starts. The next claim asks again whether the answer still stands.
+    const [held] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id));
+    expect(await handBackFailedResumePreparation({ db: t.db, companyId: t.companyId, runId: second.id, leaseOwner: held!.leaseOwner!, attempt: held!.attempt,
+      failure: { step: "fixture", errorClass: "Error", errorCode: null } as never, nextAttemptAt: new Date() })).toMatchObject({ outcome: "handed_back" });
+    await branch(async db => { await refused["the answer was taken back"]!(db); await endsRefused(db); });
+    await branch(async db => { await pause(db); await endsRefused(db); });
+    expect(await due(t.db), "it still stands after the failed preparation").toMatchObject([{ runId: second.id }]);
   }, 200_000);
 });

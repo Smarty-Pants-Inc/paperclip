@@ -134,11 +134,13 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
 }
 
 /** A refused waiter the claim could otherwise take (no live lease, no process, no result, due): past the bound of the
- * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed. */
+ * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed.
+ * Fork: so does a person's run on a blocked task that carries its wait through a failed preparation. */
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
+    && coordinator.phase === "retryable_failure"
+    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)))
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -241,7 +243,7 @@ export async function claimNativeSessionResumptions(input: {
       // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
       const endRefusedWaiterAtBound = async () => {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now, carriedWait: carriedOwnerWait(coordinator) });
         if (!ended) return false;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });

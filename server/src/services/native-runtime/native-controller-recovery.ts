@@ -252,12 +252,13 @@ const RECORDED_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation
  */
 export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
+  /** Fork: the wait stands under a failed preparation's code (carriedOwnerWait). */ carriedWait?: boolean;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const { run, coordinator, now } = input;
   const wait = record(record(coordinator.failureDetail).waitingForOwner);
   const since = typeof wait.since === "string" ? Date.parse(wait.since) : Number.NaN;
   if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
-    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
+    || (coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !input.carriedWait) || typeof wait.runId !== "string"
     || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
   // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
   // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
