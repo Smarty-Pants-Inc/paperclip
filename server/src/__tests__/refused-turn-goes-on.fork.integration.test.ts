@@ -5,11 +5,12 @@ import { createServer } from "node:http";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { describe, expect, it } from "vitest";
-import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { describe, expect, it, vi } from "vitest";
+import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, chatConversations, chatEndpoints, heartbeatRunEvents, heartbeatRuns, issueComments, issues, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { logger } from "../middleware/logger.js";
 import { issueRoutes } from "../routes/issues.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -165,8 +166,14 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       // Only the decision reads the connection here: it is bound while the refused turn runs.
       t.gate.duringTurn = async () => { await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "anthropic", method: "api_key", mode: "delegated",
         ...connection } } }).where(eq(agents.id, t.agentId)); };
+      const warn = vi.spyOn(logger, "warn");
+      cleanups.push(async () => { warn.mockRestore(); });
       await t.run();
       await expectHeld(t, [OPUS, OPUS], /Claude Sonnet 5\.5.*was not used: the agent's AI connection does not offer it/);
+      // The log names the error by its class and code. Its message can hold a provider's own words.
+      const [fields] = warn.mock.calls.find(([, words]) => String(words).startsWith("The listed model after a refusal is not used"))! as unknown as [Record<string, unknown>];
+      expect(Object.keys(fields).sort()).toEqual(["agentId", "effort", "errorClass", "errorCode", "errorStatus", "from", "issueId", "runId", "to", "why"]);
+      expect(fields).toMatchObject({ to: SONNET, why: "the agent's AI connection does not offer it", errorClass: "HttpError" });
     }, 120_000);
 
     it("a refusal that another model does not help (reasoning_extraction) never changes the model", async () => {
@@ -175,6 +182,15 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       t.gate.speaksFirst = "I begin.";
       await t.run();
       await expectHeld(t, [OPUS, OPUS], /^Claude Opus 5\.5 refused the task's text .*other words, not another model/);
+      expect(await choice(t)).toBeNull();
+    }, 120_000);
+
+    it.each([["before any work", undefined], ["after some work", "I begin."]])("nor does it ask an OpenAI model once more (reasoning_extraction, %s)", async (_name, speaksFirst) => {
+      const t = await begin(SOL, []);
+      t.gate.refuses = launch => model(launch) === SOL ? { words: DECLINED, category: "reasoning_extraction" } : null;
+      t.gate.speaksFirst = speaksFirst;
+      await t.run();
+      await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text .*other words, not another model/);
       expect(await choice(t)).toBeNull();
     }, 120_000);
 
@@ -581,6 +597,19 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       for (const text of messages) expect(message).toContain(text);
       expect(t.gate.made).toEqual(CALLS);
     };
+
+    it("a model that makes the calls again although it was told: the server does not stop it, and both are in the runs' record", async () => {
+      const t = await refusedAfterCalls();
+      t.gate.callsAgain = true;
+      await t.run();
+      expect(models(t)).toEqual([OPUS, OPUS, SONNET]);
+      expect(t.turns.at(-1)!.message.split(TOLD)).toHaveLength(2);
+      expect(t.gate.made).toEqual([...CALLS, ...CALLS]);
+      const runs = (await t.runs()).slice(1);
+      expect(runs.map(run => run.status)).toEqual(["failed", "succeeded"]);
+      for (const run of runs) expect(await t.db.select({ name: sql<string>`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,name}'` }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "tool.execution.completed"))).orderBy(heartbeatRunEvents.seq)).toEqual(CALLS.map(name => ({ name })));
+    }, 120_000);
 
     it.each([["one message", ["Please count the mangoes."]], ["two messages", ["Please count the mangoes.", "And the oranges."]]] as const)("a person wrote during the refused turn: %s", async (_name, texts) => {
       const t = await refusedAfterCalls();

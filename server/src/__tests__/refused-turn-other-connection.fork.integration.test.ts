@@ -201,10 +201,12 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
   }, 120_000);
 
-  it("another person writes before the next model has begun: the first person's conversation is not taken over for them", async () => {
+  it.each([["as on any shared connection", false, "recovered"], ["and a conversation of their own, because the first person has an account of their own too", true, "opened"]] as const)(
+    "another person writes before the next model has begun: the server's step is not taken for them. They get the agent's own model and connection, %s", async (_name, own, how) => {
     const { t, openai } = await begin(), other = randomUUID(), name = `ends_${randomUUID().replaceAll("-", "")}`;
     await t.db.insert(authUsers).values({ id: other, name: "Other", email: `other-${other.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    if (own) await connect(t, "openai", "personal");
     // The server ends after its decision, before the turn on the other connection has started.
     await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin raise exception 'the server ended'; end $$`));
     t.gate.duringTurn = async () => {
@@ -217,9 +219,10 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     t.gate.refuses = undefined;
     const theirs = (await t.message("Please go on.", other))!;
     expect(theirs.row.responsibleUserId).toBe(other);
-    expect(theirs.turn).toMatchObject({ how: "opened", value: openai.key });
-    expect(await conversation(t)).toHaveLength(2);
-    expect(models(t)[3]).toBe(SOL);
+    expect(theirs.turn).toMatchObject({ how, value: openai.key });
+    expect(await conversation(t)).toHaveLength(own ? 2 : 1);
+    expect(models(t)).toEqual([SOL, SOL, SOL, SOL]);
+    expect((await task(t)).assigneeAdapterOverrides).toBeNull();
   }, 120_000);
 
   it("the saved list takes only a connection that the company shares, and the size of its model", async () => {

@@ -52,6 +52,8 @@ export function settingsChangeFixture() {
       refuses?: (launch: Execution) => string | { words: string; category?: string; answeredBy?: string } | null;
       /** The model that really answers this launch, as the provider names it with its token counts. */
       answers?: (launch: Execution) => string | null;
+      /** The model makes a call again although its message names it as finished. */
+      callsAgain?: boolean;
       /** A refusal comes without token counts. */
       refusesUncounted?: boolean;
       /** What the provider says before it refuses. */
@@ -103,7 +105,7 @@ export function settingsChangeFixture() {
             await gate.duringTurn?.();
             let seq = 3;
             for (const name of gate.calls ?? []) {
-              if (asked.includes(name)) continue;
+              if (asked.includes(name) && !gate.callsAgain) continue;
               gate.made.push(name);
               const call = { schema: "paperclip.tool.execution.v1", executionId: randomUUID(), transport: "dynamic", operation: "unknown", name,
                 output: null, outputBytes: 0, outputTruncated: false, outputDigest: null };
