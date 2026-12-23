@@ -73,7 +73,9 @@ export function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMo
       for (const file of files) {
         if (operationId.startsWith("runner-checkpoint-dir-")) await reserve(file.sourcePath);
         await mkdir(dirname(file.targetPath), { recursive: true });
-        await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true });
+        // The Runner replaces its journal through a short-lived temporary file, which can be gone when the copy gets to it.
+        await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true,
+          filter: path => !/\/\.runner-state\.json\.\d+\.\d+\.tmp$/u.test(path) });
         if (file.mode) await chmod(file.targetPath, file.mode);
         if (file.kind === "file") bytesTransferred += (await stat(file.targetPath)).size;
         if (file.kind === "directory" && operationId.startsWith("runner-checkpoint-dir-")) {
