@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, notExists, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 
 /**
@@ -23,5 +23,16 @@ export async function startNeverClaimed(db: Pick<Db, "select">, input: { company
         and ${nativeRunnerCheckpoints.runId} = ${input.runId})`,
       notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.companyId),
         eq(heartbeatRunEvents.runId, input.runId), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES])))))).limit(1);
+  return Boolean(row);
+}
+
+/** Fork: the server gave this start's folder up, because something else may have written into it. The next start gets a new folder with the
+ * last saved files. */
+export async function startLostItsFolder(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<boolean> {
+  const [row] = await db.select({ id: executionWorkspaces.id }).from(heartbeatRuns).innerJoin(executionWorkspaces, and(
+    eq(executionWorkspaces.companyId, heartbeatRuns.companyId),
+    sql`${executionWorkspaces.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'`))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
+      sql`${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs' @> ${JSON.stringify([{ runId: input.runId }])}::jsonb`)).limit(1);
   return Boolean(row);
 }

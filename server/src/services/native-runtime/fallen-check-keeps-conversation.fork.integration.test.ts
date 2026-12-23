@@ -1,6 +1,7 @@
 // Fork: a start that falls at the check of the agent's files in the box never had a Runner. Its record says so (its coordinator was
 // never claimed), so it costs the task neither its folder nor its conversation, also when the provider stays down longer than the server
-// waits for it. A set-up command of that start may have written into the folder: then the folder is still given up. Real queue, worker,
+// waits for it. A set-up command of that start may have written into the folder: then the folder is still given up, and with it the
+// conversation that can only be opened there: the task goes on in a new one. Real queue, worker,
 // PostgreSQL, executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -29,10 +30,11 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
     // Before the cases that leave a waiting run behind: a server that shares its work takes those up as well.
     ["a task keeps both on a server that shares its work", false, 30, null],
     ["a set-up command of that start still gives the folder up", false, 30, "echo made > provisioned.txt"],
-    ["a set-up command still under way when the provider went down refuses too, and the rescue takes a full save", false, 0, "echo half > provisioned.txt; sleep 600"],
     ["so does a set-up command that left a process running", false, 30, "(sleep 30; echo late > provisioned.txt) >/dev/null 2>&1 &"],
     ["an operation of the run before that is still under way on the folder gives it up too", false, 30, "of the run before"],
     ["an operation of the run before gives the folder up on a server that shares its work too", false, 30, "of the run before"],
+    // Last: the passes of a later case would start its task again, and its set-up command would hold them up.
+    ["a set-up command still under way when the provider went down refuses too, and the rescue takes a full save", false, 0, "echo half > provisioned.txt; sleep 600"],
   ] as const)("%s", async (label, chat, minutesDown, command) => {
     const operationBefore = command === "of the run before", setUpCommand = operationBefore ? null : command;
     const t = await refusingSandboxTask(fixture, { agentFiles: true }), crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
@@ -124,8 +126,8 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       if (minutesDown) await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
       if (minutesDown) await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutesDown * 60_000));
       const givenUp = async () => ((await space()).metadata as { remoteWorkspaceAbandonedEpochs?: unknown[] }).remoteWorkspaceAbandonedEpochs?.length ?? 0;
-      if (command) { expect(await givenUp(), "something else may have written into the folder").toBe(1); return; }
-      expect.soft(await givenUp(), "the folder was given up").toBe(0);
+      if (command) expect(await givenUp(), "something else may have written into the folder").toBe(1);
+      else expect.soft(await givenUp(), "the folder was given up").toBe(0);
 
       // The provider is back; the server goes on by itself. These are its own passes, each wait it recorded taken as over.
       manager.call = call;
@@ -144,6 +146,14 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       const runs = await t.runs(), last = runs.at(-1)!, turns = await t.turns(), opens = await t.opens();
       const seen = runs.map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} folder=${folderOf(run)}`).join("\n");
       expect.soft(last.status, seen).toBe("succeeded");
+      if (command) {
+        expect.soft(folderOf(last), "a new folder").not.toBe(folderOf(second));
+        await t.say("And May?", context);
+        await t.drain();
+        expect.soft((await t.runs()).at(-1)!.status).toBe("succeeded");
+        expect(await t.heard("And May?"), "the next message is answered").toBe(1);
+        return;
+      }
       expect.soft(last.nativeSessionId, seen).toBe(second.nativeSessionId);
       expect.soft(folderOf(last), seen).toBe(folderOf(second));
       expect.soft(opens.every(open => open.thread === opens[0]!.thread), "one provider conversation").toBe(true);
