@@ -1,6 +1,8 @@
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
+import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
+import { returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -1380,7 +1382,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
-          queuedCommentRequestId: wake.id,
+          queuedCommentRequestId: wake.id, newConversation: context.forceFreshSession === true,
           onBlocked: (reason, message) => { wait = { reason, message }; waitNamed = true; },
         });
         // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
@@ -1390,7 +1392,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           && !(await getExecutionBlocker(db, run.companyId, issueId))
           && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
             eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
-        if (!admitted && !settledBefore) {
+        if (!admitted && !settledBefore && !(!waitNamed && await returnedMessageMayStart(db, run, issueId, wake.payload))) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
           // R53: a person's message saved while recovery ran asks for the Retry that
           // clears a Git-state save rest once it reaches that wait, as a new message does.
@@ -1693,11 +1695,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
     try {
+      // Fork: the server's own start after a crash comes first, and takes what waits with it.
+      if (options.resumeStrandedQueue && await crashStartStillToCome(db, run)) return;
       const [source] = await releaseSourceRunStatement(db).execute({
         runId: run.id,
         companyId: run.companyId,
       });
-      if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
+      if (isUuidLike(source?.issueId)) {
+        await requeueNativePreDispatchInput(db, run);
+        await returnInputOfFallenCrashStart(db, run);
+      }
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
         runId: run.id,

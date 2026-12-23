@@ -1,3 +1,4 @@
+import { settleAnsweredCrashStarts } from "./native-runtime/crash-start-returned.fork.js";
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -1195,6 +1196,7 @@ export async function settleUnrecoverableExecutions(
   });
   await settleCommittedResultNativeTerminalHolds(db, now);
   await handOffAgedNativeTerminalHolds(db, now);
+  await settleAnsweredCrashStarts(db, now); // Fork
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await unresolvedExecutionDispositions(db, 25, now);
