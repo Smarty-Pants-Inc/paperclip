@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentTaskSessions, type Db, heartbeatRuns, issues } from "@paperclipai/db";
 import { getServerAdapter } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { conflict } from "../../errors.js";
 import { logActivityAfterCommit } from "../activity-log.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { lastTurnRefused } from "./native-provider-failure-evidence.js";
@@ -16,6 +17,30 @@ import { lastTurnRefused } from "./native-provider-failure-evidence.js";
  * would go on with there. After a fresh session, or when the saved conversation is gone, no refused text stands. */
 export async function refusedTextStands(db: Db, task: { companyId: string; issueId: string; agentId: string }): Promise<boolean> {
   return savedConversationIs(db, task, (await lastTurnRefused(db, task))?.nativeSessionId ?? null);
+}
+
+type Issue = typeof issues.$inferSelect;
+/** The task's own settings are read when the caller has not read them. */
+type AgentsTask = Pick<Issue, "id" | "companyId" | "conversationAgentId" | "assigneeAgentId"> & Partial<Pick<Issue, "assigneeAdapterOverrides">>;
+
+/** The same for what an agent does (a comment, a new status): another model lifts it too, because the text would go to that one. */
+export async function refusedTextStandsForAgents(db: Db, issue: AgentsTask): Promise<boolean> {
+  if (issue.conversationAgentId || !issue.assigneeAgentId) return false;
+  const task = { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId }, last = await lastTurnRefused(db, task);
+  if (!last || !await savedConversationIs(db, task, last.nativeSessionId)) return false;
+  const { goesToAnotherModel } = await import("./model-after-refusal.fork.js");
+  return !await goesToAnotherModel(db, issue, last.id);
+}
+
+/**
+ * An agent sets a task to work whose refused text still stands: the same text would only be refused once more. The task stays as it
+ * is, and the agent hears why. `next` is the task as the request leaves it. A task that is at work already is left alone.
+ */
+export async function assertNoRefusedTextForAgent(db: Db, before: Pick<Issue, "status">, next: AgentsTask & Pick<Issue, "status">) {
+  const works = (status: string) => status === "todo" || status === "in_progress";
+  if (!works(next.status) || works(before.status) || !await refusedTextStandsForAgents(db, next)) return;
+  throw conflict("A model refused this task's text, and that text still stands in the conversation: another start would only be refused again. Nothing of this change was saved. "
+    + "A person can start it. It can also start on another model, with another agent, or, after a change of the text, in a fresh session.", { code: "refused_text_stands", issueId: next.id });
 }
 
 /**

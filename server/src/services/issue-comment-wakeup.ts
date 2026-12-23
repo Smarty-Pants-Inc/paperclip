@@ -1,13 +1,13 @@
 import type { Db, issues } from "@paperclipai/db";
-import { refusedTextStands } from "./native-runtime/refused-conversation.fork.js";
+import { refusedTextStandsForAgents } from "./native-runtime/refused-conversation.fork.js";
 
 // Fork: no agent's comment starts a refused conversation again, whoever holds the task now and why: that hold can change, and the
-// refused text still stands in the conversation. A person's comment does, and so does a turn that worked.
+// refused text still stands in the conversation. A person's comment does, and so does an agent's after a turn that worked or for another model.
 export async function policyRefusalBlocksAgentComment(db: unknown, issue: Pick<typeof issues.$inferSelect,
-  "id" | "companyId" | "status" | "lastStatusDecisionId" | "assigneeAgentId" | "conversationAgentId">) {
+  "id" | "companyId" | "status" | "lastStatusDecisionId" | "assigneeAgentId" | "conversationAgentId"> & Partial<Pick<typeof issues.$inferSelect, "assigneeAdapterOverrides">>) {
   // A task without a status decision has had no refused turn.
-  if (issue.status !== "blocked" || issue.conversationAgentId || !issue.assigneeAgentId || !issue.lastStatusDecisionId) return false;
-  return refusedTextStands(db as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId });
+  if (issue.status === "todo" || issue.status === "in_progress" || !issue.lastStatusDecisionId) return false;
+  return refusedTextStandsForAgents(db as Db, issue);
 }
 
 export function shouldWakeAssigneeForIssueComment(input: {

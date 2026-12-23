@@ -433,6 +433,7 @@ import {
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -17237,9 +17238,9 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       // Fork: an agent's note cannot reopen a task awaiting a person's policy decision.
-      const commentWakeBlocked = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-        (Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides)) ||
-          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, existing)));
+      const commentWakeBlocked = !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        ((isBlocked && Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides))) ||
+          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, updateFields.assigneeAdapterOverrides === undefined ? existing : { ...existing, assigneeAdapterOverrides: updateFields.assigneeAdapterOverrides })));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
         !commentWakeBlocked &&
@@ -18097,6 +18098,11 @@ export function issueRoutes(
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
+        // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
+        ...(req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress") ? {
+          beforeLockedUpdate: async (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) =>
+            assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch }),
+        } : {}),
         ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
@@ -19780,6 +19786,7 @@ export function issueRoutes(
       const checkoutRunId = requireAgentRunId(req, res);
       if (req.actor.type === "agent" && !checkoutRunId) return;
       if (req.body.expectedStatuses.includes("blocked") && !(await assertAgentMayLeaveBlocked(req, res, issue, "in_progress"))) return;
+      if (req.actor.type === "agent" && req.body.expectedStatuses.includes(issue.status)) await assertNoRefusedTextForAgent(db, issue, { ...issue, status: "in_progress", assigneeAgentId: req.body.agentId });
 
       // Reopen the closed isolated workspace only after the run-id gate passes. A
       // rejected checkout must not rebuild and republish the workspace as active.
@@ -23023,13 +23030,11 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       // Fork: keep the comment, but not its request to restart a refused task.
-      const [claudeCodeRetryBlock, executionBlocker, policyRefused] = isBlocked
-        ? await Promise.all([
-            readTaskClaudeCodeRetryBlock(db, issue),
-            getExecutionBlocker(db, issue.companyId, issue.id),
-            actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
-          ])
-        : [null, null, false];
+      const [claudeCodeRetryBlock, executionBlocker, policyRefused] = await Promise.all([
+        isBlocked ? readTaskClaudeCodeRetryBlock(db, issue) : null,
+        isBlocked ? getExecutionBlocker(db, issue.companyId, issue.id) : null,
+        actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
+      ]);
       const commentWakeBlocked = Boolean(claudeCodeRetryBlock) || policyRefused;
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&

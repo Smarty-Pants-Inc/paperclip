@@ -448,6 +448,22 @@ export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: 
   return { ended: { overrides: ended.overrides } };
 }
 
+/** Whether the next turn of the task runs on another model than the one that refused it: by the task's own choice, else by the agent's
+ * settings. The server's choice counts only while it holds (modelAfterRefusalForRun). What cannot be told counts as the same model. */
+export async function goesToAnotherModel(db: Db, issue: Pick<Issue, "id" | "companyId" | "assigneeAgentId"> & Partial<Pick<Issue, "assigneeAdapterOverrides">>, refusedRunId: string): Promise<boolean> {
+  const [agent] = await db.select().from(agents).where(and(eq(agents.id, issue.assigneeAgentId!), eq(agents.companyId, issue.companyId)));
+  const [run] = await db.select({ model: launchedModel }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, refusedRunId), eq(heartbeatRuns.companyId, issue.companyId)));
+  if (!agent || !run?.model) return false;
+  if (!isNativePiAgent(agent)) return true;
+  const overrides = issue.assigneeAdapterOverrides !== undefined ? issue.assigneeAdapterOverrides
+    : (await db.select({ overrides: issues.assigneeAdapterOverrides }).from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))))[0]?.overrides;
+  const [choice] = await settingsHistory(db, issue).limit(1);
+  const ended = isServersChoice(choice, overrides) && (conversationOf(choice!).agentId !== agent.id || choice!.details?.agentChoice !== agentChoiceOf(agent));
+  const chosen = parseObject(parseObject(ended ? withoutServerChoice(overrides, choice!.details!.before) : overrides).adapterConfig).model;
+  const next = [chosen, agent.adapterConfig.model].map(model => typeof model === "string" ? model.trim() : model).find(isQualifiedPiSessionModel);
+  return next !== undefined && next !== run.model;
+}
+
 /**
  * Whether only the prepared run can tell which account it uses: the task goes on over the server's connection, or the run opens a
  * new conversation on the agent's own. modelAfterRefusalForRun decides that, once for each start. A question that is asked before
