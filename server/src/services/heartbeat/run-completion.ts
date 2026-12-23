@@ -1978,6 +1978,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       redactCurrentUserText(identityRedactor.redact(text), currentUserRedactionOptions);
     // Bounded code from the error or its first three causes; never message text.
     const thrownFailureCause = failureCauseFromError(err, providerFailure);
+    console.info('PROBE264 boundary', JSON.stringify({lines:err instanceof Error ? [...(err.stack ?? '').matchAll(/(?:native-session-executor|runnerd-codex-transport|native-session-runtime|native-controller-recovery|native-restart-recovery)\.ts:(\d+):/g)].map(m=>Number(m[1])) : [],
+      tags:['mismatch','reattach','identity','missing','retired','unsupported','failed','checkpoint','not_running','termination','remote','provider','recovery','resumed','state','unavailable','ownership','unknown','unproven','exit','not_found','timeout','authority','suspend','rotation','unsettled','journal','interrupted','ENOENT','open','rejected','aborted'].filter(k=>err instanceof Error && err.message.includes(k))}));
     // Exhausted accounting retries carry their own bounded message. The code
     // stays generic (adapter_failed) so existing retry paths still apply;
     // failureCause records the SQLSTATE.

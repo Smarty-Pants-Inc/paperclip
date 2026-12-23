@@ -9179,6 +9179,7 @@ async function migrateRunnerdStateRoot(input: {
       await rollBackUndeliveredAttachRotation(scoped, input.execution, input.onLog);
     }
     const identity = readRunnerdDurableIdentity(scoped);
+    console.info('PROBE264 migration',JSON.stringify({kind:input.restartRecovery?.kind ?? null,own:identity?.runId===input.execution.binding.runId,hasIdentity:!!identity,retired:!!input.convertedRetiredRunner}));
     if (!identity && !input.retainedWarmOwnerRunId &&
         (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete") &&
         hasRetiredSessionContinuityBreak(scoped, input.execution)) {
@@ -15376,6 +15377,7 @@ async function executePaperclipNativeSessionAttempt(
       companyId: input.execution.binding.companyId, model: input.execution.provider.model, target,
     }, process.env)) throw new Error("paperclip_runner_kimi_candidate_ineligible: exact trusted target admission is required");
   }
+  console.info('PROBE264 enter', JSON.stringify({kind:input.restartRecovery?.kind ?? null,retired:input.restartRecovery?.kind==='reattach_remote_runner' && !!input.restartRecovery.retiredRunner,clean:cleanupOnly}));
   const restoredController = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await restoreNativeRunnerCheckpoint(input.db, input.execution.binding, scopedRunnerdStateRoot(input.execution))
     : null;
@@ -15392,6 +15394,7 @@ async function executePaperclipNativeSessionAttempt(
     if (claim?.kind !== "reattach_remote_runner" || !claim.retiredRunner) return;
     const retired = claim.retiredRunner;
     if (!retiredRunnerExitProven) await completeRetiredRemoteRunnerStop(input, claim, retired);
+    console.info('PROBE264 stopped',JSON.stringify({forStop}));
     retiredRunnerExitProven = true;
     if (forStop) {
       // A person's Stop is the reason for this cleanup. The recorded exit is its effect:
@@ -16241,6 +16244,7 @@ async function executePaperclipNativeSessionAttempt(
           const nextToolCatalogMode = !stopRecovery
             ? nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId)
             : toolCatalogMode;
+          console.info('PROBE264 acquire', JSON.stringify({kind:recovering?.kind ?? null,nextAttempt,hint:coordinator.failureDetail?.transferRetryAfterMs ?? null}));
           const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
             signInProgress: record(coordinator.failureDetail).runnerIngressSignIn,
           });
@@ -19438,6 +19442,9 @@ async function executePaperclipNativeSessionAttempt(
         eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
         .catch(() => undefined);
       const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      console.info('PROBE264 cause',JSON.stringify({kind:input.restartRecovery?.kind ?? null,attempt,startupFailure,
+        lines:error instanceof Error ? [...(error.stack ?? '').matchAll(/(?:native-session-executor|runnerd-codex-transport|native-session-runtime)\.ts:(\d+):/g)].map(m=>Number(m[1])) : [],
+        tags:['mismatch','reattach','identity','before','missing','retired','disconnected','stopped','failed','unsent','checkpoint','not_running','registration','termination','remote','provider','recovery','resumed','state','unavailable','ownership','unknown','unproven','listen','exit','not_found','timeout','deadline','authority','suspend','rotation','unsettled','journal','interrupted','ENOENT','open','rejected','aborted'].filter(k=>error instanceof Error && error.message.includes(k))}));
       // The Runner may refuse run.attach without a typed provider failure. This is the one
       // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
       const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
