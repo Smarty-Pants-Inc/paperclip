@@ -27,8 +27,8 @@ type TransportOptions = Parameters<typeof createCapabilityRunnerdCodexTransport>
 /** The run a conversation goes on in, after a first run with one short turn. A new Runner is started for it, and attached to it. */
 const nextRun = { runId: "run-streamed-2", turnId: "turn-streamed-2", itemId: "item-streamed-2" };
 
-/** A Runner whose provider is in the middle of a turn, and no controller attached. `open(part)` lets the provider write that part. */
-async function working(plan: Plan) {
+/** A Runner whose provider is in the middle of a turn, and no controller attached unless the first one `stays`. `open(part)` lets the provider write that part. */
+async function working(plan: Plan, { stays = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "runnerd-streamed-")), gates = join(root, "gates");
   await mkdir(gates);
   const server = createServer();
@@ -91,10 +91,10 @@ async function working(plan: Plan) {
   const startedAt = first.transport.processInfo!().startedAt;
   // The Runner reads a helper's work only while a controller is attached, and knows the helper from here on.
   await vi.waitFor(() => expect(core.store.state.committedEvents.map(event => event.eventType)).toContain("tool.execution.completed"), { timeout: 10_000 });
-  await first.detachControllerForRestart();
+  if (!stays) await first.detachControllerForRestart();
   const runnerState = async () => JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8")) as { nextSourceSeq: number; ackedSourceSeq: number; outbox: Outbox };
   return {
-    opened, runnerState, core: () => core,
+    first, turn, opened, runnerState, core: () => core,
     /** The last controller is gone; the Runner is not. */
     leave: () => bundles.at(-1)!.detachControllerForRestart(),
     open: (part: number) => writeFile(join(gates, `part-${part}`), ""),
@@ -266,4 +266,34 @@ describe("a takeover in the middle of a turn", () => {
       expect(finished(seen).map(({ held }) => held[0])).toEqual(upTo(Math.floor(told.length / plan.perItem)).map(item => item * plan.perItem));
     }, 60_000);
   });
+});
+
+// The driver may ask for the next turn before it has read the last one's end. The Runner's answer names the new turn, and lies
+// behind all that the Runner still keeps of the old one.
+describe("the next turn is asked for while the end of a live one is unread", () => {
+  it.each([
+    { reading: "while it starts", size: "1,800 small pieces", toldOfTheEnd: true, plan: { bytes: 18, perItem: 180, parts: [{ pieces: 1_800, by: "message" }] } },
+    { reading: "once it has started", size: "1,800 small pieces", toldOfTheEnd: true, plan: { bytes: 18, perItem: 180, parts: [{ pieces: 1_800, by: "message" }] } },
+    // So much is held that the Runner has not taken the end of the turn from its provider yet.
+    { reading: "once it has started", size: "6 MB in 1,500 pieces", toldOfTheEnd: false, plan: { bytes: 4_096, perItem: 30, parts: [{ pieces: 1_500, by: "message" }] } },
+  ] satisfies Array<{ reading: string; size: string; toldOfTheEnd: boolean; plan: Plan }>)("leaves $size under the turn they belong to when the driver reads them $reading", async ({ reading, plan, toldOfTheEnd }) => {
+    const { first, turn, core, open, runnerState } = await working(plan, { stays: true });
+    const count = plan.parts[0]!.pieces, notifications = first.transport.notifications()[Symbol.asyncIterator]();
+    await notifications.next();
+    await open(0);
+    await vi.waitFor(() => expect(core().holdsEvents).toBe(true), { timeout: 45_000 });
+    if (toldOfTheEnd) await vi.waitFor(async () => expect(kinds((await runnerState()).outbox)).toHaveProperty(["turn.completed"], 1), { timeout: 10_000 });
+    const starting = first.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] }).then(answer => (answer.turn as { id: string }).id);
+    if (reading === "once it has started") await starting;
+    const under = new Map<string, number[]>(), ended: string[] = [];
+    while (ended.length < 2) {
+      const { method, params } = (await notifications.next()).value;
+      const { turnId, delta, turn: named } = params as { turnId: string; delta?: string; turn?: { id: string } };
+      if (method === "item/agentMessage/delta") under.set(turnId, [...under.get(turnId) ?? [], ...numbers(delta)]);
+      if (method === "turn/completed") ended.push(named!.id);
+    }
+    expect([...under].map(([turnId, told]) => [turnId, told.length])).toEqual([[turn.id, count]]);
+    expect(under.get(turn.id)).toEqual(upTo(count));
+    expect(ended).toEqual([turn.id, await starting]);
+  }, 90_000);
 });

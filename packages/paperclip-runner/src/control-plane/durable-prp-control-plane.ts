@@ -4671,6 +4671,11 @@ export class DurablePrpControlPlane {
     return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.eventHeld;
   }
 
+  /** Fork: whether events of the connected Runner have arrived that are not committed yet, held or not. */
+  get hasUncommittedEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.arrivedEvents.size > 0;
+  }
+
   /** Fork: the events of these types that have arrived and are not committed yet, in order: only the Runner keeps them so far. */
   arrivedEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
     const connection = this.#eventOwner;
@@ -6795,7 +6800,10 @@ export class DurablePrpControlPlane {
       }
       const held = existing !== undefined ? null
         : this.#holdEvent?.(sourceSeq, eventToEvict === null ? null : this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
-      if (held === null) break;
+      if (held === null) {
+        connection.eventHeld = false;
+        break;
+      }
       // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them before their
       // checkpoint is written. What is held begins where those end, so first them.
       await this.#acknowledgeDeferredEvents(connection);
@@ -6804,7 +6812,6 @@ export class DurablePrpControlPlane {
         if (this.#answerPastHeldEvent(connection, result)) connection.arrivedResults.delete(result);
       }
       await Promise.race([held, connection.whenClosed]);
-      connection.eventHeld = false;
       if (connection.isClosed) {
         connection.eventsLeftWithRunner = true;
         return;

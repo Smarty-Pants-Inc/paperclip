@@ -49,6 +49,8 @@ export class SyntheticRunnerPeer {
   onTurnStart: (() => SyntheticEvent[]) | null = null;
   /** A relaunched Runner restores its provider before it answers its first command, and reports the resumed session behind its backlog. */
   restoresProvider = false;
+  /** A turn.stop ends the turn without an event that says so. */
+  stopsSilently = false;
   /** Close the socket once this source sequence has been sent. */
   cutAfterSourceSeq: number | null = null;
   /** The last event of each run this Runner has left by a warm attachment, as acknowledged then. */
@@ -332,7 +334,7 @@ export class SyntheticRunnerPeer {
       case "turn.stop": case "turn.interrupt": {
         const turnId = this.activeTurnId;
         this.activeTurnId = null;
-        if (turnId) after.push({ eventType: "turn.interrupted", priority: 0, payload: { providerTurnId: turnId } });
+        if (turnId && !this.stopsSilently) after.push({ eventType: "turn.interrupted", priority: 0, payload: { providerTurnId: turnId } });
         return { status: "stopped", providerTurnId: turnId, providerExitConfirmed: true };
       }
       case "run.attach": return { status: "attached", ...session };
