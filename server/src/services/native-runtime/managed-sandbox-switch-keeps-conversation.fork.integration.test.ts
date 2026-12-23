@@ -3,8 +3,10 @@
 // executor and Runner in real boxes; only the sandbox provider and the model are stand-ins.
 import { eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { agents, environments, type heartbeatRuns } from "@paperclipai/db";
+import { agents, environments, executionWorkspaces, type heartbeatRuns } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../heartbeat/workspaces.js";
@@ -89,6 +91,28 @@ describeEmbeddedPostgres("the switch 'only managed sandboxes' and a conversation
     await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"piRpcThinkingLevel":"high"}'::jsonb` }).where(eq(agents.id, t.agentId));
     await ask("Check April.");
     await expectOneConversation(["Check March.", "Check April."]);
+  }, 280_000);
+
+  boxIt("keeps the task's folder and its files, also when they go into another box", async () => {
+    const folders = async () => (await t.db.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, t.issueId))).map(folder => folder.id);
+    const month = async (run: typeof heartbeatRuns.$inferSelect) => {
+      const { providerLeaseId, remoteCwd } = run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
+      return { providerLeaseId, remoteCwd, text: await readFile(join(t.boxes.get(providerLeaseId)!.outside(remoteCwd), "month.txt"), "utf8") };
+    };
+    await t.writeMonthOnNextTurn();
+    const first = await month(await ask("Check March.")), before = await folders();
+    expect(first.text).toBe("March");
+    expect(before).toHaveLength(1);
+    await turn(true);
+    expect(await month(await ask("Check April."))).toEqual(first);
+    // Another image: the box made before no longer fits, and the folder comes from its last save.
+    await turn(false);
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    const last = await month(await ask("Check May."));
+    expect(last).toEqual({ ...first, providerLeaseId: last.providerLeaseId });
+    expect(last.providerLeaseId).not.toBe(first.providerLeaseId);
+    expect(await folders()).toEqual(before);
+    await expectOneConversation(["Check March.", "Check April.", "Check May."]);
   }, 280_000);
 
   boxIt("begins anew when the agent moves to another environment, also when the switch turns with it", async () => {
