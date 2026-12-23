@@ -23,6 +23,9 @@ const PUBLISHER_HEARTBEAT_MS = 5_000;
 const PUBLISHER_TIMEOUT_MS = 3 * PUBLISHER_HEARTBEAT_MS;
 const SHUTDOWN_FLUSH_MS = 5_000;
 const MAX_QUEUE_BYTES = 1024 * 1024;
+// Behind until most of the backlog is gone: one delivery that hangs must not keep every page without news.
+const CAUGHT_UP_BYTES = MAX_QUEUE_BYTES / 4;
+const BEHIND_RESYNC_MS = 15_000;
 const MAX_QUEUED_EVENTS = 4000;
 const MAX_PUBLISHERS = 1024;
 const eventTypes = new Set<string>(LIVE_EVENT_TYPES);
@@ -146,7 +149,9 @@ export function registerCrossProcessLiveEvents(db: Db) {
   let reads = 0;
   let generation = 0;
   let pendingBytes = 0;
+  let behind: ReturnType<typeof setInterval> | undefined;
   let assembly: Assembly | undefined;
+  let torn: string | undefined;
 
   function resync(companyId?: string) {
     for (const listeners of companyId ? [clients.get(companyId)] : clients.values()) {
@@ -159,6 +164,22 @@ export function registerCrossProcessLiveEvents(db: Db) {
     assembly = undefined;
     seen.clear();
     resync();
+  }
+
+  // Fork: this process cannot keep up. Asking every page to read anew for each further packet made it slower still, so the
+  // packets are dropped until the backlog is gone, and then the pages are asked once. A backlog that stays asks now and then.
+  function fallBehind() {
+    generation++;
+    assembly = undefined;
+    seen.clear();
+    behind ??= setInterval(resync, BEHIND_RESYNC_MS);
+    behind.unref?.();
+  }
+
+  function catchUp() {
+    clearInterval(behind);
+    behind = undefined;
+    if (!stopped) reconnect();
   }
 
   function observePeer(peer: string) {
@@ -328,11 +349,15 @@ export function registerCrossProcessLiveEvents(db: Db) {
   function receive(payload: string) {
     if (stopped || !clients.size) return;
     const { publisher, sequence, index, count, entries } = readLiveEventPacket(payload);
+    if (behind) { observePeer(publisher); return; }
     const previous = seen.get(publisher);
     if (previous !== undefined && sequence <= previous) return;
+    // Fork: the pages were asked at the first part of a batch whose beginning is missing. Its other parts ask nothing more.
+    const batch = `${publisher}:${sequence}`;
+    if (batch === torn) return;
     if (assembly && (assembly.publisher !== publisher || assembly.sequence !== sequence)) reconnect();
     if (!assembly && index === 0) assembly = { publisher, sequence, count, items: [], bytes: 0 };
-    if (!assembly || assembly.count !== count || assembly.items.length !== index) { reconnect(); return; }
+    if (!assembly || assembly.count !== count || assembly.items.length !== index) { torn = batch; reconnect(); return; }
     assembly.items.push(entries);
     assembly.bytes += Buffer.byteLength(payload);
     if (index + 1 !== count) return;
@@ -341,7 +366,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     observePeer(publisher);
     if (pendingBytes + bytes > MAX_QUEUE_BYTES) {
       logger.warn({ reason: "receiver backlog", publisher, processId: process.pid, pendingBytes, bytes }, "cross-process live event gap");
-      reconnect();
+      fallBehind();
       return;
     }
     if (seen.size >= MAX_PUBLISHERS && !seen.has(publisher)) seen.delete(seen.keys().next().value!);
@@ -376,7 +401,10 @@ export function registerCrossProcessLiveEvents(db: Db) {
     void rows?.catch(error => logger.warn(failure(error), "could not read cross-process live event sources"));
     pendingBytes += bytes;
     void Promise.all(Array.from(companies, ([companyId, list]) => deliver(companyId, list, rows, epoch, publisher)))
-      .finally(() => { pendingBytes -= bytes; });
+      .finally(() => {
+        pendingBytes -= bytes;
+        if (behind && pendingBytes < CAUGHT_UP_BYTES) catchUp();
+      });
   }
 
   async function stop() {
@@ -386,6 +414,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     stopReceiving();
     stopWatching();
     clearInterval(expiry);
+    clearInterval(behind);
     clearInterval(presence);
     const deadline = AbortSignal.timeout(SHUTDOWN_FLUSH_MS);
     const expired = new Promise<never>((_, reject) => {
