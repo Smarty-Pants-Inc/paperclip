@@ -85,7 +85,7 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  runOnlyCancellationCondition, savedWorkspaceForRunCondition, systemHeldNativeTerminalHoldCondition, systemSignInWait, SIGN_IN_HANDOFF,
+  nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition, savedWorkspaceForRunCondition, systemHeldNativeTerminalHoldCondition, systemSignInWait, SIGN_IN_HANDOFF,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -1012,7 +1012,8 @@ function recoveryStillCurrent(task: typeof issues.$inferSelect, run: typeof hear
     (!task.executionRunId || task.executionRunId === run.id) && (!task.checkoutRunId || task.checkoutRunId === run.id);
 }
 
-/** Backoff cannot postpone a handoff past the bound, but the task can change while the system waits. */
+/** The task can change while the system waits. Fork: a check that the hourly back-off set before the bound comes first,
+ * because it can still continue the task without a person. No later check postpones the handoff again. */
 export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
   const due = and(systemHeldNativeTerminalHoldCondition(),
     sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
@@ -1035,9 +1036,11 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
       if (!coordinator && (await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
         .where(coordinatorKey)).length) return;
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
-      const [action] = await tx.select().from(issueRecoveryActions).where(and(due, eq(issueRecoveryActions.id, id),
+      const [held] = await tx.select({ action: issueRecoveryActions, handOffAt: nativeTerminalHoldHandOffAtSql() })
+        .from(issueRecoveryActions).where(and(due, eq(issueRecoveryActions.id, id),
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
         sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
+      const action = held?.action;
       if (!task || !run || !action || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id) return;
       if (coordinator?.phase === "committed" && !coordinator.runOnly) {
         if (!coordinator.leaseOwner) await settleLockedCommittedHold(tx as unknown as Db, task, run, action, now);
@@ -1055,6 +1058,7 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
         });
         return;
       }
+      if (Number(held!.handOffAt) > now.getTime()) return; // Fork: the system's own check is still to come.
       if (action.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
         // A crash left the task in progress. Block only if the original task decision still stands.
         return handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now);

@@ -167,6 +167,8 @@ export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unkno
  * continuation gives up. A shorter bound would ask a person to act while the system may still rescue the work.
  */
 export const NATIVE_TERMINAL_HOLD_HANDOFF_MS = HELD_RECOVERY_BOUND_MS;
+/** Fork: how long after its due time the system's own check may still run before the hold goes to the board. */
+export const NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS = 2 * 60_000;
 
 /**
  * The system's own save of the same run is still able to act (or has completed and the fresh continuation can act).
@@ -252,9 +254,20 @@ export function runOnlyCancellationCondition(db: Db) {
   )));
 }
 
+/** Fork: when a timed hold goes to the board (epoch ms): at its bound, or, when the hourly back-off had already set the
+ * system's own next check by then, just after that check is due. A check made after the bound earns no further wait. */
+export function nativeTerminalHoldHandOffAtSql() {
+  const check = (key: "checkedAt" | "nextCheckAt") => sql`(${issueRecoveryActions.evidence}#>>${sql.raw(`'{freshContinuationCheck,${key}}'`)})::bigint`;
+  const bound = sql`((extract(epoch from date_trunc('milliseconds', ${issueRecoveryActions.createdAt})) * 1000)::bigint
+    + ${sql.raw(String(NATIVE_TERMINAL_HOLD_HANDOFF_MS))})`;
+  return sql<string>`(case when ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
+    and ${check("checkedAt")} < ${bound}
+    then greatest(${bound}, ${check("nextCheckAt")} + ${sql.raw(String(NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS))}) else ${bound} end)`;
+}
+
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
+  const [row] = await db.select({ at: sql<string | null>`min(${nativeTerminalHoldHandOffAtSql()})` })
     .from(issueRecoveryActions).where(systemHeldNativeTerminalHoldCondition());
-  return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
+  return row?.at ? Number(row.at) : null;
 }
