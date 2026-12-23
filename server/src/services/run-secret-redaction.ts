@@ -312,6 +312,24 @@ export function withServedSessionCheckpoint<T>(value: T): T {
   return masked === checkpoint ? value : { ...value, runnerProfileJson: { ...profile, sessionCheckpoint: masked } };
 }
 
+/**
+ * A run row's result_json as stored. Since #1961 its result copies are masked when written, but a row written before
+ * keeps an agent's reported check as received (a command line that quotes a secret). Every read that serves a run masks
+ * the served copy as the write path does, after the registered values are redacted; the stored row is not changed.
+ * A result with nothing to mask is returned as the same object.
+ */
+export function withServedRunResult<T>(value: T): T {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const result = (value as { resultJson?: unknown }).resultJson;
+  if (result === undefined || result === null) return value;
+  const masked = redactNativeResultText(result);
+  return masked === result ? value : { ...value, resultJson: masked };
+}
+
+function withServedRunCopies<T>(value: T): T {
+  return withServedRunResult(withServedSessionCheckpoint(value));
+}
+
 export function createRunSecretRedactionRegistry(db: Db) {
   const provider = getSecretProvider("local_encrypted");
 
@@ -427,7 +445,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     })));
     return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
       const disclosure = valuesByRun.get(run.id);
-      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null));
+      return withServedRunCopies(redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null));
     });
   }
 
@@ -466,11 +484,11 @@ export function createRunSecretRedactionRegistry(db: Db) {
     registeredRunValues: (companyId: string, runId: string) => registeredRunValues(companyId, runId),
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return <T>(value: T): T => withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
+      return <T>(value: T): T => withServedRunCopies(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForRun: async <T>(companyId: string, runId: string, value: T, viewerUserId: string | null = null): Promise<T> => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
+      return withServedRunCopies(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),
