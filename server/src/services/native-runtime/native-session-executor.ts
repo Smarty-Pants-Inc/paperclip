@@ -15091,7 +15091,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       // Fork: the Stop ended Pi's start before there was a session, so no turn of this run was ever sent. Without the driver's word
       // that the Runner left its state in order, the next message must not open the conversation from it.
       const stopped: unknown = startup.startStop?.signal.reason;
-      if (stopped instanceof ProviderStartStoppedError && stopped.conversationSettled && startup.startHandedToDriver && startup.sessionPublished !== true) await recordStartEndedByStop(input.db, input.execution.binding);
+      if (stopped instanceof ProviderStartStoppedError && stopped.conversationSettled && startup.startHandedToDriver && startup.sessionPublished !== true) {
+        // Without the note the next message begins a new conversation; the Stop itself stands.
+        await recordStartEndedByStop(input.db, input.execution.binding).catch(noteError => logger.warn({ err: noteError, runId }, "a Stop that ended the provider's start was not noted"));
+      }
       throw new NativeCancellationPendingRecoveryError();
     }
     const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
