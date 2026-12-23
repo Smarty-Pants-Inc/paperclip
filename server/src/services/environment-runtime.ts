@@ -907,7 +907,8 @@ export async function replacedUnsavedWriter(db: Db, lease: EnvironmentLease, age
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${pin.sessionId}`))
     .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId),
       eq(environmentLeases.environmentId, lease.environmentId), eq(environmentLeases.provider, lease.provider),
-      ne(environmentLeases.providerLeaseId, lease.providerLeaseId), inArray(environmentLeases.status, ["released", "retained"]),
+      // One that was given up before this box was asked for already waits for its stop.
+      ne(environmentLeases.providerLeaseId, lease.providerLeaseId), inArray(environmentLeases.status, ["released", "retained", "pending_cleanup"]),
       sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
       sql`${environmentLeases.metadata}#>>'{replaceBeforeReuse,predecessorRunId}' = ${pin.lastRunId}`,
       sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' = ${lease.id}`)).limit(2);
@@ -2742,6 +2743,8 @@ function createSandboxEnvironmentDriver(
                 if (!providerLease && !await seenDestroyed()) {
                   mayHoldOnlyCopy = true;
                   replacementReason = "resume_failed";
+                  // Its Runner never saved the last turn: the start says so and opens a new conversation (replacedUnsavedWriter).
+                  replacingUnretiredOwner = backup === "unsaved_owner";
                 }
               }
               savedConversationLost = !providerLease && !await anySaveOpens(db, reusableLease);
