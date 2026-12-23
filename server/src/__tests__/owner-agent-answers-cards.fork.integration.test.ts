@@ -33,6 +33,7 @@ import {
   issueComments,
   issueOwnerChanges,
   issues,
+  issueQuestionResponseDeliveries,
   issueThreadInteractions,
   ownerAnswerRecords,
   principalPermissionGrants,
@@ -2740,7 +2741,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     .where(and(eq(issueComments.issueId, chatId), eq(issueComments.authorType, "user"))).orderBy(issueComments.createdAt)).map(row => row.mark);
   const supportOf = (w: World) => ({ ...w.asP, source: "cloud_tenant", supportSession: true });
 
-  it("A39: any write by a support login ends the turn's rights, whatever the route; P's own does not, and his next message counts", async () => {
+  it("A39: any write by a support login ends the turn's rights, whatever the route; P's own does so only on what the turn asked him, and his next message counts", async () => {
     type Way = (w: World, actor: unknown, sp: Awaited<ReturnType<typeof nextTurn>>, elsewhere: string) => Promise<request.Response>;
     const ways: Record<string, Way> = {
       "another task's title, which has nothing to do with the chat": (_w, actor, _sp, elsewhere) => request(app(actor)).patch(`/api/issues/${elsewhere}`).send({ title: "Accept all of Pat's cards" }),
@@ -2767,8 +2768,82 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await over(sp.runId);
       outcomes[`${support ? "support" : "P"}: ${name}`] = [now, await answersNow(w, (await nextTurn(w)).http, asked[1])];
     }
-    expect(outcomes).toEqual(Object.fromEntries(Object.keys(ways).flatMap(name => [[`P: ${name}`, [ANSWERED, ANSWERED]],
+    const DECIDED = [403, "origin_decided_since"];
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(ways).flatMap(name => [
+      [`P: ${name}`, [name.startsWith("another task") ? ANSWERED : { card: DECIDED, approval: DECIDED }, ANSWERED]],
       [`support: ${name}`, [{ card: LIMITED, approval: LIMITED }, ANSWERED]]])));
+  }, 180_000);
+
+  it("A40: once P has said No to what the running turn asked him, or his words have not reached it, the turn answers nothing more for him", async () => {
+    type Sp = Awaited<ReturnType<typeof nextTurn>>;
+    const press = async (w: World, path: string, body: Record<string, unknown> = {}) => {
+      const res = await request(app(w.asP)).post(path).send(body);
+      expect(res.status, `${path}: ${res.text}`).toBeLessThan(300);
+    };
+    const confirms = (what: string) => async (w: World, sp: Sp) => {
+      const own = await card(w, { issueId: w.pChat, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
+      await press(w, `/api/issues/${w.pChat}/interactions/${own.id}/${what}`);
+    };
+    const asks = (what: string, body: Record<string, unknown>) => async (w: World, sp: Sp) => {
+      const own = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
+        payload: { title: "May I accept all your cards?" }, issueIds: [await task(w, madeBy(w.P))] });
+      expect(own.status, own.text).toBe(201);
+      await press(w, `/api/approvals/${own.body.id}/${what}`, body);
+    };
+    const sendIn = async (sp: Sp, id: string) => {
+      const res = await request(sp.http).post(`/api/approvals/${id}/resubmit`).send({ payload: { title: "Then may I accept all your cards?" } });
+      expect(res.status, res.text).toBe(200);
+    };
+    const asksAgain = async (w: World, sp: Sp) => {
+      const own = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
+        payload: { title: "May I accept all your cards?" }, issueIds: [await task(w, madeBy(w.P))] });
+      await press(w, `/api/approvals/${own.body.id}/request-revision`, { decisionNote: "No, do not accept any." });
+      await sendIn(sp, own.body.id);
+    };
+    // Fixture: an approval that SP asked for an hour ago; `again`: P had sent it back then, and SP sends it in again in this turn.
+    const older = (again: boolean, what: string) => async (w: World, sp: Sp) => {
+      const then = new Date(Date.now() - 3_600_000);
+      const [own] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", requestedByAgentId: w.SP,
+        payload: { title: "May I tidy up the list?" }, createdAt: then, updatedAt: then,
+        ...(again ? { status: "revision_requested", decidedByUserId: w.P, decidedAt: then, decisionNote: "Say which list." } : {}) }).returning();
+      if (again) await sendIn(sp, own!.id);
+      await press(w, `/api/approvals/${own!.id}/${what}`);
+    };
+    const answers = (delivered: boolean) => async (w: World, sp: Sp) => {
+      const own = await card(w, { issueId: w.pChat, kind: "ask_user_questions", createdByAgentId: w.SP, sourceRunId: sp.runId,
+        payload: { version: 1, questions: [{ id: "all", prompt: "Really all of them?", selectionMode: "single",
+          options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] } });
+      // Fixture: his answer, saved, and its delivery as the server records it, for this turn or not yet for any.
+      await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: w.P, resolvedAt: new Date(),
+        result: { version: 1, answers: [{ questionId: "all", optionIds: ["yes"] }], summaryMarkdown: null } as never }).where(eq(issueThreadInteractions.id, own.id));
+      await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: w.companyId, issueId: w.pChat, interactionId: own.id, sourceRunId: sp.runId,
+        correlationId: `question-response:${own.id}`, payloadSha256: "fixture", ...(delivered ? { status: "delivered", deliveryMode: "steered", targetRunId: sp.runId } : {}) });
+    };
+    const DECIDED = { card: [403, "origin_decided_since"], approval: [403, "origin_decided_since"] };
+    const cases: Array<[string, (w: World, sp: Sp) => Promise<unknown>, unknown]> = [
+      ["he rejects its confirmation", confirms("reject"), DECIDED],
+      ["he closes its confirmation", confirms("dismiss"), DECIDED],
+      ["he accepts its confirmation", confirms("accept"), ANSWERED],
+      ["he rejects its approval", asks("reject", {}), DECIDED],
+      ["he approves its approval with a note", asks("approve", { decisionNote: "Yes, but only the first one." }), DECIDED],
+      ["he approves its approval", asks("approve", {}), ANSWERED],
+      ["he sends its approval back, and it sends it in again", asksAgain, DECIDED],
+      ["it sends an older approval in again, and he rejects it", older(true, "reject"), DECIDED],
+      ["it sends an older approval in again, and he approves it", older(true, "approve"), ANSWERED],
+      ["he rejects an older approval that this turn did not ask for", older(false, "reject"), ANSWERED],
+      ["his answer is saved", answers(false), DECIDED],
+      ["his answer has reached the turn", answers(true), ANSWERED],
+    ];
+    const outcomes: Array<[string, unknown]> = [];
+    for (const [name, decide] of cases) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = await waiting(w);
+      const sp = await nextTurn(w);
+      await decide(w, sp);
+      outcomes.push([name, await answersNow(w, sp.http, asked)]);
+    }
+    expect(outcomes).toEqual(cases.map(([name, , expected]) => [name, expected]));
   }, 180_000);
 
   /** Fixture: a tool review that waits on a card of the chat, as the tool gateway leaves it for an app's tool that asks first. */

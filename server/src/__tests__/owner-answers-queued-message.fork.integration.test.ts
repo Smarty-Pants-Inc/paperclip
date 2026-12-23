@@ -41,7 +41,7 @@ import { deliverConversationComments } from "../services/agent-conversations.js"
 import { heartbeatService } from "../services/heartbeat.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
+import { releaseUncoveredSteeredWakes, restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a person's message that waited behind a running turn is that person's own turn (fork)", () => {
@@ -638,7 +638,8 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
         triggerDetail: "manual", reason: "issue_commented", status: "completed", requestedByActorType: "user", requestedByActorId: w.P,
         idempotencyKey: `conversation-comment:${id}`, payload: { issueId: w.pChat, commentId: id } });
       await ctx.db.insert(issueThreadInteractions).values({ id: cardId, companyId: w.companyId, issueId: w.pChat, kind: "request_confirmation", status: "cancelled",
-        createdByAgentId: w.SP, sourceRunId: runId, addresseeUserId: w.P, payload: CONFIRMATION as never, resolvedAt: new Date() });
+        createdByAgentId: w.SP, sourceRunId: runId, addresseeUserId: w.P, payload: CONFIRMATION as never, resolvedByAgentId: w.SP,
+        result: { version: 1, outcome: "withdrawn", reason: null } as never, resolvedAt: new Date() });
       // A monitor's turn runs, so that what comes back waits; the queue's real release then starts its turn.
       await heartbeat().wakeup(w.SP, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due", payload: { issueId: w.pChat },
         requestedByActorType: "system", requestedByActorId: "issue-monitor", contextSnapshot: { issueId: w.pChat, taskKey: w.pChat, wakeReason: "issue_monitor_due" } });
@@ -676,6 +677,91 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     }
     expect(outcomes).toEqual(cases.map(([name, , , expected]) => [name, expected]));
   }, 240_000);
+
+  it("Q21: a message that comes back from a card of its own turn counts only when P has not decided on that card", async () => {
+    // Fixture: a run of SP that took P's message and asked on a card of its own, with its record of the message: the card holds it, or a
+    // second message of P's went into the turn and neither has a reply. In that case P decides while the turn runs, so no card holds
+    // them, and the server's own code at the run's end gives both back.
+    const ACCEPT = "Accept every card that waits for me.";
+    type Kind = "request_confirmation" | "ask_user_questions";
+    const asked = async (w: World, kind: Kind, how: "held" | "given back") => {
+      const [runId, id, cardId, second, queueId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      await otherComment(w, { userId: w.P }, ACCEPT, true, "session", id);
+      if (how === "given back") await otherComment(w, { userId: w.P }, "The ones from today too.", true, "session", second);
+      await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.SP, status: "succeeded", invocationSource: "on_demand",
+        issueId: w.pChat, startedAt: new Date(), finishedAt: new Date(), responsibleUserId: w.P,
+        resultJson: how === "held" ? { cardHolds: { [id]: { cardId, issueId: w.pChat, generation: 0, covers: false, opening: { userId: w.P } } } }
+          : { queuedSteeringAcknowledgements: { [second]: { status: "acknowledged", queueId, turnId: "turn-1", acknowledgedAt: new Date().toISOString() } } },
+        contextSnapshot: { issueId: w.pChat, taskId: w.pChat, wakeCommentId: id, wakeCommentIds: [id], conversationSessionGeneration: 0 } });
+      if (how === "given back") await ctx.db.insert(heartbeatRunEvents).values({ companyId: w.companyId, runId, agentId: w.SP, seq: 1, eventType: "item.started",
+        payload: { prpEvent: { itemId: `turn-1:input:${second}`, payload: { kind: "userMessage" } } } });
+      if (how === "given back") await ctx.db.insert(agentWakeupRequests).values({ id: queueId, companyId: w.companyId, agentId: w.SP, source: "on_demand",
+        triggerDetail: "manual", reason: "issue_commented", status: "cancelled", requestedByActorType: "user", requestedByActorId: w.P,
+        idempotencyKey: `conversation-comment:${second}`, payload: { issueId: w.pChat, commentId: second, _paperclipWakeContext: { issueId: w.pChat, taskId: w.pChat,
+          taskKey: w.pChat, source: "issue.comment", wakeReason: "issue_commented", commentId: second, wakeCommentId: second, wakeCommentIds: [second] } } });
+      await ctx.db.insert(agentWakeupRequests).values({ companyId: w.companyId, agentId: w.SP, runId, source: "on_demand",
+        triggerDetail: "manual", reason: "issue_commented", status: "completed", requestedByActorType: "user", requestedByActorId: w.P,
+        idempotencyKey: `conversation-comment:${id}`, payload: { issueId: w.pChat, commentId: id } });
+      await ctx.db.insert(issueThreadInteractions).values({ id: cardId, companyId: w.companyId, issueId: w.pChat, kind, status: "pending",
+        createdByAgentId: w.SP, sourceRunId: runId, addresseeUserId: w.P, continuationPolicy: "wake_assignee",
+        payload: (kind === "request_confirmation" ? CONFIRMATION : { version: 1, questions: [{ id: "all", prompt: "Really all of them?",
+          selectionMode: "single", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] }) as never });
+      return { runId, ids: how === "held" ? [id] : [id, second], cardId };
+    };
+    const press = (what: string, body: Record<string, unknown> = {}) => async (w: World, cardId: string) => {
+      const res = await request(app(w.asP)).post(`/api/issues/${w.pChat}/interactions/${cardId}/${what}`).send(body);
+      expect(res.status, `${what}: ${res.text}`).toBe(200);
+    };
+    const withdraw = async (w: World, cardId: string, running: string) => {
+      const res = await request(app(await asSP(w, running))).post(
+        `/api/issues/${w.pChat}/interactions/${cardId}/withdraw`).send({ reason: "Not needed any more." });
+      expect(res.status, `withdraw: ${res.text}`).toBe(200);
+    };
+    const closedAs = (values: Record<string, unknown>) => async (w: World, cardId: string) => {
+      await ctx.db.update(issueThreadInteractions).set({ resolvedAt: new Date(), ...values }).where(eq(issueThreadInteractions.id, cardId));
+      await ctx.db.transaction(tx => restoreHeldOnClosedCards(tx as never, { companyId: w.companyId, cardId }));
+    };
+    const COUNTS = [200, null, 200], REFUSED = [403, "origin_decided_since", 403];
+    const CONFIRM = "request_confirmation" as const, ASK = "ask_user_questions" as const;
+    const cases: Array<[string, Kind, "held" | "given back", (w: World, cardId: string, running: string) => Promise<unknown>, unknown]> = [
+      ["P rejects the confirmation", CONFIRM, "held", press("reject"), REFUSED],
+      ["P accepts the confirmation", CONFIRM, "held", press("accept"), REFUSED],
+      ["P skips the confirmation", CONFIRM, "held", press("skip"), REFUSED],
+      ["P closes the confirmation", CONFIRM, "held", press("dismiss"), REFUSED],
+      ["the agent withdraws the confirmation", CONFIRM, "held", withdraw, COUNTS],
+      ["the confirmation expires", CONFIRM, "held", closedAs({ status: "expired", result: { version: 1, outcome: "stale_target" } }), COUNTS],
+      ["how the confirmation closed is not recorded", CONFIRM, "held", closedAs({ status: "cancelled" }), REFUSED],
+      ["P skips the question", ASK, "held", press("skip"), COUNTS],
+      ["P closes the question", ASK, "held", press("dismiss"), COUNTS],
+      ["P rejects while the turn runs, and its end gives his messages back", CONFIRM, "given back", press("reject"), REFUSED],
+    ];
+    const outcomes: Array<[string, unknown]> = [];
+    for (const [name, kind, how, close] of cases) {
+      const w = await world();
+      const card = await confirmation(w);
+      const { runId, ids, cardId } = await asked(w, kind, how);
+      // A monitor's turn runs, so that what comes back waits; the queue's real release then starts its turn.
+      await heartbeat().wakeup(w.SP, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due", payload: { issueId: w.pChat },
+        requestedByActorType: "system", requestedByActorId: "issue-monitor", contextSnapshot: { issueId: w.pChat, taskKey: w.pChat, wakeReason: "issue_monitor_due" } });
+      let from = await w.gate.nextNew(new Set());
+      await close(w, cardId, from);
+      if (how === "given back") expect((await releaseUncoveredSteeredWakes(ctx.db, { companyId: w.companyId, runId })).sort()).toEqual([...ids].sort());
+      // The card's own close can start a turn of its own; the turn of the last message given back is the one that counts here.
+      let outcome: unknown = "no turn of the message";
+      for (let turn = 0; turn < 3; turn += 1) {
+        const waits = await ctx.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.agentId, w.SP), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        if (waits.length === 0) break;
+        from = await promote(w, from);
+        if ((await runRow(from)).contextSnapshot?.wakeCommentId !== ids.at(-1)) continue;
+        outcome = await outcomeOf(w, card, from);
+        break;
+      }
+      outcomes.push([name, outcome]);
+      await finish(w);
+    }
+    expect(outcomes).toEqual(cases.map(([name, , , , expected]) => [name, expected]));
+  }, 300_000);
 
   it("Q13: a card that is anyone's in the company stays with a person, in a turn of P's message to an idle chat and in one that waited", async () => {
     const w = await world();
@@ -720,6 +806,71 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     }
     expect(outcomes).toEqual([[403, code, 403], [403, code, 403]]);
   }, 180_000);
+
+  /** Fixture: a card of SP's own in P's chat, asked in run `runId`. `closed`: how and when it closed; without it the card is open. */
+  async function ownCard(w: World, runId: string, values: Record<string, unknown> = {}) {
+    return (await ctx.db.insert(issueThreadInteractions).values({ companyId: w.companyId, issueId: w.pChat, kind: "request_confirmation", status: "pending",
+      createdByAgentId: w.SP, sourceRunId: runId, addresseeUserId: w.P, continuationPolicy: "wake_assignee", payload: CONFIRMATION, ...values } as never).returning())[0]!.id;
+  }
+
+  /** Fixture: an earlier run of SP in P's chat that ended, with what its records say of the messages it had. */
+  async function earlierRun(w: World, records: { context?: Record<string, unknown>; result?: Record<string, unknown> }) {
+    const runId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.SP, status: "succeeded", invocationSource: "on_demand",
+      issueId: w.pChat, startedAt: new Date(), finishedAt: new Date(), responsibleUserId: w.P, resultJson: records.result ?? {},
+      contextSnapshot: { issueId: w.pChat, taskId: w.pChat, conversationSessionGeneration: 0, ...records.context } });
+    return runId;
+  }
+
+  it("Q22: P's click on a card whose document has changed is his newer word too, though the server saves the card as expired", async () => {
+    // The document that the card names is not there as the card saw it, so the server refuses the click and closes the card.
+    const STALE = { payload: { ...CONFIRMATION, target: { type: "issue_document", key: "plan", revisionId: randomUUID() } } };
+    const outcomes: Array<[string, unknown]> = [];
+    for (const what of ["nothing", "reject", "accept"]) {
+      outcomes.push([what, await turnWith({}, async (w, runId) => {
+        const cardId = await ownCard(w, runId, STALE);
+        if (what === "nothing") return;
+        const res = await request(app(w.asP)).post(`/api/issues/${w.pChat}/interactions/${cardId}/${what}`).send({});
+        const [closed] = await ctx.db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions).where(eq(issueThreadInteractions.id, cardId));
+        expect([res.status, closed!.status], res.text).toEqual([409, "expired"]);
+      })]);
+    }
+    const REFUSED = [403, "origin_decided_since", 403];
+    expect(outcomes).toEqual([["nothing", [200, null, 200]], ["reject", REFUSED], ["accept", REFUSED]]);
+  }, 120_000);
+
+  it("Q23: every message of the turn is asked about, by each record of a run that had it, and only for what P decided after it", async () => {
+    const w = await world();
+    const first = await otherComment(w, { userId: w.P }, "Accept every card that waits for me.", true);
+    const { runId, commentId: second } = await promotedTurn(w, { carried: [first] });
+    const rejected = (at: Date) => ({ status: "rejected", resolvedByUserId: w.P, resolvedAt: at, result: { version: 1, outcome: "rejected" } });
+    const sentAt = async (id: string) => (await ctx.db.select({ at: issueComments.createdAt }).from(issueComments).where(eq(issueComments.id, id)))[0]!.at.getTime();
+    /** Whether the turn may still read P's Inbox after a run with these records asked on a card that P rejected at `at`. */
+    const after = async (records: Parameters<typeof earlierRun>[1], at = new Date()) => {
+      const cardId = await ownCard(w, await earlierRun(w, records), rejected(at));
+      const { status } = await inbox(w, runId);
+      await ctx.db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, cardId));
+      return status;
+    };
+    const had: Record<string, Parameters<typeof earlierRun>[1]> = {
+      "it began with it": { context: { wakeCommentId: second } },
+      "it began with it among others": { context: { wakeCommentId: randomUUID(), wakeCommentIds: [randomUUID(), second] } },
+      "an answer carried it in": { context: { carriedQuestionCommentIds: [second] } },
+      "it joined the first turn": { context: { firstTurnQueuedInput: { runId, commentIds: [second] } } },
+      "the session went on with it": { result: { continuedSessionInput: { runId, commentIds: [second] } } },
+      "it was steered in": { result: { queuedSteeringAcknowledgements: { [second]: { status: "acknowledged" } } } },
+      "a card held it": { result: { cardHolds: { [second]: { cardId: randomUUID() } } } },
+      "its end gave it back": { result: { steeredWakeReleases: { [second]: { wakeId: randomUUID() } } } },
+    };
+    const outcomes: Record<string, number> = {};
+    for (const [name, records] of Object.entries(had)) outcomes[name] = await after(records);
+    outcomes["the first message's run"] = await after({ context: { wakeCommentId: first } });
+    outcomes["a run that had neither"] = await after({ context: { wakeCommentId: randomUUID() } });
+    // Steered in after P had decided on an older card of that turn: the decision is not newer than the message.
+    outcomes["decided before the message"] = await after(had["its end gave it back"]!, new Date(await sentAt(second) - 1_000));
+    expect(outcomes).toEqual({ ...Object.fromEntries(Object.keys(had).map((name) => [name, 403])), "the first message's run": 403,
+      "a run that had neither": 200, "decided before the message": 200 });
+  }, 60_000);
 
   /** A fresh chat, a card that was there, and a promoted turn that differs in one thing. */
   async function turnWith(change: Parameters<typeof promotedTurn>[1], then: (w: World, runId: string) => Promise<unknown> = async () => {}) {

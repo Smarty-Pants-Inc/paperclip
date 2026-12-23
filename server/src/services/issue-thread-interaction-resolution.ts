@@ -39,6 +39,7 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "origin_limited_credential",
   "origin_steered",
   "origin_goal",
+  "origin_decided_since",
   "origin_unproven",
 ] as const;
 
