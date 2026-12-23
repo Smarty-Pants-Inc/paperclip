@@ -5979,6 +5979,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
               ["blocked", "todo"].includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
             await holdRefusedTaskAgain(tx as unknown as Db, issue);
+            // With this row a saved intent of the status committer ends too. Without it that intent stays owed.
+            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: "issue_refused_text_stands", payload,
+              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
             return { kind: "skipped" as const };
           }
 
