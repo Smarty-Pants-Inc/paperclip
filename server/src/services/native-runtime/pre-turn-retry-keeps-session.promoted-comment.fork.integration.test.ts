@@ -132,7 +132,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       await refuseRetirement(t, execution.binding.runId);
     };
     const [, , failed] = await next(t, id, "comment");
-    expect(failed).toMatchObject({ status: "failed", errorCode: "adapter_failed", nativeSessionId: t.first.nativeSessionId,
+    expect(failed).toMatchObject({ status: "failed", errorCode: "native_predecessor_retirement_unproven", nativeSessionId: t.first.nativeSessionId,
       resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
     const runs = await next(t, failed!.id, "system");
     expect(runs[3]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
