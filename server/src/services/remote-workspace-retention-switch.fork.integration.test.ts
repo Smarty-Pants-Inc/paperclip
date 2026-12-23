@@ -170,7 +170,7 @@ it("stops after six refused deletions, names the save and keeps it", async () =>
   const requests = await asked({ older }, async () => { log = await cleanUp("on", after(...TRIES)); });
   expect(requests.filter(request => request === "DELETE older")).toHaveLength(6);
   expect(await asked({}, () => cleanUp("on", after(5116, 90 * 1440)))).toEqual([]);
-  expect(warningsNaming(log, older)).toEqual(["snapshot_release_exhausted"]);
+  expect(warningsNaming(log, older).sort()).toEqual([...TRIES.map(() => "snapshot_cleanup_failed"), "snapshot_release_exhausted"]);
   expect([(await row(older)).status, await isStored(older)]).toEqual(["committed", true]);
 }, 60_000);
 
@@ -184,7 +184,7 @@ it("stops retrying an unfinished upload across restarts without ever publishing 
   });
   expect(requests.filter(request => request === "DELETE upload")).toHaveLength(6);
   expect(requests.some(request => request === "GET upload" || request === "HEAD upload")).toBe(false);
-  expect(warningsNaming(log, upload)).toEqual(["snapshot_release_exhausted"]);
+  expect(warningsNaming(log, upload).sort()).toEqual([...TRIES.map(() => "snapshot_cleanup_failed"), "snapshot_release_exhausted"]);
   refuseDelete = undefined;
   expect(await asked({}, () => cleanUp("on", after(5116, 90 * 1440)))).toEqual([]);
   expect(await row(upload)).toMatchObject({ status: "delete_requested", deleteAfter: null, lastError: "snapshot_release_exhausted" });
@@ -208,6 +208,88 @@ it("does not take a null or malformed claim for evidence that the store showed a
   }
 }, 60_000);
 
+it.each([
+  ["an upload with no key", "snapshot_upload_reference_invalid"],
+  ["an upload belonging to another save", "snapshot_upload_scope_invalid"],
+  ["a replacement changing on every check", "remote_workspace_snapshot_restore_limit"],
+] as const)("finishes the list around a save with %s", async (_, errorCode) => {
+  // Sort the due rows exactly as a page does, so the refusal always sits between two deletions.
+  type Pair = Awaited<ReturnType<typeof pair>>;
+  const pairs: [Pair, Pair, Pair] = [await pair(), await pair(), await pair()];
+  const [first, middle, last] = pairs.sort((a, b) => a.older.id.localeCompare(b.older.id));
+  const { older, newer } = middle;
+  if (errorCode === "remote_workspace_snapshot_restore_limit") {
+    // Publish identical bytes under a new version before each HEAD. Neither read can prove the next version.
+    const bytes = await stored(newer);
+    during.head = async key => { if (key === newer.objectKey) await put(newer, bytes); };
+  } else {
+    const upload = errorCode === "snapshot_upload_reference_invalid" ? { sha256: "x" } : { objectKey: last.newer.objectKey };
+    await db.update(snapshots).set({ metadata: { uploads: [upload] } }).where(eq(snapshots.id, older.id));
+  }
+  const before = await ledger();
+  const preview = await cleanUp("dry-run", after(...TRIES));
+  expect(await ledger()).toEqual(before);
+  const real = await cleanUp("on");
+  const deleted = await deletedNow();
+  expect(byId(deleted).map(entry => entry.snapshotId)).toEqual([first.older.id, last.older.id]);
+  expect(codes(preview)).toEqual(["snapshot_preview_finished"]);
+  expect(preview.find(line => line.code === "snapshot_preview_finished")).toMatchObject({ attempt: 1, saves: 2 });
+  expect(byId(listedIn(preview))).toEqual(byId(deleted));
+  for (const log of [preview, real]) {
+    expect(log.filter(line => line.code === "snapshot_cleanup_failed")).toMatchObject([
+      { companyId, workspaceId: older.workspaceId, snapshotId: older.id, errorCode, count: 1 },
+    ]);
+  }
+  expect(await row(older)).toMatchObject({ status: "superseded", lastError: "snapshot_cleanup_failed",
+    deleteAfter: after(15)[0], metadata: { releaseRetry: { count: 1 } } });
+  expect(await isStored(older)).toBe(true);
+  expect(await isStored(last.newer)).toBe(true);
+  // Checking the upload list happens before the usual replacement retry gate.
+  // The sixth refusal still has to be the last, even when further scans find the row.
+  const later = await cleanUp("on", after(...TRIES.slice(1), 90 * 1440));
+  expect(warningsNaming(later, older).sort()).toEqual([...TRIES.slice(1).map(() => "snapshot_cleanup_failed"), "snapshot_release_exhausted"]);
+  expect(await isStored(older)).toBe(true);
+}, 90_000);
+
+it("names an invalid replacement key without interrupting other workspaces", async () => {
+  const { older, newer } = await pair(), good = await pair();
+  // The prefix is right, but storage rejects this key before making a request.
+  await db.update(snapshots).set({ objectKey: newer.objectKey + ".." }).where(eq(snapshots.id, newer.id));
+  const before = await ledger(), preview = await cleanUp("dry-run");
+  expect(await ledger()).toEqual(before);
+  const real = await cleanUp("on");
+  expect(codes(preview)).toEqual(["snapshot_preview_finished"]);
+  expect(listedIn(preview).map(entry => entry.snapshotId)).toEqual([good.older.id]);
+  expect(listedIn(preview)).toEqual(await deletedNow());
+  for (const log of [preview, real]) {
+    expect(log).toContainEqual(expect.objectContaining({ companyId, workspaceId: newer.workspaceId,
+      snapshotId: newer.id, errorCode: "snapshot_upload_scope_invalid" }));
+  }
+  expect(await isStored(older)).toBe(true);
+}, 60_000);
+
+it("discards a preview and names the candidate when a database reply is lost", async () => {
+  const { older, newer } = await pair(), before = await ledger();
+  let armed = false, lost = false;
+  const proxy = await startMaintenancePostgresProxy(pg.connectionString, false, () => {
+    if (!armed || lost) return false;
+    lost = true;
+    return true;
+  });
+  during.get = async key => { if (key === newer.objectKey) armed = true; };
+  try {
+    const log = await cleanUp("dry-run", after(0, 15), [], proxy.url);
+    expect(lost).toBe(true);
+    expect(proxy.errors).toEqual([]);
+    expect(codes(log)).toEqual(["snapshot_preview_incomplete", "snapshot_preview_finished"]);
+    expect(log.find(line => line.code === "snapshot_preview_incomplete")).toMatchObject({
+      companyId, workspaceId: older.workspaceId, snapshotId: older.id, attempt: 1,
+    });
+    expect(listedIn(log).map(entry => entry.snapshotId)).toEqual([older.id]);
+    expect(await ledger()).toEqual(before);
+  } finally { await proxy.stop(); }
+}, 60_000);
+
 it("checks the replacement again after a preview claim just as it does before deletion", async () => {
   const { older, newer } = await pair(), bytes = await stored(newer), before = await ledger();
   // The store loses the replacement after the read and its confirmation, before the final check.
@@ -227,10 +309,13 @@ it("checks the replacement again after a preview claim just as it does before de
 }, 60_000);
 
 it("ends an incomplete preview after six attempts even if new work keeps waking it", async () => {
-  const { newer } = await pair(), before = await ledger();
+  const { older, newer } = await pair(), before = await ledger();
   during.get = async key => { if (key === newer.objectKey) s3.server.closeAllConnections(); };
   const log = await cleanUp("dry-run", after(...TRIES.flatMap(t => [t, t + 1]), 90 * 1440));
   expect(codes(log)).toEqual(TRIES.map(() => "snapshot_preview_incomplete"));
+  for (const line of log.filter(line => line.code === "snapshot_preview_incomplete")) {
+    expect(line).toMatchObject({ companyId, workspaceId: older.workspaceId, snapshotId: older.id });
+  }
   expect(log.filter(line => line.code === "snapshot_preview_incomplete").map(line => line.nextTryAt))
     .toEqual([...after(...TRIES.slice(1)).map(time => time.toISOString()), null]);
   expect(listedIn(log)).toEqual([]);

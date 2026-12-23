@@ -5,8 +5,7 @@ import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipa
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { RemoteWorkspaceSnapshotRetentionConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
-import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
-import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
+import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
@@ -255,11 +254,21 @@ function settled(metadata: Snapshot["metadata"]) {
   return { metadata: rest };
 }
 
+// Only these decisions of the cleanup leave the rest of a preview authoritative.
+class RowRefusal extends Error {
+  constructor(readonly code: "snapshot_upload_reference_invalid" | "snapshot_upload_scope_invalid" | typeof PROOF_LIMIT) {
+    super(code);
+  }
+}
+
 function cleanupErrorCode(error: unknown) {
-  const storage = storageFailureDiagnosticsFor(error);
+  if (error instanceof RowRefusal) return error.code;
+  const storage = recordedStorageFailureDiagnostics(error);
   if (storage) return storage.errorCode;
   // Our own refusals are a fixed text without a code: name the reason, such as a damaged file or a full disk.
-  if (error instanceof Error && /^remote_workspace_[a-z_]{1,64}$/.test(error.message)) return error.message;
+  if (error instanceof Error && (error.message === "snapshot_object_still_present" || /^remote_workspace_[a-z_]{1,64}$/.test(error.message))) {
+    return error.message;
+  }
   const code = error instanceof Error
     ? Object.getOwnPropertyDescriptor(error, "code")?.value ?? Object.getOwnPropertyDescriptor(error, "name")?.value
     : undefined;
@@ -330,10 +339,18 @@ function mustWait(save: Snapshot, part: Part, at: Date, reason: string | null = 
 const unanswered = (error: unknown) =>
   isStorageUnavailableError(error) || cleanupErrorCode(error) === "remote_workspace_snapshot_download_stalled";
 
-const describe = (save: Snapshot) => ({ companyId: save.companyId, workspaceId: save.executionWorkspaceId, snapshotId: save.id });
+const describe = (save: Pick<Snapshot, "id" | "companyId" | "executionWorkspaceId">) =>
+  ({ companyId: save.companyId, workspaceId: save.executionWorkspaceId, snapshotId: save.id });
+
+// Apply the deletion fence to replacement reads too. An invalid ledger key is not a store outage.
+function inSnapshotScope(row: Snapshot, key: string) {
+  const prefix = `${row.companyId}/workspace-snapshots/${row.executionWorkspaceId}/${row.id}/`;
+  return key.startsWith(prefix) && !key.includes("..") && !key.includes("\\") && !key.split("/").includes(".");
+}
 
 /** Names the object that the store shows for this save now, or null. */
 async function storedObject(storage: StorageService, save: Snapshot, signal?: AbortSignal) {
+  if (save.objectKey && !inSnapshotScope(save, save.objectKey)) return null;
   return (await import("./remote-workspace-snapshot-storage.js")).storedRetentionObject(storage, save, signal);
 }
 
@@ -360,6 +377,7 @@ function claimedObject(row: Snapshot) {
 
 /** Why the save's own record can't be opened, or null. Asks the store nothing. */
 async function recordFailure(save: Snapshot) {
+  if (save.objectKey && !inSnapshotScope(save, save.objectKey)) return "snapshot_upload_scope_invalid";
   const { verifyRetentionRecord } = await import("./remote-workspace-snapshot-storage.js");
   try { await verifyRetentionRecord(save); return null; } catch (error) { return cleanupErrorCode(error); }
 }
@@ -447,6 +465,8 @@ function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageSer
         const stop = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline ?? signal;
         await verifyRetentionSnapshot(storage, save, restores ? "restore" : "read", stop);
       } catch (error) {
+        // A rejected GET (including access denied) cannot prove that the replacement is bad.
+        if (preview && recordedStorageFailureDiagnostics(error)) throw error;
         // Its own time limit is no outage: a retry that never gets done in time must end too.
         const noAnswer = !deadline?.aborted && unanswered(error);
         if (signal?.aborted || noAnswer) await giveBack();
@@ -566,13 +586,12 @@ function objectKeys(row: Snapshot) {
   const uploads = Array.isArray(row.metadata?.uploads) ? row.metadata.uploads : [];
   const keys = new Set<string>();
   for (const value of uploads) {
-    if (!value || typeof value !== "object" || typeof (value as { objectKey?: unknown }).objectKey !== "string") throw new Error("snapshot_upload_reference_invalid");
+    if (!value || typeof value !== "object" || typeof (value as { objectKey?: unknown }).objectKey !== "string") throw new RowRefusal("snapshot_upload_reference_invalid");
     keys.add((value as { objectKey: string }).objectKey);
   }
   if (row.objectKey) keys.add(row.objectKey);
-  const prefix = `${row.companyId}/workspace-snapshots/${row.executionWorkspaceId}/${row.id}/`;
   for (const key of keys) {
-    if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
+    if (!inSnapshotScope(row, key)) throw new RowRefusal("snapshot_upload_scope_invalid");
   }
   return keys;
 }
@@ -602,11 +621,11 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   const preview = mode === "dry-run" ? previewLedger() : null;
   let previewTries = 0, previewAt: number | null = 0, listed = { saves: 0, bytes: 0 };
   const checks = saveChecks({ db, storage, now, preview });
-  function stopPreview(error: unknown) {
+  function stopPreview(error: unknown, candidate?: ReturnType<typeof describe>) {
     // Never continue a partial list at the next candidate, or use a proof from an earlier attempt.
     const delay = REFUSAL_RETRY_MS[previewTries++];
     previewAt = delay === undefined ? null : now().getTime() + delay;
-    logger.warn({ code: "snapshot_preview_incomplete", mode, attempt: previewTries, ...listed,
+    logger.warn({ code: "snapshot_preview_incomplete", mode, attempt: previewTries, ...listed, ...candidate,
       errorCode: cleanupErrorCode(error), nextTryAt: previewAt === null ? null : new Date(previewAt) },
       "remote workspace snapshot retention preview stopped: discard this attempt's list");
     preview?.clear();
@@ -616,17 +635,17 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   }
   async function tick(signal?: AbortSignal) {
     scanning = true;
-    const failures = new Map<string, number>();
+    let active: ReturnType<typeof describe> | undefined;
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
     if (mode === "off" || preview && (previewAt === null || previewAt > at.getTime())) return result;
     if (after === null) checks.startPass();
     const wouldClaim: { companyId: string; workspaceId: string; snapshotId: string; byteSize: number | null }[] = [];
     const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
+    // Carry the identity from the page, even if the transaction reading the full row fails.
+    const identity = { id: snapshot.id, companyId: snapshot.companyId, executionWorkspaceId: snapshot.executionWorkspaceId };
     const pinColumns = {
-      id: executionWorkspaceSnapshots.id,
-      companyId: executionWorkspaceSnapshots.companyId,
-      executionWorkspaceId: executionWorkspaceSnapshots.executionWorkspaceId,
+      ...identity,
       sourceOperationId: executionWorkspaceSnapshots.sourceOperationId,
       status: executionWorkspaceSnapshots.status,
       metadata: executionWorkspaceSnapshots.metadata,
@@ -663,24 +682,25 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     );
     const candidates = db.$with("candidates").as(
       unionAll(
-        db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId }).from(executionWorkspaceSnapshots).where(and(
+        db.select(identity).from(executionWorkspaceSnapshots).where(and(
           allowed,
           inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
           lte(executionWorkspaceSnapshots.deleteAfter, at),
           afterFilter,
         )),
-        db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId }).from(executionWorkspaceSnapshots).where(and(
+        db.select(identity).from(executionWorkspaceSnapshots).where(and(
           allowed,
           eq(executionWorkspaceSnapshots.status, "committed"),
           isNotNull(executionWorkspaceSnapshots.deleteAfter),
           afterFilter,
         )),
-        db.select({ id: unscheduledCandidates.id, companyId: unscheduledCandidates.companyId }).from(unscheduledCandidates)
+        db.select({ id: unscheduledCandidates.id, companyId: unscheduledCandidates.companyId,
+          executionWorkspaceId: unscheduledCandidates.executionWorkspaceId }).from(unscheduledCandidates)
           .where(sql`not ${recordedPinHolds(db, unscheduledCandidates, preview?.released)}`),
       ),
     );
     const rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
-      .select({ id: candidates.id, companyId: candidates.companyId })
+      .select({ id: candidates.id, companyId: candidates.companyId, executionWorkspaceId: candidates.executionWorkspaceId })
       .from(candidates)
       .orderBy(asc(candidates.id))
       .limit(batch + 1);
@@ -694,17 +714,18 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         catch (error) {
           if (error instanceof ReplacementMissing) { await checks.countReplacement(error.save, "snapshot_replacement_missing"); continue; }
           if (!(error instanceof ProveFirst)) throw error;
-          if (reads++ >= MAX_PROOFS_PER_CHECK) throw new Error(PROOF_LIMIT);
+          if (reads++ >= MAX_PROOFS_PER_CHECK) throw new RowRefusal(PROOF_LIMIT);
           await checks.prove(error, signal);
         }
       }
     };
     const test: Test = { at, preview, signal, because: null };
     for (const candidate of rows.slice(0, batch)) {
+      active = describe(candidate);
       signal?.throwIfAborted(); result.checked++; after = candidate.id;
-      // A candidate is not authority to claim a row that has changed company.
-      const byId = eq(snapshot.id, candidate.id);
-      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed)!;
+      // A stale page is not authority to claim a row in another company or workspace.
+      const scope = and(eq(snapshot.id, candidate.id), eq(snapshot.companyId, candidate.companyId),
+        eq(snapshot.executionWorkspaceId, candidate.executionWorkspaceId), allowed)!;
       let removed: Snapshot | void;
       let release = false as Verdict["release"];
       test.because = null;
@@ -716,7 +737,15 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           if (row.status !== "committed" && row.deleteAfter && row.deleteAfter > at) return null;
           if (unpublished(row) && mustWait(row, RELEASE_RETRY, at)) return null;
           const pin = await pinned(tx, row, preview?.released);
-          if (!pin) objectKeys(row);
+          if (!pin) {
+            try { objectKeys(row); }
+            catch (error) {
+              // This check precedes releaseTest's retry gate. Don't charge a parked row
+              // again on every scan, but let a repaired list through immediately.
+              if (error instanceof RowRefusal && !row.deleteAfter && mustWait(row, RELEASE_RETRY, at)) return null;
+              throw error;
+            }
+          }
           // A held save stays whatever its replacement is like, so don't ask for either. Two do need the test: a claim, whose
           // object may be gone, and a workspace's current save, which must count as committed again.
           const verdict: Verdict = pin && (row.status === "committed" || row.status === "superseded" && pin.kind !== "workspace")
@@ -783,18 +812,18 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         const errorCode = cleanupErrorCode(error);
         const failed = () => {
           result.failed++;
-          failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
+          logger.warn({ code: "snapshot_cleanup_failed", count: 1, errorCode, mode, ...active }, "remote workspace snapshot retention failed");
         };
-        // A known refusal is a verdict. A failed step leaves a gap in the list.
-        if (preview) {
+        // A row refusal tells us this save stays. A failed store or database call leaves a gap.
+        if (preview && !(error instanceof RowRefusal)) {
           failed();
-          stopPreview(error);
+          stopPreview(error, active);
           return { ...result, truncated: false };
         }
         // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
         // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
         removed = await db.transaction(async tx => {
-          const row = await readForChange(tx, null, scope);
+          const row = await readForChange(tx, preview, scope);
           // A lost acknowledgement isn't a rollback. Finish the same bookkeeping as on a clean commit.
           if (row?.status === "deleted") return row;
           if (!row) return;
@@ -803,7 +832,10 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           // but never read one back or turn its claim into a published save.
           const retry = await checks.countRefusal(tx, row, RELEASE_RETRY, errorCode, test.because);
           if (due && retry?.retryAt == null) {
-            const shown = retry && !unpublished(row) ? await shownObject(storage, row, signal).catch(() => null) : null;
+            const shown = retry && !unpublished(row) ? await shownObject(storage, row, signal).catch(error => {
+              if (preview || signal?.aborted) throw error;
+              return null;
+            }) : null;
             return keep(tx, preview, row, { shown, reason: RELEASE_EXHAUSTED });
           }
           await change(tx, preview, row, { lastError: "snapshot_cleanup_failed", ...(due && retry?.retryAt != null ? { deleteAfter: new Date(retry.retryAt) } : {}) });
@@ -820,6 +852,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       } else if (release) result.deleted++;
       if (typeof release === "object") await checks.forgetRefusals(release);
     }
+    active = undefined;
     if (wouldClaim.length) logger.info({ mode, attempt: previewTries + 1, wouldClaim }, "remote workspace snapshot retention preview");
     if (!result.truncated) {
       after = null;
@@ -835,13 +868,10 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     }
     return result;
     } catch (error) {
-      if (preview) stopPreview(error);
+      if (preview) stopPreview(error, active);
       throw error;
     } finally {
       scanning = false;
-      for (const [errorCode, count] of failures) {
-        logger.warn({ code: "snapshot_cleanup_failed", count, errorCode, mode }, "remote workspace snapshot retention failed");
-      }
     }
   }
   async function nextDeadlineAt() {

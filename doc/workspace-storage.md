@@ -635,8 +635,16 @@ as it would before deleting. It logs `wouldClaim`, page by page: the company,
 workspace, save and stored bytes of everything that a real run would delete
 under the same conditions. **Use only the pages from the same process and
 attempt as `snapshot_preview_finished`**, which gives the total count and bytes.
-Discard an attempt marked `snapshot_preview_incomplete`. On an interrupted
-scan the worker starts the list over after the waits above, at most five times.
+A bad upload entry (`snapshot_upload_reference_invalid`), a key outside
+the save's scope (`snapshot_upload_scope_invalid`), or a replacement that
+keeps changing (`remote_workspace_snapshot_restore_limit`) holds back that
+save, not the list. The preview counts the failure on its private copy and
+continues. It never sends an out-of-scope key to the store.
+
+A failed store or database call can leave a gap. Discard an attempt marked
+`snapshot_preview_incomplete`; the warning identifies the candidate if a
+page was already being processed. The worker starts the list over after the
+waits above, at most five times.
 
 Each worker lists once per startup and stops asking the store after completion
 or exhaustion. Restart for a fresh list. A large preview can take hours. It
@@ -656,7 +664,8 @@ retention for any company. Check the mode, exclusions, `matchedCompanyCount` and
 `matchedWorkspaceCount` on every controller after restart. An old process keeps
 its previous settings until it stops. Exclusion does not restore a snapshot
 already claimed for deletion. Cleanup failures log a `snapshot_cleanup_failed`
-warning with `count` and `errorCode`.
+warning per failed candidate with `companyId`, `workspaceId`, `snapshotId`,
+`count` (one) and `errorCode`. No object key is needed to identify the save.
 
 When retention finds a pinned version, it records the first reference that holds
 it in `metadata.retentionPin`: the current pointer, an importing parent, an
