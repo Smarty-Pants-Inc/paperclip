@@ -5,15 +5,15 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@daytonaio/sdk>tar': 8.1.7
+  '@daytonaio/sdk>tar': 8.1.10
 
 importers:
 
   .:
     dependencies:
       '@daytonaio/sdk':
-        specifier: 0.240.0
-        version: 0.240.0
+        specifier: 0.242.0
+        version: 0.242.0
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
@@ -105,17 +105,17 @@ packages:
     resolution: {integrity: sha512-sl4Bm6yiMNYrZKkqqDFWN0UfnWhlS8ivKxrYl+6t0gCLrqr8y3B2IqZZbFRkfaVVp7C/baApyh71P+LeE1A2sQ==}
     engines: {node: '>=18.0.0'}
 
-  '@daytona/analytics-api-client@0.240.0':
-    resolution: {integrity: sha512-lezG7g2iGMVkPDJcyHT8gjDsnbAfe8Zksb20IZ4hM0ZMFWmErkbYxrgwtKfVgWxsqAnHpysUEUE2uKdRzHsj8w==}
+  '@daytona/analytics-api-client@0.242.0':
+    resolution: {integrity: sha512-1Iq6Ct1bGZL1sun13z1DmXrGU/DKqUFCrKwAX8rpSdHcSsY4dQJOXJWghzk79ThdrSWIxQmyohwyFoMHP7puEg==}
 
-  '@daytona/api-client@0.240.0':
-    resolution: {integrity: sha512-rugrW7pCCZLMThIQ2v2FKtNNrINi/sKhnyNLUv2baHc7bf85YmbK71wXdb1WrYRJeiQaI8Ll7Q24cXzMOwz3Sg==}
+  '@daytona/api-client@0.242.0':
+    resolution: {integrity: sha512-WA7zajV8KSC2lLxUuFzTXCwQZpHS5qQwfMaHiz4Bc1buH6VPiY74lduwmuDGQAv5jkUSA+xR1m2aKGpjPRqAoA==}
 
-  '@daytona/toolbox-api-client@0.240.0':
-    resolution: {integrity: sha512-iHq1QlLZ3dtG0Je5dUfxdfF8/ytIsjm/VphNoY/4DnrivvZt2uAhnOoVrWkyEH5M+sFwQoUyn6EjJ7eMLECTfg==}
+  '@daytona/toolbox-api-client@0.242.0':
+    resolution: {integrity: sha512-qaP2R7ERXqACBUXJryE6B6rfl3PD4zbIr6nzAjhLiYY4p/i2xarHZl4aOSRLXJWYHr5oyFJI33wvutt8CUtulg==}
 
-  '@daytonaio/sdk@0.240.0':
-    resolution: {integrity: sha512-7/68hLxmoZLZ2fNVs260tDmlgICwL1VG6U33UDZuu27v0SoB51FJ1IIy5+JC3lOWlHt1Rc/GnKBs8NQ/uCCQvg==}
+  '@daytonaio/sdk@0.242.0':
+    resolution: {integrity: sha512-YZqZCe3xsCwLW22P4WLsvE9AVO/QZ1nypLVol78sVgMZBkHgHDASdIJ9VyxT1OXeguHlxEbU217De3OoTLmhIA==}
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -1030,8 +1030,8 @@ packages:
     resolution: {integrity: sha512-Y38VPSHcqkFrCpFnQ9vuSXmquuv5oXOKpGeT6aGrr3o3Gc9AlVa6JBfUSOCnbxGGZF+/0ooI7KrPuUSztUdU5A==}
     engines: {node: '>=8'}
 
-  tar@8.1.7:
-    resolution: {integrity: sha512-3UV/00hTZUoslA2syKZQlFlQwxNwy40Qcy3YCKBV3dOCkhbseSsF3GtTRXoFAoJXFtfm7QrBM0nkfj0CQED+AQ==}
+  tar@8.1.10:
+    resolution: {integrity: sha512-2IlAw0dLp0+kNuJYBrd8mqvIWu7TBJUY3+C0iJW2FvjIKGlzxwVVGN37xrdjvMzCmwxBgDSSYUjJa5LvAvw5Cg==}
     engines: {node: '>=22'}
 
   tinybench@6.2.5:
@@ -1378,34 +1378,34 @@ snapshots:
 
   '@aws/lambda-invoke-store@0.3.0': {}
 
-  '@daytona/analytics-api-client@0.240.0':
+  '@daytona/analytics-api-client@0.242.0':
     dependencies:
       axios: 1.21.1
     transitivePeerDependencies:
       - debug
       - supports-color
 
-  '@daytona/api-client@0.240.0':
+  '@daytona/api-client@0.242.0':
     dependencies:
       axios: 1.21.1
     transitivePeerDependencies:
       - debug
       - supports-color
 
-  '@daytona/toolbox-api-client@0.240.0':
+  '@daytona/toolbox-api-client@0.242.0':
     dependencies:
       axios: 1.21.1
     transitivePeerDependencies:
       - debug
       - supports-color
 
-  '@daytonaio/sdk@0.240.0':
+  '@daytonaio/sdk@0.242.0':
     dependencies:
       '@aws-sdk/client-s3': 3.1178.0
       '@aws-sdk/lib-storage': 3.1178.0(@aws-sdk/client-s3@3.1178.0)
-      '@daytona/analytics-api-client': 0.240.0
-      '@daytona/api-client': 0.240.0
-      '@daytona/toolbox-api-client': 0.240.0
+      '@daytona/analytics-api-client': 0.242.0
+      '@daytona/api-client': 0.242.0
+      '@daytona/toolbox-api-client': 0.242.0
       '@iarna/toml': 2.2.5
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/exporter-trace-otlp-http': 0.301.2(@opentelemetry/api@1.10.0)
@@ -1423,7 +1423,7 @@ snapshots:
       pathe: 2.0.3
       shell-quote: 1.12.0
       socket.io-client: 4.8.4
-      tar: 8.1.7
+      tar: 8.1.10
       tinyglobby: 0.2.17
       tslib: 2.8.1
       ws: 8.23.1
@@ -2276,7 +2276,7 @@ snapshots:
     dependencies:
       ansi-regex: 5.0.1
 
-  tar@8.1.7: {}
+  tar@8.1.10: {}
 
   tinybench@6.2.5: {}
 
