@@ -384,6 +384,24 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id))).toEqual([]);
   }, 400_000);
 
+  boxIt("a sandbox that hides the fallen start's state is asked about the conversation all the same", async () => {
+    const { first, one } = await twoTurnsAsleep();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    const file = join(dirname(live!), "pi-sessions", "model", "session.jsonl"), whole = await readFile(file, "utf8");
+    await writeFile(file, one);
+    await rename(live!, `${live}.unseen`);
+    await expect.poll(async () => (await pass()).length, { timeout: 90_000 }).toBe(4);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
+    expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
+    await writeFile(file, whole);
+    await rename(`${live}.unseen`, live!);
+    await expect.poll(async () => (await pass(20)).at(-1)!, { timeout: 90_000 }).toMatchObject({ status: "succeeded" });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
   boxIt("a copy taken after a turn from a sandbox that shows an older version never becomes the save, and the next copy does", async () => {
     const { one } = await twoTurnsAsleep(), [good] = await savedRuns(), NEXT = "Check May as well.";
     let live: string | undefined, whole: string | undefined, copies = 0;
