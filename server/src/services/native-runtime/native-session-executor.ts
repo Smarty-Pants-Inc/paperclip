@@ -584,6 +584,8 @@ type ActiveNativeSession = {
   admissionAbort?: AbortController;
   cancellationSettled?: Promise<void>;
   restartDetach?: Promise<void>;
+  /** Fork: see `forgetSignIns` in native-github-access.ts. */
+  forgetGitHubSignIns?: () => Promise<void>;
 };
 
 const STALL_NOTICE_DENIED_ACTION = "The saved notification was withheld. Check access to its dependencies before requesting a new notification.";
@@ -13863,6 +13865,8 @@ export async function steerNativeSession(input: {
     if (!turnId || (input.expectedTurnId && turnId !== input.expectedTurnId)) {
       throw new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
     }
+    // Fork: what the agent does after this message may be asked for by someone else, so its sandbox forgets the sign-in first.
+    await active.forgetGitHubSignIns?.();
     // A close can commit while either provider read is awaiting; never dispatch past it.
     await active.refreshHeldTurnWork?.();
     if (activeNativeSessions.get(input.runId) !== active || active.holdEndPending || active.holdCloseRequested || active.taskClaimed) throw closingTurn();
@@ -18870,7 +18874,8 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
-                  claim: { leaseOwner, generation: controllerGeneration } };
+                  claim: { leaseOwner, generation: controllerGeneration },
+                  forgetGitHubSignIns: async () => { await githubAccess?.forgetSignIns(); } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.

@@ -12976,6 +12976,25 @@ describe("native session same-turn steering", () => {
     await running;
   });
 
+  it("has the sandbox forget its GitHub sign-in before a steered message is delivered", async () => {
+    let forgotten = () => {};
+    const forgetSignIns = vi.fn(() => new Promise<void>(resolve => { forgotten = resolve; }));
+    githubAccess.create.mockReset().mockImplementation(async () => ({ env: {}, ready: true, duplexRequested: false,
+      activate: githubAccess.activate, stop: githubAccess.stop, queueCleared: Promise.resolve(), pause: vi.fn(), resume: vi.fn(), forgetSignIns }));
+    const running = executePaperclipNativeSession({ db: leaseDb(), execution, runnerInstanceId: "runner", managedGitHub: true });
+    await vi.waitFor(() => expect(state.release).toBeTypeOf("function"), { timeout: 15_000 });
+    const steering = steerNativeSession({ runId: execution.binding.runId, message: "From someone else.", correlationId: "queued-comment-2" });
+    await vi.waitFor(() => expect(forgetSignIns).toHaveBeenCalledOnce(), { timeout: 15_000 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(steer).not.toHaveBeenCalled();
+    forgotten();
+    await expect(steering).resolves.toEqual({ turnId: "provider-turn-1" });
+    expect(steer).toHaveBeenCalledOnce();
+    expect(forgetSignIns).toHaveBeenCalledOnce();
+    state.release?.();
+    await running;
+  });
+
   it.each([
     {
       label: "unsupported provider",

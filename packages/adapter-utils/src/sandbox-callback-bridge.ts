@@ -358,6 +358,8 @@ export interface SandboxCallbackBridgeQueueClient {
   fileSize?(remotePath: string): Promise<number>;
   readTextFile(remotePath: string, maxBytes?: number): Promise<string>;
   writeTextFile(remotePath: string, body: string): Promise<void>;
+  /** Fork: a file of one short word, whole or not at all, in one command. */
+  writeWord?(remotePath: string, word: string): Promise<void>;
   writeResponseFile?(
     responsePath: string,
     body: string,
@@ -821,6 +823,10 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
       const bytes = Buffer.from(result.stdout.replace(/\s+/g, ""), "base64");
       if (maxBytes !== undefined && bytes.length > maxBytes) throw new Error("Bridge envelope exceeded the configured size limit.");
       return bytes.toString("utf8");
+    },
+    writeWord: async (remotePath, word) => {
+      const partial = shellQuote(`${remotePath}.${randomUUID()}.partial`);
+      await runChecked(`write ${remotePath}`, `printf '%s' ${shellQuote(word)} > ${partial} && mv -f ${partial} ${shellQuote(remotePath)}`);
     },
     writeTextFile: async (remotePath, body) => {
       const remoteDir = path.posix.dirname(remotePath);
@@ -2664,6 +2670,38 @@ async function runFileGateway() {
     throw new Error("Timed out waiting for host bridge response.");
   }
 
+  // Fork: an answer that the host allows to be given again for a few seconds (x-paperclip-bridge-reuse-ms). It stays in
+  // this process's memory, for the same request only. The host takes every such answer back by writing another word into
+  // heldEpochFile: an answer is given again only while the word is still the one from before its question.
+  const heldEpochFile = path.posix.join(queueDir, "held-epoch");
+  const MAX_HELD_ANSWERS = 32;
+  const held = new Map();
+  const asking = new Map();
+  let holding = false;
+  const heldEpoch = () => fs.readFile(heldEpochFile, "utf8").catch(error => error.code === "ENOENT" ? "" : null);
+  // Both clocks count: a sandbox that slept may have stopped one of them.
+  const clocks = () => ({ wall: Date.now(), steady: performance.now() });
+  const isFresh = answer => {
+    const now = clocks();
+    return now.wall >= answer.from.wall && now.wall - answer.from.wall < answer.ms && now.steady - answer.from.steady < answer.ms;
+  };
+  const heldAnswer = async (key) => {
+    const answer = held.get(key);
+    if (!answer) return null;
+    if (isFresh(answer) && await heldEpoch() === answer.epoch && isFresh(answer)) return answer;
+    held.delete(key);
+    return null;
+  };
+  const writeAnswer = (res, response) => {
+    const responseHeaders = response.headers || {};
+    res.statusCode = typeof response.status === "number" ? response.status : 200;
+    for (const [key, value] of Object.entries(responseHeaders)) {
+      if (typeof value !== "string" || ["content-length", "x-paperclip-bridge-reuse-ms"].includes(key.toLowerCase())) continue;
+      res.setHeader(key, value);
+    }
+    res.end(decodeSandboxBridgeBody(response, maxBodyBytes));
+  };
+
   const server = createServer(async (req, res) => {
     // readBodyBytes reserves the body's bytes against the process ledger and
     // hands back a release function; this holds it so the finally below
@@ -2673,6 +2711,7 @@ async function runFileGateway() {
     let releaseBodyReservation = null;
     let envelopeReservation = 0;
     let dispatched = false;
+    let answered = () => undefined;
     try {
       const receivedToken = readBridgeToken(req);
       if (!tokensMatch(receivedToken)) {
@@ -2716,6 +2755,24 @@ async function runFileGateway() {
         ...encodeSandboxBridgeBody(multipartAttachment ? requestBody : requestBody.toString("utf8"), maxBodyBytes),
         createdAt: new Date().toISOString(),
       };
+      const { id: _id, createdAt: _createdAt, ...question } = payload;
+      const heldKey = JSON.stringify(question);
+      const from = clocks(), epoch = await heldEpoch();
+      let answer = holding ? await heldAnswer(heldKey) : null;
+      if (holding && !answer && asking.has(heldKey)) {
+        // The same question is on its way. Take its answer if the host lets it be given again; else ask too.
+        await asking.get(heldKey);
+        answer = await heldAnswer(heldKey);
+      }
+      if (answer) {
+        writeAnswer(res, answer.response);
+        return;
+      }
+      if (!asking.has(heldKey)) {
+        const mine = new Promise(resolve => { answered = resolve; });
+        asking.set(heldKey, mine);
+        void mine.then(() => { if (asking.get(heldKey) === mine) asking.delete(heldKey); });
+      }
       const requestPath = path.posix.join(requestsDir, \`\${requestId}.json\`);
       const tempPath = \`\${requestPath}.tmp\`;
       await fs.writeFile(tempPath, \`\${JSON.stringify(payload)}\\n\`, "utf8");
@@ -2746,6 +2803,12 @@ async function runFileGateway() {
       // mutation twice. Map the indeterminate outcome to a non-retryable 409, so a
       // standard retry policy does not repeat the request. The outcome header and
       // body stay, so a caller that reads them still sees the indeterminate result.
+      const reuseMs = Number(responseHeaders["x-paperclip-bridge-reuse-ms"] ?? 0);
+      if (response.status === 200 && reuseMs > 0 && reuseMs <= 30000 && epoch !== null) {
+        holding = true;
+        for (const [key, value] of held) if (!isFresh(value)) held.delete(key);
+        if (held.size < MAX_HELD_ANSWERS) held.set(heldKey, { from, ms: reuseMs, epoch, response });
+      }
       const bridgeOutcome = responseHeaders["x-paperclip-bridge-outcome"];
       if (bridgeOutcome === "indeterminate") {
         res.statusCode = 409;
@@ -2753,7 +2816,7 @@ async function runFileGateway() {
         res.statusCode = typeof response.status === "number" ? response.status : 200;
       }
       for (const [key, value] of Object.entries(responseHeaders)) {
-        if (typeof value !== "string" || key.toLowerCase() === "content-length") continue;
+        if (typeof value !== "string" || ["content-length", "x-paperclip-bridge-reuse-ms"].includes(key.toLowerCase())) continue;
         res.setHeader(key, value);
       }
       res.end(decodeSandboxBridgeBody(response, maxBodyBytes));
@@ -2768,6 +2831,7 @@ async function runFileGateway() {
         ...(uncertainWrite ? { outcome: "indeterminate", retryable: false } : {}),
       });
     } finally {
+      answered();
       releaseBodyReservation?.();
       processBodyLedger.release(envelopeReservation);
     }
