@@ -81,8 +81,10 @@ export async function queuedReviewReplacement(tx: Db,
     if (!observed) throw new HeadRequired(batch, true);
     // A withdrawal or another push during the read invalidates that decision.
     if (JSON.stringify(batch) !== JSON.stringify(observed.batch)) return "changed";
-    selected = rows.find(row => row.independent && row.head === observed.head)?.id ?? null;
-    if (!selected) return null;
+    const current = rows.find(row => row.head === observed.head);
+    if (!current) return null;
+    // A → B → A: keep the queued A, but retire both later receipts.
+    selected = current.independent ? current.id : null;
   }
   // Repeated deliveries of the same head need only the original run. For a
   // replacement, leave exactly its receipt for ordinary inbound authorization.
