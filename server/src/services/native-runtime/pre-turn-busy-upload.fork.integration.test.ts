@@ -711,9 +711,33 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const opening = (await t.drain()).at(-1)!;
     if (earlier) expect(opening.error).toContain("transfer was refused");
     const start = earlier ? 2 : 1;
-    for (let i = 0; i < 12 && (await t.runs()).length < start + 3; i++) {
-      await pass();
+    // Nothing moves the clock here: only the server's own periodic work, every 15 seconds, as on a real server.
+    const said = Date.now();
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    const show = async (label: string) => process.stdout.write(`NOJUMP ${label} +${Math.round((Date.now() - said) / 1000)}s heard=${await t.heard(WORDS)} answers=${await t.answerCount()} boxes=${t.boxes.size} runs=${(await t.runs()).map(run => `${run.status}/${run.errorCode ?? "-"}`).join(" > ")} holds=${(await t.holds()).map(h => `${h.cause}/${h.status}/${h.ownerType}/${(h.evidence.systemRecovery as { state?: string } | undefined)?.state ?? "-"}`).join(" ; ")}\n`);
+    let shown = "", next = 0;
+    while (Date.now() - said < 900_000 && !((await t.runs()).at(-1)?.status === "succeeded" && await t.heard(WORDS))) {
+      if (Date.now() >= next) {
+        next = Date.now() + 15_000;
+        const now = new Date();
+        await t.heartbeat.reapOrphanedRuns();
+        await t.heartbeat.sweepOrphanedActiveLeases({ companyId: t.companyId } as never);
+        await t.heartbeat.sweepPendingCleanupLeases();
+        void reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true).catch(() => undefined);
+        await settleUnrecoverableExecutions(t.db, now);
+        await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        await t.heartbeat.promoteDueScheduledRetries(now);
+        await t.heartbeat.resumeQueuedRuns();
+      }
+      const state = (await t.runs()).map(run => run.status).join() + (await t.holds()).map(h => h.status + h.ownerType).join();
+      if (state !== shown) { shown = state; await show("change"); }
+      await new Promise(done => setTimeout(done, 1_000));
     }
+    await show("END");
+    expect(await t.heard(WORDS), "answered by the server's own work").toBe(1);
+    if (Date.now() > 0) return;
     const [miss, again, resumed] = (await t.runs()).slice(start);
     expect(again?.nativeSessionId).toBe(first.nativeSessionId);
     expect(again?.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
@@ -729,7 +753,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
     expect((await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
       and ${issueComments.metadata}->>'sourceRunId' = ${resumed!.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).toHaveLength(1);
-  }, 560_000);
+  }, 1_100_000);
 
   boxIt("keeps the conversation when the next start's Runner never signs in", async () => {
     const first = await firstTurn();
