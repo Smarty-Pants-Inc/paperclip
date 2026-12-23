@@ -235,7 +235,7 @@ export async function loadInteractionLane(
       (row.kind === "request_confirmation" || row.active) &&
       !row.isDashboardIssue,
   );
-  const pendingInteractionFacts: InteractionFact[] = rows.map((row) => ({
+  const pendingInteractionFacts: Array<InteractionFact & { active: boolean }> = rows.map((row) => ({
     id: row.id,
     companyId,
     issueId: row.issueId,
@@ -248,6 +248,7 @@ export async function loadInteractionLane(
     effectiveResolverPolicy: row.effectiveResolverPolicy,
     resolverPolicyProvenance: row.resolverPolicyProvenance,
     createdAt: row.createdAt,
+    active: row.active,
   }));
   return { feedInteractionRows, pendingInteractionFacts };
 }

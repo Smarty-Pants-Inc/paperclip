@@ -102,6 +102,7 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -4529,7 +4530,10 @@ export type PreloadedBlockerAttentionFacts = {
     companyId: string;
     issueId: string;
     status: string;
+    kind: string;
     continuationPolicy?: string;
+    /** The Inbox's own test (`activeIssueInteractionCondition`). */
+    active: boolean;
   }[];
   pendingOrRevisionApprovals?: readonly {
     companyId: string;
@@ -5867,6 +5871,7 @@ async function readIssueBlockerAttentionBatch(
               (row) =>
                 row.companyId === companyId &&
                 row.status === "pending" &&
+                (row.kind !== "ask_user_questions" || row.active) &&
                 explicitWaitCandidateIdSet.has(row.issueId),
             )
             .map((row) => ({
@@ -5892,6 +5897,11 @@ async function readIssueBlockerAttentionBatch(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
                     inArray(issueThreadInteractions.issueId, chunk),
+                    // A reply or dismissal can retire a question from the Inbox while its row stays pending.
+                    or(
+                      ne(issueThreadInteractions.kind, "ask_user_questions"),
+                      activeIssueInteractionCondition(),
+                    ),
                   ),
                 )),
             );
