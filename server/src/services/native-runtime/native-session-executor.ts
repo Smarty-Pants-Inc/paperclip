@@ -21696,14 +21696,14 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   };
   let rejectedSshCachedPack = false;
   const packSource = await prepareVerifiedRemoteProviderPack({
-    trace: input.trace,
+    trace: input.trace, signal: input.signal,
     verifyStaged: () => measureNativeRunnerSpan(
       input.trace,
       "provider_pack.verify",
       async () => { selectedProviderPackManifest = await verifyRemoteProviderPack(stagedRemoteProviderPackRoot, true); },
     ),
     usePreinstalled: async (onRejected) => useVerifiedPreinstalledRemoteProviderPack({
-      onRejected,
+      onRejected, signal: input.signal,
       candidates: preinstalledProviderPackRoots = await measureNativeRunnerSpan(input.trace, "provider_pack.discover", discoverPreinstalledProviderPack),
       verifyAndLink: async (preinstalledProviderPack) => {
         const isSshCached = remoteTarget.transport === "ssh" && isSshCachedProviderPackPath(preinstalledProviderPack, expectedProviderPackManifest.digest);
@@ -25627,10 +25627,11 @@ async function createRunnerdBackendWithinSessionClaim(
   const packProvider = toPackProvider(input.execution.provider);
   /** A Stop of this start, while its pack is found, checked or staged. */
   const providerPackStop = () => {
-    const sourceRunId = sessionToolAuthorityEpochs.get(sessionScopeId)?.runId ?? input.execution.binding.runId;
-    const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
+    // Once a warm owner was retired, the scope still names the run before this one: this run's own Stop counts as well.
+    const startupSignals = [sessionToolAuthorityEpochs.get(sessionScopeId)?.runId, input.execution.binding.runId]
+      .map(runId => runId && nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal);
     const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
-    const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+    const sourceSignals = [...startupSignals, contextSignal].filter((signal): signal is AbortSignal => !!signal);
     return sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined;
   };
   const verifyRemoteProviderPack = async (packRoot: string) => {

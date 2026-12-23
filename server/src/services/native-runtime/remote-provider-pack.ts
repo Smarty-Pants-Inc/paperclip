@@ -311,6 +311,7 @@ export async function runRemoteProviderVerification(
 /** Reuse only a pack that passes the same full verification as a new upload. */
 export async function prepareVerifiedRemoteProviderPack(input: {
   trace?: NativeRunTrace;
+  signal?: AbortSignal;
   verifyStaged: () => Promise<void>;
   usePreinstalled: (onRejected: (check: string) => void) => Promise<boolean>;
   stageAndVerify: () => Promise<void>;
@@ -324,10 +325,12 @@ export async function prepareVerifiedRemoteProviderPack(input: {
       return "staged" as const;
     } catch (error) {
       // Unconfirmed is no verdict on the staged pack: fail the run, write nothing.
-      if (isRemoteProviderCommandUnconfirmed(error)) throw error;
+      // Neither is a Stop: nothing more is searched or written.
+      if (isRemoteProviderCommandUnconfirmed(error) || input.signal?.aborted) throw error;
     }
     let rejected = false;
     if (await input.usePreinstalled(check => { if (!rejected) preinstalledCheck = check; rejected = true; })) return "preinstalled" as const;
+    input.signal?.throwIfAborted();
     await input.stageAndVerify();
     return "uploaded" as const;
   };
@@ -348,6 +351,7 @@ export async function prepareVerifiedRemoteProviderPack(input: {
 export async function useVerifiedPreinstalledRemoteProviderPack(input: {
   candidates: readonly string[];
   verifyAndLink: (root: string) => Promise<void>;
+  signal?: AbortSignal;
   onRejected?: (check: string) => void;
 }): Promise<boolean> {
   for (const candidate of input.candidates) {
@@ -355,7 +359,7 @@ export async function useVerifiedPreinstalledRemoteProviderPack(input: {
       await input.verifyAndLink(candidate);
       return true;
     } catch (error) {
-      if (isRemoteProviderCommandUnconfirmed(error)) throw error;
+      if (isRemoteProviderCommandUnconfirmed(error) || input.signal?.aborted) throw error;
       input.onRejected?.(nativeRunFailureCheck(error) ?? "verification_failed");
     }
   }

@@ -347,7 +347,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, companyId, issueId, startController,
+  return { db, companyId, agentId, issueId, startController,
     /** The box slept: reading its pack takes this long from now on. */
     coolPack: (ms: number) => { coldPack = ms; silentFrom = Infinity; packChecks.length = 0; },
     /** From this check of the pack on, the box says nothing. */

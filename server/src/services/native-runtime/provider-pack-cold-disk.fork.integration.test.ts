@@ -5,9 +5,12 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { agents } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
+import { prepareVerifiedRemoteProviderPack, useVerifiedPreinstalledRemoteProviderPack } from "./remote-provider-pack.js";
 import { canonicalProviderPackJson, verifyRemoteProviderPack } from "./remote-provider-pack-verification.js";
 
 describeEmbeddedPostgres("a kept conversation on a box whose pack is read back slowly", () => {
@@ -50,18 +53,29 @@ describeEmbeddedPostgres("a kept conversation on a box whose pack is read back s
     expect(new Set(t.packChecks())).toEqual(new Set([30_000]));
   }, 240_000);
 
-  boxIt("ends at once when the person stops it during the longer try", async () => {
-    const controller = await slept();
-    t.coolPack(80_000);
-    t.silencePack(2);
-    const run = controller.say("Check April too.");
-    await expect.poll(() => t.packChecks(), { timeout: 60_000 }).toEqual([30_000, 90_000]);
-    const pressed = Date.now();
-    expect(await controller.stop()).toMatchObject({ status: "cancelled" });
-    expect(await run).toMatchObject({ status: "cancelled" });
-    expect(Date.now() - pressed).toBeLessThan(20_000);
-    expect(await t.turns()).toHaveLength(1);
-  }, 240_000);
+  /** One finished turn whose Runner the server still keeps, and then another model for the agent: the next message starts a new Runner. */
+  async function changed() {
+    t = await sandboxConversation(fixture);
+    const controller = await t.startController();
+    expect(await controller.wake()).toMatchObject(succeeded);
+    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/second", lifecycleMode: "warm", idleTimeoutMs: 600_000 } })
+      .where(eq(agents.id, t.agentId));
+    return controller;
+  }
+
+  boxIt.each([["on a server that starts the conversation anew", slept], ["on the server that ends the Runner of the turn before", changed]] as const)(
+    "ends at once when the person stops it during the longer try: %s", async (_name, before) => {
+      const controller = await before();
+      t.coolPack(80_000);
+      t.silencePack(2);
+      const run = controller.say("Check April too.");
+      await expect.poll(() => t.packChecks(), { timeout: 60_000 }).toEqual([30_000, 90_000]);
+      const pressed = Date.now();
+      expect(await controller.stop()).toMatchObject({ status: "cancelled" });
+      expect(await run).toMatchObject({ status: "cancelled" });
+      expect(Date.now() - pressed).toBeLessThan(20_000);
+      expect(await t.turns()).toHaveLength(1);
+    }, 240_000);
 });
 
 describe("the check of a provider pack in a sandbox", () => {
@@ -116,5 +130,23 @@ describe("the check of a provider pack in a sandbox", () => {
     const { result, given, manifest } = await check(() => 86, false);
     expect(given).toEqual([{ timeoutMs: 30_000, exitCode: 0 }]);
     expect(result).toEqual({ found: manifest });
+  });
+
+  it.each(["checks the staged pack", "looks for an image pack", "checks an image pack"])("searches and writes nothing more once a Stop comes while it %s", async when => {
+    const stop = new AbortController(), stopped = new Error("stopped"), did: string[] = [];
+    const step = (name: string) => { did.push(name); if (name === when) { stop.abort(stopped); throw stopped; } };
+    await expect(prepareVerifiedRemoteProviderPack({
+      signal: stop.signal,
+      verifyStaged: async () => { step("checks the staged pack"); throw new Error("missing"); },
+      usePreinstalled: async onRejected => {
+        did.push("looks for an image pack");
+        if (when === "looks for an image pack") { stop.abort(stopped); return false; }
+        return useVerifiedPreinstalledRemoteProviderPack({ candidates: ["/opt/one", "/opt/two"], signal: stop.signal, onRejected,
+          verifyAndLink: async () => step("checks an image pack") });
+      },
+      stageAndVerify: async () => { did.push("uploads"); },
+    })).rejects.toBe(stopped);
+    expect(did.at(-1)).toBe(when);
+    expect(new Set(did).size).toBe(did.length);
   });
 });
