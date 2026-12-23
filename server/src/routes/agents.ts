@@ -8108,8 +8108,11 @@ export function agentRoutes(
     // draw the turn as stopped from that read, not only from the run history read at the run's end.
     async function announceStop() {
       const run = await heartbeat.getRun(runId).catch(() => null);
-      if (run?.status !== "running" || !run.resultJson?.personStop) return;
-      publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.status", payload: buildHeartbeatRunStatusLiveEventPayload(run) });
+      const pressed = asRecord(run?.resultJson?.personStop)?.requestedAt;
+      if (run?.status !== "running" || typeof pressed !== "string") return;
+      // The press time rides on the event, so a screen draws the stop before the runner's stop item arrives.
+      publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.status",
+        payload: { ...buildHeartbeatRunStatusLiveEventPayload(run), personStopRequestedAt: pressed } });
     }
     function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
       return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;
