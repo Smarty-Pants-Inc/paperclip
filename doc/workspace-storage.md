@@ -601,7 +601,6 @@ environment on unchanged. With it, the helper does three things:
   program, a proxy, a certificate rule, or another address. It removes settings
   that it does not know from the server's copy, and the run log names them. The
   first version of the file stays in `saved-repository-settings` for 30 days.
-  That folder keeps at most 1,000 files and 64 MiB. Over that, the oldest go first.
 - **Lock.** Commands share one lock file for each repository, in
   `locks/repositories`. A change of the settings file or a repair uses it alone.
   After 20 seconds the caller gets `workspace_repository_busy`, and the run

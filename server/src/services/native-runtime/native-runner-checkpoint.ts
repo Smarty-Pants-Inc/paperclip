@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
-import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
+import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnauthenticatedContinuationCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
 import { copyLocalEncryptedCipherKey, createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import {
   CHECKPOINT_CRYPTO_WORKER_LIMIT,
@@ -806,21 +806,24 @@ export async function loadNativeUnclaimedBootstrapCheckpoint(
 export async function nativeRunnerNeverAuthenticated(
   db: Pick<Db, "select">, binding: Binding,
   identity: Pick<DurableRecoveryIdentity, "runId" | "normalizedSessionId" | "runnerInstanceId">,
-  // Fork: a retired attachment has no prepare/open pair.
-  opening: "prepare" | "attach" = "prepare",
+  options: "prepare" | "attach" | { allowContinuationRotation?: boolean } = "prepare",
 ): Promise<boolean> {
+  const opening = typeof options === "string" ? options : "prepare";
+  const allowContinuationRotation = typeof options === "object" && options.allowContinuationRotation === true;
   try {
     if (binding.runId !== identity.runId) return false;
     const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
       eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 4);
     const extraParts = rows.some(row => row.part === "run-attach-template") ? 1 : 0;
-    if (rows.length < (opening === "attach" ? 3 : 4) + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
+    const minRows = (allowContinuationRotation ? 2 : opening === "attach" ? 3 : 4) + extraParts;
+    if (rows.length < minRows || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
       || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
         > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
     const cipher = createLocalEncryptedCipher("read");
     const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
-    return inspectUnauthenticatedBootstrapCheckpoint(records, identity, opening);
+    return inspectUnauthenticatedBootstrapCheckpoint(records, identity, opening)
+      || (allowContinuationRotation && inspectUnauthenticatedContinuationCheckpoint(records, identity));
   } catch { return false; }
 }
 
