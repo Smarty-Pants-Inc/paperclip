@@ -512,8 +512,8 @@ import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
-import { homeEntriesNotSaved, homePackageBrokeOff, isExactExcludeName, measureHome, piHomeDirectory, slowSandboxes, type HomeNotSaved, type HomeSaveStep } from "./native-home-limit.fork.js";
-import { clearEarlierHomeLeftOut, HOME_LEFT_OUT_KEY, homeLeftOutStamp, homeSaveStepOfSandbox } from "../home-left-out.fork.js";
+import { homeEntriesNotSaved, homePackageBrokeOff, homePackageRefused, homesBrokeOff, homeSavedWhole, isExactExcludeName, measureHome, piHomeDirectory, type HomeNotSaved } from "./native-home-limit.fork.js";
+import { clearEarlierHomeLeftOut, HOME_LEFT_OUT_KEY, homeBrokeOffIn, homeLeftOutStamp } from "../home-left-out.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -27355,13 +27355,15 @@ async function createRunnerdBackendWithinSessionClaim(
               let livePrefix: SavedPiTurn["prefix"] | undefined;
               let homeNotSaved: HomeNotSaved | undefined, smallerNext: unknown;
               const homeSandbox = runCtx.remoteProviderLeaseId ?? sandboxLeaseAcquisition?.providerLeaseId;
-              let homeSize: { bytes: number; files: number } | undefined, homeStep: HomeSaveStep = 0;
+              let homePackage: { step: 0 | 1 | 2; size?: { bytes: number; files: number } } | undefined;
+              const refusedPackage = (error: unknown) => { if (homePackage && homeSandbox) homePackageRefused(homeSandbox, homePackage.step, homePackage.size, error); throw error; };
               const piHome = input.execution.provider.kind === "pi_rpc" ? piHomeDirectory(nativeSessionKey(input.execution)) : null;
               const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
                 homeNotSaved = undefined;
+                homePackage = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
                 const verified = await measureNativeRunnerSpan(runCtx.trace, "harness_state.inspect", () => inspectAgainst(checkpointable));
@@ -27414,14 +27416,15 @@ async function createRunnerdBackendWithinSessionClaim(
                   // Fork: measured before anything is packed or fetched. A home that is too large for one save, or that can't be
                   // listed in time, never takes the conversation down with it.
                   if (piHome && directory.location === "runner") {
-                    homeStep = !homeSandbox ? 0 : slowSandboxes.get(homeSandbox)
-                      ?? await homeSaveStepOfSandbox(input.db, { companyId: input.execution.binding.companyId, providerLeaseId: homeSandbox });
-                    homeSize = undefined;
-                    homeNotSaved = await measureHome({ runner: activeRemoteRunner, stateDirectory: sourcePath, home: piHome, step: homeStep, onSize: size => { homeSize = size; },
-                      excludeEntries: remoteHarnessBackupExcludeEntries(directory) });
+                    const brokeOff = homeSandbox ? homesBrokeOff.get(homeSandbox)
+                      ?? await homeBrokeOffIn(input.db, { companyId: input.execution.binding.companyId, providerLeaseId: homeSandbox }) : null;
+                    const measured = await measureHome({ runner: activeRemoteRunner, stateDirectory: sourcePath, home: piHome,
+                      excludeEntries: remoteHarnessBackupExcludeEntries(directory), brokeOff });
+                    homePackage = measured;
+                    homeNotSaved = measured.notSaved;
                     const homeLeftOut = homeNotSaved?.leftOut;
-                    if (homeLeftOut) await Promise.resolve(runCtx.onLog?.("stderr", `[paperclip-runner] The agent's home ${homeLeftOut.reason === "too_large"
-                      ? "is too large for one save" : homeLeftOut.reason === "too_slow" ? "took too long to save" : "could not be listed in time"}; this save leaves out ${homeLeftOut.paths.length} of its folders.\n`)).catch(() => undefined);
+                    if (homeLeftOut) await Promise.resolve(runCtx.onLog?.("stderr", `[paperclip-runner] The agent's home ${{ too_large: "is too large for one save",
+                      too_slow: "took too long to save", refused: "holds something that can't be saved" }[homeLeftOut.reason]}; this save leaves out ${homeLeftOut.paths.includes(".") ? "all of it" : `${homeLeftOut.paths.length} of its folders`}.\n`)).catch(() => undefined);
                   }
                   const leftOut = piHome && directory.location === "runner" ? homeEntriesNotSaved(piHome, homeNotSaved) : [];
                   const packedAt = Date.now();
@@ -27452,7 +27455,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     // The live and copied journal comparisons below still fence the save.
                     providerSnapshot: boatPi && (warm?.custody === false || suspendedIdle !== null),
                   })).catch((error: unknown) => {
-                    if (piHome && homeSandbox && directory.location === "runner" && homePackageBrokeOff(homeSandbox, homeStep, homeSize, packedAt, error)) smallerNext = error;
+                    if (piHome && homeSandbox && directory.location === "runner" && homePackage && homePackageBrokeOff(homeSandbox, homePackage.step, homePackage.size, packedAt, error)) smallerNext = error;
                     throw error;
                   });
                   if (!existsSync(targetPath)) {
@@ -27609,7 +27612,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
-                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
+                    transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS }).catch(refusedPackage);
                 }
                 // Without durable storage the local publication below is the
                 // save; its result is uncertain once it starts, so keep the
@@ -27625,6 +27628,8 @@ async function createRunnerdBackendWithinSessionClaim(
                   } : undefined,
                 });
                 if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
+                const homeSaved = () => { if (homePackage?.step === 0 && homeSandbox) homeSavedWhole(homeSandbox); };
+                if (!custodyRoot) homeSaved();
                 if (warm && custodyRoot && custodyManifest) {
                   const savedRoot = custodyRoot, saved = custodyManifest;
                   const custodyStorage = durableNativeHarnessStorage();
@@ -27636,7 +27641,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (custodyStorage && custodyOwner) {
                     await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
                       scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
-                      transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
+                      transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS }).catch(refusedPackage);
                   }
                   await publishNativeHarnessBackup({
                     db: input.db, companyId: input.execution.binding.companyId,
@@ -27648,6 +27653,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
                     } : undefined,
                   });
+                  homeSaved();
                 }
               } finally {
                 if (!handedOver) await removeNativeHarnessBackup(pendingRoot);

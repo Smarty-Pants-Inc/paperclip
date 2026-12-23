@@ -7,7 +7,7 @@ import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { ABANDONED_WORKSPACE_FILES_RETENTION_MS } from "./remote-workspace-epoch-abandonment.js";
-import { homeSaveStepOf, type HomeLeftOut, type HomeNotSaved, type HomeSaveStep } from "./native-runtime/native-home-limit.fork.js";
+import type { HomeBrokeOff, HomeLeftOut, HomeNotSaved } from "./native-runtime/native-home-limit.fork.js";
 
 export const HOME_LEFT_OUT_KEY = "nativeHomeLeftOut";
 export const HOME_LEFT_OUT_RELEASED_REASON = "home_left_out_released";
@@ -15,7 +15,7 @@ const NAMED = 8;
 
 type Told = { runId: string; key: string };
 /** `destroyAsked`: a cleanup wanted to destroy the sandbox and stopped it instead. */
-type Mark = HomeLeftOut & { agentId: string; savedAt: string; retainUntil: string; told?: Told; destroyAsked?: boolean };
+type Mark = HomeLeftOut & { agentId: string; savedAt: string; /** Until then its sandbox is kept. None: a tool fills all of it again. */ retainUntil?: string; told?: Told; destroyAsked?: boolean };
 type Box = { companyId: string; providerLeaseId: string };
 
 const field = (name: string) => sql`${environmentLeases.metadata}->${HOME_LEFT_OUT_KEY}->>${name}`;
@@ -43,12 +43,12 @@ export async function homeLeftOutHeld(db: Pick<Db, "select">, lease: { id: strin
   return Boolean(row);
 }
 
-/** Whether the last save of this sandbox had to do without its home because that took too long: the next one doesn't try it again. */
-export async function homeSaveStepOfSandbox(db: Pick<Db, "select">, box: Box): Promise<HomeSaveStep> {
+/** What the last save of this sandbox says about the next package from it (homeStep). */
+export async function homeBrokeOffIn(db: Pick<Db, "select">, box: Box): Promise<HomeBrokeOff | null> {
   const [row] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
     .where(and(eq(environmentLeases.companyId, box.companyId), eq(environmentLeases.providerLeaseId, box.providerLeaseId), marked()))
     .orderBy(desc(field("savedAt"))).limit(1);
-  return homeSaveStepOf(readMark(row?.metadata));
+  return readMark(row?.metadata)?.brokeOff ?? null;
 }
 
 /** What the stamp of a save adds to its lease. Only the sandbox that the save was made from still has the folders. */
@@ -61,7 +61,7 @@ export async function homeLeftOutStamp(db: Pick<Db, "select">, box: Box & { agen
     .orderBy(desc(field("savedAt"))).limit(1);
   const told = readMark(before?.metadata)?.told;
   return { [HOME_LEFT_OUT_KEY]: { ...leftOut, agentId: box.agentId, savedAt: manifest.completedAt,
-    retainUntil: new Date(Date.parse(manifest.completedAt) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString(), ...(told ? { told } : {}) } };
+    ...(leftOut.keep ? { retainUntil: new Date(Date.parse(manifest.completedAt) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() } : {}), ...(told ? { told } : {}) } };
 }
 
 /** The last save of a sandbox speaks for all of it: what an earlier one wrote on the sandbox's other rows is over. */
@@ -117,18 +117,19 @@ const list = (paths: string[], sign: string) => `${paths.slice(0, NAMED).map(pat
   + (paths.length > NAMED ? ` and ${paths.length - NAMED} more` : "");
 
 export function homeLeftOutAgentNotice(leftOut: HomeLeftOut, here: boolean): string {
-  const why = { too_large: "Your home directory is larger than what can be saved.", not_measured: "Your home directory could not be listed in time, so it was not saved.",
-    too_slow: "Saving your home directory took too long, so it was left out." }[leftOut.reason];
+  const why = { too_large: "Your home directory is larger than what can be saved.", too_slow: "Saving your home directory took too long, so it was left out.",
+    refused: "Something in your home directory can't be saved, so it was left out." }[leftOut.reason];
+  const all = leftOut.paths.includes("."), these = all ? "" : list(leftOut.paths, "`");
   return `## Your home directory\n\n${why} ${here
-    ? `These are only in this sandbox and are lost when it ends: ${list(leftOut.paths, "`")}. Put what you need later into the files of your task or a repository.`
-    : `You are in a new sandbox, and these are not in it: ${list(leftOut.paths, "`")}. Your conversation and the files of your task are.`}`;
+    ? `${all ? "All of it is only in this sandbox and is lost when it ends." : `These are only in this sandbox and are lost when it ends: ${these}.`} Put what you need later into the files of your task or a repository.`
+    : `You are in a new sandbox, and ${all ? "nothing of it is here" : `these are not in it: ${these}`}. Your conversation and the files of your task are.`}`;
 }
 
 /** `kept`: the old sandbox is kept for them. */
-export function homeLeftOutPersonNotice(leftOut: HomeLeftOut & { retainUntil: string }, kept: boolean): string {
-  const day = new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).format(new Date(leftOut.retainUntil));
-  return `The agent continues in a new sandbox. Some of its own working folders were too large to come along: ${list(leftOut.missed, "")}. `
-    + `${kept ? `They are kept until ${day}. ` : ""}Your conversation and the task's files are complete.`;
+export function homeLeftOutPersonNotice(leftOut: HomeLeftOut & { retainUntil?: string }, kept: boolean): string {
+  const until = kept && leftOut.retainUntil ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).format(new Date(leftOut.retainUntil)) : null;
+  const what = leftOut.missed.includes(".") ? "its own working folders did not come along" : `some of its own working folders did not come along: ${list(leftOut.missed, "")}`;
+  return `The agent continues in a new sandbox, and ${what}. ${until ? `They are kept until ${until}. ` : ""}Your conversation and the task's files are complete.`;
 }
 
 /** The notice for this turn, or null when its agent already read this list. `goesOn`: the turn continues the saved conversation. */

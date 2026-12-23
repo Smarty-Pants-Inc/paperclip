@@ -12,27 +12,33 @@ import { MAX_NATIVE_HARNESS_BYTES, MAX_NATIVE_HARNESS_ENTRIES } from "./native-h
  * little until the next save. How long a package takes, only trying shows (homePackageBrokeOff). A test can change these. */
 export const nativeHomeLimit = { maxBytes: MAX_NATIVE_HARNESS_BYTES, maxFiles: MAX_NATIVE_HARNESS_ENTRIES - 100, kept: 0.9,
   /** How long the sandbox may list the home. */ listSeconds: 25,
-  /** A package that broke off sooner, or was smaller than this, didn't break off because of its size. */ slowMs: 60_000, slowBytes: 50_000_000, slowFiles: 2_000 };
+  /** A package that broke off sooner, or was smaller than this, didn't break off because of its size. */ slowMs: 60_000, slowBytes: 50_000_000, slowFiles: 2_000,
+  /** So long after the last break-off the whole home is tried again: a sandbox has bad minutes, too. */ retryMs: 60 * 60_000 };
 
 /** The program's own folder and settings, and the note that tells its driver where its caches are: never among the largest that
  * stay out. The conversation itself is not in the home. */
 export const HOME_ALWAYS_SAVED: readonly string[] = ["agent", "config", ".config", ".pi", ".paperclip-cache-layout"];
 /** Here a program keeps the sessions it had. A folder in it that holds session files always stays in, too. */
 const STATE = ".local/state";
-/** Folders a tool fills again by itself. A person is not told about them. */
-const REFILLED = new Set(["node_modules", ".cache", "cache", ".npm", ".bun", ".cargo", ".rustup", ".local"]);
+/** Folders a tool fills again by itself. No sandbox is kept for them alone. */
+const REFILLED = new Set(["node_modules", ".cache", "cache", ".npm"]);
+/** Nor is a person told about them, or about what an agent's tools installed. */
+const TOOLS = new Set([...REFILLED, ".bun", ".cargo", ".rustup", ".local"]);
+/** The path that stands for all of the home. */
+const WHOLE = ".";
 const LISTED = 400, CHECKOUTS = 200;
 
-/** What a save doesn't hold of the home. `missed`: those a person might miss. */
-export type HomeLeftOut = { reason: "too_large" | "not_measured" | "too_slow"; paths: string[]; missed: string[] };
+/** A package from this sandbox broke off because it took too long, or was refused: what the next one holds, when that was, and
+ * how large the home was, if it could be listed. `step` 1: the conversation with the program's own files. 2: its file alone. */
+export type HomeBrokeOff = { step: 1 | 2; at: string; reason: "too_slow" | "refused"; bytes?: number; files?: number };
+/** What a save doesn't hold of the home. `missed`: those a person might miss. `keep`: a tool doesn't fill all of them again. */
+export type HomeLeftOut = { reason: "too_large" | HomeBrokeOff["reason"]; paths: string[]; missed: string[]; keep: boolean; brokeOff?: HomeBrokeOff };
 /** An entry of the home, or an entry of a folder in it, with everything below it. `copy`: it is a work copy of a repository.
  * `own`: it holds session files of a program. */
 export type HomeUnit = { bytes: number; files: number; copy: boolean; own?: boolean; path: string };
+type Size = { bytes: number; files: number };
 /** What of the home a save doesn't hold. `packages`: those of a checkout, which its package manager fetches again (measureHome). */
 export type HomeNotSaved = { leftOut?: HomeLeftOut; packages: string[] };
-/** What the last packages from one sandbox say about the next: all that fits, the conversation with the program's own folder and
- * settings, or the conversation's file alone. */
-export type HomeSaveStep = 0 | 1 | 2;
 
 const quoted = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const top = (path: string) => path.split("/")[0]!;
@@ -46,15 +52,19 @@ export const piHomeDirectory = (normalizedSessionId: string) =>
 
 /** Those folders as a checkpoint leaves them out. */
 export const homeEntriesNotSaved = (home: string, notSaved: HomeNotSaved | undefined) =>
-  [...notSaved?.packages ?? [], ...notSaved?.leftOut?.paths ?? []].map(path => posix.join(home, path));
+  [...notSaved?.packages ?? [], ...notSaved?.leftOut?.paths ?? []].map(path => path === WHOLE ? home : posix.join(home, path));
+
+const refilled = (path: string, tools: ReadonlySet<string> = REFILLED) => path.split("/").some(part => tools.has(part));
+const withoutHome = (reason: HomeLeftOut["reason"]): HomeLeftOut => ({ reason, paths: [WHOLE], missed: [WHOLE], keep: true });
 
 /** The conversation alone: all of the home stays out, but for what is always saved and the folders with session files (`own`; `beside`
- * is what lies next to them). The last step leaves that out as well; the program's driver makes its folder and settings anew at every launch. */
-function conversationAlone(reason: HomeLeftOut["reason"], names: readonly string[], all = false, own: readonly string[] = [], beside: readonly string[] = []): HomeLeftOut {
-  const around = (name: string) => !all && own.some(path => path.startsWith(`${name}/`));
-  const paths = [...names.filter(name => all || !HOME_ALWAYS_SAVED.includes(name)), ...all || !own.length ? [] : beside.filter(path => !own.includes(path))]
-    .filter(path => !around(path) && canStayOut(path)).sort();
-  return { reason, paths, missed: paths.filter(path => !path.split("/").some(part => REFILLED.has(part)) && !HOME_ALWAYS_SAVED.includes(path) && path !== "scratch") };
+ * is what lies next to them). A folder whose name can't stay out by itself takes all of the home with it: the program's driver makes
+ * its own folder and settings anew at every launch. */
+function conversationAlone(reason: HomeLeftOut["reason"], names: readonly string[], own: readonly string[] = [], beside: readonly string[] = []): HomeLeftOut {
+  const around = (name: string) => own.some(path => path.startsWith(`${name}/`));
+  const paths = [...names.filter(name => !HOME_ALWAYS_SAVED.includes(name)), ...own.length ? beside.filter(path => !own.includes(path)) : []].filter(path => !around(path)).sort();
+  if (!paths.every(canStayOut)) return withoutHome(reason);
+  return { reason, paths, missed: paths.filter(path => !refilled(path, TOOLS) && path !== "scratch"), keep: paths.some(path => !refilled(path)) };
 }
 
 /** The largest go until the rest fits; a work copy goes whole. When that is not enough, the conversation is saved alone. */
@@ -87,36 +97,53 @@ export function homeFoldersLeftOut(total: { bytes: number; files: number }, list
     if (fits.bytes() && fits.files()) left.delete(unit.path);
     else { bytes -= unit.bytes; files -= unit.files; }
   }
-  const missed = ({ path, copy }: HomeUnit) => !path.split("/").some(part => REFILLED.has(part)) && !(copy && top(path) === "scratch");
+  const missed = ({ path, copy }: HomeUnit) => !refilled(path, TOOLS) && !(copy && top(path) === "scratch");
   const gone = [...left.values()].sort((a, b) => a.path < b.path ? -1 : 1);
-  return gone.length ? { reason: "too_large", paths: gone.map(unit => unit.path), missed: gone.filter(missed).map(unit => unit.path) } : undefined;
+  return gone.length ? { reason: "too_large", paths: gone.map(unit => unit.path), missed: gone.filter(missed).map(unit => unit.path),
+    keep: gone.some(unit => !refilled(unit.path)) } : undefined;
 }
 
-/** The sandboxes that were too slow for a package in this process. Their leases say so as well (homeSaveStepOf), for the next one. */
-export const slowSandboxes = new Map<string, HomeSaveStep>();
+/** What this process knows of its sandboxes. A lease carries it as well (HomeLeftOut.brokeOff), for the next process. */
+export const homesBrokeOff = new Map<string, HomeBrokeOff>();
+const refusals = new Map<string, number>();
+/** The whole home was saved after all. */
+export function homeSavedWhole(sandbox: string) { homesBrokeOff.delete(sandbox); refusals.delete(sandbox); }
+
+/** What the next package holds: all of the home again an hour after the last one broke off, or when it is a quarter smaller. */
+export function homeStep(brokeOff: HomeBrokeOff | null | undefined, size: Size | undefined, now = Date.now()): 0 | 1 | 2 {
+  if (!brokeOff || !(now - Date.parse(brokeOff.at) < nativeHomeLimit.retryMs)) return 0;
+  const smaller = (part: "bytes" | "files") => size !== undefined && brokeOff[part] !== undefined && size[part] <= brokeOff[part] * 0.75;
+  return smaller("bytes") || smaller("files") ? 0 : brokeOff.step;
+}
+
 /** The sandbox or its provider broke a package off because it took too long, or nobody can confirm its end. The next one is smaller. */
-export function homePackageBrokeOff(sandbox: string, step: HomeSaveStep, home: { bytes: number; files: number } | undefined, startedAt: number, error: unknown): boolean {
+export function homePackageBrokeOff(sandbox: string, step: 0 | 1 | 2, home: Size | undefined, startedAt: number, error: unknown): boolean {
   if (step === 2 || Date.now() - startedAt < nativeHomeLimit.slowMs || !(error instanceof Error)
-    || step === 0 && (!home || home.bytes < nativeHomeLimit.slowBytes && home.files < nativeHomeLimit.slowFiles)
+    || step === 0 && home && home.bytes < nativeHomeLimit.slowBytes && home.files < nativeHomeLimit.slowFiles
     || !/result_unconfirmed|snapshot_failed: timeout|sync deadline exceeded|signed download failed: deadline|timed? ?out/i.test(error.message)) return false;
-  slowSandboxes.set(sandbox, step === 0 ? 1 : 2);
+  homesBrokeOff.set(sandbox, { step: step === 0 ? 1 : 2, at: new Date().toISOString(), reason: "too_slow", ...home });
   return true;
 }
-/** What the last save of a sandbox says about the next one. */
-export const homeSaveStepOf = (leftOut: HomeLeftOut | null | undefined): HomeSaveStep =>
-  leftOut?.reason !== "too_slow" ? 0 : leftOut.paths.includes(HOME_ALWAYS_SAVED[0]!) ? 2 : 1;
+
+/** The archive refused a package after all: the home grew meanwhile, or something in it can't be saved. Once more, then without it. */
+export function homePackageRefused(sandbox: string, step: 0 | 1 | 2, home: Size | undefined, error: unknown) {
+  if (step === 2 || !(error instanceof Error) || error.message !== "native_harness_archive_invalid") return;
+  const times = (refusals.get(sandbox) ?? 0) + 1;
+  refusals.set(sandbox, times);
+  if (times >= (home ? 2 : 1)) homesBrokeOff.set(sandbox, { step: step === 0 ? 1 : 2, at: new Date().toISOString(), reason: "refused", ...home });
+}
 
 /**
  * Measures the Runner's directory in the sandbox, by names and sizes only, and says what of the home has to stay out of its save.
- * One command, and it writes nothing. A listing that fails or takes too long leaves the home out, never the conversation. After a
- * package that broke off (`step`) it doesn't measure again.
+ * One command, and it writes nothing. A home that can't be listed in time may still be packed in time: it goes along whole, unless a
+ * package from this sandbox broke off within the hour.
  *
  * The packages of a checkout never go along: node_modules beside a package.json, as in a work folder's own save
  * (EXCLUDED_DEPENDENCY_MARKERS), only inside a repository in the home and only when Git tracks nothing in it. A tool's global
  * folder can look the same but is in no repository: the programs an agent installed for itself stay.
  */
 export async function measureHome(input: { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string; home: string;
-  excludeEntries: readonly string[]; step?: HomeSaveStep; onSize?: (size: { bytes: number; files: number }) => void }): Promise<HomeNotSaved | undefined> {
+  excludeEntries: readonly string[]; brokeOff?: HomeBrokeOff | null }): Promise<{ notSaved?: HomeNotSaved; size?: Size; step: 0 | 1 | 2 }> {
   const skipped = input.excludeEntries.map(entry => `-path ${quoted(`./${entry}`)}`).join(" -o ");
   const enter = `export LC_ALL=C; cd ${quoted(input.stateDirectory)} || exit 1; test -d ${quoted(`./${input.home}`)} || exit 0; `
     + `ls -A ${quoted(`./${input.home}`)} | sed 's/^/name /'; (cd ${quoted(`./${input.home}`)} && test -d ${STATE} || exit 0; ls -A .local | sed 's|^|beside .local/|'; `
@@ -140,29 +167,33 @@ export async function measureHome(input: { runner: Pick<CommandManagedRuntimeRun
     // Only a home that is too large has to be looked at more closely.
     + `if (bytes > maxbytes || files > maxfiles) for (u in s) printf "%s %.0f %d %d %s\\n", (u in own) ? "own" : "unit", s[u], c[u], (u in copy), u }' | `
     + `{ units=$(cat); printf '%s\\n' "$units" | grep -v '^unit\\|^packages'; `
-    + `printf '%s\\n' "$units" | grep '^packages' | sort -k2,2rn | head -n ${CHECKOUTS} | while read -r word size count path; do `
+    + `printf '%s\\n' "$units" | grep '^packages' | sort -k2,2rn | head -n ${CHECKOUTS} | { end=$(($(date +%s) + 8)); while read -r word size count path && test "$(date +%s)" -lt "$end"; do `
     + `if out=$(cd ${quoted(`./${input.home}`)} && cd "./\${path%/node_modules}" && GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 `
-    + `git -c core.fsmonitor=false -c core.hooksPath=/dev/null ls-files -- node_modules 2>/dev/null) && test -z "$out"; then printf 'packages %s %s %s\\n' "$size" "$count" "$path"; fi; done; for by in 2 3; do `
+    + `\${limit:+timeout 4} git -c core.fsmonitor=false -c core.hooksPath=/dev/null ls-files -- node_modules 2>/dev/null) && test -z "$out"; then printf 'packages %s %s %s\\n' "$size" "$count" "$path"; fi; done; }; for by in 2 3; do `
     + `printf '%s\\n' "$units" | grep '^unit.*/' | sort -k$by,\${by}rn | head -n ${LISTED}; `
     + `printf '%s\\n' "$units" | grep '^unit' | grep -v / | sort -k$by,\${by}rn | head -n ${LISTED}; done; }; exit 0`;
   const ask = async (script: string, timeoutMs: number) => {
     const result = await input.runner.execute({ command: "sh", args: ["-c", script, "paperclip-home-limit"], bypassSession: true, timeoutMs });
     return result.exitCode === 0 && !result.timedOut ? result.stdout.split("\n").filter(Boolean) : null;
   };
-  const listed = input.step ? null : await ask(enter + measure, (nativeHomeLimit.listSeconds + 15) * 1_000).catch(() => null);
-  const lines = listed ?? await ask(enter, 10_000);
-  // Without its names nothing of the home can be left out, and a package that is too large is not begun.
-  if (!lines) throw new Error("runner_remote_checkpoint_home_not_listed");
-  if (!lines.length || lines.includes("unsupported")) return undefined;
+  const listed = await ask(enter + measure, (nativeHomeLimit.listSeconds + 15) * 1_000).catch(() => null);
+  const total = /^total (\d+) (\d+)$/.exec(listed?.find(line => line.startsWith("total ")) ?? "");
+  // No home yet.
+  if (listed && !listed.length) return { step: 0 };
+  const lines = total ? listed! : homeStep(input.brokeOff, undefined) === 1 ? listed ?? await ask(enter, 10_000).catch(() => null) ?? [] : [];
   const after = (word: string) => lines.filter(line => line.startsWith(`${word} `)).map(line => line.slice(word.length + 1));
-  const names = after("name"), alone = (reason: HomeLeftOut["reason"], all = false) => conversationAlone(reason, names, all, after("kept"), after("beside"));
-  if (input.step) return { leftOut: alone("too_slow", input.step === 2), packages: [] };
-  const total = /^total (\d+) (\d+)$/.exec(lines.find(line => line.startsWith("total ")) ?? "");
-  if (!total) return { leftOut: alone("not_measured"), packages: [] };
+  const names = after("name");
+  /** The smaller package. Without its names all of the home stays out. */
+  const smaller = (step: 1 | 2) => ({ step, notSaved: { packages: [], leftOut: { brokeOff: input.brokeOff!,
+    ...step === 2 || !names.length ? withoutHome(input.brokeOff!.reason) : conversationAlone(input.brokeOff!.reason, names, after("kept"), after("beside")) } } });
+  if (!total) {
+    const step = homeStep(input.brokeOff, undefined);
+    return step ? smaller(step) : { step };
+  }
   const size = { bytes: Number(total[1]), files: Number(total[2]) }, units = new Map<string, HomeUnit>(), packages: string[] = [];
   for (const line of lines) {
-    const [, kind, size, count, copy, path] = /^(unit|own) (\d+) (\d+) ([01]) (.+)$/.exec(line) ?? [];
-    if (path) units.set(path, { bytes: Number(size), files: Number(count), copy: copy === "1", own: kind === "own", path });
+    const [, kind, bytes, count, copy, path] = /^(unit|own) (\d+) (\d+) ([01]) (.+)$/.exec(line) ?? [];
+    if (path) units.set(path, { bytes: Number(bytes), files: Number(count), copy: copy === "1", own: kind === "own", path });
   }
   for (const line of after("packages")) {
     const [, bytes, files, path] = /^(\d+) (\d+) (.+)$/.exec(line) ?? [];
@@ -171,9 +202,10 @@ export async function measureHome(input: { runner: Pick<CommandManagedRuntimeRun
     for (const from of [size, ...[...units.values()].filter(unit => path === unit.path || path.startsWith(`${unit.path}/`))]) { from.bytes -= Number(bytes); from.files -= Number(files); }
     units.delete(path);
   }
-  input.onSize?.(size);
+  const step = homeStep(input.brokeOff, size);
+  if (step) return { ...smaller(step), size };
   const leftOut = homeFoldersLeftOut(size, [...units.values()], names);
   // What lies in a folder that stays out as a whole needs no word of its own.
   const own = packages.filter(path => !leftOut?.paths.some(folder => path.startsWith(`${folder}/`))).sort();
-  return leftOut || own.length ? { ...leftOut ? { leftOut } : {}, packages: own } : undefined;
+  return { step, size, ...leftOut || own.length ? { notSaved: { ...leftOut ? { leftOut } : {}, packages: own } } : {} };
 }

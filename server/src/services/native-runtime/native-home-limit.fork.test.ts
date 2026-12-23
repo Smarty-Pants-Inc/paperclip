@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
-import { homeFoldersLeftOut, homeEntriesNotSaved, homePackageBrokeOff, homeSaveStepOf, measureHome, nativeHomeLimit, slowSandboxes, type HomeSaveStep, type HomeUnit } from "./native-home-limit.fork.js";
+import { homeFoldersLeftOut, homeEntriesNotSaved, homePackageBrokeOff, homePackageRefused, homesBrokeOff, homeSavedWhole, homeStep, measureHome, nativeHomeLimit, type HomeBrokeOff, type HomeUnit } from "./native-home-limit.fork.js";
 import { syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
 
 const run = promisify(execFile), roots: string[] = [], real = { ...nativeHomeLimit }, home = "pi-sessions/one/pi-home";
@@ -30,8 +30,8 @@ async function box(files: Record<string, number>) {
   }
   return root;
 }
-const all = (root: string, runner = { execute: execute() }, excludeEntries: string[] = [], step: HomeSaveStep = 0) =>
-  measureHome({ runner, stateDirectory: root, home, excludeEntries, step });
+const all = async (root: string, runner = { execute: execute() }, excludeEntries: string[] = [], brokeOff?: HomeBrokeOff) =>
+  (await measureHome({ runner, stateDirectory: root, home, excludeEntries, brokeOff })).notSaved;
 const measure = async (...input: Parameters<typeof all>) => (await all(...input))?.leftOut;
 const inHome = (files: Record<string, number>) => Object.fromEntries(Object.entries(files).map(([path, bytes]) => [`${home}/${path}`, bytes]));
 const unit = (path: string, bytes: number, files = 1, copy = false): HomeUnit => ({ path, bytes, files, copy });
@@ -43,17 +43,24 @@ describe("the largest folders of a home", () => {
   });
   it("never takes Pi's own folder, however large it is beside the others", () => {
     const units = [unit("agent", 80), unit("agent/sessions", 79), unit("notes", 10), unit("notes/a", 9), unit("data", 30), unit("data/b", 30)];
-    expect(homeFoldersLeftOut({ bytes: 120, files: 6 }, units, ["agent", "notes", "data"], limits)).toEqual({ reason: "too_large", paths: ["data/b"], missed: ["data/b"] });
+    expect(homeFoldersLeftOut({ bytes: 120, files: 6 }, units, ["agent", "notes", "data"], limits)).toEqual({ reason: "too_large", paths: ["data/b"], missed: ["data/b"], keep: true });
   });
   it("saves the conversation alone when even the smallest rest doesn't fit", () => {
     const units = [unit("agent", 200), unit("notes", 10), unit("scratch", 5), unit("My files", 1)];
     expect(homeFoldersLeftOut({ bytes: 216, files: 4 }, units, ["agent", "notes", "scratch", "My files"], limits))
-      .toEqual({ reason: "too_large", paths: ["My files", "notes", "scratch"], missed: ["My files", "notes"] });
+      .toEqual({ reason: "too_large", paths: ["My files", "notes", "scratch"], missed: ["My files", "notes"], keep: true });
+    // One name that can't stay out by itself would keep the save refused for ever.
+    expect(homeFoldersLeftOut({ bytes: 216, files: 4 }, [...units, unit("it's $5", 200)], ["agent", "notes", "it's $5"], limits)).toEqual({ reason: "too_large", paths: ["."], missed: ["."], keep: true });
+    expect(homeEntriesNotSaved(home, { packages: [], leftOut: homeFoldersLeftOut({ bytes: 216, files: 1 }, [], ["$"], limits)! })).toEqual([home]);
   });
   it("tells a person neither about a work copy under scratch nor about what a tool fills again", () => {
     const units = [unit("scratch", 100, 1), unit("scratch/pc", 100, 1, true), unit("web", 100), unit("web/node_modules", 100), unit("reports", 100), unit("reports/may", 100)];
     expect(homeFoldersLeftOut({ bytes: 300, files: 3 }, units, ["scratch", "web", "reports"], limits))
-      .toEqual({ reason: "too_large", paths: ["reports/may", "scratch/pc", "web/node_modules"], missed: ["reports/may"] });
+      .toEqual({ reason: "too_large", paths: ["reports/may", "scratch/pc", "web/node_modules"], missed: ["reports/may"], keep: true });
+  });
+  it("keeps no sandbox for what a tool fills again, but for a folder under scratch", () => {
+    const keep = (path: string, copy = false) => homeFoldersLeftOut({ bytes: 200, files: 2 }, [unit(path.split("/")[0]!, 200), unit(path, 200, 1, copy)], [path.split("/")[0]!], limits)?.keep;
+    expect([keep(".cache/x"), keep(".npm/_logs"), keep("web/node_modules"), keep("scratch/pc", true), keep(".local/share"), keep(".bun/bin")]).toEqual([false, false, false, true, true, true]);
   });
   it("never takes a program's settings or its own session files, however large, nor a folder around them", () => {
     const units = [unit(".local", 150), unit(".local/state", 120), { ...unit(".local/state/tool", 90), own: true }, unit(".local/state/logs", 30), unit(".local/share", 30), unit("config", 5), unit("notes", 40)];
@@ -94,24 +101,27 @@ describe("a home measured in its sandbox", () => {
   }, 60_000);
   it("is cut by size, also by one large file, and by the number of files", async () => {
     Object.assign(nativeHomeLimit, { maxBytes: 1000, maxFiles: 40 });
-    expect(await measure(await box(inHome({ "core": 5000, "notes/a.md": 5 })))).toEqual({ reason: "too_large", paths: ["core"], missed: ["core"] });
+    expect(await measure(await box(inHome({ "core": 5000, "notes/a.md": 5 })))).toEqual({ reason: "too_large", paths: ["core"], missed: ["core"], keep: true });
     const many = Object.fromEntries(Array.from({ length: 60 }, (_, n) => [`scratch/pc/src/${n}`, 1]));
     expect(await measure(await box(inHome({ ...many, "scratch/pc/.git/HEAD": 1, "scratch/notes.md": 5 }))))
-      .toEqual({ reason: "too_large", paths: ["scratch/pc"], missed: [] });
+      .toEqual({ reason: "too_large", paths: ["scratch/pc"], missed: [], keep: true });
   });
   it("counts nothing that the save leaves out anyway", async () => {
     Object.assign(nativeHomeLimit, { maxBytes: 1000 });
     const root = await box(inHome({ "go/pkg/mod/a": 5000, "notes/a.md": 5 }));
     expect(await measure(root, { execute: execute() }, [`${home}/go/pkg`])).toBeUndefined();
   });
-  it("stays out, but for Pi's own folder, when its listing takes too long in the sandbox or never answers", async () => {
+  it("goes along whole when its listing takes too long or never answers, unless a package broke off within the hour", async () => {
     const root = await box(inHome({ "notes/a.md": 5, "scratch/pc/a": 1, "My files/a": 1 }));
-    const alone = { reason: "not_measured", paths: ["My files", "notes", "scratch"], missed: ["My files", "notes"] };
-    expect(await measure(root, { execute: execute(script => script.includes("-mindepth")) })).toEqual(alone);
-    expect(asked).toHaveLength(2);
+    const brokeOff: HomeBrokeOff = { step: 1, at: new Date().toISOString(), reason: "too_slow", bytes: 100, files: 10 };
+    const alone = { reason: "too_slow", paths: ["My files", "notes", "scratch"], missed: ["My files", "notes"], keep: true, brokeOff };
+    const silent = { execute: execute(script => script.includes("-mindepth")) };
+    expect(await all(root, silent)).toBeUndefined();
+    expect(await measure(root, silent, [], brokeOff)).toEqual(alone);
+    expect(await measure(root, { execute: execute(() => true) }, [], brokeOff), "not even its names").toEqual({ ...alone, paths: ["."], missed: ["."] });
     nativeHomeLimit.listSeconds = 0.000001;
-    expect(await measure(root)).toEqual(alone);
-    await expect(measure(root, { execute: execute(() => true) })).rejects.toThrow("home_not_listed");
+    expect(await all(root)).toBeUndefined();
+    expect(await measure(root, undefined, [], brokeOff)).toEqual(alone);
   });
   it("says nothing about a session without a home", async () => {
     const root = await mkdtemp(join(tmpdir(), "home-limit-")); roots.push(root);
@@ -120,26 +130,43 @@ describe("a home measured in its sandbox", () => {
   it("keeps a large file of an agent's earlier session and lets the logs beside it go", async () => {
     Object.assign(nativeHomeLimit, { maxBytes: 1000 });
     const root = await box(inHome({ ".local/state/tool/sessions/one.jsonl": 800, ".local/state/other/log": 700, ".local/state/third/talk.jsonl": 20, "notes/a.md": 5 }));
-    expect(await measure(root)).toEqual({ reason: "too_large", paths: [".local/state/other"], missed: [] });
+    expect(await measure(root)).toEqual({ reason: "too_large", paths: [".local/state/other"], missed: [], keep: true });
   });
-  it("is not tried again from a sandbox that was too slow for it: first without the home, then the conversation's file alone", async () => {
-    const root = await box(inHome({ "notes/a.md": 5, "config/tool": 1, "scratch/a": 1, ".local/share/a": 1, ".local/state/log/a": 1, ".local/state/tool/sessions/one": 1 })), broke = new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
-    const large = { bytes: 1_700_000_000, files: 34_000 }, longAgo = Date.now() - 300_000, brokeOff = (step: HomeSaveStep, size: typeof large | undefined = large, at = longAgo, error: Error = broke) => homePackageBrokeOff("box", step, size, at, error);
+  it("is left out after a package that broke off, and tried again an hour later or when it is a quarter smaller", async () => {
+    const root = await box(inHome({ "notes/a.md": 5, "config/tool": 1, "scratch/a": 1, ".local/share/a": 1, ".local/state/log/a": 1, ".local/state/tool/sessions/one": 1 }));
+    const broke = new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran)."), size = { bytes: 1_700_000_000, files: 34_000 }, longAgo = Date.now() - 300_000;
     try {
-      expect(brokeOff(0, large, Date.now()), "it ended at once").toBe(false);
-      expect(brokeOff(0, { bytes: 5_000_000, files: 100 }), "a small home is not what takes long").toBe(false);
-      expect(brokeOff(0, large, longAgo, new Error("runner_harness_state_mismatch"))).toBe(false);
-      expect(slowSandboxes.has("box")).toBe(false);
-      expect(brokeOff(0)).toBe(true);
-      const first = await measure(root, undefined, [], slowSandboxes.get("box"));
-      expect(first).toEqual({ reason: "too_slow", paths: [".local/share", ".local/state/log", "notes", "scratch"], missed: ["notes"] });
-      expect(asked, "nothing is measured").toHaveLength(1);
-      expect(brokeOff(1, undefined)).toBe(true);
-      const second = await measure(root, undefined, [], slowSandboxes.get("box"));
-      expect(second).toEqual({ reason: "too_slow", paths: [".local", "agent", "config", "notes", "scratch"], missed: ["notes"] });
-      expect(brokeOff(2, undefined), "nothing smaller is left").toBe(false);
-      expect([homeSaveStepOf(undefined), homeSaveStepOf({ ...first!, reason: "too_large" }), homeSaveStepOf(first), homeSaveStepOf(second)]).toEqual([0, 0, 1, 2]);
-    } finally { slowSandboxes.delete("box"); }
+      expect(homePackageBrokeOff("box", 0, size, Date.now(), broke), "it ended at once").toBe(false);
+      expect(homePackageBrokeOff("box", 0, { bytes: 5_000_000, files: 100 }, longAgo, broke), "a small home is not what takes long").toBe(false);
+      expect(homePackageBrokeOff("box", 0, size, longAgo, new Error("runner_harness_state_mismatch"))).toBe(false);
+      expect(homesBrokeOff.has("box")).toBe(false);
+      expect(homePackageBrokeOff("box", 0, size, longAgo, broke)).toBe(true);
+      const first = homesBrokeOff.get("box")!, now = Date.parse(first.at);
+      expect(first).toMatchObject({ step: 1, reason: "too_slow", ...size });
+      expect([0, 59, 60, 600].map(minutes => homeStep(first, size, now + minutes * 60_000))).toEqual([1, 1, 0, 0]);
+      expect([homeStep(first, { bytes: size.bytes * 0.8, files: size.files }, now), homeStep(first, { ...size, bytes: size.bytes * 0.75 }, now), homeStep(first, { ...size, files: 25_500 }, now), homeStep(first, undefined, now)]).toEqual([1, 0, 0, 1]);
+      const small: HomeBrokeOff = { ...first, bytes: 5, files: 5 };
+      expect(await measure(root, undefined, [], small)).toEqual({ reason: "too_slow", paths: [".local/share", ".local/state/log", "notes", "scratch"], missed: ["notes"], keep: true, brokeOff: small });
+      expect(await all(root, undefined, [], first), "it became much smaller").toBeUndefined();
+      expect(homePackageBrokeOff("box", 1, size, longAgo, broke)).toBe(true);
+      const second = { ...homesBrokeOff.get("box")!, bytes: 5, files: 5 };
+      expect(await measure(root, undefined, [], second)).toEqual({ reason: "too_slow", paths: ["."], missed: ["."], keep: true, brokeOff: second });
+      expect(homePackageBrokeOff("box", 2, size, longAgo, broke), "nothing smaller is left").toBe(false);
+      homeSavedWhole("box");
+      expect(homesBrokeOff.has("box")).toBe(false);
+    } finally { homeSavedWhole("box"); }
+  });
+  it("is left out when the archive refuses it twice, or once when nobody knows its size", () => {
+    const refused = new Error("native_harness_archive_invalid"), size = { bytes: 5, files: 5 };
+    try {
+      homePackageRefused("box", 0, size, new Error("other"));
+      homePackageRefused("box", 0, size, refused);
+      expect(homesBrokeOff.has("box"), "it can have grown meanwhile").toBe(false);
+      homePackageRefused("box", 0, size, refused);
+      expect(homesBrokeOff.get("box")).toMatchObject({ step: 1, reason: "refused" });
+      homeSavedWhole("box"); homePackageRefused("box", 0, undefined, refused);
+      expect(homesBrokeOff.get("box")).toMatchObject({ step: 1, reason: "refused" });
+    } finally { homeSavedWhole("box"); }
   });
   // Seen on a real conversation: one checkout with 3.1 GB of packages, 3,980 MB in 89,967 files in all.
   it("goes along without the packages of a checkout, and with the checkout itself", async () => {
@@ -168,7 +195,7 @@ describe("a home measured in its sandbox", () => {
     }
     const started = Date.now(), leftOut = await measure(root), took = Date.now() - started;
     process.stdout.write(`LISTED 262,000 files in ${took} ms\n`);
-    expect(leftOut).toEqual({ reason: "too_large", paths: ["scratch/pc", "scratch/up"], missed: [] });
+    expect(leftOut).toEqual({ reason: "too_large", paths: ["scratch/pc", "scratch/up"], missed: [], keep: true });
     expect(homeEntriesNotSaved(home, { leftOut, packages: [] })).toEqual([`${home}/scratch/pc`, `${home}/scratch/up`]);
     expect(took).toBeLessThan(30_000);
   }, 180_000);
