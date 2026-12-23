@@ -1219,6 +1219,35 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(after, "the conversation is unchanged").toEqual(before);
   });
 
+  it("refuses task cancellation of a persistent conversation without changing it, but lets the owner stop a reply", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const readChat = () => server.db.select().from(issues).where(eq(issues.id, chatId));
+    const before = await readChat();
+    expect(before[0]?.conversationAgentId).toBe(agentId);
+    const cancel = `/issues/${chatId}/cancel`;
+    expect(await status(member, "POST", cancel, {})).toBe(403);
+    for (const user of [owner, admin]) {
+      const response = await call(user, "POST", cancel, { reason: "Do not close the conversation" });
+      expect.soft(response.status).toBe(422);
+      expect.soft(await response.json()).toMatchObject({ error: "Stop the active reply instead of cancelling the persistent conversation" });
+    }
+    expect(await readChat()).toEqual(before);
+    const [run] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+      invocationSource: "on_demand", contextSnapshot: { issueId: chatId } }).returning();
+    await server.db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, chatId));
+    const active = await readChat();
+    expect.soft(await status(owner, "POST", cancel, { force: true })).toBe(422);
+    expect(await readChat()).toEqual(active);
+    expect(await status(owner, "POST", `/heartbeat-runs/${run!.id}/cancel`, {})).toBe(200);
+    expect((await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]?.status).toBe("cancelled");
+    expect((await readChat())[0]?.status).not.toBe("cancelled");
+
+    const [task] = await server.db.insert(issues).values({ companyId, title: "Ordinary task", status: "todo", createdByUserId: owner }).returning();
+    expect(await status(owner, "POST", `/issues/${task!.id}/cancel`, {})).toBe(200);
+    expect((await server.db.select().from(issues).where(eq(issues.id, task!.id)))[0]?.status).toBe("cancelled");
+  });
+
   it("(3g) lets the person whose conversation it is make it private, even when the agent is now another person's primary agent", async () => {
     // The member chatted with a shared agent; the agent later became the owner's primary agent.
     const agentId = await agent(admin);
