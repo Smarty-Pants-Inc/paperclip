@@ -229,7 +229,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
     const done = [];
     if (direction === "out" && saveMs && operations.some(({ files }) => files.some(({ kind }) => kind === "directory"))) {
-      console.log("PROBE5 save starts, takes", saveMs / 1000, "s");
+      console.log("PROBE6 save starts, takes", saveMs / 1000, "s");
       await new Promise(resolve => setTimeout(resolve, saveMs));
     }
     for (const { operationId, files, postUploadCommands } of operations) {

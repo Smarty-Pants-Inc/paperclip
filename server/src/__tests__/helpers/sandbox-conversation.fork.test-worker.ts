@@ -110,7 +110,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const { registerBoardQueuedCommentSteering } = await import("../../modules/wake-queue/index.js");
       const can = () => true, done: string[] = [], split = crossProcessWorkEnabled();
       const work = createDeliveryWorkCoordinator({ owner: db as object, enabled: true, canRun: can, crossProcessQueues: split, onError: (error: unknown, queue: unknown) =>
-        console.log("PROBE5 work", String(queue), String(error).slice(0, 160)) } as never);
+        console.log("PROBE6 work", String(queue), String(error).slice(0, 160)) } as never);
       if (split) {
         registerNativeCommandTopics(db as never);
         for (const topic of [DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.agentTimers, DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.nativeResultCommit])
@@ -127,9 +127,9 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       for (const name of Object.keys(all).filter(name => /^register[A-Za-z]+Work$/.test(name) && !done.includes(name))) {
         try {
           const started = name === "registerRunDispatchWork" ? all[name]!(work, can, early) : name === "registerProviderLimitResumeWork" ? all[name]!(work, can, () => undefined) : all[name]!(work, can);
-          void Promise.resolve(started?.ready).catch(error => console.log("PROBE5 pass", name, String(error).slice(0, 160)));
+          void Promise.resolve(started?.ready).catch(error => console.log("PROBE6 pass", name, String(error).slice(0, 160)));
           done.push(name);
-        } catch (error) { console.log("PROBE5 not started", name, String(error).slice(0, 160)); }
+        } catch (error) { console.log("PROBE6 not started", name, String(error).slice(0, 160)); }
       }
       void Promise.resolve(registerOwnershipReconciliationWork(db as never, work as never, can, { enabled: async () => true } as never).ready).catch(() => undefined);
       return done;
