@@ -4835,6 +4835,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #preparedWorkingDirectory: string | null = null;
   #closed = false;
   readonly #closedSignal: Promise<void>;
+  readonly #endWaits = new Set<{ failed: (error: unknown) => void; closed?: () => void }>();
   #resolveClosedSignal!: () => void;
   #closePromise: Promise<void> | null = null;
   #closeTimings: CloseTimings = {};
@@ -4990,7 +4991,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Failure is also observed by request/notification paths. Register an
     // internal handler so a process exit after the owner has closed the
     // session cannot become an unhandled process-level rejection.
-    void this.#failureSignal.catch(() => undefined);
+    void this.#failureSignal.catch(error => { for (const wait of this.#endWaits) wait.failed(error); });
+    void this.#closedSignal.then(() => { for (const wait of this.#endWaits) wait.closed?.(); });
     this.#ownsRoot = options.stateDirectory === undefined;
     this.#turnId = options.resumeActiveTurnId ?? "";
     if (options.resumeActiveTurnId) this.#deliveredProviderTurnStarts.add(options.resumeActiveTurnId);
@@ -9010,7 +9012,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const accepted =
       admission === null
         ? true
-        : await Promise.race([admission.settled, this.#failureSignal]).catch(() => {
+        : await this.#raceEnd(admission.settled).catch(() => {
             throw new SemanticToolNotDispatchedError();
           });
     // An adopted Runner can authenticate and deliver queued tools before the
@@ -9019,11 +9021,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // The owning startup/transport lifetime bounds this wait, and the original
     // authority/epoch checks below still apply after it becomes ready.
     if (!this.#handlerInstalled) {
-      await Promise.race([
-        this.#handlerReady,
-        this.#failureSignal,
-        this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
-      ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+      await this.#raceEnd(this.#handlerReady, () => { throw new SemanticToolNotDispatchedError(); })
+        .catch(() => { throw new SemanticToolNotDispatchedError(); });
     }
     if (this.#providerStartedTurns()) {
       const providerTurnCallSeq = providerTurnToolCallSourceSeq(core?.store.state.committedEvents ?? [], call.sourceEventId);
@@ -9118,11 +9117,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let delivered!: () => void;
     const barrier = new Promise<void>(resolveBarrier => { delivered = resolveBarrier; });
     this.#queue.pushControl({ id: `provider-turn-order:${sourceSeq}`, method: "paperclip/providerTurnOrder", params: {} }, () => delivered());
-    await Promise.race([
-      barrier,
-      this.#failureSignal,
-      this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
-    ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+    await this.#raceEnd(barrier, () => { throw new SemanticToolNotDispatchedError(); })
+      .catch(() => { throw new SemanticToolNotDispatchedError(); });
   }
 
   #deliverProviderTurnStart(events: readonly DurableRecoveryCommittedEvent[], sourceSeq: number) {
@@ -9788,11 +9784,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let mapped!: () => void;
     const barrier = new Promise<void>(resolveBarrier => { mapped = resolveBarrier; });
     this.#queue.pushControl({ id: `semantic-call-order:${sourceSeq}`, method: "paperclip/semanticCallOrder", params: {} }, () => mapped());
-    await Promise.race([
-      barrier,
-      this.#failureSignal,
-      this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
-    ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+    await this.#raceEnd(barrier, () => { throw new SemanticToolNotDispatchedError(); })
+      .catch(() => { throw new SemanticToolNotDispatchedError(); });
   }
 
   /**
@@ -11107,6 +11100,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#failure !== null) throw this.#failure;
   }
 
+  /**
+   * Settle with `work`, or as soon as the transport fails or, with `onClosed`, closes.
+   * The two signals live as long as a warm session. `Promise.race` leaves a reaction on them for every turn and tool
+   * call, and each one keeps its run's callbacks and async context. A wait here takes its entry out when it ends.
+   */
+  #raceEnd<T>(work: Promise<T>, onClosed?: () => T | Promise<T>): Promise<T> {
+    return new Promise<T>((resolveRace, rejectRace) => {
+      const resolved = (value: T) => { this.#endWaits.delete(wait); resolveRace(value); };
+      const failed = (error: unknown) => { this.#endWaits.delete(wait); rejectRace(error); };
+      const closed = onClosed && (() => { void new Promise<T>(settle => settle(onClosed())).then(resolved, failed); });
+      const wait = { failed, closed };
+      this.#endWaits.add(wait);
+      void work.then(resolved, failed);
+      // A settled signal keeps no reaction, and has already told the waits it had.
+      if (this.#failure !== null) void this.#failureSignal.catch(failed);
+      if (this.#closed && closed) void this.#closedSignal.then(closed);
+    });
+  }
+
   async #awaitRegistrationReady(
     ready: (() => Promise<void>) | undefined,
     assertOpen = () => this.#assertStartupOpen(),
@@ -11125,10 +11137,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const readiness = ready();
     // A close that lets a handover finish keeps waiting for its route.
-    await Promise.race([
-      readiness, this.#failureSignal,
-      this.#closedSignal.then(() => { assertOpen(); return readiness; }),
-    ]);
+    await this.#raceEnd(readiness, () => { assertOpen(); return readiness; });
     assertOpen();
     this.#throwIfFailed();
 

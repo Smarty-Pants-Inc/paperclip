@@ -132,6 +132,30 @@ describe("the database pool's sockets", () => {
   }, 120_000);
 });
 
+// A warm session's next run closes the tools of the run before it, and what the session keeps of that run still leads to those tools.
+describe("the tools of a finished run", () => {
+  it("keep nothing of the run that closed them", async () => {
+    const { createDb } = await import("@paperclipai/db");
+    const { PaperclipRunnerToolAuthority } = await import("./paperclip-runner-tool-authority.js");
+    const id = "00000000-0000-4000-8000-0000000005a6";
+    // Closing asks the database nothing, and a client connects only when it is asked.
+    const db = createDb("postgres://127.0.0.1:1/unused");
+    const tools = new PaperclipRunnerToolAuthority(db, { companyId: id, issueId: id, agentId: id, runId: id });
+    const closeInNextRun = () => {
+      const nextRun = { thread: new Array(50_000).fill("comment") };
+      const attach = () => { tools.close(); return nextRun.thread.length; };
+      attach();
+      return new WeakRef(nextRun);
+    };
+    const nextRun = closeInNextRun();
+    await collect();
+    expect(nextRun.deref()).toBeUndefined();
+    // Still referenced here, as the session does.
+    expect(tools.binding.runId).toBe(id);
+    await db.$client.end({ timeout: 1 });
+  }, 60_000);
+});
+
 // A write made in a finished run's scope (a warm session's idle close, a transport's late acknowledgement: callbacks created while the run's
 // scope was active run in it) must not depend on whether the garbage collector has taken the trace yet.
 describe("a timing measured in a run's scope after the run finished", () => {
