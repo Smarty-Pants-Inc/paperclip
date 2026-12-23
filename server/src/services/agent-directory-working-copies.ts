@@ -2,7 +2,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
@@ -45,6 +45,12 @@ export function isAgentDirectorySaveFailure(row: Pick<Copy, "state" | "errorCode
 }
 const transports = new Map<string, PreparedAdapterExecutionTargetRuntime>();
 const key = (row: Pick<Copy, "companyId" | "runId">) => `${row.companyId}:${row.runId}`;
+/** How many copies of earlier runs one cleanup takes along; the command must stay far below the shell's length limit. */
+const MAX_LEFT_COPIES = 100;
+function sandboxCopyRoot(row: Copy, remoteCwd: string): string {
+  const origin = typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId);
+  return path.posix.join(remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, origin);
+}
 function sandboxTransferRoot(row: Copy, remoteCwd: string): string {
   const origin = typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId);
   return path.posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "agent-file-transfers", row.agentId, origin);
@@ -367,7 +373,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       // Preparation failed before a provider could start using this copy.
       row = await patch(row, { state: "unavailable", processStoppedAt: new Date(), errorCode: "AGENT_FILES_PREPARE_FAILED",
         errorMessage: "Agent files could not be staged. The temporary copy was discarded.", nextAttemptAt: null });
-      await release(row, input.target);
+      await release(row, input.target, { directoryLocked: serialHeld });
       throw error;
     }
   }
@@ -678,7 +684,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     if (row.receipt?.warm === true && !completed.has(row.state)) {
       row = await checkpoint(row, target, true);
-      await release(row, target);
+      // Only a checkpoint that read the sandbox ends in one of these states.
+      await release(row, target, { sandboxJustRead: row.state === "saved" || row.state === "unchanged" });
       return (await get(row.companyId, row.runId))!;
     }
     if (completed.has(row.state)) { await release(row); return (await get(row.companyId, row.runId))!; }
@@ -736,7 +743,45 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     return row;
   }
-  async function release(row: Copy, target?: AdapterExecutionTarget | null) {
+  /** Whether a lease of this company still holds the sandbox: this run's own while it is kept for the next turn, or
+   * that of the run that took the sandbox over. A sandbox with only a pending stop or destroy is not held. */
+  async function sandboxHeld(lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
+    if (!lease.provider || !lease.providerLeaseId || !lease.environmentId) return false;
+    const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.environmentId, lease.environmentId),
+      eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+      inArray(environmentLeases.status, ["active", "retained"]), isNull(environmentLeases.releasedAt),
+    )).limit(1);
+    return Boolean(held);
+  }
+  /** Removes this copy from its running sandbox, together with the copies that earlier runs of the agent left there.
+   * Only the agent's directory lock keeps a run from preparing one of those again meanwhile: without it they stay. */
+  async function removeFromSandbox(row: Copy, target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
+    lease: typeof environmentLeases.$inferSelect | null, directoryLocked: boolean): Promise<boolean> {
+    if (row.executionRoot !== sandboxCopyRoot(row, target.remoteCwd)) throw new Error("Agent directory cleanup path changed");
+    const left = !directoryLocked || target.transport !== "sandbox" || !lease?.provider || !lease.providerLeaseId ? []
+      : (await db.select().from(copies).where(and(
+        eq(copies.companyId, row.companyId), eq(copies.agentId, row.agentId), ne(copies.runId, row.runId),
+        inArray(copies.state, [...completed]), sql`${copies.receipt}->>'sandboxCopyLeft' = 'true'`,
+        inArray(copies.runId, db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.provider, lease.provider),
+          eq(environmentLeases.providerLeaseId, lease.providerLeaseId)))),
+      )).limit(MAX_LEFT_COPIES)).filter(copy => copy.executionRoot === sandboxCopyRoot(copy, target.remoteCwd));
+    const paths = [row, ...left].flatMap(copy => target.transport === "sandbox"
+      ? [copy.executionRoot, sandboxTransferRoot(copy, target.remoteCwd)] : [copy.executionRoot]);
+    const quoted = paths.map(p => `'${p.replaceAll("'", `'"'"'`)}'`).join(" ");
+    const removed = await runAdapterExecutionTargetShellCommand(row.runId, target, `rm -rf -- ${quoted}`,
+      { cwd: target.remoteCwd, env: {}, timeoutSec: 15 }).then(result => result.exitCode === 0 && !result.timedOut, () => false);
+    if (removed && left.length > 0) {
+      await db.update(copies).set({ receipt: sql`${copies.receipt} - 'sandboxCopyLeft' - 'cleanup'`, updatedAt: new Date() }).where(and(
+        eq(copies.companyId, row.companyId), inArray(copies.runId, left.map(copy => copy.runId)),
+        sql`${copies.receipt}->>'sandboxCopyLeft' = 'true'`));
+    }
+    return removed;
+  }
+  /** `sandboxJustRead`: the same close has just read this copy from its sandbox, so the sandbox is awake. */
+  async function release(row: Copy, target?: AdapterExecutionTarget | null,
+    { sandboxJustRead = false, directoryLocked = true }: { sandboxJustRead?: boolean; directoryLocked?: boolean } = {}) {
     // A terminal save failure is not a completed removal obligation. Keep the
     // baseline, host projection and remote directory; no automatic save retry
     // exists for this state. Do not even clean the cached transport's scratch.
@@ -765,21 +810,22 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const cleanupLeaseId = (row.receipt?.cleanup as { leaseId?: string } | undefined)?.leaseId;
     // Maintenance may run while the collector is still cached. A cached target
     // cannot override the current lease's stopped/destroyed/uncertain state.
-    const remoteUnavailable = row.location !== "local" && !destroyed && (!lease || terminated
-      || Boolean(lease && (lease.releasedAt || lease.status !== "active"))
-      || Boolean(cleanupLeaseId && (!lease || cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id)));
+    const leaseEnded = !lease || terminated || Boolean(lease.releasedAt) || lease.status !== "active";
+    const remoteUnavailable = row.location !== "local" && !destroyed && (leaseEnded
+      || Boolean(cleanupLeaseId && cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id));
     // A failed collection leaves the only copy of any changes in the sandbox:
     // remove the host projection, never the sandbox copy.
     const keepRemote = isAgentDirectoryCollectionFailure(row);
-    if (remoteUnavailable) cleanupPending = !keepRemote;
+    let sandboxCopyLeft = false;
+    if (remoteUnavailable && leaseEnded) {
+      // This run's lease can no longer reach the sandbox, and a sleeping sandbox is never woken for a cleanup. Remove the
+      // copy only while the sandbox is awake and held. Otherwise it stays there: a later run's cleanup in the same sandbox
+      // takes it along, or it goes with the sandbox. The host's part ends below, so there is nothing to wait or retry for.
+      sandboxCopyLeft = !keepRemote && !(sandboxJustRead && lease && cleanupTarget?.kind === "remote" && await sandboxHeld(lease)
+        && await removeFromSandbox(row, cleanupTarget, lease, directoryLocked).catch(() => false));
+    } else if (remoteUnavailable) cleanupPending = !keepRemote;
     else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && cleanupTarget?.kind === "remote") {
-      const expected = path.posix.join(cleanupTarget.remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId));
-      if (row.executionRoot !== expected) throw new Error("Agent directory cleanup path changed");
-      const paths = cleanupTarget.transport === "sandbox" ? [expected, sandboxTransferRoot(row, cleanupTarget.remoteCwd)] : [expected];
-      const quoted = paths.map(p => `'${p.replaceAll("'", `'"'"'`)}'`).join(" ");
-      const remoteCleanupFailed = await runAdapterExecutionTargetShellCommand(row.runId, cleanupTarget, `rm -rf -- ${quoted}`,
-        { cwd: cleanupTarget.remoteCwd, env: {}, timeoutSec: 15 }).then(result => result.exitCode !== 0 || result.timedOut, () => true);
-      cleanupPending ||= remoteCleanupFailed;
+      if (!await removeFromSandbox(row, cleanupTarget, lease, directoryLocked)) cleanupPending = true;
     } else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && row.location !== "local") {
       // Rebind only the current host-owned lease. Never acquire a replacement.
       cleanupPending ||= !await cleanupRemoteAfterRestart(row).catch(() => false);
@@ -796,6 +842,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         ...(row.receipt?.directoryRunId ? { directoryRunId: row.receipt.directoryRunId } : {}),
         ...(row.receipt?.refusedSave ? { refusedSave: row.receipt.refusedSave } : {}),
         ...(keepRemote && row.location !== "local" && !destroyed ? { sandboxCopyRetained: true, cleanup: row.receipt?.cleanup } : {}),
+        ...(sandboxCopyLeft ? { sandboxCopyLeft: true, cleanup: row.receipt?.cleanup } : {}),
         ...(cleanupPending ? { cleanup: row.receipt?.cleanup, ...(destroyedOnly ? { cleanupDestroyedOnly: true } : {}) } : {}) },
         nextAttemptAt: cleanupPending ? new Date(Date.now() + 30_000) : null });
     }
