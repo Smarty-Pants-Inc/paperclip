@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
-import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { environmentResumeErrorData, JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueRecoveryActions,
   issues } from "@paperclipai/db";
@@ -33,6 +33,9 @@ describe("a task that waits for its environment provider", () => {
     data: { schema: "paperclip/environment-acquire-error/v1", providerDiagnostic: { httpStatus: 502 } } });
   const refusedResume = (message: string, status: number) => () => new ReusableSandboxResumeError({ provider: "stand-in", providerLeaseId: "saved-sandbox",
     cause: Object.assign(new Error(message), { status }) });
+  /** A provider plugin's own timeout: only the typed code says so, not the text. */
+  const typedTimeout = () => new ReusableSandboxResumeError({ provider: "stand-in", providerLeaseId: "saved-sandbox",
+    cause: new JsonRpcCallError({ code: -32000, message: "The sandbox did not answer", data: environmentResumeErrorData({ code: "ETIMEDOUT" }) }) });
   const RESUME_OUTAGE = refusedResume("Service unavailable", 503);
 
   async function fixture() {
@@ -104,6 +107,7 @@ describe("a task that waits for its environment provider", () => {
   it.each([
     { refusal: "with a server error", answer: RESUME_OUTAGE },
     { refusal: "because it limits requests", answer: refusedResume("Too many requests", 429) },
+    { refusal: "with a typed timeout", answer: typedTimeout },
     { refusal: "while the sandbox still changes its state", answer: refusedResume("Sandbox state change in progress", 400) },
   ])("goes on waiting when the provider refuses the resume $refusal", async ({ answer }) => {
     const f = await fixture();
@@ -129,6 +133,16 @@ describe("a task that waits for its environment provider", () => {
     expect(await f.holds()).toEqual([]);
   }, 120_000);
 
+  it("tries again when the time of the sandbox's last writer is over, not before", async () => {
+    const f = await fixture();
+    await f.start(outage, outage, outage);
+    const deadline = new Date(Date.now() + 7 * 60_000);
+    await f.next(() => new ReusableSandboxResumeError({ provider: "stand-in", providerLeaseId: "saved-sandbox", retryNotBefore: deadline,
+      cause: Object.assign(new Error("Service unavailable"), { status: 503 }) }));
+    expect(await f.waiting()).toMatchObject({ reason: "environment_provider_wait", attempt: 2 });
+    expect((await f.runs()).find(run => run.status === "scheduled_retry")?.scheduledRetryAt).toEqual(deadline);
+  }, 120_000);
+
   it("asks a person when the resume is still refused after thirty minutes", async () => {
     const f = await fixture();
     await f.start(outage, outage, outage);
@@ -140,6 +154,7 @@ describe("a task that waits for its environment provider", () => {
 
   it.each([
     { refusal: "the provider denies access", answer: refusedResume("Forbidden: request timed out for this key", 403) },
+    { refusal: "the provider's status is final, whatever its text says", answer: refusedResume("Not found: the idle timeout deleted it", 404) },
     { refusal: "the reason is unknown", answer: refusedResume("Sandbox configuration is not valid", 400) },
   ])("asks a person at once when $refusal", async ({ answer }) => {
     const f = await fixture();

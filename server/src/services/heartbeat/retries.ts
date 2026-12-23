@@ -710,7 +710,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const transfer = interruptedPreparationLane ? readPredecessorRetirementFallback(run.resultJson)?.transferRetryAfterMs : undefined;
     const transientRetryNotBefore = transfer !== undefined
       ? transferRetryAt({ failedAt: run.finishedAt ?? now, runId: run.id, attempt: nextAttempt, retryAfterMs: transfer })
-      : transientRecovery?.retryNotBefore ?? null;
+      // Fork: a refused resume that waits for the provider keeps the deadline of the sandbox's last writer.
+      : retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
+        ? readTransientRetryNotBeforeFromRun(run)
+        : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
