@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
+import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -61,6 +62,46 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
         receipt.commandId !== command.commandId || receipt.commandType !== type || receipt.controllerSeq !== seq || receipt.status !== command.status) return null;
   }
   return identity;
+}
+
+// Fork: unlike the suspended crash above, this Runner was stopped while
+// connecting. Its journal received no command. Bind it to the successor's
+// checked writer and the exact preceding lease, not a filename.
+async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+  const empty = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value) && !Object.keys(value).length;
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
+      live.lifecycle !== "connecting" || live.generation !== 1 || live.lastConnectionProtocolVersion != null ||
+      live.lastControllerCommandSeq !== 0 || live.nextSourceSeq !== 1 || live.ackedSourceSeq !== 0 ||
+      live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null ||
+      live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length || !empty(live.processedCommands) ||
+      !empty(live.processedCommandFingerprints) || !empty(live.executorEventReceipts) || !empty(live.v2ReplayEvents)) return null;
+  const { companyId, agentId, issueId, runId } = execution.binding;
+  const [current, other] = await db.select({ context: heartbeatRuns.contextSnapshot, lease: environmentLeases }).from(heartbeatRuns)
+    .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId),
+      eq(environmentLeases.heartbeatRunId, runId), eq(environmentLeases.status, "active")))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId), eq(heartbeatRuns.status, "running"))).limit(2);
+  if (other) return null;
+  const id = current?.context?.previousRunId, lease = current?.lease;
+  const pin = current?.context?.preTurnRetrySession as Record<string, unknown> | undefined;
+  if (typeof id !== "string" || id !== live.runId || pin?.receivingRunId !== runId || pin.lastRunId !== prior.runId ||
+      !lease?.providerLeaseId || !lease.provider) return null;
+  // Fork: a shared box proves no handoff. Check once in the same snapshot,
+  // without fetching any other company's lease data.
+  const all = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+    eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+    sql`not exists (select 1 from ${environmentLeases} other where other.company_id <> ${companyId}
+      and other.provider = ${lease.provider} and other.provider_lease_id = ${lease.providerLeaseId} limit 1)`));
+  const previous = retiredReusableLeasePredecessors(lease, all.filter(l => l.id !== lease.id))?.[0];
+  if (previous?.heartbeatRunId !== id || previous.issueId !== issueId) return null;
+  const binding = { companyId, agentId, issueId, runId: id };
+  const { preTurnFailure } = await import("./pre-turn-session.js");
+  const proof = await preTurnFailure(db, binding);
+  if (proof?.detail?.piSignInWait !== "await_remote_stop" || proof.inherited !== prior.runId || !("retiredLeases" in proof)
+    || !proof.retiredLeases.some(row => row.id === previous.id)) return null;
+  const identity = inspectDurablePrpCheckpointHeader(await loadNativeRunnerCheckpointHeader(db, binding) ?? "");
+  return identity && matches(live, identity) && identity.runnerInstanceId === prior.runnerInstanceId &&
+    identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
 // Only after the stock script refuses two different regular copies. Use the same box and
@@ -133,14 +174,17 @@ export async function resolveRunnerAuthorityCollision(input: {
   const [live, archived] = pair.map(line => {
     const bytes = Buffer.from(line, "base64");
     const state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
-    if (bytes.toString("base64") !== line || state.schema !== "paperclip.runner.durable.state.v1" || state.lifecycle !== "suspended" ||
+    if (bytes.toString("base64") !== line || state.schema !== "paperclip.runner.durable.state.v1" ||
+        (state.lifecycle !== "suspended" && state.lifecycle !== "connecting") ||
         !Number.isSafeInteger(state.lastControllerCommandSeq) || Number(state.lastControllerCommandSeq) < 0) {
       throw new Error("runner_remote_authority_archive_failed");
     }
     return { state, hash: sha(bytes) };
   });
-  if (!live || !archived || !matches(archived.state, prior) || live.state.runId === prior.runId || !input.current) return null;
-  const failed = await failedAttachIdentity(input.current, prior, live.state);
+  if (!live || !archived || archived.state.lifecycle !== "suspended" || !matches(archived.state, prior) ||
+      live.state.runId === prior.runId || !input.current) return null;
+  const failed = live.state.lifecycle === "connecting" ? await stoppedSignInIdentity(input.current, prior, live.state)
+    : await failedAttachIdentity(input.current, prior, live.state);
   if (!failed) return null;
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);

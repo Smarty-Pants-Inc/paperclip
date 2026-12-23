@@ -1,6 +1,7 @@
 import { isDashboardActivity } from "./responsibility-privacy.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isReadableEventHint } from "./public-mcp/event-hints.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
@@ -271,7 +272,10 @@ async function prepareActivityRow(
 
 async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
   if (input.entityType !== "issue") return;
-  await notifyDeliveryWork(runner, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+  // Fork: a refused call is recorded with the id the caller used, which can be a task's number. The row stays; no
+  // subscription can name that id, so there is nobody to notify.
+  const hint = `task:${input.entityId}`;
+  if (isReadableEventHint(hint)) await notifyDeliveryWork(runner, DELIVERY_QUEUES.mcpEvents, hint);
   if (
     input.runId &&
     input.action === "issue.updated" &&

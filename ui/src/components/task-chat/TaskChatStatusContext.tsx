@@ -1,14 +1,6 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 
-// Server holds that settle by themselves after a Stop: run-control's execution_recovery and
-// explicit-native-continuation's blocked() waits whose words say the message starts automatically
-// or Paperclip is finishing / verifying on its own (not the ones that need the person).
-export const HELD_BY_RECOVERY_REASONS = new Set([
-  "execution_recovery", "controller_settling", "execution_settling", "process_running", "process_identity_missing",
-  "cleanup_pending", "local_cleanup", "remote_cleanup", "finalizing_saved_result", "execution_owner_active",
-]);
-
 /** Queue custody, not cached run status, determines whether a request is held. */
 export function isRequestHeld(queue: Pick<IssueQueuedCommentQueue, "entries" | "executionWait"> | null | undefined, commentId?: string) {
   return Boolean(queue?.entries.length && queue.executionWait?.message.trim()

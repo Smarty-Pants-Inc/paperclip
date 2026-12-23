@@ -53,7 +53,7 @@ import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMuta
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
-import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
+import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, readChatWaitingCommentIds, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -109,8 +109,6 @@ async function findQueuedCommentWake(
   claimedIds: Set<string> = new Set(),
   /** A run is live and holds the chat: a message saved behind it is what the person can steer, not the opening of a run that waits for it. */
   liveRun = false,
-  /** Ours: filled from this same read with every message the deferred wakes hold, in delivery order. */
-  held?: Set<string>,
 ): Promise<IssueQueueState | null> {
   if (!issue.assigneeAgentId) return null;
   const rows = await executor
@@ -147,11 +145,6 @@ async function findQueuedCommentWake(
       ),
     )
     .orderBy(...wakeDispatchOrder);
-  if (held) {
-    held.clear();
-    for (const wake of rows) if (wake.status === "deferred_issue_execution")
-      for (const id of queuedCommentIdsFromWakePayload(wake.payload)) held.add(id);
-  }
 
   // A saved card response (an approval, an answer, a declined connection)
   // is a read-only receipt. It must never hide the user's own later
@@ -696,12 +689,9 @@ export async function readBoardQueuedComments(input: {
   let lazyActiveRun: Promise<ActiveIssueRunSnapshot | null> | undefined;
   const readActiveRun = () => input.activeRun !== undefined ? Promise.resolve(input.activeRun)
     : (lazyActiveRun ??= input.resolveActiveRun ? input.resolveActiveRun() : Promise.resolve(null));
-  // Ours: a chat's queue names only its next group. A page that knew nothing more would draw the later messages as
-  // read, so a chat's read also names every message still held. Display only: it orders, steers and admits nothing.
-  const held = input.issue.conversationAgentId && input.queueState === undefined ? new Set<string>() : undefined;
   let queueState =
     input.queueState === undefined
-      ? await findQueuedCommentWake(input.executor, input.issue, firstTurnClaimedCommentIds(input.activeRun), input.activeRun?.status === "running", held)
+      ? await findQueuedCommentWake(input.executor, input.issue, firstTurnClaimedCommentIds(input.activeRun), input.activeRun?.status === "running")
       : input.queueState;
   // Ours: the wake search skips the messages the active run's first turn already took. Read lazily, that run is
   // known only once a wake is found (no wake without those claims means none with them); search again with them.
@@ -784,6 +774,11 @@ export async function readBoardQueuedComments(input: {
     actorId: input.actor.actorId,
   });
   if (group) queue.revision = group.revision;
+  // Fork: a chat's queue names the messages behind its head too, so that a page opened now still shows them as waiting.
+  if (input.queueState === undefined && queueState) {
+    const waitingCommentIds = await readChatWaitingCommentIds(input.executor, input.issue, comments.map(({ id }) => id), claimedByFirstTurn);
+    if (waitingCommentIds) queue.waitingCommentIds = waitingCommentIds;
+  }
   if (queueState?.state === "deferred" && activeRun?.status === "running")
     await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue);
   if (wake && queuedInteractionId(wake.payload)) {
@@ -804,10 +799,6 @@ export async function readBoardQueuedComments(input: {
     if (turnId) for (const entry of queue.entries) {
       if (intents.some(intent => pendingManualSteer(intent, targetRunId, turnId, entry.comment))) entry.steeringPending = true;
     }
-  }
-  if (held) {
-    const taken = new Set([...firstTurnClaimedCommentIds(activeRun), ...queue.firstTurnCommentIds ?? []]);
-    queue.waitingCommentIds = [...held].filter(id => !taken.has(id));
   }
   return queue;
 }

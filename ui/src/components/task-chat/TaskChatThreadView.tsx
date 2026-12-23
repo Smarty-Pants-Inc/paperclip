@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useSharedRows } from "./stable-inputs";
+import { useSameEntries, useSharedRows } from "./stable-inputs";
 import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { groupFastReplies } from "./task-chat-adapter";
@@ -103,6 +103,8 @@ interface TaskChatThreadViewProps {
   items: TaskChatItem[];
   /** Unacknowledged mid-run sends stay below the run, not inside its group. */
   pinnedInputIds?: ReadonlySet<string>;
+  /** Fork: a chat's messages of persons in send order. None is ever drawn below one that comes after it here. */
+  inputOrder?: ReadonlyMap<string, number>;
   inputHeardPoints?: ReadonlyMap<string, RunHeardPoint>;
   runOutputRuns?: ReadonlyMap<string, string>;
   /**
@@ -538,6 +540,7 @@ function renderItem(
 type ThreadRowRender = Pick<TaskChatThreadViewProps, "onApprovalDecision" | "renderInteraction" | "renderBrief" | "renderMessageActions" |
   "renderQueuedAction" | "onRuntimeRequestDecision" | "onTryAgainNoLiveExecutionPath" | "tryAgainNoLiveExecutionPathPending" | "onRetryFailedRun" |
   "retryFailedRunId" | "attachments" | "onOpenSkill" | "onOpenBrowser" | "renderStoppedRunPause" | "companyId" | "renderTurn">;
+const NO_PLACED_PINS: ReadonlySet<string> = new Set();
 type ThreadRowProps = {
   item: TaskChatItem;
   render: ThreadRowRender;
@@ -551,6 +554,8 @@ type ThreadRowProps = {
   historyVisible?: boolean;
   pluginEmbedRunId?: string;
   turnInput?: unknown;
+  /** Fork: a waiting message drawn among the rows still says that the agent has not heard it. */
+  unheard?: boolean;
   /** The row's content when the parent had to build it to know whether the row draws (streamlined layout). */
   content?: { node: ReactNode };
   className?: string;
@@ -589,7 +594,7 @@ function sameThreadRow(previous: ThreadRowProps, next: ThreadRowProps) {
     rowRenderFields(next.item).every(field => Object.is(previous.render[field], next.render[field]));
 }
 
-function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId, turnInput }: ThreadRowProps): ReactNode {
+function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId, turnInput, unheard = false }: ThreadRowProps): ReactNode {
   if (notice) return notice.content;
   const renderedTurn = item.kind === "turn" ? r.renderTurn?.(item, opening, turnInput) : undefined;
   if (renderedTurn !== undefined) return renderedTurn;
@@ -600,7 +605,7 @@ function threadRowContent({ item, render: r, notice, opening, retry, retryable, 
     item, r.onApprovalDecision, r.renderInteraction, r.renderBrief, r.renderMessageActions, r.renderQueuedAction, r.onRuntimeRequestDecision, "classic",
     runRetry ?? r.onTryAgainNoLiveExecutionPath, runRetry ? r.retryFailedRunId === runId : r.tryAgainNoLiveExecutionPathPending,
     retryable ? item.id : undefined, r.onRetryFailedRun, r.retryFailedRunId, r.attachments, r.onOpenSkill, r.onOpenBrowser,
-    false, r.renderStoppedRunPause, r.companyId, pluginEmbedRunId,
+    unheard, r.renderStoppedRunPause, r.companyId, pluginEmbedRunId,
   );
 }
 
@@ -611,7 +616,7 @@ const TaskChatThreadRow = memo(function TaskChatThreadRow(row: ThreadRowProps) {
   const { item, questionId, endsQuestion } = row;
   return (
     <div data-conversation-typography="" data-thread-anchor={threadRowKey(item)}
-      id={item.kind === "message" ? `comment-${item.id}` : undefined} className={row.className} data-thread-item-kind={row.kindAttr}>
+      id={item.kind === "message" ? `comment-${item.id}` : undefined} className={row.className} data-thread-item-kind={row.kindAttr} data-pinned-input={row.unheard ? "" : undefined}>
       <TaskChatAnswerFooterScope questionId={questionId}><TaskChatQuestionGroup questionId={questionId}>
         {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
         <TaskChatChronologicalItem item={item}>{row.content ? row.content.node : threadRowContent(row)}</TaskChatChronologicalItem>
@@ -661,6 +666,7 @@ export function TaskChatThreadView({
   onboardingWelcomeAnimation,
   historyVisible = true,
   pinnedInputIds,
+  inputOrder,
   inputHeardPoints,
   runOutputRuns,
   header,
@@ -721,7 +727,7 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
-  const { items: builtItems, tailOpening, segmentOpening } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string }>(() => {
+  const { items: builtItems, tailOpening, segmentOpening, placedPins } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string; placedPins?: ReadonlySet<string> }>(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
     // At the receipt, the bubble is already below everything authored before
     // it. Freeze it there; later run items can then be placed after it. This
@@ -734,23 +740,37 @@ export function TaskChatThreadView({
         authoredBeforeHeard(taskChatAuthoredAt(item) ?? Infinity, taskChatAuthoredEventSeq(item), point));
       visible.splice(Math.max(index, before + 1), 0, input!);
     }
+    // Fork: the agent can hear a later message while an earlier one still waits. The earlier one then stands directly
+    // before it, and stays there when its own reply comes: a message is never drawn below one that was sent after it.
+    const placedPins = new Set<string>();
+    if (inputOrder?.size) {
+      const inputs = groupedItems.filter(item => inputOrder.has(item.id)).sort((a, b) => inputOrder.get(b.id)! - inputOrder.get(a.id)!);
+      let later: TaskChatItem | undefined;
+      for (const input of inputs) {
+        const index = visible.indexOf(input);
+        const laterIndex = later ? visible.indexOf(later) : -1;
+        if (index < 0 && laterIndex < 0) continue;
+        if (index < 0) { visible.splice(laterIndex, 0, input); placedPins.add(input.id); }
+        else if (laterIndex >= 0 && index > laterIndex) { visible.splice(index, 1); visible.splice(laterIndex, 0, input); }
+        later = input;
+      }
+    }
     // Adjacency is a property of the drawn rows, after pinning and heard-point
     // placement. A streaming segment occupies the tail's slot before its final.
-    if (!fastReplies) return { items: visible };
+    if (!fastReplies) return { items: visible, placedPins };
     const last = visible.at(-1);
     const openSegment = last?.kind === "turn" && last.id === fastReplies.segmentId &&
       last.sourceRunId === fastReplies.tailRunId && !last.finalResponse && !last.summary.failed;
     const grouped = groupFastReplies(openSegment ? visible.slice(0, -1) : visible, fastReplies.comments, fastReplies);
-    return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening } : grouped;
-  }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns, fastReplies]);
+    return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening, placedPins } : { ...grouped, placedPins };
+  }, [groupedItems, pinnedInputIds, inputOrder, inputHeardPoints, runOutputRuns, fastReplies]);
+  const unheardRows = useSameEntries(placedPins ?? NO_PLACED_PINS);
   const visibleItems = useSharedRows(builtItems, item => `${item.kind}:${item.id}`);
   const tail = typeof renderTail === "function" ? renderTail(tailOpening) : renderTail;
-  // In a chat the set's own order: messages that wait are drawn in the order they will be read.
   const pinnedItems = useMemo(() => {
-    if (transcriptKind !== "agent") return groupedItems.filter(item => pinnedInputIds?.has(item.id));
-    const byId = new Map(groupedItems.map(item => [item.id, item]));
-    return [...pinnedInputIds ?? []].flatMap(id => byId.get(id) ?? []);
-  }, [groupedItems, pinnedInputIds, transcriptKind]);
+    const pinned = groupedItems.filter(item => pinnedInputIds?.has(item.id) && !placedPins?.has(item.id));
+    return inputOrder?.size ? pinned.sort((a, b) => (inputOrder.get(a.id) ?? Infinity) - (inputOrder.get(b.id) ?? Infinity) || 0) : pinned;
+  }, [groupedItems, pinnedInputIds, placedPins, inputOrder]);
   const pluginEmbedRunByItemId = useMemo(() => {
     const drawnByRunnerSegment = new Set<string>();
     for (const item of visibleItems) {
@@ -811,6 +831,7 @@ export function TaskChatThreadView({
         retry: item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined, retryable: item.id === retryableMarkerId,
         welcome, historyVisible: welcome ? historyVisible : undefined, pluginEmbedRunId: pluginEmbedRunByItemId.get(item.id),
         turnInput: item.kind === "turn" ? turnInput?.(item) : undefined,
+        unheard: unheardRows.has(item.id) || undefined,
       };
       if (!streamlined) {
         rows.push({ ...row, className: cn(
@@ -838,7 +859,7 @@ export function TaskChatThreadView({
     return rows;
   }, [
     visibleItems, segmentOpening, retryMarkers, streamlined, answerQuestions, rowRender, executionNotice, onboardingWelcomeAnimation, historyVisible,
-    retryableMarkerId, replayMask, pluginEmbedRunByItemId, turnInput,
+    retryableMarkerId, replayMask, pluginEmbedRunByItemId, turnInput, unheardRows,
   ]);
   const headerRef = useRef<HTMLDivElement>(null);
   const hasHeader = Boolean(header);

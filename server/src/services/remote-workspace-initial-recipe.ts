@@ -56,8 +56,8 @@ function provisions(commands: Commands) {
 
 function repositories(source: RemoteWorkspaceSource, primaryId: string | null) {
   return [
-    ...(source.kind === "git" ? [{ path: ".", repoUrl: source.repoUrl, repositoryId: primaryId }] : []),
-    ...(source.repositories ?? []).map(repo => ({ path: repo.relativePath, repoUrl: repo.repoUrl, repositoryId: repo.id })),
+    ...(source.kind === "git" ? [{ path: ".", repoUrl: source.repoUrl, repositoryId: primaryId, ref: source.ref }] : []),
+    ...(source.repositories ?? []).map(repo => ({ path: repo.relativePath, repoUrl: repo.repoUrl, repositoryId: repo.id, ref: repo.ref })),
   ];
 }
 
@@ -86,7 +86,7 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
   const [root, spec, phase] = process.argv.slice(1);
   const expected = JSON.parse(spec), heads = [];
   if (!path.isAbsolute(root) || await fs.realpath(root) !== root) throw Error();
-  for (const entry of expected) {
+  const inspect = async entry => {
     const cwd = path.resolve(root, entry.path);
     if ((cwd !== root && !cwd.startsWith(root + '/')) || await fs.realpath(cwd) !== cwd ||
         !(await fs.lstat(path.join(cwd,'.git'))).isDirectory()) throw Error();
@@ -94,12 +94,39 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' }
     })).stdout.trim();
     const commit = await git('rev-parse', '--verify', 'HEAD^{commit}');
-    if (await git('remote', 'get-url', 'origin') !== entry.repoUrl ||
-        !(await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/')) ||
-        (phase === 'checkout' && await git('status', '--porcelain=v1', '--untracked-files=normal'))) throw Error();
     const branch = await git('symbolic-ref', '--short', '-q', 'HEAD').catch(e => { if (e.code === 1) return null; throw e; });
-    heads.push({ commit, branch });
-  }
+    // The walk over all remote branches is slow in a large repository, so ask the likely ones first.
+    // show-ref takes only the exact ref: merge-base alone reads a missing one as a local branch or tag of that name.
+    const holds = async ref => {
+      try {
+        await git('show-ref', '--verify', '--quiet', ref);
+        await git('merge-base', '--is-ancestor', 'HEAD', ref);
+        return true;
+      } catch (e) { if (e.code === 1 || e.code === 128) return false; throw e; }
+    };
+    // The current branch, then the configured ref as the checkout reads it (a tag or commit id is no remote branch), then the default.
+    // The checkout also takes origin/x, remotes/origin/x and refs/remotes/origin/x for the remote branch x.
+    // The name as it stands goes first: a branch can really be called origin/x.
+    const likely = async () => {
+      const ref = entry.ref?.replace(/^refs\/heads\//, '');
+      for (const name of new Set([branch, ref, ref?.replace(/^(?:(?:refs\/)?remotes\/)?origin\//, ''), 'HEAD'])) {
+        if (name && await holds('refs/remotes/origin/' + name)) return true;
+      }
+      return false;
+    };
+    if (await git('remote', 'get-url', 'origin') !== entry.repoUrl ||
+        !(await likely() || await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/')) ||
+        (phase === 'checkout' && await git('status', '--porcelain=v1', '--untracked-files=normal'))) throw Error();
+    return { commit, branch };
+  };
+  // At most four repositories at once. Answers keep the input order; one failure fails the whole check.
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, expected.length) }, async () => {
+    while (next < expected.length) {
+      const index = next++;
+      heads[index] = await inspect(expected[index]).catch(e => { next = expected.length; throw e; });
+    }
+  }));
   process.stdout.write(JSON.stringify(heads));
 })().catch(() => { process.exitCode = 1; });`;
 
@@ -115,7 +142,8 @@ async function inspectRepositories(target: RemoteWorkspaceTarget, root: string, 
       cwd: target.remoteCwd, env: { NODE_OPTIONS: "", NODE_PATH: "" }, timeoutMs: 60_000, bypassSession: true });
     if (result.timedOut || result.exitCode !== 0) return null;
     const heads = z.array(z.object({ commit: head, branch: z.string().nullable() })).length(expected.length).parse(JSON.parse(result.stdout));
-    return expected.map((repo, i) => ({ ...repo, ...heads[i]! }));
+    // The configured ref only chooses which question comes first. It is not part of the answer.
+    return expected.map(({ ref: _ref, ...repo }, i) => ({ ...repo, ...heads[i]! }));
   } catch { return null; }
 }
 

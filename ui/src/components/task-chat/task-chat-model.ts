@@ -164,8 +164,6 @@ export interface TaskChatMessageItem {
   streaming?: boolean;
   /** Optimistic local echo state (matches IssueChatComment.clientStatus). */
   optimistic?: "pending" | "queued";
-  /** A chat message the agent has not read: its send time leads the line that says so. */
-  waiting?: boolean;
   /** Live run this queued message is waiting behind. */
   queueTargetRunId?: string | null;
   /** Run that wrote this agent reply; its MCP Apps views show with the reply. */

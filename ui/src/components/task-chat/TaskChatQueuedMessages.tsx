@@ -61,7 +61,7 @@ import {
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { queuedMessageSteersIntoLiveReply } from "./queued-message-steering";
+import { queuedMessageDeliveryAction, queuedMessageHandsOff, queuedMessageSteersIntoLiveReply, type QueuedDeliveryAction } from "./queued-message-steering";
 import { isQueuedInterruptHandoff, queuedInterruptUnavailableReason, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
@@ -70,8 +70,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-import { HELD_BY_RECOVERY_REASONS, isRequestHeld, retryInstructionText, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
-import type { TaskChatQueueControls, TaskChatQueuedMessageState } from "./queued-message-state";
+import { isRequestHeld, retryInstructionText, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
 
 type QueueAction = "steer" | "interrupt" | "discard" | null;
 
@@ -240,12 +239,10 @@ export function resolveQueuedMessageSender(params: {
 export { queuedMessageSteersIntoLiveReply };
 
 export interface TaskChatQueuedMessagesProps {
-  stopPending?: boolean;
+  agentStarting?: boolean; stopPending?: boolean;
+  /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
+  joinsLiveReply?: boolean;
   conversationMode?: boolean;
-  /** In a chat, what the session's own message shows for an entry it draws instead of this strip. */
-  onMessageStates?: (states: ReadonlyMap<string, TaskChatQueuedMessageState>) => void;
-  /** In a chat, the queue's actions for those messages; null when the strip leaves the page. */
-  onControls?: (controls: TaskChatQueueControls | null) => void;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
   /** The thread binds the hold to its latest request, not an older queued input. */
@@ -272,7 +269,22 @@ export interface TaskChatQueuedMessagesProps {
   autoSteerCommentIds?: ReadonlySet<string>;
   presentation?: "composer" | "conversation";
   attachments?: IssueAttachment[];
+  /** Fork: hands the strip's own row actions to the messages drawn in the log, with the strip's guards. Null when it is gone. */
+  onRowActions?: (actions: QueuedRowActions | null) => void;
 }
+
+/** Fork: what a waiting message drawn in the log may still do. It is decided and carried out by the strip that owns the queue. */
+export type QueuedRowActions = {
+  delivery: (commentId: string) => QueuedDeliveryAction | null;
+  /** One action at a time for the whole queue, as in the strip. */
+  busy: boolean;
+  /** Resolves to null when it is done or already under way, else to the words the message shows. */
+  run: (commentId: string, action: "steer" | "interrupt" | "discard") => Promise<string | null>;
+  /** Puts the message before the one above it. Null when the strip would not let it be dragged there. */
+  moveUp: (commentId: string) => (() => Promise<string | null>) | null;
+  /** While the opt-in timer runs for this message: when it goes into the running reply, and how the person keeps it back. */
+  countdown: (commentId: string) => { deadline: number; cancel: () => void } | null;
+};
 
 function queuedThumbnails(images: { url: string; name: string }[]) {
   if (!images.length) return null;
@@ -292,7 +304,8 @@ function queuedThumbnails(images: { url: string; name: string }[]) {
 }
 
 function SortableQueuedMessage({
-  stopPending, waitingForRun,
+  agentStarting, stopPending, waitingForRun, joinsLiveReply,
+  conversationMode,
   entry,
   queue,
   sender,
@@ -309,7 +322,8 @@ function SortableQueuedMessage({
   onDiscard,
   onCancelAutoSteer,
 }: {
-  stopPending?: boolean; waitingForRun: boolean;
+  agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean; joinsLiveReply?: boolean;
+  conversationMode?: boolean;
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
   sender: QueuedMessageSender | null;
@@ -330,8 +344,7 @@ function SortableQueuedMessage({
   const immutableResponse = entry.source?.kind === "interaction";
   const questionAnswer = immutableResponse && entry.source?.interactionKind === "ask_user_questions";
   const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
-  const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-    (queue.steeringDisposition !== "available" && onInterrupt);
+  const showHandoff = queuedMessageHandsOff({ queue, entry, canInterrupt: Boolean(onInterrupt) });
   const interruptUnavailableReason = queue.targetRunId && showHandoff
     ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
     : null;
@@ -493,6 +506,15 @@ function SortableQueuedMessage({
           <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
           {entry.automaticHold === "next_run" ? deliveryAction : null}
         </span>
+      ) : conversationMode && !agentStarting && queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }) ? (
+        // The server steers a plain Send into the live native reply; the agent reads it at its next step.
+        <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-steers-${entry.comment.id}`}>
+          <span className="px-1 text-xs text-muted-foreground">Sending into this reply</span>
+          {queue.steeringDisposition === "available" ? deliveryAction : null}
+        </span>
+      ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
+        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
+          : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -568,19 +590,16 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
       {...props}
       key="pending"
       queue={props.queue.pendingQueue}
-      onMessageStates={undefined}
-      onControls={undefined}
       onInterrupt={undefined}
+      onRowActions={undefined}
       autoSteerDelayMs={null}
     /> : null}
   </>;
 }
 
 function TaskChatQueuedMessageQueue({
-  stopPending,
+  agentStarting, stopPending, joinsLiveReply,
   conversationMode,
-  onMessageStates,
-  onControls,
   executionRecoveryPending = true,
   heldRequest = true,
   queue,
@@ -601,6 +620,7 @@ function TaskChatQueuedMessageQueue({
   autoSteerCommentIds,
   presentation = "composer",
   attachments,
+  onRowActions,
 }: TaskChatQueuedMessagesProps) {
   const { text, reportHeld } = useTaskChatStatus();
   const holdOwner = useId();
@@ -636,16 +656,12 @@ function TaskChatQueuedMessageQueue({
     action: Exclude<QueueAction, null>;
   } | null>(null);
   const [reordering, setReordering] = useState(false);
-  // Set at once, so no second change starts before the first one is on the page.
-  const changing = useRef(false);
   const [announcement, setAnnouncement] = useState("");
   const [visibleError, setVisibleError] = useState<VisibleQueueError | null>(null);
   // One failed attempt per message revision, never a single last-error slot.
   // Succeeding B cannot clear A; editing A cannot retry its superseded body.
   const [deliveryFailures, setDeliveryFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const drawnInSession = conversationMode ? hiddenCommentIds : undefined;
   const failedEntries = queue.entries.filter(entry => deliveryFailures.has(queuedMessageAutoSteerKey(entry)));
-  const stripFailures = failedEntries.filter(entry => !drawnInSession?.has(entry.comment.id));
   const [deferredStatus, setDeferredStatus] = useState<{ queueId: string | null; message: string } | null>(null);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -813,22 +829,38 @@ function TaskChatQueuedMessageQueue({
     }
   }
 
+  /** Fork: what dragging a row up by one does, for a message in the log. */
+  async function moveRowUp(commentId: string): Promise<string | null> {
+    const { queueId, revision, entries: current } = latestQueue.current;
+    const above = current[current.findIndex(entry => entry.comment.id === commentId) - 1];
+    const next = above && reorderQueuedMessageEntries(current, commentId, above.comment.id);
+    if (!queueId || !next || reordering || pending) return "Not possible right now. The order is as before.";
+    setReordering(true);
+    setVisibleError(null);
+    try {
+      await onReorder(next.map(entry => entry.comment.id), revision);
+      setAnnouncement(`Moved queued message to position ${next.findIndex(entry => entry.comment.id === commentId) + 1} of ${next.length}.`);
+      return null;
+    } catch (error) {
+      return queueActionErrorCode(error) === "queued_comment_revision_conflict"
+        ? "The waiting messages changed. Look at them again, then move it." : "Couldn’t move it. The order is as before.";
+    } finally {
+      setReordering(false);
+    }
+  }
+
   async function runRowAction(
     commentId: string,
     action: Exclude<QueueAction, null>,
     automatic = false,
     expectedKey?: string,
-    // Asked on a message the session draws: the caller says there why it failed.
-    fromSession = false,
-  ) {
-    let actionQueue = latestQueue.current;
-    // A message still waiting for the server's receipt can only be discarded, from the queue that holds it.
-    if (action === "discard" && actionQueue.pendingQueue?.entries.some(entry => entry.comment.id === commentId))
-      actionQueue = actionQueue.pendingQueue;
+    /** Fork: the message in the log shows its own failure; the strip then keeps none for it. */
+    inLog = false,
+  ): Promise<string | null> {
+    const actionQueue = latestQueue.current;
     const actionEntry = actionQueue.entries.find(entry => entry.comment.id === commentId);
     const attemptKey = actionEntry ? queuedMessageAutoSteerKey(actionEntry) : null;
     if (
-      changing.current ||
       pending ||
       reordering ||
       stopPending ||
@@ -836,13 +868,12 @@ function TaskChatQueuedMessageQueue({
       (actionQueue.executionWait && action !== "discard") ||
       (!actionQueue.queueId && action !== "interrupt" && action !== "discard")
     ) {
-      return;
+      return inLog ? "Not possible right now. Your message is still waiting." : null;
     }
-    const deliveredIds = action === "interrupt" && !fromSession
+    const deliveredIds = action === "interrupt"
       ? entries.map((entry) => entry.comment.id)
       : [];
     // Pending is not delivered. Keep deliberate waits until the response.
-    changing.current = true;
     setPending({ commentId, action });
     setVisibleError(null); setDeferredStatus(null);
     setAnnouncement(
@@ -859,7 +890,7 @@ function TaskChatQueuedMessageQueue({
           : await onSteer(commentId, actionQueue.revision);
         if (result === "pending") {
           setAnnouncement("Steer recorded. The message is still queued.");
-          return;
+          return null;
         }
       } else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.(commentId);
@@ -868,7 +899,7 @@ function TaskChatQueuedMessageQueue({
           setEntries(updatedQueue.entries.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id) && !hiddenCommentIds?.has(entry.comment.id)));
           setDeferredStatus({ queueId: updatedQueue.queueId, message: updatedQueue.executionWait?.message ?? "Messages are still queued. They will send when the task is ready." });
           setAnnouncement("Messages are still queued.");
-          return;
+          return inLog ? updatedQueue.executionWait?.message ?? "Your message is still waiting. It goes out when the agent is ready." : null;
         }
         for (const id of deliveredIds) optimisticDeliveryIds.current.add(id);
         setEntries(current => current.filter(entry => !optimisticDeliveryIds.current.has(entry.comment.id)));
@@ -894,6 +925,7 @@ function TaskChatQueuedMessageQueue({
               : "Queued messages submitted. Waiting for the agent."
             : "Queued message discarded.",
       );
+      return null;
     } catch (error) {
       for (const id of deliveredIds) optimisticDeliveryIds.current.delete(id);
       if (deliveredIds.length) {
@@ -902,15 +934,19 @@ function TaskChatQueuedMessageQueue({
         ));
       }
       setAnnouncement("");
-      if (fromSession) throw error;
       const code = queueActionErrorCode(error);
+      if (inLog) {
+        if (action === "steer" && code === "queued_comment_order_mismatch") return "An earlier message is waiting. Send or delete it first.";
+        if (action !== "discard" && code === "queued_comment_revision_conflict") return "This message changed. Read it again, then send it.";
+        return queueRowActionErrorMessage(action, code, Boolean(queue.targetRunId));
+      }
       if (action === "steer" && code === "queued_comment_order_mismatch") {
         // The thread may own this bubble, but the queue still explains its ordering hold.
         setVisibleError({
           message: "An earlier message is waiting. Send or discard it first. Your message is still queued.",
           commentIds: new Set([commentId]), seenInQueue: true, orderMismatch: true,
         });
-        return;
+        return null;
       }
       if (latestHiddenIds.current?.has(commentId) && attemptKey) {
         // Keep the bubble and this revision's explicit retry. A late rejection
@@ -918,9 +954,9 @@ function TaskChatQueuedMessageQueue({
         if (latestQueue.current.entries.some(entry => queuedMessageAutoSteerKey(entry) === attemptKey)) {
           setDeliveryFailures(current => new Map(current).set(attemptKey, commentId));
         }
-        return;
+        return null;
       }
-      if (automatic && error instanceof ApiError && error.status === 409) return;
+      if (automatic && error instanceof ApiError && error.status === 409) return null;
       const message = queueRowActionErrorMessage(
         action,
         code,
@@ -938,56 +974,52 @@ function TaskChatQueuedMessageQueue({
           ),
         });
       }
+      return null;
     } finally {
-      changing.current = false;
       setPending(null);
     }
   }
 
-  async function moveFromSession(orderedCommentIds: string[]) {
-    const actionQueue = latestQueue.current;
-    if (changing.current || pending || reordering || stopPending || !actionQueue.queueId) return;
-    changing.current = true;
-    setReordering(true);
-    setVisibleError(null);
-    const moved = new Set(orderedCommentIds);
-    let place = 0;
-    try {
-      await onReorder(actionQueue.entries.map(entry => moved.has(entry.comment.id)
-        ? orderedCommentIds[place++]! : entry.comment.id), actionQueue.revision);
-    } finally {
-      changing.current = false;
-      setReordering(false);
-    }
-  }
-
-  const sessionActions = useRef({ runRowAction, moveFromSession, edit: (_commentId: string) => {} });
-  sessionActions.current = { runRowAction, moveFromSession,
-    edit: commentId => { if (!changing.current && !stopPending) onEdit(commentId); } };
-  const blocked = Boolean(pending || reordering || stopPending);
-  useLayoutEffect(() => {
-    const run = (commentId: string, action: Exclude<QueueAction, null>) =>
-      sessionActions.current.runRowAction(commentId, action, false, undefined, true);
-    onControls?.({
-      blocked,
-      steer: commentId => run(commentId, "steer"),
-      interrupt: commentId => run(commentId, "interrupt"),
-      discard: commentId => run(commentId, "discard"),
-      move: order => sessionActions.current.moveFromSession(order),
-      edit: commentId => sessionActions.current.edit(commentId),
-    });
-  }, [blocked, onControls]);
-  useLayoutEffect(() => () => onControls?.(null), [onControls]);
+  const runRowActionRef = useRef(runRowAction);
+  runRowActionRef.current = runRowAction;
+  const moveRowUpRef = useRef(moveRowUp);
+  moveRowUpRef.current = moveRowUp;
+  const rowActionsBusy = Boolean(pending || reordering);
+  const canInterrupt = Boolean(onInterrupt);
+  useLayoutEffect(() => onRowActions?.({
+    busy: rowActionsBusy,
+    run: (commentId, action) => runRowActionRef.current(commentId, action, false, undefined, true),
+    delivery: commentId => {
+      const entry = queue.entries.find(({ comment }) => comment.id === commentId);
+      return entry ? queuedMessageDeliveryAction({ queue, entry, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply,
+        countingDown: autoSteerDeadlines.has(commentId), canInterrupt }) : null;
+    },
+    moveUp: commentId => {
+      const above = queue.entries[queue.entries.findIndex(({ comment }) => comment.id === commentId) - 1];
+      return queue.queueId && above && reorderQueuedMessageEntries(queue.entries, commentId, above.comment.id) ? () => moveRowUpRef.current(commentId) : null;
+    },
+    countdown: commentId => {
+      const deadline = autoSteerDeadlines.get(commentId);
+      return deadline === undefined || !autoSteerDelayMs ? null : { deadline, cancel: () => {
+        cancelledAutoSteer.add(commentId);
+        setAutoSteerChoiceVersion((version) => version + 1);
+      } };
+    },
+  }), [onRowActions, rowActionsBusy, queue, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply, autoSteerDeadlines, autoSteerDelayMs,
+    cancelledAutoSteer, canInterrupt]);
+  useLayoutEffect(() => () => onRowActions?.(null), [onRowActions]);
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
-  const held = isRequestHeld(queue);
+  // Fork: messages that all stand in the log and only wait for the reply before them are not held (waitingForRun).
+  const held = isRequestHeld(queue) && !(waitingForRun && !entries.length);
   const heldSource = useMemo(() => [...new Set(statusSentences(queue.executionWait?.message ?? ""))].join(" "), [queue.executionWait?.message]);
   const unshownHeldText = useMemo(() => unshownStatusText(retryInstructionText(heldSource, false), `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
-  // A failed-delivery row already owns the hold; don't echo it in the strip. A chat's messages drawn in the session say
-  // there that they wait: a hold that clears by itself adds no sentence; one that needs the person keeps its words.
-  const selfClearing = Boolean(drawnInSession) && entries.length === 0 && HELD_BY_RECOVERY_REASONS.has(queue.executionWait?.reason ?? "");
-  const statusMessage = stripFailures.length || selfClearing ? null : held ? unshownHeldText
-    : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
+  // A failed-delivery row already owns the hold; don't echo it in the strip.
+  const statusMessage = failedEntries.length ? null : held ? unshownHeldText
+    : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null
+    // Fork: the messages stand in the log; what holds them is still said, once.
+    : queue.entries.length && !entries.length && presentation !== "conversation" && queue.executionWait?.reason !== "first_turn_pending" &&
+      (queue.executionWait?.reason !== "execution_recovery" || executionRecoveryPending) ? queue.executionWait?.message ?? null : null;
   const heldStatusVisible = heldRequest && held && Boolean(heldSource);
   useLayoutEffect(() => {
     reportHeld(holdOwner, heldStatusVisible);
@@ -996,38 +1028,14 @@ function TaskChatQueuedMessageQueue({
 
   const displayedError = useMemo(() => {
     if (!visibleError) return null;
-    const rows = visibleError.orderMismatch ? queue.entries.filter(entry => !drawnInSession?.has(entry.comment.id)) : entries;
+    const rows = visibleError.orderMismatch ? queue.entries : entries;
     return rows.some((entry) => visibleError.commentIds.has(entry.comment.id)
       && !deliveryFailures.has(queuedMessageAutoSteerKey(entry)))
       ? visibleError.message
       : null;
-  }, [entries, queue.entries, visibleError, deliveryFailures, drawnInSession]);
+  }, [entries, queue.entries, visibleError, deliveryFailures]);
 
-  // A chat's session draws these messages: give each its countdown or failed send.
-  const runRowActionRef = useRef(runRowAction);
-  runRowActionRef.current = runRowAction;
-  const messageStates = new Map<string, TaskChatQueuedMessageState>();
-  for (const [commentId, deadline] of autoSteerDeadlines) if (drawnInSession?.has(commentId)) messageStates.set(commentId, {
-    sendingInSeconds: Math.max(0, Math.ceil((deadline - now) / 1000)),
-    cancel: () => {
-      cancelledAutoSteer.add(commentId);
-      setAutoSteerChoiceVersion((version) => version + 1);
-    },
-  });
-  for (const entry of queue.entries) {
-    const commentId = entry.comment.id;
-    if (!drawnInSession?.has(commentId)) continue;
-    const key = queuedMessageAutoSteerKey(entry);
-    if (visibleError?.orderMismatch && visibleError.commentIds.has(commentId)) messageStates.set(commentId, { failure: visibleError.message });
-    else if (deliveryFailures.has(key)) messageStates.set(commentId, { failure: "Delivery not confirmed",
-      retry: queue.executionWait ? undefined : () => void runRowActionRef.current(commentId, "steer", false, key) });
-  }
-  const messageStatesKey = JSON.stringify([...messageStates].map(([id, state]) => [id, state.sendingInSeconds, state.failure, Boolean(state.retry)]));
-  // The key holds every value the page draws from the map.
-  useLayoutEffect(() => { onMessageStates?.(messageStates); }, [messageStatesKey, onMessageStates]);
-  useLayoutEffect(() => () => onMessageStates?.(new Map()), [onMessageStates]);
-
-  if (entries.length === 0 && stripFailures.length === 0 && !displayedError && !statusMessage) return null;
+  if (entries.length === 0 && failedEntries.length === 0 && !displayedError && !statusMessage) return null;
 
   const Container = presentation === "conversation" ? "div" : TaskChatComposerBar;
   return (
@@ -1063,7 +1071,8 @@ function TaskChatQueuedMessageQueue({
             });
             return (
               <SortableQueuedMessage
-                stopPending={stopPending} waitingForRun={waitingForRun}
+                agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun} joinsLiveReply={joinsLiveReply}
+                conversationMode={conversationMode}
                 key={entry.comment.id}
                 entry={entry}
                 queue={queue}
@@ -1106,8 +1115,8 @@ function TaskChatQueuedMessageQueue({
           {displayedError}
         </div>
       ) : null}
-      {stripFailures.length ? <div className="max-h-(--tc-queued-list-max-h) overflow-y-auto" aria-label="Unconfirmed deliveries">
-        {stripFailures.map((entry, index) => {
+      {failedEntries.length ? <div className="max-h-(--tc-queued-list-max-h) overflow-y-auto" aria-label="Unconfirmed deliveries">
+        {failedEntries.map((entry, index) => {
           const key = queuedMessageAutoSteerKey(entry);
           const label = queuedMessageLabel(entry).replace(/\s+/g, " ").trim();
           const retrying = pending?.commentId === entry.comment.id;

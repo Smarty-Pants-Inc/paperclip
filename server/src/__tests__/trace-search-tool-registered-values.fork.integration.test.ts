@@ -350,6 +350,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   describe("for a non-admin agent acting for a non-admin member", () => {
     let authority: PaperclipRunnerToolAuthority;
     const access = {} as Record<"readable" | "visibleTask" | "hiddenTask" | "otherCompany", string>;
+    const caller = {} as { agentId: string; memberId: string };
 
     beforeAll(async () => {
       vi.stubEnv("PAPERCLIP_TRACE_SEARCH_COMPANY_IDS", companyId);
@@ -358,7 +359,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
         emailVerified: true, image: null, createdAt: new Date(), updatedAt: new Date() })));
       await db.insert(schema.companyMemberships).values([memberId, ownerId].map(principalId => ({
         companyId, principalType: "user", principalId, status: "active", membershipRole: "operator" })));
-      const [caller, otherAgent] = await db.insert(schema.agents).values([
+      const [searching, otherAgent] = await db.insert(schema.agents).values([
         { companyId, name: "Searching Agent", adapterType: "paperclip_runner", status: "active" },
         { companyId, name: "Other Agent", adapterType: "paperclip_runner", status: "active" },
       ]).returning();
@@ -368,15 +369,15 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
           priority: "medium", ...input, privacyRootIssueId: input.visibility === "private" ? id : null });
         return id;
       };
-      const callerTask = await task({ visibility: "open", responsibleUserId: memberId, assigneeAgentId: caller.id });
+      const callerTask = await task({ visibility: "open", responsibleUserId: memberId, assigneeAgentId: searching.id });
       // Not readable: another member's private task, assigned to another agent.
       const hiddenIssue = await task({ visibility: "private", responsibleUserId: ownerId, assigneeAgentId: otherAgent.id });
       // Readable: the agent is its assignee AND the person it acts for is its responsible user.
-      const visibleIssue = await task({ visibility: "private", responsibleUserId: memberId, assigneeAgentId: caller.id });
+      const visibleIssue = await task({ visibility: "private", responsibleUserId: memberId, assigneeAgentId: searching.id });
       const [other] = await db.insert(schema.companies).values({ name: "OtherTraceCo", issuePrefix: "OTC" }).returning();
       const [otherCompanyAgent] = await db.insert(schema.agents)
         .values({ companyId: other.id, name: "Other Company Agent", adapterType: "codex_local" }).returning();
-      const run = (extra: Record<string, unknown>) => ({ companyId, agentId: caller.id, status: "succeeded", scopeKind: "company" as const, ...extra });
+      const run = (extra: Record<string, unknown>) => ({ companyId, agentId: searching.id, status: "succeeded", scopeKind: "company" as const, ...extra });
       const rows = await db.insert(schema.heartbeatRuns).values([
         run({ status: "running", runtimeMode: "native", scopeKind: "issue", issueId: callerTask, nativeIssueId: callerTask, responsibleUserId: memberId }),
         run({}),
@@ -387,8 +388,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       const callerRun = rows[0]!.id;
       [access.readable, access.visibleTask, access.hiddenTask, access.otherCompany] = rows.slice(1).map(row => row.id);
       await db.update(schema.issues).set({ executionRunId: callerRun }).where(eq(schema.issues.id, callerTask));
-      authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller.id, issueId: callerTask, runId: callerRun,
+      authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: searching.id, issueId: callerTask, runId: callerRun,
         enqueueWakeup: vi.fn() } as never);
+      Object.assign(caller, { agentId: searching.id, memberId });
     });
 
     const searchAsAgent = (limit: number) => authority.execute({ tool: "search_traces", callId: randomUUID(),
@@ -413,6 +415,26 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       expect(served).not.toContain("hidden from the caller");
       // limit 1: the unreadable hits ranked first do not end the search.
       expect((await searchAsAgent(1)).results?.map(hit => hit.entry_id)).toEqual([`${access.readable}#3`]);
+    });
+
+    it("finds a person's primary agent link thread, and what its runs said, only in a run on that thread", async () => {
+      const thread = randomUUID(), words = "harbor compass notes that stand in the link thread alone";
+      await db.insert(schema.issues).values({ id: thread, companyId, title: "Harbor thread", status: "in_progress", priority: "medium", visibility: "private", privacyRootIssueId: thread,
+        originKind: "primary_agent_link", originId: randomUUID(), responsibleUserId: caller.memberId, assigneeAgentId: caller.agentId });
+      const onThread = { companyId, agentId: caller.agentId, scopeKind: "issue" as const, issueId: thread, nativeIssueId: thread, responsibleUserId: caller.memberId };
+      const [said, running] = await db.insert(schema.heartbeatRuns).values([{ ...onThread, status: "succeeded" }, { ...onThread, status: "running", runtimeMode: "native" }]).returning();
+      await db.update(schema.issues).set({ executionRunId: running!.id }).where(eq(schema.issues.id, thread));
+      vectors = [passage(said!.id, "1", `[seq 1 · assistant · 2026-12-15T12:04:00.000Z]\n${words}`),
+        passage(access.readable, "3", "[seq 3 · assistant · 2026-12-15T12:04:01.000Z]\nharbor compass notes from a company run")];
+      const inThread = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller.agentId, issueId: thread, runId: running!.id, enqueueWakeup: vi.fn() } as never);
+      const ask = async (tools: PaperclipRunnerToolAuthority) => {
+        const traces = await tools.execute({ tool: "search_traces", callId: randomUUID(), arguments: { query: "harbor compass notes", mode: "bm25", limit: 10 } }) as { results?: Array<{ entry_id: string }> };
+        const tasks = await tools.execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: "Harbor thread" } });
+        return { traces: traces.results?.map(hit => hit.entry_id), words: JSON.stringify(traces).includes("link thread alone"), task: JSON.stringify(tasks).includes(thread) };
+      };
+      // The agent is the same and acts for the same person; its other task is open, so everyone in the company may read what stands in that run.
+      expect(await ask(authority)).toEqual({ traces: [`${access.readable}#3`], words: false, task: false });
+      expect(await ask(inThread)).toEqual({ traces: [`${said!.id}#1`, `${access.readable}#3`], words: true, task: true });
     });
   });
 });

@@ -104,6 +104,10 @@ export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | n
 export const TaskChatNewestMessage = createContext<string | undefined>(undefined);
 /** The words under a person's queued or sending message, when the thread knows more (e.g. it goes into the live reply). */
 export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
+/** Fork: what the person can still do with their own message while it waits for delivery: `always` is on screen without
+ * pointing at the message (it waits for the person), `onHover` stands beside Copy. */
+export const TaskChatOwnMessageActions = createContext<((item: TaskChatMessageItem) =>
+  { always?: ReactNode; onHover?: ReactNode } | null) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
 export function TaskChatAnswerIdentity({ children }: { children: ReactNode }) {
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">{children}</div>;
@@ -257,11 +261,12 @@ function TaskChatBubbleContent({
   const answerTarget = useTaskChatAnswerTarget(item.id, item.author === "agent" && footer !== undefined);
   const coordinator = useCoordinatorPresentation();
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
-  const timestamp = coordinator && recordedTimestamp && (!item.optimistic || item.waiting)
+  const timestamp = coordinator && recordedTimestamp && !item.optimistic
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
   const queuedLabelFor = useContext(TaskChatQueuedLabel);
+  const ownMessageActions = useContext(TaskChatOwnMessageActions)?.(item);
   const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
   const openIssueGallery = useContext(IssueGalleryContext);
@@ -533,7 +538,6 @@ function TaskChatBubbleContent({
       {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
-          {item.waiting && item.optimistic === "queued" && timestamp ? <><span>{timestamp}</span><span aria-hidden>·</span></> : null}
           <span>{queuedLabelFor?.(item) ?? (item.optimistic === "queued" ? queuedLabel : "Sending…")}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
@@ -552,8 +556,10 @@ function TaskChatBubbleContent({
       ) : isOwnMessage ? (
         <div className="group/message-toolbar flex items-center gap-1">
           <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
-            <TaskChatBubbleActions copyText={item.text} />
+            {ownMessageActions?.onHover ? <div className="flex items-center gap-0.5">{ownMessageActions.onHover}<TaskChatBubbleActions copyText={item.text} /></div>
+              : <TaskChatBubbleActions copyText={item.text} />}
           </div>
+          {ownMessageActions?.always}
           <span className="px-1 text-(length:--text-micro) text-muted-foreground">
             {footerLine}
           </span>

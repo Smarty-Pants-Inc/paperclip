@@ -143,8 +143,6 @@ export function normalizeIssueQueuedCommentQueue(
 
   return {
     ...(typeof source?.sendWouldSteer === "boolean" ? { sendWouldSteer: source.sendWouldSteer } : {}),
-    ...(Array.isArray(source?.waitingCommentIds)
-      ? { waitingCommentIds: source.waitingCommentIds.filter((id): id is string => typeof id === "string") } : {}),
     issueId:
       typeof source?.issueId === "string" ? source.issueId : fallbackIssueId,
     queueId: typeof source?.queueId === "string" ? source.queueId : null,
@@ -174,6 +172,10 @@ export function normalizeIssueQueuedCommentQueue(
       : null,
     ...(Array.isArray(source?.firstTurnCommentIds) ? {
       firstTurnCommentIds: source.firstTurnCommentIds.filter((id): id is string => typeof id === "string" && id.length > 0),
+    } : {}),
+    // Fork: what waits behind the head of a chat's queue.
+    ...(Array.isArray(source?.waitingCommentIds) ? {
+      waitingCommentIds: source.waitingCommentIds.filter((id): id is string => typeof id === "string" && id.length > 0),
     } : {}),
   };
 }
