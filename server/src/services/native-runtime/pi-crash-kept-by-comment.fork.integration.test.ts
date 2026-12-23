@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
@@ -60,14 +61,18 @@ describeEmbeddedPostgres("a write to a task whose crashed resume the system repe
     return { ...t, recovery, api, written, recovered, cancelledHolds };
   }
   type Held = Awaited<ReturnType<typeof heldTask>>;
+  const words = "Check the violet ledger";
 
   realProcessIt.each([
     { write: "an agent's comment that resumes the task", wakes: true, act: (t: Held) => t.api("agent").post(`/api/issues/${t.issueId}/comments`)
-      .send({ body: "The March file is there now.", resume: true }) },
+      .send({ body: words, resume: true }) },
     { write: "an agent's update that resumes the task", wakes: true, act: (t: Held) => t.api("agent").patch(`/api/issues/${t.issueId}`)
-      .send({ comment: "The March file is there now.", resume: true }) },
+      .send({ comment: words, resume: true }) },
+    ...[{ repeats: "an empty blocker list", same: { blockedByIssueIds: [] } }, { repeats: "no policy", same: { executionPolicy: null } }].map(({ repeats, same }) => (
+      { write: `an agent's update that resumes the task and repeats ${repeats}`, wakes: true, act: (t: Held) => t.api("agent").patch(`/api/issues/${t.issueId}`)
+        .send({ comment: words, resume: true, ...same }) })),
     { write: "a person's comment", wakes: true, act: (t: Held) => t.api("person").post(`/api/issues/${t.issueId}/comments`)
-      .send({ body: "The March file is there now." }) },
+      .send({ body: words }) },
     { write: "a person's document", wakes: false, act: (t: Held) => t.api("person").put(`/api/issues/${t.issueId}/documents/notes`)
       .send({ title: "Notes", format: "markdown", body: "The March file is there now." }) },
   ])("resumes the same conversation once after $write", async ({ act, wakes }) => {
@@ -79,11 +84,18 @@ describeEmbeddedPostgres("a write to a task whose crashed resume the system repe
     const runs = await t.recovered();
     expect.soft(runs.slice(2).map(run => run.status)).toEqual(["succeeded"]);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    // The provider got the message once. A document is not sent, the agent reads it.
+    const delivered = (await readFile(join(t.root, "deliveries"), "utf8")).trim().split("\n").map(Number);
+    expect(delivered).toEqual([0, wakes ? 1 : 0]);
     await t.recovery.reconcileActiveRecoveryActions({ companyId: t.companyId });
     expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.cause)).toEqual([]);
   }, 180_000);
 
   realProcessIt.each([
+    { decision: "lets the task wait for another one", act: async (t: Held) => {
+      const other = await t.api("person").post(`/api/companies/${t.companyId}/issues`).send({ title: "Get the March file", status: "backlog" });
+      return t.api("person").patch(`/api/issues/${t.issueId}`).send({ blockedByIssueIds: [other.body.id] });
+    } },
     { decision: "gives the task to nobody", act: (t: Held) => t.api("person").patch(`/api/issues/${t.issueId}`).send({ assigneeAgentId: null, status: "todo" }) },
     { decision: "closes the task", act: (t: Held) => t.api("person").patch(`/api/issues/${t.issueId}`).send({ status: "cancelled" }) },
     { decision: "parks the task", act: (t: Held) => t.api("person").patch(`/api/issues/${t.issueId}`).send({ status: "backlog" }) },
