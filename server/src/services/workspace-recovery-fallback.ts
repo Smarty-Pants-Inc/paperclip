@@ -27,7 +27,7 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { blockedBesideUnreceiptedHold, holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
   interruptionOwnsRetiredAttach, RETIRED_ATTACH_DEFERRED,
@@ -425,7 +425,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
     // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
     // route); a newer status decision keeps its own block and route.
-    if (ownsBlock && heldForPerson && issue.status === "blocked") {
+    // Fork: a hold of a superseded review without a receipt does not prove that the block is its own, so the block is
+    // never undone. The person still needs the way on, unless the block already names one.
+    const namesRoute = ownsBlock || (supersededReview && issue.unblockDescriptor === null && blockedBesideUnreceiptedHold(action, issue, run));
+    if (namesRoute && heldForPerson && issue.status === "blocked") {
       await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: stopped ? STOPPED_RUN_MESSAGE_ROUTE : SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
         .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }
