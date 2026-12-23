@@ -96,6 +96,8 @@ import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../..
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
 import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
+import { isFailedTurnContinuationRun } from "../../../services/native-runtime/native-failed-turn-continuation.js";
+import { nativeStatusRetryIntents } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
@@ -1036,7 +1038,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .limit(1)
         .then((rows) => rows[0] ?? null);
-      return row !== null;
+      if (row) return true;
+      // The worker admits the retry after release. Between commit and admission its
+      // durable wake, not yet a heartbeat run, owns this failed turn's next step.
+      if (run.runtimeMode !== "native" || run.status !== "failed" || run.id !== excludeRunId ||
+          run.nativeIssueId !== issueId || (agentId && agentId !== run.agentId)) return false;
+      const intents = await nativeStatusRetryIntents(tx, { companyId, issueId, agentId: run.agentId, sourceRunIds: [run.id] });
+      return intents.some(intent => !intent.runId && (intent.status === "queued" || intent.status === "claimed"));
     },
 
     async hasPendingWakeInteraction({ companyId, issueId }) {
@@ -2068,6 +2076,26 @@ export function createPostgresIssueWakeAdmission(db: Db) {
   };
 }
 
+// A previous release may have escalated before the retry worker ran. Only the
+// actual dispatched successor can settle that source's board action. The issue
+// lock is held; lock the action too, since its evidence can change in place.
+async function resolveRetriedStrandedAction(tx: Db, run: ReleaseRun, issueId: string) {
+  const intentId = run.contextSnapshot?.nativeStatusWakeIntentId;
+  const sourceId = parseObject(run.contextSnapshot?.nativeStatusRetry).sourceRunId;
+  if (typeof intentId !== "string" || !isUuidLike(intentId) || typeof sourceId !== "string" || !isUuidLike(sourceId)) return;
+  const [action] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.cause, "stranded_assigned_issue"),
+    eq(issueRecoveryActions.ownerType, "board"), isNull(issueRecoveryActions.recoveryIssueId),
+    eq(issueRecoveryActions.status, "active"), sql`${issueRecoveryActions.evidence}->>'latestRunId' = ${sourceId}`,
+  )).for("update").limit(1);
+  if (!action || !await isFailedTurnContinuationRun(tx, run, issueId)) return;
+  const intents = await nativeStatusRetryIntents(tx, { companyId: run.companyId, issueId, agentId: run.agentId, sourceRunIds: [sourceId] });
+  if (!intents.some(intent => intent.id === intentId)) return;
+  await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: run.companyId, sourceIssueId: issueId,
+    actionId: action.id, status: "resolved", outcome: "restored", resolutionNote: "The scheduled retry succeeded." }, tx);
+}
+
 export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAdapterDeps): IssueLockWriter {
   return {
     async withIssueExecutionLock(input, fn): Promise<ReleaseTransactionResult & { run: RunSnapshot }> {
@@ -2133,6 +2161,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               `,
         );
         const lockedIssueIds = Array.from(lockedRows, (row) => String(row.id));
+        if (run.runtimeMode === "native" && run.status === "succeeded" && contextIssueId &&
+            run.nativeIssueId === contextIssueId && lockedIssueIds.includes(contextIssueId)) {
+          await resolveRetriedStrandedAction(tx, run, contextIssueId);
+        }
 
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and

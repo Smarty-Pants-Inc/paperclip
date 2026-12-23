@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues,
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -264,7 +264,11 @@ child.on('exit', code => process.exit(code ?? 0));
 
   realProcessIt("a native status retry continues the session of a first run whose accepted result failed", async () => {
     const t = await firstRun("fail");
+    const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    expect(await holds()).toEqual([]);
     const completed = await t.drain("worker");
+    // Check history, not just active rows: even a transient escalation is wrong.
+    expect(await holds()).toEqual([]);
     expect(completed).toHaveLength(2);
     const [first, retry] = completed;
     expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
@@ -281,6 +285,27 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(retry).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
     expect(retry!.resultJson?.configFreshness).toMatchObject({ session: { reset: false, taskSessionReused: true } });
     expect(await t.opens()).toEqual(["thread/start:-", "fail", "thread/resume:codex-thread-1"]);
+  }, 120_000);
+
+  realProcessIt.each([true, false])("the status worker settles only its own earlier stranded action (same source: %s)", async sameSource => {
+    const t = await firstRun("fail");
+    // Stop between release and worker admission, as on upgrade from a writer
+    // that raised a board action before the scheduled retry was consumed.
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    const initial = await t.runs();
+    expect(initial).toMatchObject([{ status: "failed" }]);
+    const first = initial[0]!;
+    const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    expect(await holds()).toEqual([]);
+    const latestRunId = sameSource ? first.id : randomUUID();
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId,
+      kind: "stranded_assigned_issue", cause: "stranded_assigned_issue", ownerType: "board", status: "active",
+      previousOwnerAgentId: t.agentId, returnOwnerAgentId: t.agentId, fingerprint: `stranded:${latestRunId}`,
+      evidence: { latestRunId }, nextAction: "Review the failed turn" });
+    expect(await t.drain("worker")).toMatchObject([{ id: first.id, status: "failed" },
+      { status: "succeeded", nativeSessionId: first.nativeSessionId }]);
+    expect(await holds()).toMatchObject([sameSource ? { status: "resolved", outcome: "restored" } : { status: "active" }]);
   }, 120_000);
 
   realProcessIt("a first run that the executor ends after its resumes are used up saves its own session", async () => {
