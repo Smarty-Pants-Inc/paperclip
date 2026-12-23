@@ -1,0 +1,116 @@
+name: Count sign
+
+# Judges a pull request's full run ("Count start" on the lines) when it has ended, and sets the status on its head.
+# It runs ci-count.mjs as it stands on fix-line, and reads the finished run's logs. It never checks out or runs a file of
+# the pull request. If the first look leaves something to read, or a job was cut off, the parts that hold it run once
+# more, and the end of that attempt starts this workflow again.
+on:
+  workflow_run:
+    workflows: [Count start]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  # One head at a time, in order.
+  group: count-sign-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    name: Judge the run and set the status
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.display_title, 'Count #')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write # run the red parts once more
+      contents: read
+      pull-requests: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # The one place that says who signs, and under which name.
+      SIGN_TOKEN: ${{ github.token }}
+      SIGN_CONTEXT: ${{ vars.CI_COUNT_CONTEXT || 'ci-count-trial' }}
+      REPO: repos/${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      ENDED: ${{ github.event.workflow_run.conclusion }}
+      TITLE: ${{ github.event.workflow_run.display_title }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: See whether there is something to judge
+        id: look
+        run: |
+          pr="${TITLE#Count #}"
+          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "Not a count: $TITLE"; exit 0; }
+          gh api "$REPO/pulls/$pr" --jq '[.head.sha, .changed_files] | @tsv' > pull
+          read -r head changed < pull
+          if [[ "$head" != "$HEAD_SHA" ]]; then echo "The head moved to ${head:0:8}."; exit 0; fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          # A change to a workflow, the count script or its list could make its own run look better than it is.
+          gh api --paginate "$REPO/pulls/$pr/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > files
+          # GitHub lists 3,000 files at most.
+          if [[ "$(wc -l < files)" -lt "$changed" ]]; then found='more files than GitHub lists'
+          else found="$(tr '\t' '\n' < files | grep -m1 -E '^(\.github/workflows/|scripts/ci/(ci-count\.mjs|known-reds\.json)$)' || true)"; fi
+          if [[ -n "$found" ]]; then
+            { echo 'todo=sign'; echo 'state=pending'; echo "text=run $RUN: count by hand, it changes $found"; } >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          suite="$(gh api "$REPO/actions/runs/$RUN/jobs?per_page=100" --jq '[.jobs[] | select((.name | startswith("suite / ")) and .conclusion != "skipped")] | length')"
+          if [[ "$suite" == 0 ]]; then echo 'This head had its run before; nothing ran here.'; exit 0; fi
+          # A run that starts again joins its pull request's group and would stop a newer one there.
+          newer="$(gh api -X GET "$REPO/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 \
+            --jq '[.workflow_runs[] | select(.id > (env.RUN | tonumber) and .display_title == env.TITLE)] | length')"
+          if [[ "$newer" != 0 && "$ENDED" == cancelled ]]; then echo 'A newer run took its place.'; exit 0; fi
+          { echo 'todo=judge'; echo "newer=$newer"; } >> "$GITHUB_OUTPUT"
+
+      # The line's script, never the pull request's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.look.outputs.todo == 'judge'
+        with:
+          ref: fix-line
+          path: line
+          persist-credentials: false
+      # What the runs of the lines show. Only a workflow on `master` can write a cache that is read here.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.look.outputs.todo == 'judge'
+        with:
+          path: line-reds
+          key: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-${{ github.run_id }}
+          restore-keys: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-
+      - name: Judge the run
+        if: steps.look.outputs.todo == 'judge'
+        id: judge
+        env:
+          PR: ${{ steps.look.outputs.pr }}
+          NEWER: ${{ steps.look.outputs.newer }}
+        run: |
+          mkdir -p line-reds; before="$(ls line-reds)"
+          node line/scripts/ci/ci-count.mjs --run "$RUN" --pr "$PR" --root line --store line-reds --out verdict.json
+          if [[ "$(ls line-reds)" != "$before" ]]; then echo 'keep=yes' >> "$GITHUB_OUTPUT"; fi
+          state="$(jq -r .state verdict.json)"; text="$(jq -r .line verdict.json)"
+          mapfile -t again < <(jq -r '.again[]' verdict.json)
+          if [[ "$ATTEMPT" == 1 && "$NEWER" == 0 && "${#again[@]}" != 0 ]]; then
+            # GitHub starts either one job again, or all red and cut-off ones.
+            if [[ "${#again[@]}" == 1 ]]; then what="jobs/${again[0]}/rerun"; else what="runs/$RUN/rerun-failed-jobs"; fi
+            if gh api -X POST "$REPO/actions/$what" --silent; then state=pending; text="${text/: /: looking again, }"; fi
+          fi
+          { echo "state=$state"; echo "text=$text"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.judge.outputs.keep == 'yes'
+        with:
+          path: line-reds
+          key: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-${{ github.run_id }}
+
+      - name: Set the status
+        if: steps.look.outputs.todo != ''
+        env:
+          STATE: ${{ steps.judge.outputs.state || steps.look.outputs.state }}
+          TEXT: ${{ steps.judge.outputs.text || steps.look.outputs.text }}
+          URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          echo "$STATE: $TEXT"
+          GH_TOKEN="$SIGN_TOKEN" gh api -X POST "$REPO/statuses/$HEAD_SHA" -f state="$STATE" -f context="$SIGN_CONTEXT" -f description="${TEXT:0:139}" -f target_url="$URL" --silent
