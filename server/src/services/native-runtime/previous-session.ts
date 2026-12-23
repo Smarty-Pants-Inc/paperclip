@@ -87,7 +87,8 @@ async function previousConversation(db: Db, caller: SessionCaller) {
       b.created_at boundary, coalesce(r.started_at,r.created_at) cutoff,
       ${startedByAnother(sql`r.responsible_user_id`)} started_by_another, i.work_mode,
       jsonb_build_object('paperclipAgentJwtScope', r.context_snapshot->'paperclipAgentJwtScope',
-        'paperclipSkillTest', r.context_snapshot->'paperclipSkillTest', 'paperclipIssue', r.context_snapshot->'paperclipIssue') scope
+        'paperclipSkillTest', r.context_snapshot->'paperclipSkillTest',
+        'paperclipIssue', jsonb_build_object('workMode', r.context_snapshot#>'{paperclipIssue,workMode}')) scope
     from ${heartbeatRuns} r join ${issues} i on i.company_id = r.company_id and i.id = r.native_issue_id
     left join ${issueComments} b on b.company_id = i.company_id and b.issue_id = i.id and b.id = i.conversation_boundary_comment_id
     where r.company_id = ${companyId} and r.agent_id = ${agentId} and r.id = ${runId}
