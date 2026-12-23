@@ -15,7 +15,7 @@ import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
-const keyOf = (identity: DurableRecoveryIdentity) => sha(JSON.stringify(identity)).slice(0, 24);
+export const authorityArchiveKey = (identity: DurableRecoveryIdentity) => sha(JSON.stringify(identity)).slice(0, 24);
 const fields = ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"] as const;
 const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdentity) =>
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
@@ -240,12 +240,29 @@ for (const saved of JSON.parse(process.argv[2])) {
 process.stdout.write('whole');
 `;
 
+/** Fork: before a start takes the place of a fallen one, the conversation in the sandbox must begin with the current save.
+ * Asked for ten seconds. No answer, from the storage or from the sandbox, says as little as an older version. */
+export async function conversationHoldsSave({ runner, runnerDirectory, savedHistories }: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">; runnerDirectory: string; savedHistories?: () => Promise<SavedFile[]>;
+}): Promise<void> {
+  const histories = await savedHistories?.().catch(cause => { throw new SavedHistoryOutOfSightError(cause); }) ?? [];
+  const whole = async () => {
+    const seen = await runner.execute({ command: "node", args: ["-e", beginsWithSave, runnerDirectory, JSON.stringify(histories)],
+      bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
+    return seen?.exitCode === 0 && !seen.timedOut && seen.stdout === "whole";
+  };
+  for (const deadline = Date.now() + 10_000; histories.length && !await whole();) {
+    if (Date.now() >= deadline) throw new SavedHistoryOutOfSightError();
+    await new Promise(done => setTimeout(done, 500));
+  }
+}
+
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
   archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
 }): Promise<Record<string, unknown> | null> {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
-  if (keyOf(prior) !== input.archiveKey) return null;
+  if (authorityArchiveKey(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
       bypassSession: true, timeoutMs: 10_000 });
@@ -274,18 +291,17 @@ export async function resolveRunnerAuthorityCollision(input: {
     ? await stoppedSignInIdentity(input.current, prior, live.state) ?? await neverListenedIdentity(input.current, prior, live.state, gone)
     : await failedAttachIdentity(input.current, prior, live.state, gone);
   if (!failed) return null;
-  // A save that can't be fetched now says as little about the box as one that isn't all there.
-  const histories = await input.current.savedHistories?.().catch(cause => { throw new SavedHistoryOutOfSightError(cause); }) ?? [];
-  const whole = async () => {
-    const seen = await runner.execute({ command: "node", args: ["-e", beginsWithSave, posix.dirname(sourcePath), JSON.stringify(histories)],
-      bypassSession: true, timeoutMs: 60_000 });
-    return seen.exitCode === 0 && !seen.timedOut && seen.stdout === "whole";
-  };
-  for (const deadline = Date.now() + 10_000; histories.length && !await whole();) {
-    if (Date.now() >= deadline) throw new SavedHistoryOutOfSightError();
-    await new Promise(done => setTimeout(done, 500));
-  }
-  const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
+  await conversationHoldsSave({ runner, runnerDirectory: posix.dirname(sourcePath), savedHistories: input.current.savedHistories });
+  const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${authorityArchiveKey(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination, input.current.execution.binding.runId);
   return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
+}
+
+/** Fork: the good state lies in its archive, and its live place is empty: a server that has not put it aside itself reads it
+ * there. The archive stays; the ordinary step takes the copy away again when it finds the two alike. */
+export async function showArchivedState(runner: Pick<CommandManagedRuntimeRunner, "execute">, live: string, archived: string): Promise<void> {
+  const shown = await runner.execute({ command: "sh", args: ["-c",
+    'set -eu; umask 077; test -f "$2" && test ! -L "$2" && test ! -e "$1" && test ! -L "$1"; cp -- "$2" "$1.shown"; ln -- "$1.shown" "$1"; rm -f -- "$1.shown"',
+    "paperclip-runner-archived-state-show", live, archived], bypassSession: true, timeoutMs: 10_000 });
+  if (shown.exitCode !== 0 || shown.timedOut) throw new Error("runner_remote_authority_archive_failed");
 }

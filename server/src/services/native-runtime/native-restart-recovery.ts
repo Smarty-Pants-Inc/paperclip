@@ -250,9 +250,9 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
  * the run has ended, only an event its Runner sent proves one. A run that fell while Pi opened the conversation has such events
- * and holds nothing either, also when it is the named one: a saved copy can hold its Runner's state. What this process holds
- * itself it knows without asking. The run that held the closed session is looked at again as well, once it was claimed anew
- * after that close.
+ * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
+ * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
+ * that held the closed session is looked at again as well, once it was claimed anew after that close.
  */
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
@@ -261,9 +261,11 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
   const { runFellOpeningConversation } = await import("./fallen-start.fork.js");
-  if (retryAt) return await runFellOpeningConversation(db, owner) ? null : { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  // A start that fell names its crash in this very record. Nobody else is asked about.
+  const fell = async (run: { runId: string; companyId: string; failureDetail?: unknown }) =>
+    (run.failureDetail as { providerCrash?: unknown } | null | undefined)?.providerCrash != null && await runFellOpeningConversation(db, run);
+  if (!warmSessionOwnerClosed(owner) && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
@@ -288,7 +290,7 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
     const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
-    if (at && !await runFellOpeningConversation(db, run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+    if (at && !await fell(run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
   }
   return null;
 }
@@ -1158,7 +1160,7 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
  * hasNativeExecutionStartEvidence, the controller's own process-start and
  * identity records do not count: a relaunched runner that exited before run.prepare
  * has those, but nothing the runner itself sent. */
-async function hasNativeRunnerOriginatedEvidence(
+export async function hasNativeRunnerOriginatedEvidence( // Fork: also asked by runner-orders.fork.ts
   tx: Pick<Db, "select">, run: { companyId: string; id: string },
 ): Promise<boolean> {
   const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)

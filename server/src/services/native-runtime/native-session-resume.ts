@@ -6,7 +6,8 @@ import { connectionInstructionsWithUnavailableNotice, type ConnectionReplay } fr
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
-import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNotNull, isNull, ne, not, notExists, notInArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
 } from "@paperclipai/db";
@@ -22,6 +23,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -695,7 +697,21 @@ export async function nativeRunHasNoProviderWork(db: Db,
   return !(await nativeSessionProviderEvidence(db, [runId], input.companyId)).has(runId);
 }
 
+const consumer = alias(heartbeatRuns, "resume_consumer");
+
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
+  const scope = and(
+    input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId),
+    eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+  );
+  // Fork: the newest state is the one of the run that worked last, not of the run made last. The window sorts plain
+  // columns before anything reads a profile or an event.
+  const recent = db.$with("native_resume_recent").as(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(scope)
+    .orderBy(sql`${heartbeatRuns.finishedAt} desc nulls first`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
@@ -708,21 +724,14 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
       hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
+      workedAt: lastWorkedAt().as("worked_at"),
+      claimedAt: sql<Date>`coalesce(${lastClaimAt()}, ${heartbeatRuns.createdAt})`.as("claimed_at"),
+      begunAnew: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`.as("begun_anew"),
     })
     .from(heartbeatRuns)
-    .where(
-      and(
-        input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.agentId, input.agentId),
-        eq(heartbeatRuns.nativeIssueId, input.issueId),
-        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-      ),
-    )
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
+    .where(and(scope, inArray(heartbeatRuns.id, db.select({ id: recent.id }).from(recent)))));
   const terminalStatuses = [...LEGACY_RETRY_SOURCE_TERMINAL_STATUSES];
-  const barrier = db.$with("native_resume_barrier").as(db
+  const progress = db.$with("native_resume_progress").as(db
     .select()
     .from(candidates)
     .where(and(skippedRunIds.length ? notInArray(candidates.id, skippedRunIds) : undefined, or(
@@ -741,10 +750,34 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
           eq(heartbeatRunEvents.runId, candidates.id),
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
-    )))
-    .orderBy(desc(candidates.createdAt), desc(candidates.id))
+    ))));
+  // Fork: a run that has not ended has no last save yet. The newest-made one still stands in the way, whenever it last worked,
+  // and past any other open run only the newest-made state is taken, as before.
+  const newestMade = sql`(select made.id from ${progress} made order by made.created_at desc, made.id desc limit 1)`;
+  const barrier = db.$with("native_resume_barrier").as(db
+    .select()
+    .from(progress)
+    .orderBy(
+      desc(and(not(inArray(progress.status, terminalStatuses)), sql`${progress.id} = ${newestMade}`)!),
+      // A decision to begin anew after a run stands over every run claimed before it. Their late events do not lift it.
+      sql`exists (select 1 from ${progress} decided where decided.begun_anew and decided.claimed_at > ${progress}.claimed_at)`,
+      sql`${progress.workedAt} desc nulls last`, desc(progress.createdAt), desc(progress.id))
     .limit(1));
-  const [run] = await db.with(candidates, barrier)
+  // Fork: a run that has done nothing yet starts now, whenever it was made: every run known to have worked and ended is
+  // before it. The creation cut stays for a run that has begun, for a state without any record of when it was saved, and
+  // while any other run of the conversation has not ended.
+  const startsNow = input.currentRunId ? exists(db.select({ id: consumer.id }).from(consumer).where(and(
+    eq(consumer.id, input.currentRunId), eq(consumer.companyId, input.companyId), eq(consumer.agentId, input.agentId),
+    inArray(consumer.status, ["queued", "running"]), isNull(consumer.processPid), isNull(consumer.processGroupId), isNull(consumer.processStartedAt),
+    isNull(consumer.sessionIdAfter), isNull(consumer.nativePhase),
+    sql`coalesce(${consumer.runnerProfileJson}->'sessionCheckpoint', 'null'::jsonb) = 'null'::jsonb`,
+    sql`coalesce(${consumer.runnerProfileJson}->'nativeExecutionInput', 'null'::jsonb) = 'null'::jsonb`,
+    notExists(db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.currentRunId)))),
+    notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.currentRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES, ...OWN_PROCESS_START_EVENT_TYPES]))))))) : undefined;
+  const [run] = await db.with(recent, candidates, progress, barrier)
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
@@ -806,7 +839,11 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
         eq(barrier.hasCheckpoint, true),
-        sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
+        or(sql`${barrier.id} = ${newestMade}`,
+          notExists(db.select({ id: progress.id }).from(progress).where(not(inArray(progress.status, terminalStatuses))))),
+        or(sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
+          startsNow && and(isNotNull(barrier.workedAt), startsNow,
+            notExists(db.select({ id: progress.id }).from(progress).where(not(inArray(progress.status, terminalStatuses)))))),
       ]),
       sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,
       sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,

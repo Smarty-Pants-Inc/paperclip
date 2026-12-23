@@ -7,9 +7,9 @@ import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -17,8 +17,11 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
+import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 
@@ -125,6 +128,31 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await t.opens()).toEqual([opened, ...Array.from({ length: resumes }, () => ({ event: "resume", thread: opened!.thread }))]);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
+    // Nothing is left to ask: the card of the failed start went with the answer.
+    expect(await issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId)).toBeNull();
+  }
+
+  /** The answer took the failed start's card with it. Put back once more, that card closes again; any other one stays. */
+  async function onlyItsOwnCard(firstId: string) {
+    const last = (await t.runs()).at(-1)!;
+    const failed = (await t.runs()).at(-2)!, scope = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
+    const [card] = await t.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId),
+      eq(issueRecoveryActions.cause, "native_provider_process_crashed"), sql`${issueRecoveryActions.evidence}->>'runId' = ${failed.id}`));
+    const after = async (evidence: Record<string, unknown>, person: string = t.owner) => {
+      let status: string | undefined;
+      const undo = new Error("undo");
+      await expect(t.db.transaction(async tx => {
+        const db = tx as unknown as typeof t.db;
+        await tx.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, evidence: { ...card!.evidence, ...evidence } }).where(eq(issueRecoveryActions.id, card!.id));
+        if (person !== t.owner) await tx.update(heartbeatRuns).set({ responsibleUserId: person }).where(eq(heartbeatRuns.id, last.id));
+        await settleAnsweredFailureNotice(db, scope);
+        [{ status }] = await tx.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions).where(eq(issueRecoveryActions.id, card!.id)) as [{ status: string }];
+        throw undo;
+      })).rejects.toBe(undo);
+      return status;
+    };
+    expect([await after({}), await after({ runId: firstId }), await after({ systemRecovery: { ...card!.evidence.systemRecovery as object, state: "running" } }), await after({}, "somebody else")])
+      .toEqual(["resolved", "active", "active", "active"]);
   }
 
   boxIt.each([["Retry", false], ["Retry", true], ["the server's own repeat", true]] as const)(
@@ -143,6 +171,19 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expectSameConversation(first, starts);
     expect(t.boxes.size).toBe(1);
     expect(await readFile(good)).toEqual(saved);
+    if (next === "Retry" && !cutOff) await onlyItsOwnCard(first.id);
+  }, 400_000);
+
+  boxIt.each([false, true])("another server goes on with the saved conversation in the same sandbox, the fallen Runner cut off: %s", async cutOff => {
+    const first = await sleepingConversation(), other = await t.otherServer();
+    let live: string | undefined, archive: string | undefined;
+    t.provider.beforeArchive = async (path, archived) => { live = path; archive = archived; };
+    await fall(() => t.say(WORDS), cutOff, () => live);
+    const good = archive!, saved = await readFile(good);
+    await expect.poll(async () => (await pass(1, other.wakeup as never)).length, { timeout: 90_000 }).toBe(3);
+    await expectSameConversation(first, 2);
+    expect(t.boxes.size).toBe(1);
+    expect(await readFile(good), "the good state is where it was").toEqual(saved);
   }, 400_000);
 
   /** Retry is pressed after two falls while the fallen Runner's process record is still out of sight, so it is refused. */
@@ -216,6 +257,46 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     }
   }, 400_000);
 
+  boxIt("a turn answered after a fallen start on another server, which still keeps it ready, stays part of the conversation", async () => {
+    const first = await savedAfterAFall(), NEXT = "Check May as well.", other = await t.otherServer();
+    t.provider.refuse = async tr => tr.direction === "out" && tr.from.includes("/sessions/") && await t.heard(WORDS) > 0;
+    await expect.poll(async () => (await pass(1, other.wakeup as never)).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
+    await expectSameConversation(first, 2);
+    await expect.poll(() => t.transfers.some(transfer => transfer.refused), { timeout: 60_000, message: "its save was refused" }).toBe(true);
+    // The newest copy is still the fallen start's. Whoever asks for the owner of that copy hears of the run that holds the conversation.
+    const [, fallen, answered] = await t.runs();
+    expect((await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(copy => copy.status === "current")
+      .map(copy => copy.runId)).toEqual([fallen!.id]);
+    const row = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
+    const here = await row(fallen!.id), there = { ...await row(answered!.id), runId: fallen!.id, failureDetail: here.failureDetail };
+    const owners = [];
+    for (const owner of [here, there]) owners.push((await liveWarmConversationOwner(t.db, { owner, finishedAt: fallen!.finishedAt, idleTimeoutMs: 600_000, waitingRunId: randomUUID() }))?.runId);
+    expect(owners, "the start fell on this server, on the other one").toEqual([answered!.id, answered!.id]);
+    t.provider.refuse = () => false;
+    await t.say(NEXT);
+    await expect.poll(async () => {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
+      await pass();
+      return t.heard(NEXT);
+    }, { timeout: 120_000 }).toBe(1);
+    const [opened] = await t.opens(), runs = await t.runs();
+    expect((await t.turns()).at(-1), JSON.stringify(runs.map(run => run.error))).toMatchObject({ thread: opened!.thread, before: 2 });
+    expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "succeeded", "succeeded"]);
+  }, 400_000);
+
+  boxIt.each(["its sandbox is gone", "the agent's model was changed"])("a start that waited while a run made later worked, and then fell, still gives way: %s", async then => {
+    const first = await savedAfterAFall(), [, fallen] = await t.runs(), [old] = t.boxes.keys();
+    // No route makes a later-made run go first on demand, so the fallen start's first times are written by hand: made before the
+    // good turn, begun once and put back into the queue. When it was claimed is as it was.
+    const early = new Date(first.createdAt.getTime() - 3_000);
+    await t.db.update(heartbeatRuns).set({ createdAt: early, startedAt: early }).where(eq(heartbeatRuns.id, fallen!.id));
+    if (then.includes("sandbox")) t.provider.resume = box => box === old ? "expired" : undefined;
+    else await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"model":"example/second"}'::jsonb` }).where(eq(agents.id, t.agentId));
+    await expect.poll(async () => (await pass()).at(-1)!, { timeout: 90_000 }).not.toMatchObject({ id: first.id });
+    await expect.poll(async () => (await pass()).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
+    await expectSameConversation(first, 2);
+  }, 400_000);
+
   boxIt("the conversation goes on when the agent's model was changed after the start fell", async () => {
     const first = await savedAfterAFall();
     await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"model":"example/second"}'::jsonb` }).where(eq(agents.id, t.agentId));
@@ -223,29 +304,54 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expectSameConversation(first, 2);
   }, 400_000);
 
-  boxIt("a sandbox that shows an older version of the conversation is not taken at its word", async () => {
-    const first = await savedConversation();
-    const [one] = await t.histories();
+  /** Two answered turns, the second one saved; the session closes and its box stops. */
+  async function twoTurnsAsleep() {
+    const first = await savedConversation(), [one] = await t.histories();
     await t.say("Check March again.");
     const second = (await t.drain()).at(-1)!;
     expect(second.status, second.error ?? "second turn").toBe("succeeded");
     await saved(second);
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     for (const box of t.boxes.values()) box.halt();
+    return { first, one: one! };
+  }
+
+  boxIt.each((["this server", "another server"] as const).flatMap(who => [true, false].map(cutOff => ({ who, cutOff }))))(
+    "a sandbox that shows an older version of the conversation is not taken at its word: $who starts next, the fallen Runner cut off: $cutOff", async ({ who, cutOff }) => {
+    const { first, one } = await twoTurnsAsleep(), other = who === "another server" ? await t.otherServer() : null;
     let live: string | undefined;
     t.provider.beforeArchive = async path => { live = path; };
-    await fall(() => t.say(WORDS), true, () => live);
+    const fallen = await fall(() => t.say(WORDS), cutOff, () => live);
+    if (!cutOff) await expect.poll(async () => { await pass(0); return (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)))
+      .some(b => b.status === "current"); }, { timeout: 60_000 }).toBe(true);
     const file = join(dirname(live!), "pi-sessions", "model", "session.jsonl"), whole = await readFile(file, "utf8");
-    expect(whole.startsWith(one!) && whole.length > one!.length, "one more turn than after the first").toBe(true);
-    await writeFile(file, one!);
-    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(4);
-    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
+    expect(whole.startsWith(one) && whole.length > one.length, "one more turn than after the first").toBe(true);
+    await writeFile(file, one);
+    await expect.poll(async () => (await pass(1, other?.wakeup as never)).length, { timeout: 90_000 }).toBe(4);
+    const next = (await t.runs()).at(-1)!;
+    expect(next).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
     expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
     // The whole file is there again.
     await writeFile(file, whole);
     await expect.poll(async () => (await pass(20)).at(-1)!, { timeout: 90_000 }).toMatchObject({ status: "succeeded" });
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
+  boxIt("a sandbox that doesn't answer the question about the conversation is asked again by a later start", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined, lost = 0;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    const fallen = await readFile(live!);
+    t.provider.loseCommand = args => args[0] === "-e" && args[1]!.includes("stdout.write('whole')") && ++lost > 0;
+    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    expect(lost).toBeGreaterThan(0);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
+    expect(await readFile(live!), "nothing was moved").toEqual(fallen);
+    delete t.provider.loseCommand;
+    await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
+    await expectSameConversation(first, 2);
   }, 400_000);
 
   boxIt("a save that can't be fetched for a while costs no conversation", async () => {
@@ -267,6 +373,42 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect((await t.runs())[2]).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: first.nativeSessionId });
     await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
     await expectSameConversation(first, 2);
+  }, 400_000);
+
+  boxIt("a save that is gone for good ends in an answer in a new conversation, without a word of the person", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined, asked = 0;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    // The storage says that there is no such file, at every start, and the server has no copy of its own.
+    storage.refuse = (method, path) => method === "GET" && path.includes("/native-harness-backups/") && ++asked > 0 && 404;
+    t.provider.beforeArchive = async () => {
+      for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups", "current"), { recursive: true, force: true });
+    };
+    try {
+      await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 120_000 }).toBe("succeeded");
+    } finally { delete storage.refuse; }
+    const runs = await t.runs();
+    expect(asked).toBeGreaterThan(0);
+    expect(runs.map(run => run.status), JSON.stringify(runs.map(run => run.error))).toEqual(["succeeded", "failed", "failed", "failed", "succeeded"]);
+    expect(runs.at(-1)!.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 400_000);
+
+  /** The board gives the task to its agent. */
+  const assign = async () => {
+    await t.heartbeat.wakeup(t.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "user", requestedByActorId: t.owner,
+      payload: { issueId: t.issueId, mutation: "update" }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_assigned", source: "issue.update" } });
+  };
+
+  boxIt.each(["the model doesn't open the conversation", "an upload is refused"])("a task's first run, an assignment, that falls before its turn is followed by one that answers: %s", async why => {
+    if (why.includes("upload")) t.provider.refuse = tr => { if (tr.direction !== "in") return false; t.provider.refuse = () => false; return true; };
+    else await t.holdNextStart();
+    await assign();
+    const [fallen] = await t.drain();
+    expect(fallen!.status, fallen!.error ?? "first run").toBe("failed");
+    await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 120_000 }).toBe("succeeded");
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0]);
   }, 400_000);
 
   boxIt("the server's own repeat goes on with a conversation that was still kept ready", async () => {
@@ -295,6 +437,27 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expect.poll(async () => (await pass(20)).length, { timeout: 60_000 }).toBe(4);
     await expectSameConversation(first, 2);
     expect(t.boxes.size).toBe(1);
+  }, 400_000);
+
+  boxIt("a start that can't take over says what Retry does, and the answer says that it comes in a new conversation", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), true, () => live);
+    // The fallen Runner's process record is gone for good, so nothing can prove that it ended.
+    await rename(join(dirname(live!), "runner-process.identity"), join(dirname(live!), "lost"));
+    await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    const card = () => issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId);
+    await expect.poll(async () => { await pass(); return card(); }, { timeout: 60_000 }).toMatchObject({ cause: "native_checkpoint_resume_refused", ownerType: "board",
+      nextAction: "Your message is saved, so you don’t need to send it again. Press Retry to get an answer. Your agent may have to start fresh and no longer remember what’s above. If something in it still matters, remind it." });
+    const answer = await pressRetry();
+    expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded" });
+    expect(answer.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+    const lines = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => comment.body).filter(body => body.startsWith("New session"));
+    expect(lines.at(-1)).toBe("New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.");
+    expect(await card()).toBeNull();
   }, 400_000);
 
   boxIt("anything less than a Runner proved gone without a turn keeps its place", async () => {

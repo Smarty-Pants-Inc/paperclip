@@ -1,8 +1,9 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { hasRetiredCaseHandoffContinuation } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
+import { recordedWorkAt, workedAfter } from "./native-run-order.fork.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { nativeCheckpointRunFailed } from "./native-accepted-outcome.js";
@@ -81,13 +82,17 @@ export type NativeTaskSessionPublicationIssue = Pick<typeof issues.$inferSelect,
 export async function taskSessionLinkReplaceable(tx: Transaction, lastRunId: string | null, owner: {
   companyId: string; agentId: string; issueId: string; runId: string; startedAt: Date | null;
 }): Promise<boolean> {
+  // Fork: the pointer names the run that worked last. A start time kept from an earlier claim says nothing about it. Only
+  // a prior run without a recorded turn or claim is still compared by its end: the two can't be ordered for certain.
   if (!lastRunId || lastRunId === owner.runId) return true;
   const [prior] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt,
+    recorded: sql<boolean>`${recordedWorkAt()} is not null`,
   }).from(heartbeatRuns).where(eq(heartbeatRuns.id, lastRunId)).limit(1);
   return Boolean(prior && prior.companyId === owner.companyId && prior.agentId === owner.agentId
     && (prior.nativeIssueId ?? prior.issueId) === owner.issueId && prior.finishedAt && owner.startedAt
-    && prior.finishedAt <= owner.startedAt);
+    && (prior.recorded ? !await workedAfter(tx, { companyId: owner.companyId, runId: owner.runId, otherRunId: lastRunId })
+      : prior.finishedAt <= owner.startedAt));
 }
 
 /** Caller holds coordinator → issue NO KEY UPDATE → run. This helper owns only
