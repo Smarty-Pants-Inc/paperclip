@@ -24,7 +24,8 @@ async function expectAppsPage(page: Page, prefix: string) {
 
 // Upstream's own feed fake: a TEST server cannot serve a TEST announcement.
 async function mockAnnouncementFeed(page: Page) {
-  await page.route("**/api/announcements/current", (route) => route.fulfill({ json: {
+  // After an idle return the page names its company in the query.
+  await page.route("**/api/announcements/current*", (route) => route.fulfill({ json: {
     id: ANNOUNCEMENT_ID,
     eyebrow: "Introducing Connectors",
     title: "Give your agents the access they need",
