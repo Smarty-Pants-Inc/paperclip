@@ -86,5 +86,6 @@
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
+  "server/src/services/native-runtime/suspended-runner-lets-go.fork.integration.test.ts"
 ]
