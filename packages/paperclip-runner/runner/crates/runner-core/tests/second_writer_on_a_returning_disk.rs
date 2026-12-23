@@ -228,6 +228,83 @@ fn provider(machine: &Machine) -> Value {
         "model": "example/model", "instructions": "Answer the person.", "approvalPolicy": "never"}})
 }
 
+/// The accounts after a turn's end are saved, and then the end itself. The first of these saves waits for the disk and finds a second
+/// Runner's state; the one behind it is not made again, and has to leave that state alone as well.
+#[test]
+fn the_save_after_a_refused_one_leaves_the_second_runner_alone_too() {
+    let machine = Machine::new();
+    let state = machine.0.join("late.json");
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/late-accounting.fork.mjs");
+    let mut profile = provider(&machine);
+    profile["provider"]["command"] = json!(String::from_utf8(node.stdout).unwrap().trim());
+    profile["provider"]["args"] = json!([fixture, state, "late", "gate"]);
+    let mut first = executor(&machine, &machine.seen());
+    send(&mut first, 1, "run.prepare", profile).unwrap();
+    send(&mut first, 2, "session.open", json!({})).unwrap();
+    send(&mut first, 3, "turn.start", json!({"text": "Go on."})).unwrap();
+    // Everything before the turn's end is read, saved and acknowledged.
+    let mut read = Vec::new();
+    while !read.iter().any(|name| name == "usage.reported") {
+        let batch = first.poll_events().unwrap();
+        first.acknowledge_events(batch.len()).unwrap();
+        read.extend(batch.into_iter().map(|event| event.event_type));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while !first.poll_events().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let file = machine.on_the_disk().join("codex-provider-state.json");
+    machine.show("nothing");
+    fs::write(machine.0.join("late.json.go"), "").unwrap();
+    let taken = std::thread::scope(|scope| {
+        let shown = &machine;
+        let file = &file;
+        let second = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            // The Runner of the next run says that it waits to be attached.
+            executor(shown, &shown.on_the_disk())
+                .observe_fresh_durable_state()
+                .unwrap();
+            let taken = fs::read(file).unwrap();
+            shown.show("disk");
+            taken
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = loop {
+            assert!(Instant::now() < deadline, "the turn did not end");
+            match first.poll_events() {
+                Ok(batch) => first.acknowledge_events(batch.len()).unwrap_or(()),
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            error.to_string().contains("belongs to another writer"),
+            "{error}"
+        );
+        second.join().unwrap()
+    });
+    assert_eq!(
+        serde_json::from_slice::<Value>(&taken).unwrap()["awaitingRunAttach"],
+        true
+    );
+    assert!(
+        fs::read(&file).unwrap() == taken,
+        "the second Runner's state was replaced"
+    );
+    // Nor does any later save of the first one.
+    let _ = send(&mut first, 4, "turn.stop", json!({}));
+    let _ = first.shutdown();
+    assert!(
+        fs::read(&file).unwrap() == taken,
+        "the second Runner's state was replaced by a stop"
+    );
+}
+
 #[test]
 fn a_conversation_that_a_second_runner_opened_meanwhile_is_not_overwritten() {
     let machine = Machine::new();
