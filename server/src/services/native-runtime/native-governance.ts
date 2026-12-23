@@ -118,24 +118,25 @@ export async function conversationTurnAnswered(input: {
   return !(await pendingNativeInteraction({ ...input, createdByRun: true }));
 }
 
-/** The task was already cancelled when this run's accepted result was committed. */
-export function committedOnCancelledTask(decision: Pick<typeof statusDecisions.$inferSelect, "reasonCode" | "toStatus">): boolean {
-  return decision.reasonCode === "terminal_status_preserved" && decision.toStatus === "cancelled";
-}
-
-export async function runCommittedOnCancelledTask(input: {
+/**
+ * The task was already cancelled when this run's accepted result was committed. Nothing waits on that task any more,
+ * so a yielded answer is saved like a finished one. A question the run asked on its own card stays on that card.
+ * Live run completion and background presentation recovery both use this rule.
+ */
+export async function answeredCancelledTask(input: {
   db: Db;
   companyId: string;
   issueId: string;
   runId: string;
 }): Promise<boolean> {
-  const [decision] = await input.db.select({ reasonCode: statusDecisions.reasonCode, toStatus: statusDecisions.toStatus })
+  const [decision] = await input.db.select({ id: statusDecisions.id })
     .from(nativeRunFinalizations)
     .innerJoin(statusDecisions, and(eq(statusDecisions.id, nativeRunFinalizations.decisionId),
-      eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.runId, nativeRunFinalizations.runId)))
+      eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.runId, nativeRunFinalizations.runId),
+      eq(statusDecisions.reasonCode, "terminal_status_preserved"), eq(statusDecisions.toStatus, "cancelled")))
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
       eq(nativeRunFinalizations.runId, input.runId))).limit(1);
-  return Boolean(decision) && committedOnCancelledTask(decision!);
+  return Boolean(decision) && !(await pendingNativeInteraction({ ...input, createdByRun: true }));
 }
 
 /**

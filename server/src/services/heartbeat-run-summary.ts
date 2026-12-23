@@ -563,8 +563,8 @@ function chooseHeartbeatRunResponse(input: {
   chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
-  /** The task was cancelled before this native run's result was committed. Nothing waits on that task any more, so a
-   * yielded answer is saved like a finished one. */
+  /** `answeredCancelledTask`: nothing waits on this cancelled task any more, so a yielded answer is saved like a
+   * finished one. */
   taskCancelled?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
