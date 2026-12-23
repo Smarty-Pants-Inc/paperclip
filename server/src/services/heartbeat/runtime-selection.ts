@@ -1,4 +1,5 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { readUnreadableFilesNotice } from "../unreadable-files-notice.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
@@ -567,6 +568,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
   const { providerTraceRequested, providerTraceCapture } = input.trace;
+  // Fork: always the server's own word on the last save, whatever the wake brought.
+  const { unreadableFilesNotice: _stated, ...statedWake } = parseObject(context.paperclipWake);
+  const leftOutNotice = persistedExecutionWorkspace ? await readUnreadableFilesNotice(db, agent.companyId, persistedExecutionWorkspace.id) : null;
+  if (_stated !== undefined || leftOutNotice) {
+    context.paperclipWake = { ...statedWake, ...(leftOutNotice ? { unreadableFilesNotice: leftOutNotice } : {}) };
+  }
   const sshAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
   if (!isDotRun) assertEphemeralNativeRuntime(nativeRuntimeResolution.kind === "native", {
     adapterType: agent.adapterType,

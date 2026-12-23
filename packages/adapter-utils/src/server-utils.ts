@@ -2374,6 +2374,8 @@ export function renderPaperclipWakePrompt(
   return joinPromptSections([
     // Fork: server-rendered once, when a kept conversation's settings changed.
     asString(parseObject(value).settingsChangeNotice, "").trim(),
+    // Fork: server-rendered on the turn after a save that left out what its user can't read.
+    asString(parseObject(value).unreadableFilesNotice, "").trim(),
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.

@@ -22,7 +22,7 @@ async function checkpointMain(
   shouldExcludePath: (relative: string, exclude: readonly string[]) => boolean,
   isSandboxTransferScratchPath: (relative: string) => boolean,
 ) {
-  const [rootArg, baselinePath, outputDir, exclusions] = process.argv.slice(2);
+  const [rootArg, baselinePath, outputDir, exclusions, unreadableRule] = process.argv.slice(2);
   const root = await fs.realpath(rootArg!);
   const exclude: string[] = JSON.parse(exclusions!);
   await fs.mkdir(outputDir!, { recursive: true });
@@ -39,6 +39,18 @@ async function checkpointMain(
   result.exec(`PRAGMA max_page_count=${Math.min(Number(available / 4n / 4096n), 4_294_967_294)}`);
   result.exec("PRAGMA journal_mode=DELETE; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE; CREATE TABLE records(category TEXT,path TEXT,value TEXT NOT NULL, PRIMARY KEY(category,path)) WITHOUT ROWID; BEGIN;");
   const insert = result.prepare("INSERT INTO records VALUES('baseline',?,?)");
+  // Ours: a file or folder this process has no right to read is left out by name, and only when the caller tells a
+  // person. The host's own copy of it counts as unchanged: what could not be read was not deleted.
+  const unreadable: Array<{ path: string; uid: number; mode: number }> = [];
+  const maxUnreadable = Number(unreadableRule ?? 0);
+  const recorded = baseline.prepare("SELECT path,value FROM records WHERE category='baseline' AND (path=? OR (path>? AND path<?))");
+  const isUnreadable = async (source: string, stat: import("node:fs").Stats) => {
+    const need = stat.isDirectory() ? 5 : 4;
+    // Rights that let everyone read need no second look.
+    if (!maxUnreadable || !(stat.isDirectory() || stat.isFile()) || (stat.mode & need * 0o111) === need * 0o111) return false;
+    return fs.access(source, need).then(() => false,
+      (error: NodeJS.ErrnoException) => error.code === "EACCES" || error.code === "EPERM");
+  };
   let files = 0, bytes = 0, scanned = 0;
   const fingerprint = (s: Awaited<ReturnType<typeof fs.lstat>>) => [s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs].join(":");
   const hash = async (file: string) => {
@@ -95,6 +107,13 @@ async function checkpointMain(
         if (ignoredPath || shouldExcludePath(name, exclude) || isSandboxTransferScratchPath(name)) continue;
         const before = await fs.lstat(path.join(root, name));
         scanned++;
+        if (await isUnreadable(path.join(root, name), before)) {
+          if (unreadable.push({ path: name, uid: before.uid, mode: before.mode & 0o777 }) > maxUnreadable) {
+            throw Object.assign(new Error("Too many unreadable workspace entries"), { code: "EACCES" });
+          }
+          for (const row of recorded.iterate(name, `${name}/`, `${name}0`)) insert.run(row.path!, row.value!);
+          continue;
+        }
         if (before.isFile()) {
           pending.push(capture(name, before).then(() => ({ ok: true as const }), error => ({ ok: false as const, error })));
           if (pending.length === 8) await flush();
@@ -112,6 +131,7 @@ async function checkpointMain(
   try {
     await walk();
     result.exec("COMMIT");
+    await fs.writeFile(path.join(outputDir!, "unreadable.json"), JSON.stringify(unreadable));
     await fs.writeFile(path.join(outputDir!, "receipt.json"), JSON.stringify({ version: 1, files, bytes, scanned }));
   } finally { baseline.close(); result.close(); }
 }
@@ -119,6 +139,15 @@ async function checkpointMain(
 export function workspaceCheckpointScript(): string {
   return `import fs from 'node:fs/promises';\nimport path from 'node:path';\nimport { DatabaseSync } from 'node:sqlite';\nimport { createHash } from 'node:crypto';\nimport { createReadStream } from 'node:fs';\nconst __name = (fn) => fn;\n${isRelativePathOrDescendant.toString()}\nfunction pathContainsSegmentOrDescendant(relative, segment) { return relative === segment || relative.startsWith(segment + '/') || relative.endsWith('/' + segment) || relative.includes('/' + segment + '/'); }\n${excludePatternMatches.toString()}\n${shouldExcludePath.toString()}\n${isSandboxTransferScratchPath.toString()}\nawait (${checkpointMain.toString()})(fs, path, DatabaseSync, createHash, createReadStream, shouldExcludePath, isSandboxTransferScratchPath);\n`;
 }
+
+/** Ours: what the capture left out because the sandbox's user could not read it. */
+export async function readUnreadableFiles(output: string): Promise<UnreadableFile[]> {
+  const entries = JSON.parse(await fs.readFile(path.join(output, "unreadable.json"), "utf8")) as unknown;
+  if (!Array.isArray(entries) || !entries.every((entry): entry is UnreadableFile => typeof entry?.path === "string"
+    && Number.isSafeInteger(entry.uid) && Number.isSafeInteger(entry.mode))) throw new Error("Invalid workspace checkpoint");
+  return entries;
+}
+export type UnreadableFile = { path: string; uid: number; mode: number };
 
 export function readCheckpointSnapshot(filePath: string, baseline: DirectorySnapshot): DirectorySnapshot {
   const db = new DatabaseSync(filePath, { readOnly: true, allowExtension: false });

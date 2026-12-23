@@ -1,5 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+import { MAX_LEFT_OUT, readClosedEntries, type ClosedEntry } from "./unreadable-files.fork.js";
 
 /**
  * Bump when the capture policy starts accepting workspaces that an earlier
@@ -54,6 +55,12 @@ export async function workspaceArchive(input: {
    * Nothing in the product passes this yet, and no setting does: every server must read the format first.
    */
   compressFiles?: boolean;
+  /**
+   * Capture and check: at most this many entries that the save has no right to read are left out, and the list names them
+   * under `unreadable`; the caller tells of them (unreadable-files-notice.fork.ts). More of them, a repository whose
+   * `.git` can't be read, or the workspace itself refuse the save, as every such entry does without this.
+   */
+  leaveOutUnreadable?: number;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
@@ -545,13 +552,17 @@ export async function workspaceArchive(input: {
   }
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
     || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
-  // Check only: what the save could not read (4: read, 5: read and search), for the agent's eyes. Nothing here
-  // changes its rights. Rights that let everyone read need no second look.
-  const closed = { count: 0, entries: [] as Array<{ path: string; uid: number; mode: number }> };
-  const unreadable = async (source: string, relative: string, stat: { uid: number; mode: number }, need: 4 | 5) => {
-    if (input.kind !== "check" || (stat.mode & need * 0o111) === need * 0o111
+  // What the save's user has no right to read (4: read, 5: read and search), and nothing else: any other fault stays
+  // the read's own. Nothing here changes its rights. Rights that let everyone read need no second look. The check
+  // names the first ones to the agent; the capture leaves them out.
+  const closed = { count: 0, refused: false, entries: [] as Array<{ path: string; uid: number; mode: number }> };
+  const maxClosed = input.leaveOutUnreadable ?? 0;
+  const unreadable = async (source: string, relative: string, stat: { uid: number; mode: number }, need: 4 | 5, refuses = false) => {
+    if (input.kind !== "check" && !maxClosed || (stat.mode & need * 0o111) === need * 0o111
       || await fs.access(source, need).then(() => true, (error: NodeJS.ErrnoException) => !["EACCES", "EPERM"].includes(error.code!))) return false;
-    if (++closed.count <= 20) closed.entries.push({ path: relative, uid: stat.uid, mode: stat.mode & 0o777 });
+    if (++closed.count <= (input.kind === "check" ? 20 : maxClosed)) closed.entries.push({ path: relative, uid: stat.uid, mode: stat.mode & 0o777 });
+    if (refuses || closed.count > maxClosed) closed.refused = true;
+    if (input.kind !== "check" && closed.refused) fail("fs_eacces");
     return true;
   };
   const walk = async (root: string, skipGit = false, statOnly = false) => {
@@ -566,7 +577,7 @@ export async function workspaceArchive(input: {
       const directoryStat = await fs.lstat(directory);
       if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) failChanged("directory", "type", relative);
       if (await fs.realpath(directory) !== directory) failChanged("directory", "realpath", relative);
-      if (await unreadable(directory, relative || ".", directoryStat, 5)) return;
+      if (skipGit && !relative && await unreadable(directory, ".", directoryStat, 5, true)) return;
       const names = (await fs.readdir(directory)).sort();
       if (skipGit && (input.requireNoGit || input.gitSourceRoots) && (names.includes("commondir") || names.includes("gitdir")
         || names.includes("objects") && names.some(name => ["HEAD", "refs", "packed-refs"].includes(name))
@@ -575,6 +586,11 @@ export async function workspaceArchive(input: {
         fail("online_source_git_requires_shared_fence");
       }
       const inRepository = parentIsRepository || names.includes(".git");
+      if (skipGit && !input.requireNoGit && names.includes(".git") && !excluded(relative ? `${relative}/.git` : ".git")) {
+        const gitPath = path.join(directory, ".git"), entry = await fs.lstat(gitPath);
+        if ((entry.isDirectory() || entry.isFile()) && await unreadable(gitPath, relative ? `${relative}/.git` : ".git", entry,
+          entry.isDirectory() ? 5 : 4, true)) names.splice(names.indexOf(".git"), 1);
+      }
       if (skipGit && names.includes(".git") && !excluded(relative ? `${relative}/.git` : ".git")) {
         if (input.requireNoGit) fail("online_source_git_requires_shared_fence");
         // Validate the repository before any Git read below, including the
@@ -614,6 +630,9 @@ export async function workspaceArchive(input: {
           // exclusion without removing the endpoint or dropping adjacent work.
           excludedPaths.add(next); continue;
         }
+        if (skipGit && (stat.isDirectory() || stat.isFile()) && await unreadable(source, next, stat, stat.isDirectory() ? 5 : 4)) {
+          excludedPaths.add(next); continue;
+        }
         if (stat.isDirectory()) {
           entries.push({ path: next, type: "directory", mode: stat.mode & 0o777 });
           await visit(next, inRepository);
@@ -628,7 +647,6 @@ export async function workspaceArchive(input: {
         } else if (stat.isFile()) {
           const entry: Entry = { path: next, type: "file" };
           entries.push(entry);
-          await unreadable(source, next, stat, 4);
           if (statOnly || singlePass) {
             Object.assign(entry, { sha256: "0".repeat(64), size: stat.size, mode: stat.mode & 0o777 });
             continue;
@@ -703,7 +721,8 @@ export async function workspaceArchive(input: {
     let archiveCreated = false, completed = false;
     try {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
-      const before = await walk(root, true, true);
+      const before = await walk(root, true, true), leftOut = closed.entries.splice(0);
+      closed.count = 0;
       const repositories = repositoryOrder = [...new Set(directories)];
       const gitSignatures = new Map<string, string>();
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
@@ -780,6 +799,11 @@ export async function workspaceArchive(input: {
         await git(restoredRepo, ["config", "--unset-all", "remote.origin.mirror"]).catch(() => undefined);
         await git(restoredRepo, ["remote", "remove", "origin"]).catch(() => undefined);
         for (const setting of settings) await git(restoredRepo, ["config", "--add", setting.key, setting.value]);
+        // What Git tracks and the copy lacks is not a deletion: Git is told not to look for it in the copy.
+        const missing = leftOut.filter(entry => repositories.filter(name => !name || entry.path.startsWith(`${name}/`))
+          .every(name => name.length <= relative.length) && (!relative || entry.path.startsWith(`${relative}/`))).map(entry => path.join(root, entry.path));
+        const tracked = missing.length ? await git(repo, ["--literal-pathspecs", "ls-files", "-z", "--", ...missing]) : "";
+        if (tracked) await git(restoredRepo, ["update-index", "-z", "--skip-worktree", "--stdin"], tracked);
         // Removing the source-only remote also removes its refs. Restore every
         // source ref without using the network; objects are already self-contained.
         const refs = await git(repo, ["for-each-ref", "--format=%(objectname) %(refname)"]);
@@ -812,7 +836,8 @@ export async function workspaceArchive(input: {
       const originals = new Map(before.map(entry => [entry.path, entry]));
       const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-      const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries };
+      const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(),
+        ...(leftOut.length ? { unreadable: leftOut } : {}), entries };
       let body = Buffer.from(JSON.stringify(manifest));
       if (body.length > 64 * 1024 * 1024) fail("manifest_too_large");
       const length = Buffer.alloc(4); length.writeUInt32BE(body.length);
@@ -913,6 +938,8 @@ export async function workspaceArchive(input: {
       directories.length = 0;
       if (!singlePass) {
         const after = await walk(root, true);
+        // An entry closed only now is in neither list of files: it must not be left out without a name.
+        if (JSON.stringify(closed.entries) !== JSON.stringify(leftOut)) failChanged("tree_compare", "entry", ".");
         if (JSON.stringify(before) !== JSON.stringify(after)) {
           const mismatch = before.findIndex((entry, index) => JSON.stringify(entry) !== JSON.stringify(after[index]));
           const relative = mismatch < 0 ? after[before.length]?.path : before[mismatch]?.path;
@@ -1181,7 +1208,8 @@ export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePat
   return runArchiveWorker({ ...input, kind: "capture" });
 }
 
-export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
+/** The archive's folders, and what the capture left out because the sandbox's user has no right to read it. */
+export async function readRemoteWorkspaceArchiveContents(archivePath: string, expectedManifestDigest: string) {
   const fs = await import("node:fs/promises");
   const crypto = await import("node:crypto");
   const archive = await fs.open(archivePath, "r");
@@ -1197,11 +1225,12 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
     if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedManifestDigest) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }> };
+    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }>; unreadable?: unknown };
     if (manifest.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(manifest.entries)) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    return new Set(manifest.entries.filter(entry => entry.type === "directory").map(entry => entry.path));
+    return { directories: new Set(manifest.entries.filter(entry => entry.type === "directory").map(entry => entry.path)),
+      unreadable: readClosedEntries(manifest.unreadable) };
   } finally { await archive.close(); }
 }
 
@@ -1286,7 +1315,9 @@ export type RemoteWorkspaceSaveCheck = {
   operation: typeof REMOTE_WORKSPACE_CHECK_OPERATIONS[number] | null;
   linkedWorktree: boolean;
   /** Files and folders the save cannot read. Their paths are for the agent's feedback only, never for a record. */
-  closed?: { count: number; entries: Array<{ path: string; uid: number; mode: number }> };
+  closed?: { count: number; entries: ClosedEntry[];
+    /** The save is refused as a whole; else it leaves these out and saves all others. */
+    refused?: boolean };
 };
 
 /**
@@ -1295,7 +1326,7 @@ export type RemoteWorkspaceSaveCheck = {
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,closed:error?.closed??null,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs,leaveOutUnreadable:${MAX_LEFT_OUT}}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,closed:error?.closed??null,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
 }
 
 /**
@@ -1326,16 +1357,14 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
     && (record.repository === "repo=." || !record.repository.slice("repo=".length).split("/").some(part => part === "." || part === ".."))
     ? record.repository : null;
   const operation = REMOTE_WORKSPACE_CHECK_OPERATIONS.find(name => name === record.operation) ?? null;
-  const listed = record.closed as { count?: unknown; entries?: unknown } | null | undefined;
-  const entries = (Array.isArray(listed?.entries) ? listed.entries as Array<Record<string, unknown> | null> : []).slice(0, 20).flatMap(entry =>
-    typeof entry?.path === "string" && entry.path.length <= 1024 && Number.isSafeInteger(entry.uid) && Number.isSafeInteger(entry.mode)
-      ? [{ path: entry.path, uid: entry.uid as number, mode: (entry.mode as number) & 0o777 }] : []);
-  const closed = record.refusal === "remote_workspace_archive_fs_eacces" && entries.length && Number.isSafeInteger(listed!.count) ? { count: Math.max(listed!.count as number, entries.length), entries } : null;
+  const listed = record.closed as { count?: unknown; entries?: unknown; refused?: unknown } | null | undefined;
+  const entries = readClosedEntries(listed?.entries).slice(0, 20).filter(entry => entry.path.length <= 1024);
+  const closed = record.refusal === "remote_workspace_archive_fs_eacces" && entries.length && Number.isSafeInteger(listed!.count) ? { count: Math.max(listed!.count as number, entries.length), entries, refused: listed!.refused !== false } : null;
   return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true, ...(closed ? { closed } : {}) };
 }
 
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,leaveOutUnreadable:${MAX_LEFT_OUT}} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }

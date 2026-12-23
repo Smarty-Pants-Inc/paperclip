@@ -184,6 +184,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
+  "unreadableFilesNotice", // Fork: what the last save of the run's own workspace left out (unreadable-files.fork.ts).
   "questionResponse",
 ]);
 

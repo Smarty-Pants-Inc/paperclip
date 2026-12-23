@@ -49,7 +49,7 @@ import {
 } from "./remote-workspace-snapshot-storage.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
+import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveContents } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachments, retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
@@ -63,6 +63,7 @@ import {
   releaseUnchangedRemoteWorkspaceWriterById, remoteWorkspaceRunReference as reference,
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
+import { recordUnreadableFiles } from "./unreadable-files-notice.fork.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
@@ -1325,7 +1326,7 @@ export async function saveRemoteWorkspace(input: {
       publicationArchive = path.join(publicationScratch, "workspace.pcws");
       await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
     }
-    const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    const { directories: capturedDirectories, unreadable } = await readRemoteWorkspaceArchiveContents(publicationArchive, saved.manifestDigest);
     if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
       throw new Error("remote_workspace_repository_missing");
     }
@@ -1401,6 +1402,9 @@ export async function saveRemoteWorkspace(input: {
         ...firstPublication(workspace, current, saved.id, at, boundary === "initial"),
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
       }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
+      // Ours: a save that left something out never commits without telling of it.
+      await recordUnreadableFiles(tx as unknown as Db, { companyId: workspace.companyId, issueId: operation.issueId, runId: input.runId,
+        workspaceId: workspace.id, entries: unreadable });
       await tx.update(workspaceOperations).set({ status: "succeeded", finishedAt: at, updatedAt: at,
         metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ snapshotId: saved.id, sha256: saved.sha256,
           ...(unchanged ? { reusedSnapshotId: saved.id } : {}) })}::jsonb` })

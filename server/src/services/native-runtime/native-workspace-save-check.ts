@@ -3,6 +3,7 @@ import { executionWorkspaces, heartbeatRunEvents, type Db } from "@paperclipai/d
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
+import { closedEntryName } from "../unreadable-files.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
@@ -252,15 +253,16 @@ function unreadableFilesFeedback(closed: NonNullable<RemoteWorkspaceSaveCheck["c
     + `Make ${it} readable for your own user (chmod or chown, with sudo if you have it), or move ${it} out of the workspace; `
     + "in a folder of your own you can move an entry without owning it. Delete only what is no longer needed, and do not make a secret "
     + "readable for others. Then submit the same report again in this turn. You hear this once: if you cannot change it, submit the report "
-    + "again and it goes through, but then none of the workspace's new files are saved, and the task waits for a person.";
+    + `again and it goes through, ${closed.refused ? "but then none of the workspace's new files are saved, and the task waits for a person."
+      : `and the save leaves ${it} out and saves all other files; what is left out is lost with this sandbox.`}`;
   const list = (names: string[]) => {
     const more = closed.count - names.length;
     return `${say}${names.length ? ` From the workspace root: ${names.join(", ")}.` : ""}${
       more ? ` ${more}${names.length ? " more" : ""} not named here: find . ! -readable` : ""}`;
   };
   const named: string[] = [];
-  for (const { path, uid, mode } of closed.entries) {
-    const name = `${JSON.stringify(path)} (owner ${uid === 0 ? "root" : `uid ${uid}`}, rights ${mode.toString(8).padStart(4, "0")})`;
+  for (const entry of closed.entries) {
+    const name = closedEntryName(entry);
     if (list([...named, name]).length <= REPORT_REFUSAL_MAX_CHARS) named.push(name);
   }
   return list(named);
