@@ -8,6 +8,7 @@ import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
  * 2: absolute or escaping symlinks are dropped and recorded instead of refusing the save.
  * 3: named pipes are excluded and recorded like sockets.
  * 4: a pack without its index, left by a fetch that was cut off, is saved as a plain file instead of refusing the save.
+ *    An empty folder and an empty list of other object stores, left by another agent program, are passed over.
  */
 export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 4;
 
@@ -517,6 +518,8 @@ export async function workspaceArchive(input: {
         if (!relative && (name === "pack" || name === "info" || /^[a-f0-9]{2}$/u.test(name))) { await visit(next); continue; }
         // Alternates are a separate local object store. The ordinary mirror
         // path still dissociates them; this offline path must not drop them.
+        // Another agent program leaves an empty one behind, which names no store.
+        if (relative === "info" && name === "alternates" && stat.isFile() && stat.size === 0n) continue;
         if (relative === "info" && ["alternates", "http-alternates"].includes(name)) failGitFile(repo, next, "alternate_object_store");
         if (relative === "info" && name === "commit-graphs" && stat.isDirectory()) continue;
         const object = /^[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?$/u.test(next)
@@ -524,7 +527,11 @@ export async function workspaceArchive(input: {
         if (object) {
           if (!stat.isFile()) fail("unsafe_git_link");
           files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String) });
-        } else if (!stat.isFile()) failGitFile(repo, next, "not_a_regular_file");
+        } else if (!stat.isFile()) {
+          // The same program leaves an empty folder of this name. Nothing is lost without it.
+          if (name === ".claude-sandbox-noreplace" && stat.isDirectory() && !(await fs.readdir(path.join(objects, next))).length) continue;
+          failGitFile(repo, next, "not_a_regular_file");
+        }
       }
     };
     await visit("");

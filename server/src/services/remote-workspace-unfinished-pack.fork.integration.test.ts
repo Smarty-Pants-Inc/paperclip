@@ -215,6 +215,34 @@ describe.skipIf(process.platform === "win32")("saving a repository in which a fe
     expect(await git(restored, "rev-parse", "origin/main")).toBe(await git(remote, "rev-parse", "main"));
   }, 120_000);
 
+  // Another agent program leaves an empty folder of this name wherever it guards a path, also among Git's objects,
+  // and beside it an empty file that would name another object store.
+  const LEFT = ".claude-sandbox-noreplace";
+  it.each([["an ordinary clone", []], ["a shallow clone", ["--depth=1"]], ["a partial clone", ["--filter=blob:none"]]])(
+    "saves and restores %s in which an agent program left its empty folder and file", async (_, cloneArgs) => {
+    const { run, repository, remote } = await clonedTask(cloneArgs);
+    for (const place of ["", "objects", "objects/pack", "objects/info", "refs", "info"]) await fs.mkdir(path.join(repository, ".git", place, LEFT), { recursive: true });
+    await fs.writeFile(path.join(repository, ".git/objects/info/alternates"), "");
+    const before = await tree(run.root);
+    await run.save(async () => expect(await tree(run.root)).toEqual(before));
+    const restored = path.join((await nextRun(run.workspaceId)).root, "repository");
+    expect(await git(restored, "log", "-1", "--format=%s")).toBe("Own work");
+    expect(await fs.readFile(path.join(restored, "draft.txt"), "utf8")).toBe("not committed\n");
+    await git(restored, "fsck"); await git(restored, "fetch", "--quiet", "origin");
+    expect(await git(restored, "rev-parse", "origin/main")).toBe(await git(remote, "rev-parse", "main"));
+  }, 120_000);
+
+  it.each([
+    ["that folder with something in it", async (objects: string) => { await fs.mkdir(path.join(objects, LEFT)); await fs.writeFile(path.join(objects, LEFT, "note"), "kept\n"); }],
+    ["an empty folder of another name", async (objects: string) => { await fs.mkdir(path.join(objects, "another")); }],
+    ["a link of that name", async (objects: string) => { await fs.symlink(directory, path.join(objects, LEFT)); }],
+    ["a named object store", async (objects: string) => { await fs.mkdir(path.join(objects, "info"), { recursive: true }); await fs.writeFile(path.join(objects, "info/alternates"), `${directory}\n`); }],
+  ])("still refuses a shallow clone with %s among its objects", async (_, leave) => {
+    const { run, repository } = await clonedTask(["--depth=1"]);
+    await leave(path.join(repository, ".git/objects"));
+    await expect(run.save()).rejects.toThrow(/remote_workspace/u);
+  }, 120_000);
+
   it("still refuses a damaged pack that has its index", async () => {
     const { run, repository } = await clonedTask();
     const [pack] = (await packNames(repository)).filter(name => name.endsWith(".pack"));
