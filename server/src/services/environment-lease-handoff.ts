@@ -8,6 +8,43 @@ type Binding = Pick<Lease, "id" | "companyId" | "environmentId" | "executionWork
 const outgoingKey = "reusableLeaseSuccessor";
 const incomingKey = "reusableLeasePredecessor";
 
+/** Serialize a holder scan through dispatch with inserts for that allocation.
+ * Row locks alone cannot exclude a new lease id, even in another environment. */
+export async function lockLeaseAllocation(tx: Pick<Db, "execute">, key: {
+  companyId: string; provider?: string | null; providerLeaseId?: string | null;
+}, mode: "wait" | "try" = "wait") {
+  if (!key.provider || !key.providerLeaseId) return false;
+  const allocation = sql`hashtextextended(jsonb_build_array(
+    'environment-allocation'::text, ${key.companyId}::uuid, ${key.provider}::text, ${key.providerLeaseId}::text
+  )::text, 0)`;
+  if (mode === "try") {
+    const [row] = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(${allocation}) as acquired`);
+    return row?.acquired === true;
+  }
+  await tx.execute(sql`select pg_advisory_xact_lock(${allocation})`);
+  return true;
+}
+
+/** Run `write`: a lease transaction that takes the environment row and then calls `lockAllocation`.
+ * Its first attempt never waits for the allocation with the environment row held. A busy allocation
+ * (a retired attachment holds it through dispatch) rolls that attempt back; the caller waits for the
+ * allocation alone and writes once more, taking both locks in the same order. A writer for another
+ * allocation in the same environment is then never held behind this one. */
+export async function withLeaseAllocation<T>(db: Pick<Db, "transaction">, key: {
+  companyId: string; provider?: string | null; providerLeaseId?: string | null;
+}, write: (lockAllocation: (tx: Pick<Db, "execute">) => Promise<void>) => Promise<T>): Promise<T> {
+  const busy = new Error("environment_lease_allocation_busy");
+  try {
+    return await write(async tx => {
+      if (key.provider && key.providerLeaseId && !await lockLeaseAllocation(tx, key, "try")) throw busy;
+    });
+  } catch (error) {
+    if (error !== busy) throw error;
+  }
+  await db.transaction(tx => lockLeaseAllocation(tx, key));
+  return write(async tx => { await lockLeaseAllocation(tx, key); });
+}
+
 export function withoutReusableLeaseHandoff(metadata: Record<string, unknown> | null | undefined) {
   if (metadata == null) return null;
   const result = { ...metadata };

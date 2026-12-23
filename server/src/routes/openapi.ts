@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -19,19 +19,29 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
+import {
+  createAccountLinkClaimSchema,
+  makeOwnAccountLinkSchema,
+  makePrimaryAgentLinkSchema,
+  primaryAgentLinkEmptyBodySchema,
+  primaryAgentLinkExchangeEnvelopeSchema,
+  reissuePrimaryAgentLinkSchema,
+} from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { chatPinnedMessageBeaconSchema } from "./chat-pinned-message-beacon-schema.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
-import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
 import {
   experimentalApiDocs,
   experimentalApiPaths,
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
+import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
+import type { DeploymentMode } from "@paperclipai/shared";
+import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -69,6 +79,7 @@ import {
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
+  sendPrimaryAgentLinkMessageSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -77,10 +88,12 @@ import {
   CHARACTER_VERSIONS,
   agentAppearanceSchema,
   setAgentAvatarSchema,
+  updatePrimaryAgentListingSchema,
   createAgentSchema,
   createAgentHireSchema,
   updateAgentSchema,
   updatePrimaryAgentSchema,
+  primaryAgentMessageSchema,
   updateAgentPermissionsSchema,
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
@@ -136,6 +149,7 @@ import {
   createCompanySchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   companyArtifactsQuerySchema,
   companyArtifactsResponseSchema,
   // Decisions
@@ -197,12 +211,14 @@ import {
   importProviderCostsSchema,
   adjustCostSchema,
   // Sidebar
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
+  currentAnnouncementQuerySchema,
   dismissAnnouncementSchema,
   // Execution workspaces
   reconcileExecutionWorkspaceBranchSchema,
@@ -261,6 +277,7 @@ import {
   respondIssueThreadInteractionSchema,
   skipIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   withdrawIssueThreadInteractionSchema,
   // Auth / profile
   updateCurrentUserProfileSchema,
@@ -327,6 +344,7 @@ import {
   updateToolApplicationSchema,
   createToolConnectionSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   connectionTokenRequestSchema,
   startConnectionAuthorizationSchema,
   createToolStdioCommandTemplateSchema,
@@ -335,6 +353,7 @@ import {
   finishToolAppSchema,
   reconnectToolAppSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
   updateToolConnectionSchema,
   putToolConnectionInstallsSchema,
   toolConnectionTestCallSchema,
@@ -1491,6 +1510,7 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
   "PUT /api/agent-setup-progress/{id}/checklist",
   "POST /api/agent-setup-progress/{id}/items/{key}",
   "POST /api/agent-setup-progress/{id}/finish",
+  "POST /api/agent-setup-progress/{id}/oauth-client",
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
@@ -1500,7 +1520,6 @@ const PUBLIC_OPERATIONS = new Set([
   "HEAD /api/liveness",
   "GET /api/ready",
   "HEAD /api/ready",
-  "GET /api/openapi.json",
   "GET /api/board-claim/{token}",
   "POST /api/cli-auth/challenges",
   "GET /api/cli-auth/challenges/{id}",
@@ -1521,6 +1540,9 @@ const PUBLIC_OPERATIONS = new Set([
   // Outside clouds fetch a company's workload identity issuer anonymously (routes/workload-identity.ts).
   "GET /oidc/companies/{companyId}/.well-known/openid-configuration",
   "GET /oidc/companies/{companyId}/jwks.json",
+  // The other server of a primary agent link reads a company's link key set and calls the exchange with a signed statement.
+  "GET /oidc/companies/{companyId}/primary-agent-links/jwks.json",
+  "POST /api/primary-agent-link-exchange",
 ]);
 
 const BOARD_ONLY_PREFIXES = [
@@ -1547,6 +1569,7 @@ const browserUseOperations = [
 // MCP Apps views in the task chat. Board only; reads follow task read access.
 const mcpAppsOperations = [
   ["get", "/api/issues/{issueId}/mcp-app-views", "List a task's MCP Apps views", undefined],
+  ["get", "/api/issues/{issueId}/plugin-chat-embeds", "List a task's plugin chat embeds", undefined],
   ["get", "/api/issues/{issueId}/tool-call-progress", "Read the latest progress of a task's running app tool calls", undefined],
   ["get", "/api/issues/{issueId}/mcp-app-views/{viewId}", "Read an MCP Apps view with its document", undefined],
   ["post", "/api/issues/{issueId}/mcp-app-views/{viewId}/tool-calls", "Call a tool from an MCP Apps view", mcpAppToolCallSchema],
@@ -1563,6 +1586,22 @@ const mcpSkillsBoardOperations = [
   ["post", "/api/companies/{companyId}/mcp-skills/{skillId}/decline", "Decline or turn off a connected app skill", undefined],
 ] as const;
 
+// These operations require a board connection manager, not delegated agent access.
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
+  reason: z.enum(["session_bus", "status_unanswered", "credits_on", "credits_unconfirmed"]).optional() }).strict();
+const agyBoardOperations = [
+  ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
+    z.array(z.object({
+      agentId: z.string().uuid(), agentName: z.string(), osUser: z.string(), environmentName: z.string(),
+      connectionId: z.string().uuid().nullable(), environmentId: z.string().uuid().optional(),
+      account: z.string().optional(), terminalCommand: z.string().nullable().optional(), needsDirectAccess: z.boolean().optional(),
+    }))],
+  ["get", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/status",
+    "Check your assigned Gemini account's sign-in and saved credit preferences", agyAccountStatus],
+  ["post", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off",
+    "Turn off both credit preferences for your assigned Gemini account and check status", agyAccountStatus],
+] as const;
+
 const BOARD_ONLY_OPERATIONS = new Set([
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
@@ -1570,6 +1609,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   // Setup progress checklists are created and read by board members (assertBoard in routes/agent-setup-progress.ts).
   "POST /api/companies/{companyId}/agent-setup-progress",
   "GET /api/agent-setup-progress/{id}",
+  "GET /api/agent-setup-progress/{id}/oauth-client",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -1593,6 +1633,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
+  "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
@@ -1620,9 +1661,11 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/observability",
   "DELETE /api/companies/{companyId}/observability",
   "POST /api/companies/{companyId}/observability/test",
+  "GET /api/companies/{companyId}/telemetry/tool-timings",
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
+  ...agyBoardOperations.map(([method, path]) => operationKey(method, path)),
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   "GET /api/companies/{companyId}/project-repositories",
@@ -1632,7 +1675,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/projects/{id}/git-authorization",
   "DELETE /api/issues/{id}/documents/{key}",
   "GET /api/companies/{companyId}/decisions",
-  "GET /api/cloud/stacks",
   "GET /api/companies/{companyId}/cloud-inference/status",
   "POST /api/companies/{companyId}/cloud-inference/migrate",
   "POST /api/companies/{companyId}/cloud-inference/telemetry",
@@ -1664,9 +1706,13 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
-  "GET /api/companies/{companyId}/primary-agents",
   "GET /api/companies/{companyId}/principal-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/primary-agent-links/me",
+  "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/stop",
+  "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/restart",
+  "POST /api/companies/{companyId}/primary-agent-account-links",
+  "POST /api/companies/{companyId}/primary-agent-account-links/claims",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
@@ -1767,9 +1813,19 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
   "PUT /api/companies/{companyId}/primary-agents/{userId}",
+  "POST /api/companies/{companyId}/primary-agent-links",
+  "GET /api/companies/{companyId}/primary-agent-links",
+  "GET /api/companies/{companyId}/primary-agent-links/audit",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/reissue",
+  "PUT /api/companies/{companyId}/primary-agent/me/listing",
 ]);
 
 const CREATED_OPERATIONS = new Set([
+  "POST /api/companies/{companyId}/primary-agent-links",
+  "POST /api/companies/{companyId}/primary-agent-account-links",
+  "POST /api/companies/{companyId}/primary-agent-account-links/claims",
   "POST /api/companies/{companyId}/agent-setup-progress",
   "POST /api/adapters/install",
   "POST /api/companies/{companyId}/agent-hires",
@@ -1846,6 +1902,16 @@ function operationKey(method: string, path: string) {
 
 function isVoiceSessionOperation(path: string) { return /^\/api\/companies\/\{companyId\}\/voice-(sessions|callbacks|phone|history)(?:\/|$)/.test(path); }
 
+/** Board operations that only a person signed in through the browser may call: a board key is refused too. */
+const SESSION_BOUND_OPERATIONS = new Set([
+  "PUT /api/companies/{companyId}/primary-agent/me/listing",
+]);
+
+/** A sentence added to an operation's registered description, kept apart so a change to that registration merges cleanly. */
+const OPERATION_DESCRIPTION_NOTES: Record<string, string> = {
+  "GET /api/companies/{companyId}/primary-agents": " A person who took their primary agent off this list (PUT /api/companies/{companyId}/primary-agent/me/listing) is left out of it for everyone else.",
+};
+
 function isBoardOnlyOperation(method: string, path: string) {
   if (isVoiceSessionOperation(path)) return true;
   const key = operationKey(method, path);
@@ -1875,6 +1941,8 @@ function resolveOperationAuthLevel(
   if (AGENT_SETUP_TOKEN_OPERATIONS.has(key)) return "agent_setup_token";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
+  if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -1985,10 +2053,12 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path)) {
+      if (isVoiceSessionOperation(path) || SESSION_BOUND_OPERATIONS.has(operationKey(method, path))) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
+      const descriptionNote = OPERATION_DESCRIPTION_NOTES[operationKey(method, path)];
+      if (descriptionNote) operation.description = `${operation.description ?? ""}${descriptionNote}`;
 
       const key = operationKey(method, path);
       // The setup token is only ever valid or not (401); it has no permissions to be refused.
@@ -2174,22 +2244,28 @@ registry.registerPath({
           )
           .optional(),
         serverInfo: healthServerInfoSchema.optional(),
+        processRole: z.enum(["all", "web", "worker"]).optional(),
+        bootId: z.string().optional(),
+        pid: z.number().int().optional(),
       }),
     ),
     // The database-unreachable body still carries version and commit so
     // deployment tooling can verify the running build during an outage;
-    // serverInfo rides only on full-details (board/agent) responses.
+    // serverInfo and process identity ride only on full-details (board/agent) responses.
     503: {
       description: "Service unavailable",
       content: {
         "application/json": {
           schema: z.object({
             status: z.literal("unhealthy"),
-            version: z.string(),
-            serverVersion: z.string(),
+            version: z.string().optional(),
+            serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
             serverInfo: healthServerInfoSchema.optional(),
+            processRole: z.enum(["all", "web", "worker"]).optional(),
+            bootId: z.string().optional(),
+            pid: z.number().int().optional(),
           }),
         },
       },
@@ -2224,26 +2300,10 @@ registry.registerPath({
   path: "/api/openapi.json",
   tags: ["health"],
   summary: "Get the generated OpenAPI document",
-  responses: { 200: r.ok() },
+  responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
 // ─── Companies ───────────────────────────────────────────────────────────────
-
-registry.registerPath({
-  method: "get",
-  path: "/api/cloud/stacks",
-  tags: ["cloud"],
-  summary: "List the current Cloud tenant user's stacks",
-  responses: {
-    200: r.ok(),
-    403: r.forbidden,
-    404: r.notFound,
-    429: { description: "Paperclip Cloud is rate limiting portfolio reads (code cloud_portfolio_rate_limited). Retry-After, when present, gives whole seconds from 1 to 300. Not cached." },
-    502: r.serverError,
-    503: r.serverError,
-    500: r.serverError,
-  },
-});
 
 const cloudTrialInferenceStatusSchema = z.object({
   enabled: z.boolean(),
@@ -2477,6 +2537,149 @@ registry.registerPath({
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
 
+const linkChangeLimit = {
+  ...r.tooManyRequests,
+  description: "link_change_limit: 60 changes in the last hour, counted separately for personal stops and restarts and for admin changes and ends on each half, and for each switch per company. Changes that cut contact count but are never refused at the limit.",
+};
+// A switch or a half has a fixed number of recorded changes for good; past it only a change that cuts contact is saved.
+const linkChangesUsedUp = { ...r.conflict, description: "link_limit: this half or switch has reached its 4,096 recorded changes. This limit does not hold back a change that cuts contact." };
+const linkAuditTooLarge = { ...r.unprocessable, description: "link_audit_too_large: audit entry exceeds 8 KiB" };
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agents-cross-company",
+  tags: ["companies"],
+  summary: "Turn on or off messages between each person's primary agents in this company and in their other companies",
+  description: "On by default. Only a signed-in person who is an active owner of the company, or an instance admin, may change it. Agents, API keys and other members are refused with 403, and the general company update does not change it. Returns the company.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(updateCompanyPrimaryAgentsCrossCompanySchema),
+  },
+  responses: {
+    200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: linkChangesUsedUp,
+    422: { ...linkAuditTooLarge, description: "link_audit_too_large: enabling would write an audit entry over 8 KiB" },
+    429: linkChangeLimit,
+  },
+});
+
+const primaryAgentLinkParams = z.object({ companyId: z.string() });
+const primaryAgentLinkItemParams = z.object({ companyId: z.string(), linkId: z.string() });
+const primaryAgentLinkAdminNote = "Instance admins only (a session, an unscoped board key, or the local board); never an agent and never an assistant connection (403 instance_admin_required).";
+const primaryAgentLinkPersonNote = "The signed-in person only (a session, or the local board), for their own links; agents and API keys are refused (403 signed_in_person_required) and another person's link answers 404.";
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
+  summary: "Make a link between a person's primary agents in this company and another company",
+  description: `${primaryAgentLinkAdminNote} Makes this company's half of the link for the named local person and the other company (on this server or another, given as an https origin). Answers 201 for a new half. For a half that exists for this person and other company it answers 200 and changes nothing (created false, remade false), in any state; it remakes it (remade true) only after a recorded end (membership ended, primary agent replaced) with a checkedAt later than the end, and never clears a person's or an admin's stop. Refusals: 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, self_link, invalid_peer_server, peer_server_not_approved, no_public_origin, checked_at_in_future, link_field_too_long or link_audit_too_large, 429 link_change_limit on remake.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(makePrimaryAgentLinkSchema) },
+  responses: {
+    200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: { ...r.conflict, description: "peer_conflict, or link_limit (the company or the peer company at capacity, or a remake past the half's 4,096 recorded changes)" },
+    422: { ...r.unprocessable, description: "Cannot make this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
+    429: linkChangeLimit,
+  },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
+  summary: "List this company's primary agent link halves",
+  description: `${primaryAgentLinkAdminNote} Each half with its state (open, waiting_for_peer, stopped, paused, needs_reissue), its blocks, its stops, its stop generation and whether both generations are confirmed, and the exchange's own events as counts with their last time and generations (confirmations, refusals by the other half, refusals here, re-issues needed). The label given for the other company is left out. Filter by userId.`,
+  request: { params: primaryAgentLinkParams, query: z.object({ userId: z.string().optional() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links/audit", tags: ["primary-agent-links"],
+  summary: "This company's primary agent link audit",
+  description: `${primaryAgentLinkAdminNote} Newest first. Acts by people and admins on a half (made, remade, stopped, restarted, re-issued), switch changes and the recorded ends; the exchange's own events are counts on each half instead. Ids, results, reasons and generations only: never message text, a key or a signed statement.`,
+  request: { params: primaryAgentLinkParams, query: z.object({ linkId: z.string().optional(), limit: z.string().optional() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+for (const [action, summary] of [
+  // The titles name no server-wide operation: a search for one finds that operation, not a link's half.
+  ["admin-stop", "Stop one primary agent link half as an admin"],
+  ["admin-restart", "Clear an admin's stop of one primary agent link half"],
+] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/primary-agent-links/{linkId}/${action}`, tags: ["primary-agent-links"],
+    summary,
+    description: `${primaryAgentLinkAdminNote} Affects only an instance admin's stop; the person's own Stop and recorded ends stay. Advances the half's stop generation. A stop tells the other server once, only while contact is on here; a restart says hello when the half is usable.`,
+    request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
+    responses: {
+      200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+      ...(action === "admin-restart" ? { 409: linkChangesUsedUp, 422: linkAuditTooLarge, 429: linkChangeLimit } : {}),
+    },
+  });
+}
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links/{linkId}/reissue", tags: ["primary-agent-links"],
+  summary: "Re-issue a primary agent link half",
+  description: `${primaryAgentLinkAdminNote} Clears "needs re-issue", re-binds the half to this server's current address and says hello. A new address for the other server needs a checkedAt later than the half's (422 checked_at_required) and passes the same checks as a make; it keeps every stop and drops the old confirmation and all waiting work. 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, no_public_origin, invalid_peer_server, peer_server_not_approved, checked_at_in_future, checked_at_required, self_link, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large, 429 link_change_limit.`,
+  request: { params: primaryAgentLinkItemParams, body: jsonBody(reissuePrimaryAgentLinkSchema) },
+  responses: {
+    200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: { ...r.conflict, description: "peer_conflict (a new address), or link_limit (the half's 4,096 recorded changes are used up)" },
+    422: { ...r.unprocessable, description: "Cannot re-issue this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
+    429: linkChangeLimit,
+  },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links/me", tags: ["primary-agent-links"],
+  summary: "My primary agent links in this company",
+  description: `${primaryAgentLinkPersonNote} Each link with the label given for the other company, its state, which stop applies, and whether the person can stop or restart it.`,
+  request: { params: primaryAgentLinkParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+for (const [action, summary] of [
+  ["stop", "Stop one of my primary agent links"],
+  ["restart", "Restart one of my primary agent links that I stopped"],
+] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/primary-agent-links/me/{linkId}/${action}`, tags: ["primary-agent-links"],
+    summary,
+    description: `${primaryAgentLinkPersonNote} Affects only the person's own Stop; an admin's stop and recorded ends stay. Returns the person's links.`,
+    request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
+    responses: {
+      200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+      ...(action === "restart" ? { 409: linkChangesUsedUp, 429: linkChangeLimit } : {}),
+    },
+  });
+}
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-account-links", tags: ["primary-agent-links"],
+  summary: "Link my own accounts in two companies",
+  description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. With another server, claimToken is required: the person mints it signed in on that server, which checks it before it writes its half; a refused claim removes a half this call made. Answers 201 when a half was made, else 200. Never clears a stored stop. 403 not_link_person for another person's account on this server. 409 peer_conflict (with the existing link, or link null when the account is linked with somebody else) or link_limit, 422 self_link, invalid_peer_server, peer_server_not_approved, claim_required, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large. When the other server refuses, its 4xx status is passed on, with its code when this server knows it: 401 assertion_invalid, 403 or 404 claim_invalid, 404 no_link, 409 claim_replayed, claim_expired, peer_conflict, link_limit or paused, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin. Any other code of its becomes invalid_answer: its limit of changes arrives here as 429 invalid_answer, while 429 link_change_limit is this server's own. 502 unreachable or invalid_answer when it gives no usable answer, a 5xx included. A success does not say that the link is open: a stop that stands on either side stays. Treat a code not named here by its status. Read link.state, or links[].state on one server: open, waiting_for_peer, stopped, paused or needs_reissue.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(makeOwnAccountLinkSchema) },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: { ...r.unauthorized, description: "Not signed in, or assertion_invalid: the other server refused this server's signed statement" }, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person, or claim_invalid from the other server" }, 404: { ...r.notFound, description: "Company not found, or claim_invalid or no_link from the other server" }, 409: { ...r.conflict, description: "peer_conflict, link_limit (a company at capacity, here or on the other server, or a half's 4,096 recorded changes), or the other server's claim_replayed, claim_expired or paused" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: { ...linkChangeLimit, description: `${linkChangeLimit.description} With the code invalid_answer: a limit of the other server.` }, 502: { description: "The other server gave no usable answer: unreachable or invalid_answer" } },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-account-links/claims", tags: ["primary-agent-links"],
+  summary: "Mint a claim for linking my account here from another server",
+  description: `${primaryAgentLinkPersonNote} A single-use token for the named account and company on the other server, valid for at most 10 minutes and shown only in this answer; this server stores its hash. After a lost answer or an end the person makes a new claim and links again. Rely only on the newest claim for the same two companies: an older or unused one may be removed at any time. 409 peer_conflict when the person already has a link there, or a used claim, for another account than the one named; link_limit at 64 claims of one person in a company. 422 self_link, invalid_peer_server, peer_server_not_approved, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or link_field_too_long.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(createAccountLinkClaimSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { ...r.conflict, description: "peer_conflict (another account over there is linked, or named in a used claim) or link_limit (64 claims)" }, 422: { ...r.unprocessable, description: "Cannot make a claim: one of the codes above" } },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
+  summary: "A call from the other server of a primary agent link",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim, and the state can be stopped or paused; for message, whether it is new here. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 paused while links or the company's setting are off here, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello also 409 stopped or paused by this half's own state. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit. For message also 409 stopped or paused by this half's own state, stale_generation, message_id_conflict or link_limit, 429 link_rate_limited.",
+  request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
+  responses: {
+    200: r.ok(), 400: { ...r.badRequest, description: "envelope_invalid: the body could not be read" }, 401: r.unauthorized,
+    403: { ...r.forbidden, description: "claim_invalid" }, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable,
+    429: { ...r.tooManyRequests, description: "statement_limit (no free or reusable statement slot on this half), link_change_limit (a person's code would open an ended half again that has had 60 changes in the last hour) or link_rate_limited (its messages of the last hour)" },
+    503: { ...r.serverError, description: "server_error: the sender's link key set cannot be read now; the same call may be tried again" },
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/archive",
@@ -2484,6 +2687,51 @@ registry.registerPath({
   summary: "Archive a company",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/stop-status",
+  tags: ["companies"],
+  summary: "Get live company Emergency STOP verification status",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/emergency-stop",
+  tags: ["companies"],
+  summary: "Trigger immediate company Emergency STOP",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ reason: z.string().trim().max(500).nullable().optional() }),
+        },
+      },
+    },
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/emergency-resume",
+  tags: ["companies"],
+  summary: "Resume a company from Emergency STOP",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ reason: z.string().trim().max(500).nullable().optional() }),
+        },
+      },
+    },
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -4122,9 +4370,20 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/agents/me/inboxes/{userId}",
+  tags: ["agents"],
+  summary: "Read a person's Mine inbox (read only)",
+  description: "Agent read of any active company member's Mine inbox snapshot: the same body and order that person gets from GET /api/companies/{companyId}/inbox/mine, built with that person's read rights. Requires the inbox:read permission (an unscoped grant covers every member); low-trust runs are refused. Read only: it changes nothing in the inbox.",
+  request: { params: z.object({ userId: z.string().min(1).describe("The person's user id. They must be an active member of your company.") }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
+  description: "The agent's detail. For a caller who may read its configuration, nameFixed is true when the agent is live and an active member of the company holds it as their primary agent, listed in GET /api/companies/{companyId}/primary-agents or not: PATCH refuses to rename it, also for a signed-in instance admin. For the implicit local board (local trusted mode) its own choice does not count, so nameFixed is true only when another active member holds the agent.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -4142,6 +4401,31 @@ registry.registerPath({
       publicKeyPem: z.string(),
       createdAt: z.string().datetime(),
     }).nullable()),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/activity-summary",
+  tags: ["agents"],
+  summary: "Get bounded visible activity count for an agent since a timestamp",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      since: z.string().datetime({ offset: true }),
+      cap: z.coerce.number().int().min(1).max(500).optional(),
+      companyId: z.string().uuid().optional(),
+    }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      count: z.number().int().min(0),
+      capped: z.boolean(),
+    })),
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
@@ -4548,7 +4832,7 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     query: z.object({
       provider: z
-        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter"])
+        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter", "boundless"])
         .optional(),
       environmentId: z.string().optional(),
       refresh: z.string().optional(),
@@ -4791,6 +5075,16 @@ registry.registerPath({
   description: "Requires Agent Chat to be enabled. Returns accessible conversations in the company, ordered by most recent activity. Each agent has one conversation per user.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
+  tags: ["issues"],
+  summary: "Get an agent chat's initial bootstrap by company issue prefix",
+  description: "User-only read-only bootstrap for a hard load of /:companyPrefix/chats/:agentRef. Resolves the company by URL issuePrefix, the agent (restricted view), the user's conversation issue (if any), and its chat-bootstrap payload in one round trip. Returns 404 when the prefix does not match an accessible company or the agent/conversation is unreadable. Private, no-store.",
+  request: { params: z.object({ companyPrefix: z.string(), agentRef: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -6624,6 +6918,25 @@ registry.registerPath({
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
 });
 
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links", tags: ["agents"],
+  summary: "List your links to your person's primary agents in other companies",
+  description: "Requires the calling primary agent's live, task-bound run, with standard credentials issued for the run's one responsible person, whose current primary agent the caller is. Returns that person's links in this company: the link id, the label the instance admin gave the other company, the state and the person's thread here. Workers and other people's primary agents are refused 403.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/messages", tags: ["agents"],
+  summary: "Send a message to your person's primary agent in another company",
+  description: "Text only, at most 20,000 characters. Others in the company may read what you send from an open task or from the chat; send something private from this link's thread. The same live-run, person and credential checks as the list (403 not_a_primary_agent, responsible_person_mismatch, run_not_task_bound or scoped_credential), plus: the link belongs to that person (403 not_link_person); the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped, link_paused or needs_reissue; 409 waits_for_person after ten answers without a word from the person, 409 link_limit at 100,000 messages of one half, 429 link_rate_limited at 120 in an hour, 413 message_too_long, 422 message_holds_secret when the text holds a whole value registered as secret for the run, or one of many kinds of keys by its shape (nothing is saved, nothing leaves; the answer names the place); keys of other shapes, and a password told in words or as `password: …`, are not found. A repeated call tries a waiting message again at most 50 times in all; after that it only says where the message stands.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkMessageSchema),
+  },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: { ...r.payloadTooLarge, description: "message_too_long" }, 422: { ...r.unprocessable, description: "message_holds_secret" }, 429: r.tooManyRequests },
+});
+
 const agentCommentaryAcknowledgementSchema = z.object({
   id: z.string().uuid(),
   kind: z.enum(["complaint", "suggestion"]),
@@ -7003,7 +7316,19 @@ registry.registerPath({
   tags: ["dashboard"],
   summary: "Get dashboard data",
   request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  // Fork: `runs` is what is being worked on now; the other fields are not described here.
+  responses: {
+    200: r.ok(z.object({
+      runs: z.object({
+        running: z.number().int(),
+        runningOnTasks: z.number().int(),
+        agentsRunning: z.number().int(),
+        waiting: z.number().int(),
+        limit: z.number().int().nullable(),
+      }),
+    }).passthrough()),
+    401: r.unauthorized,
+  },
 });
 
 registry.registerPath({
@@ -7048,7 +7373,7 @@ registry.registerPath({
       activitySince: z.string().datetime().optional(),
       activityUntil: z.string().datetime().optional(),
       queue: z.string().min(1).optional(),
-      sort: z.enum(["activity", "decide"]).optional(),
+      sort: z.enum(["activity", "decide", "priority"]).optional(),
       cursor: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(100).optional(),
     }),
@@ -7087,6 +7412,21 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/attention/prioritization/reset",
+  tags: ["inbox"],
+  summary: "Reset learned /decisions prioritization profile and cached scores",
+  description:
+    "Requires a board user with company access. Clears the requesting user's learned /decisions priority profile and deletes their cached personalized attention scores for this company.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
@@ -7752,7 +8092,7 @@ registerCurrentRoute({
   method: "put",
   path: "/api/companies/{companyId}/workspace-preferences/me",
   tags: ["workspace-preferences"],
-  summary: "Update your personal workspace or time zone; active company membership provides audit context",
+  summary: "Update your personal workspace, time zone or Show reasoning for one of the company's agents; active company membership provides audit context",
   body: updateWorkspacePreferenceSchema,
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -7790,9 +8130,9 @@ registry.registerPath({
   summary: "Update sidebar preferences for company",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(upsertSidebarOrderPreferenceSchema),
+    body: jsonBody(upsertCompanySidebarPreferenceSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7842,6 +8182,7 @@ const primaryAgentPreferenceResponse = z.object({
   userId: z.string(),
   primaryAgentId: z.string().uuid().nullable(),
   initialized: z.boolean(),
+  listed: z.boolean(),
 });
 
 for (const method of ["get", "put"] as const) {
@@ -7871,7 +8212,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/primary-agents",
   tags: ["agents"],
   summary: "List other people's primary agents",
-  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. When the instance operator has set experimental.principalAgentIds, only listed agents are returned. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. A signed-in company member or a full board API key for this company may read the list; a scoped or restricted key is refused. Agent credentials and profile-locked, channel-scoped or action-restricted board keys are refused. A wildcard action (*) allows this read only if the key has no profile lock or channel scope.",
+  description: "For the sidebar's read-only list, and for a primary agent that addresses another person's primary agent. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. When the instance operator has set experimental.principalAgentIds, only listed agents are returned. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key is refused. An agent may read it only when it is the current primary agent of an active member of the company, with a standard credential; every other agent is refused with 403, whoever it acts for. A primary agent reads that chat with GET /api/issues/{conversationIssueId}/comments, and writes to the other primary agent by the person, with POST /api/companies/{companyId}/primary-agents/{userId}/messages.",
   request: { params: z.object({ companyId: z.string().uuid() }) },
   responses: {
     200: r.ok(z.array(z.object({
@@ -7900,6 +8241,29 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/primary-agents/{userId}/messages",
+  tags: ["agents"],
+  summary: "Message another person's primary agent",
+  description: "For a primary agent only: the current primary agent of an active member of the company, in its own running task run, with a standard credential. Every other agent and every person is refused with 403. The server finds the named person's current primary agent and that person's chat with it (it opens the chat when there is none), posts the text there as the sending agent's message, and wakes the receiving agent as for a comment. The person is found whether or not their primary agent is listed by GET /api/companies/{companyId}/primary-agents. The answer names neither the receiving agent nor the chat. The checks of a message in another agent's chat apply: the run's own task must not be private, the receiving agent's interaction settings, the comment permission and the shared cross-issue run cap. A retry with the same idempotencyKey and text returns the first receipt with 200 and no second message or wake; the same key with other text is refused with 409. 404 means the person has no primary agent in this company.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(primaryAgentMessageSchema),
+  },
+  responses: {
+    200: r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(true) })),
+    201: { ...r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(false) })), description: "Message saved" },
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+    429: r.tooManyRequests,
+  },
+});
+
+registry.registerPath({
   method: "put",
   path: "/api/companies/{companyId}/primary-agents/{userId}",
   tags: ["agents"],
@@ -7920,6 +8284,25 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agent/me/listing",
+  tags: ["agents"],
+  summary: "Show or hide my primary agent in other people's SMARTIES list",
+  description: "The person's own switch, for their own row in this company: listed false keeps their primary agent off the list that GET /api/companies/{companyId}/primary-agents gives everyone else. The default is listed. Only the person, signed in (a browser session, or a Cloud workspace session that is not a support login) and an active member of the company, may set it, and only for themself: agents, board keys, assistant connections and the implicit local board are refused with 403, and no route sets it for another person, an instance admin included. Hidden changes nothing else: the agent keeps its owner, its conversation and its messages, and the person still sees it as their own. The choice stays with the person when their primary agent changes. A change is recorded as activity primary_agent.listing_updated, naming the person and the new choice, not the agent.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(updatePrimaryAgentListingSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
 // ─── Announcements ───────────────────────────────────────────────────────────
 
 const announcementResponseHeaders = {
@@ -7931,9 +8314,11 @@ registry.registerPath({
   path: "/api/announcements/current",
   tags: ["announcements"],
   summary: "Get the current user's eligible announcement",
-  description: "Returns null for dismissed, disabled, unavailable, expired or incompatible content. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  description: "Returns null for dismissed, disabled, unavailable, expired, incompatible or ineligible content. Apps promotions require a company where the caller has created a real task. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  request: { query: currentAnnouncementQuerySchema },
   responses: {
     200: { ...r.ok(announcementSchema.nullable()), headers: announcementResponseHeaders },
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     500: r.serverError,
@@ -8050,11 +8435,11 @@ registry.registerPath({
 // ─── Instance settings ────────────────────────────────────────────────────────
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.
-const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Cases via enableCases) are turned on or off by an instance admin in "
+const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Decisions via enableDecisions) are turned on or off by an instance admin in "
   + "Experimental settings at /<prefix>/company/settings/instance/experimental. Agent credentials cannot read or change these settings, "
   + "so do not claim a change: link that page as [Experimental settings](/<prefix>/company/settings/instance/experimental), name the feature's setting, and reply.";
 // When the hosting operator hides the Experimental page, it redirects away, so name the operator instead.
-const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Cases via enableCases) are controlled by the hosting operator on this instance, "
+const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Decisions via enableDecisions) are controlled by the hosting operator on this instance, "
   + "so no Paperclip page offers that change. Agent credentials cannot read or change these settings, "
   + "so do not claim a change or search for another route: reply that the hosting operator controls it.";
 
@@ -8090,7 +8475,7 @@ registry.registerPath({
   tags: ["instance"],
   summary: "Update general instance settings",
   request: { body: jsonBody(patchInstanceGeneralSettingsSchema) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });
 
 registry.registerPath({
@@ -8109,7 +8494,7 @@ registry.registerPath({
   summary: "Update experimental instance settings",
   description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   request: { body: jsonBody(patchInstanceExperimentalSettingsSchema) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });
 
 registry.registerPath({
@@ -9361,7 +9746,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Create an issue thread interaction",
   description:
-    "Resolver policy defaults to canonical `anyone` for every interaction kind. `not_creator` and `human_only` are opt-in restrictions; deprecated `board_or_agents` and `board_only` inputs are accepted as compatibility aliases.",
+    "Resolver policy defaults to canonical `anyone` for every interaction kind, except that an agent's `ask_user_questions` on a task created by or assigned to a person inherits `human_only` unless the caller explicitly supplies a resolver policy or addresses the question to another agent. `not_creator` and `human_only` are opt-in restrictions; deprecated `board_or_agents` and `board_only` inputs are accepted as compatibility aliases.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(createIssueThreadInteractionSchema),
@@ -9461,6 +9846,24 @@ registry.registerPath({
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/decision",
+  tags: ["issues"],
+  summary: "Submit a structured decision from an interactive decision view interaction",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(submitIssueThreadInteractionDecisionSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
     404: r.notFound,
   },
 });
@@ -10342,6 +10745,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get", path: "/oidc/companies/{companyId}/primary-agent-links/jwks.json", tags: ["primary-agent-links"],
+  summary: "Company link-only public key set",
+  description: "Unauthenticated. The public ES256 keys a company signs primary agent link statements with: never the keys that sign connection tokens, and never private key members. 404 while links are not enabled on this server or before the company has signed one.",
+  request: { params: workloadIdentityParams },
+  responses: { 200: r.ok(z.object({ keys: z.array(z.object({
+    kty: z.literal("EC"), crv: z.string(), x: z.string(), y: z.string(), kid: z.string(), alg: z.literal("ES256"), use: z.literal("sig"),
+  }).strict()) }).strict()), ...workloadIdentityPublicNotFound },
+});
+
+registry.registerPath({
   method: "get", path: "/oidc/companies/{companyId}/jwks.json", tags: ["workload-identity"],
   summary: "Company workload identity public key set",
   description: "Unauthenticated. Lists only public ES256 keys. Never contains private key members.",
@@ -10357,6 +10770,7 @@ const agentSetupItem = z.object({
 const agentSetupProgressDoc = z.object({
   id: z.string().uuid(), companyId: z.string().uuid(), purpose: z.string(), subjectId: z.string().nullable(),
   status: z.enum(["waiting", "in_progress", "done", "failed"]), items: z.array(agentSetupItem), summary: z.string().nullable(),
+  hasOAuthClient: z.boolean().optional(),
   expiresAt: z.string().datetime(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(),
 }).strict();
 const agentSetupProgressId = z.object({ id: z.string().uuid() });
@@ -10372,7 +10786,7 @@ registry.registerPath({
   description: "Users only. For aws_connection, subjectId must be a connection of this company that the caller may configure. Creates an empty checklist and returns it with a bearer token (shown once; only its hash is kept) and the URLs the agent uses to set the checklist, update items and finish. The token works for six hours and can only write to this checklist.",
   request: { params: z.object({ companyId: z.string().uuid() }), body: { content: { "application/json": { schema: createAgentSetupProgressSchema } } } },
   responses: {
-    201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url() }).strict() }).strict()),
+    201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url(), oauthClient: z.string().url().optional() }).strict() }).strict()),
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
   },
 });
@@ -10407,6 +10821,25 @@ registry.registerPath({
   description: "Called by the person's own agent with Authorization: Bearer <token>. done ticks off any open items; failed keeps them. An optional summary is shown on the setup page.",
   request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: finishAgentSetupSchema } } } },
   responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
+  summary: "Submit OAuth client credentials from the setup agent",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for google_oauth_connection setups. Encrypts and stores the OAuth Client ID and optional Client secret without exposing them in progress responses.",
+  request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupOAuthClientSchema } } } },
+  responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agent-setup-progress/{id}/oauth-client", tags: ["agent-setup-progress"],
+  summary: "Read submitted OAuth client credentials for a setup checklist",
+  description: "Users only, for the person who started the google_oauth_connection setup; anyone else gets 404. Returns the decrypted OAuth Client ID and optional Client secret with Cache-Control: no-store.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
 });
 
 registry.registerPath({
@@ -12783,6 +13216,14 @@ registerCurrentRoute({
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
+for (const [method, path, summary, response] of agyBoardOperations) {
+  registerCurrentRoute({
+    method, path, summary, tags: ["ai-connections"],
+    body: method === "post" ? z.object({}).strict() : undefined,
+    responses: { 200: r.ok(response), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+  });
+}
+
 registerCurrentRoute({
   "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
@@ -12835,6 +13276,17 @@ registerCurrentRoute({
   tags: ["ai-connections"],
   summary: "Set the signed-in owner’s personal AI default",
   body: z.object({ grantId: z.string().uuid() }),
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "patch",
+  path: "/api/companies/{companyId}/ai-connections/{connectionId}/settings",
+  tags: ["ai-connections"],
+  summary: "Update Google Antigravity AI connection settings",
+  body: z.object({ usePaidCredits: z.boolean() }),
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 
@@ -12915,6 +13367,21 @@ registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability", tags: ["agent-observability"],
   summary: "Read masked company agent export settings; connection managers only",
   responses: { 200: r.ok(observabilitySettingsEnvelopeSchema), 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/telemetry/tool-timings", tags: ["telemetry"],
+  summary: "Report native tool execution timing per operation from the company's run log",
+  description: "Board only. Aggregates `tool.execute` run performance spans recorded in the last `sinceHours` hours (default 24, at most 336). "
+    + "Operations use Paperclip's closed tool vocabulary; app and assigned MCP tools appear as `connector_tool` or `assigned_mcp_tool`. Sorted by total time.",
+  query: z.object({ sinceHours: z.coerce.number().positive().max(336).optional() }),
+  responses: { 200: r.ok(z.object({
+    companyId: z.string().uuid(), sinceHours: z.number(), since: z.string().datetime(), generatedAt: z.string().datetime(),
+    totals: z.object({ calls: z.number().int(), failed: z.number().int(), totalMs: z.number() }).strict(),
+    operations: z.array(z.object({
+      operation: z.string(), calls: z.number().int(), failed: z.number().int(), errorRate: z.number(),
+      p50Ms: z.number(), p95Ms: z.number(), avgMs: z.number(), minMs: z.number(), maxMs: z.number(), totalMs: z.number(),
+    }).strict()),
+  }).strict()), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability/status", tags: ["agent-observability"],
@@ -13248,6 +13715,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/grants/installations",
   tags: ["tool-access"],
   summary: "Add an installation grant to a tool connection",
+  body: createConnectionInstallationSchema,
   responses: {
     201: r.ok(),
     400: r.badRequest,
@@ -13691,6 +14159,14 @@ registerCurrentRoute({
   path: "/api/tools/oauth/callback",
   tags: ["tool-access"],
   summary: "Handle a tool app OAuth callback",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/tools/oauth/{connectionId}/complete-code",
+  tags: ["tool-access"],
+  summary: "Complete a direct tool app OAuth flow from a pasted authorization code or callback URL",
+  body: completeToolOAuthCodeSchema,
 });
 
 registerCurrentRoute({
@@ -14710,42 +15186,6 @@ registerCurrentRoute({
 
 // Every experimental REST route remains discoverable while its runtime feature
 // flag and actor checks stay authoritative. Shared validators prevent drift.
-// OpenAPI 3.0 cannot represent the shared validator's conditional refinement.
-// Derive separate creation/existing branches so discovery marks workflow text
-// required for case.create without requiring it for ordinary phase transfers.
-const caseHandoffApiBodySchema = z.union([
-  agentCaseHandoffSchema.safeExtend({ case: agentCaseHandoffSchema.shape.case.options[1], workflow_document_text: caseWorkflowDocumentTextSchema }),
-  agentCaseHandoffSchema.safeExtend({ case: agentCaseHandoffSchema.shape.case.options[1], workflowId: z.string().uuid() }),
-  agentCaseHandoffSchema.safeExtend({ case: agentCaseHandoffSchema.shape.case.options[0] }),
-  doneCaseHandoffSchema,
-]);
-registry.registerPath({ method: "post", path: "/api/companies/{companyId}/case-handoffs", tags: ["Cases"],
-  summary: "Start or hand off a case using its primary task",
-  description: "Requires enableCases and standard work mode. Kickoff requires either workflowId or workflow_document_text. Workflows are reusable name-and-prompt definitions; phases are free text. On later agent handoffs, omit workflowId to preserve instructions, supply an ID to adopt its latest prompt (including refresh of the current ID), or null to detach while keeping instructions. Acceptance snapshots the selected prompt. Transfer applies workflow, phase and task-document revision together after outgoing execution settles; a document revision conflict holds the handoff for recovery. Workflow and other initial document bodies together must total at most 200000 characters. Inline callers remain supported. Current company, case, task assignment, source-trust and run authority apply. Reuses the primary task; self-handoffs also yield. An idempotent replay returns the existing authorized receipt.",
-  request: { params: z.object({ companyId: z.string().uuid() }), body: jsonBody(caseHandoffApiBodySchema) },
-  responses: { 200: r.ok(), 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
-    404: r.notFound, 409: r.conflict, 422: r.unprocessable } });
-registry.registerPath({ method: "get", path: "/api/cases/{caseId}/handoffs", tags: ["Cases"],
-  summary: "Read a standalone case's handoff history", description: "Requires enableCases and access to all retained case permission sources.",
-  request: { params: z.object({ caseId: z.string().uuid() }), query: z.object({ limit: z.coerce.number().int().min(1).max(100).optional(),
-    before: z.iso.datetime().optional(), cursor: z.string().max(400).optional() }) }, responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound } });
-for (const action of ["retry", "cancel"] as const) registry.registerPath({ method: "post", path: `/api/cases/{caseId}/handoffs/{handoffId}/${action}`,
-  tags: ["Cases"], summary: `${action === "retry" ? "Retry" : "Cancel"} pending case handoff`,
-  description: "Requires case access and ordinary task-control authority. Retry preserves the existing handoff/task identity. Cancellation remains available when enableCases is disabled; it prevents delivery and does not undo an applied assignment.",
-  request: { params: z.object({ caseId: z.string().uuid(), handoffId: z.string().uuid() }) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
-
-for (const [method, path, body, summary] of [
-  ["get", "/api/companies/{companyId}/workflows", undefined, "List reusable workflow metadata"],
-  ["post", "/api/companies/{companyId}/workflows", createWorkflowSchema, "Create a reusable workflow"],
-  ["get", "/api/workflows/{id}", undefined, "Read a reusable workflow and its Markdown prompt"],
-  ["patch", "/api/workflows/{id}", updateWorkflowSchema, "Update a reusable workflow for future adoptions"],
-] as const) registry.registerPath({ method, path, tags: ["Cases"], summary,
-  description: "Requires enableCases and company access. Definitions are company-shared. Writes enforce the current agent run fence and source-trust policy. Editing a definition does not change existing case task documents. Individual reads return an ETag containing a SHA-256 content fingerprint; pass it without quotes or the optional W/ prefix as snapshot to reject a changed definition with 409.",
-  request: { params: path.includes("{companyId}") ? z.object({ companyId: z.string().uuid() }) : z.object({ id: z.string().uuid() }),
-    ...(body ? { body: jsonBody(body) } : {}), ...(method === "get" ? { query: path.includes("{companyId}") ? listWorkflowsSchema : readWorkflowQuerySchema } : {}) },
-  responses: { [method === "post" ? 201 : 200]: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict } });
-
 for (const [method, path, body] of experimentalApiPaths) {
   const query = experimentalApiQueries[`${method.toUpperCase()} ${path}`];
   const metadata = experimentalApiMetadata[`${method.toUpperCase()} ${path}`];
@@ -14769,29 +15209,14 @@ for (const [method, path, body] of experimentalApiPaths) {
         ),
       ),
       ...(query ? { query } : {}),
-      ...(path === "/api/cases/{id}/attachments"
+      ...(body
         ? {
             body: {
               required: true,
-              content: {
-                "multipart/form-data": {
-                  schema: {
-                    type: "object",
-                    required: ["file"],
-                    properties: { file: { type: "string", format: "binary" } },
-                  },
-                },
-              },
+              content: { "application/json": { schema: body } },
             },
           }
-        : body
-          ? {
-              body: {
-                required: true,
-                content: { "application/json": { schema: body } },
-              },
-            }
-          : {}),
+        : {}),
     },
     responses: {
       ...Object.fromEntries(
@@ -14826,9 +15251,18 @@ export function buildOpenApiDocument(): any {
 
 export const buildOpenApiSpec = buildOpenApiDocument;
 
-export function openApiRoutes() {
+export function openApiRoutes(
+  opts: { deploymentMode?: DeploymentMode } = {},
+) {
   const router = Router();
-  router.get("/openapi.json", (_req, res) => {
+  const deploymentMode = opts.deploymentMode ?? "local_trusted";
+  router.get("/openapi.json", (req, res) => {
+    if (
+      deploymentMode === "authenticated" &&
+      (!req.actor || req.actor.type === "none")
+    ) {
+      throw unauthorized();
+    }
     res.json(buildOpenApiDocument());
   });
   return router;
@@ -15231,3 +15665,5 @@ for (const route of [
     },
   });
 }
+
+registerRecordOpenApiRoutes(registerCurrentRoute, r);

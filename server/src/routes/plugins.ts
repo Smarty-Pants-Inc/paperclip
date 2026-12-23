@@ -19,12 +19,15 @@
  * @see doc/plugins/PLUGIN_SPEC.md for the full plugin specification
  */
 
+import { assertNotSupportSession, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-constants";
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
 import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
 import { authorizationService } from "../services/authorization.js";
+import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -1107,6 +1110,9 @@ export function pluginRoutes(
       res.status(403).json({ error: scopeError });
       return;
     }
+    // A tool runs with the named run's context, so a support session may only
+    // name a run whose content it may read. An agent only ever names its own.
+    if (req.actor.type === "board") await assertSupportSessionMayReadRun(db, req.actor, { id: runContext.runId, companyId: runContext.companyId });
 
     if (req.actor.type === "agent" && toolGatewayDeps) {
       try {
@@ -1123,6 +1129,7 @@ export function pluginRoutes(
         });
         res.json(result);
       } catch (err) {
+        if (respondToHostCallRefusal(req, res, err, true)) return;
         if (err instanceof ToolGatewayHttpError) {
           res.status(err.status).json({ error: err.message, reasonCode: err.reasonCode, ...err.details });
           return;
@@ -1152,6 +1159,7 @@ export function pluginRoutes(
       );
       res.json(result);
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err, true)) return;
       const message = err instanceof Error ? err.message : String(err);
 
       // Distinguish between "worker not running" (502) and other errors (500)
@@ -1284,6 +1292,7 @@ export function pluginRoutes(
           version: updated?.version ?? existingPlugin.version,
           source: isLocalPath ? "local_path" : "npm",
         });
+        clearDeclaredAgentSlotActivationsCache();
         publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: existingPlugin.id, action: "installed" } });
         res.json(updated);
       } else {
@@ -1402,23 +1411,23 @@ export function pluginRoutes(
   }
 
   /**
-   * A worker action or data call that failed because Core refused one of its host calls for this person (the
-   * primary-agent rule): answer 403, not a worker fault, and log the failure content-free (status, route and a type
+   * A worker action or data call that failed because Core refused one of its host calls for this person by
+   * policy: answer 403, not a worker fault, and log the failure content-free (status, route and a type
    * marker; no request body, parameters text or refusal wording). Returns whether it answered.
    */
-  function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
-    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
+  function respondToHostCallRefusal(req: Request, res: Response, err: unknown, operatorOnly = false): boolean {
+    const refusal = readHostCallPolicyRefusal(err);
+    if (!refusal || (operatorOnly && refusal !== "settings_operator_managed")) return false;
     (res as any).__errorContext = {
-      error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
+      error: { name: "PluginHostCallRefused", message: refusal },
       method: req.method,
       url: req.originalUrl,
       reqBody: "[REDACTED]",
       reqParams: req.params,
     };
-    const body: PluginBridgeErrorResponse = {
-      code: "ACCESS_DENIED",
-      message: "Only the owner of that primary agent or an instance admin can do this.",
-    };
+    const body: PluginBridgeErrorResponse = refusal === "settings_operator_managed"
+      ? { code: refusal, message: "This action is disabled by the hosting operator." }
+      : { code: "ACCESS_DENIED", message: "Only the owner of that primary agent or an instance admin can do this." };
     res.status(403).json(body);
     return true;
   }
@@ -1854,6 +1863,7 @@ export function pluginRoutes(
    */
   router.get("/plugins/:pluginId/bridge/stream/:channel", async (req, res) => {
     assertBoardOrgAccess(req);
+    assertNotSupportSession(req.actor);
 
     if (!bridgeDeps?.streamBus) {
       res.status(501).json({ error: "Plugin stream bridge is not enabled" });
@@ -1996,7 +2006,10 @@ export function pluginRoutes(
         method: req.method,
         path: requestPath,
         params: match.params,
-        query: normalizeQuery(req.query),
+        // The board page's operator token authenticates the socket; it never reaches plugin code.
+        query: normalizeQuery(Object.fromEntries(
+          Object.entries(req.query).filter(([key]) => key !== LOCAL_OPERATOR_SOCKET_PARAM),
+        ) as typeof req.query),
         body: requestBody,
         actor: {
           actorType: actor.actorType,
@@ -2032,6 +2045,7 @@ export function pluginRoutes(
         res.status(status).json(result.body ?? null);
       }
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err, true)) return;
       const status = typeof (err as { status?: unknown }).status === "number"
         ? (err as { status: number }).status
         : err instanceof JsonRpcCallError && (
@@ -2111,6 +2125,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         purge,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "uninstalled" } });
       res.json(result);
     } catch (err) {
@@ -2147,6 +2162,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         version: result?.version ?? plugin.version,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "enabled" } });
       res.json(result);
     } catch (err) {
@@ -2188,6 +2204,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         reason: reason ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "disabled" } });
       res.json(result);
     } catch (err) {
@@ -2367,6 +2384,7 @@ export function pluginRoutes(
         version: result?.version ?? plugin.version,
         targetVersion: version ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "upgraded" } });
       res.json(result);
     } catch (err) {

@@ -26,9 +26,7 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   if (!row || !isLivePiRun(row.run) || row.agent.lifecycleState !== "pausing") return false;
   // pauseCause survives Resume removing the holds while the pause is stopping.
   // Current holds also fence a budget/company hold added after that snapshot.
-  const cause = row.agent.lifecycleOperation?.pauseCause;
-  if (cause?.holds.length !== 1 || cause.holds[0] !== "manual" || cause.companyPauseReason !== null ||
-      row.agent.lifecycleHolds.some(hold => hold !== "manual")) return false;
+  if (!manualOnly(row.agent)) return false;
   return stopPauseTurn(db, row.run);
 }
 
@@ -111,6 +109,14 @@ async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Pr
   }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} = ${JSON.stringify(saved)}::jsonb`, onlyAfterGrace
     ? sql`now() - (${mark}->>'requestedAt')::timestamptz >= ${`${PAUSE_TURN_INTERRUPT_MS} milliseconds`}::interval` : undefined))
     .returning({ id: heartbeatRuns.id });
+  // The owning controller has already interrupted this turn. A different controller has no local
+  // session to interrupt; falling through to cancel here would cut off the owner's settlement.
+  const stop = parseObject(run.resultJson?.personStop);
+  const interrupt = parseObject(stop.interrupt);
+  if (interrupt.state === "acknowledged" && typeof interrupt.turnId === "string") {
+    const active = await readActiveNativeTurn(db, run.companyId, runId);
+    if (!active || active === interrupt.turnId) return true;
+  }
   if (await finishing()) return true;
   const saved = run.resultJson?.pauseTurnStop;
   if (saved) return (await clearMark(saved, true)).length === 0;
@@ -169,7 +175,10 @@ const personCommentSql = (waiting: SQL) => and(waiting,
   sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
   sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
   sql`jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object'`,
-  sql`coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null`,
+  // A person's answer to the agent's own question is kept as a message is. Its wake can name no comment: it stays bound to the message its card took
+  // up without presenting it again (question-response-delivery.ts).
+  sql`(coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null
+    or coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%')`,
 )!;
 const personSavedCommentSql = personCommentSql(and(eq(agentWakeupRequests.status, "deferred_issue_execution"), personWaitingWakeSql)!);
 /** The same comment while it is still queued, or already saved. */
@@ -219,6 +228,21 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
     // A Stop-held answer keeps its own hold: the lifted pause never sends it, only its person's Send or Continue.
     notStopHeldAnswer,
     agentsOwnTaskSql);
+  // A person's answer to the agent's own question whose own run, queued and never started, this pause's stop cancelled: nothing of it reached
+  // the agent, so its wake waits again, as a person's message still queued at the pause does. Cancelled after this pause began, on a task the
+  // agent is assigned, and its run never started.
+  const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), eq(agentWakeupRequests.status, "cancelled"),
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%'`, eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${agentWakeupRequests.companyId} and stopped.id = ${agentWakeupRequests.runId}
+      and stopped.status = 'cancelled' and stopped.started_at is null)`,
+    sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.pausedAt} is not null
+      and ${agentWakeupRequests.finishedAt} >= ${agents.pausedAt})`,
+    sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+      and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+      and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
+  // Waiting again (queued, no run), it is saved below as a person's waiting message is.
+  await tx.update(agentWakeupRequests).set({ status: "queued", runId: null, finishedAt: null, error: null, updatedAt: new Date() })
+    .where(and(answerStoppedBeforeItsRun, or(ordinaryCompanyPauseSql, otherTemporaryPauseSql)));
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
     .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))
     .orderBy(asc(agentWakeupRequests.id)).for("update");
@@ -263,42 +287,82 @@ function stopsForOrdinaryCompanyPause(agent: PausingAgent, stop: StopInvocationO
     && cause.companyPauseReason == null && (agent.lifecycleHolds ?? []).every(hold => hold === "company_paused");
 }
 
+export function manualOnly(agent: Pick<PausingAgent, "lifecycleOperation"> & { lifecycleHolds?: readonly string[] }) {
+  const cause = agent.lifecycleOperation?.pauseCause;
+  return cause?.holds.length === 1 && cause.holds[0] === "manual" && cause.companyPauseReason === null &&
+    (agent.lifecycleHolds ?? []).every(hold => hold === "manual");
+}
+
 /** Queued and never started: no start, controller, process or execution stage. */
 function neverStarted(run: QueuedRun) {
   return run.status === "queued" && !run.startedAt && !run.controllerBootId && !run.controllerLeaseExpiresAt
     && run.processPid == null && !run.executionStage;
 }
 
+/** The lifecycle stamp and the cancellation pass must agree: a kept comment is not
+ * work stopped by this pause. Older promotions can prove the same link from the
+ * stopped run's provider handback instead of the promotion's predecessor id. */
+export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
+  and heartbeat_runs.started_at is null and heartbeat_runs.controller_boot_id is null
+  and heartbeat_runs.controller_lease_expires_at is null and heartbeat_runs.process_pid is null
+  and heartbeat_runs.execution_stage is null
+  and not exists (select 1 from environment_leases l where l.company_id = heartbeat_runs.company_id and l.heartbeat_run_id = heartbeat_runs.id)
+  and exists (select 1 from agent_wakeup_requests w
+    join issues task on task.company_id = w.company_id and task.execution_run_id = w.run_id and task.assignee_agent_id = w.agent_id
+    join issue_comments message on message.company_id = task.company_id and message.issue_id = task.id
+    join heartbeat_runs prior on prior.company_id = task.company_id and prior.native_issue_id = task.id and prior.agent_id = w.agent_id
+    where w.company_id = heartbeat_runs.company_id and w.agent_id = heartbeat_runs.agent_id
+      and w.run_id = heartbeat_runs.id and w.id = heartbeat_runs.wakeup_request_id
+      and w.status = 'queued' and w.reason = 'issue_execution_promoted' and w.requested_by_actor_type = 'user'
+      and task.hidden_at is null and task.status not in ('done', 'cancelled')
+      and message.id::text = heartbeat_runs.context_snapshot->>'wakeCommentId'
+      and message.author_type = 'user' and message.author_user_id = w.requested_by_actor_id and message.deleted_at is null
+      and prior.result_json#>>'{personStop,requestedAt}' is not null
+      and prior.result_json#>>'{personStop,userId}' <> message.author_user_id
+      and (prior.id::text = w.payload->>'promotedAfterPersonStopRunId'
+        or prior.result_json->'personStopReadmitted'->>(message.id::text) = w.id::text))`;
+
 /**
- * The queued runs an ordinary company pause's own stop keeps: never started, with no environment lease, of the agent
- * that pause stops. Dispatch refuses them while the agent is paused, and the agent's ready step starts
- * them again (`resumeQueuedRunsForAgent`). A run admitted just before the pause committed is one of them.
+ * An ordinary company pause keeps unstarted runs. A manual pause keeps only another person's promoted
+ * message after Stop. Neither takes a leased run. The ready step dispatches the same run on Resume.
  */
-async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions): Promise<Set<string>> {
-  if (!stop.preservePauseDeferred) return new Set();
+async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions, direct = false): Promise<Set<string>> {
+  if (!direct && !stop.preservePauseDeferred) return new Set();
   const candidates = runs.filter(neverStarted);
   if (!candidates.length) return new Set();
   const pausing = await db.select({ id: agents.id, lifecycleState: agents.lifecycleState, lifecycleHolds: agents.lifecycleHolds,
     lifecycleOperation: agents.lifecycleOperation }).from(agents)
     .where(inArray(agents.id, [...new Set(candidates.map(run => run.agentId))]));
   const stopping = new Set(pausing.filter(agent => stopsForOrdinaryCompanyPause(agent, stop)).map(agent => agent.id));
-  const kept = candidates.filter(run => stopping.has(run.agentId));
+  const manual = new Set(pausing.filter(agent => {
+    // The worker can finish before the route begins its own sweep. The operation is gone then.
+    if (direct && agent.lifecycleState === "paused") return agent.lifecycleHolds.length === 1 && agent.lifecycleHolds[0] === "manual";
+    return agent.lifecycleState === "pausing" && manualOnly(agent) &&
+      (direct || (agent.lifecycleOperation?.id && stop.trigger === `lifecycle:${agent.lifecycleOperation.id}`));
+  }).map(agent => agent.id));
+  const check = candidates.filter(run => manual.has(run.agentId));
+  const promoted = check.length ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), manualPauseKeepsComment)) : [];
+  const held = new Set(promoted.map(run => run.id));
+  if (!stopping.size) return held; // The manual predicate already checked for a lease.
+  const kept = candidates.filter(run => stopping.has(run.agentId) || held.has(run.id));
   if (!kept.length) return new Set();
   const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
     .where(inArray(environmentLeases.heartbeatRunId, kept.map(run => run.id)))).map(row => row.runId));
   return new Set(kept.filter(run => !leased.has(run.id)).map(run => run.id));
 }
 
-/** True leaves this run queued instead of cancelling it, for the lifecycle stop of its agent's own ordinary company pause. */
-export async function keepQueuedRunForCompanyPause(db: Db, runId: string, reason: string, stop: StopInvocationOptions = {}): Promise<boolean> {
-  if (reason !== AGENT_LIFECYCLE_STOP_REASON || !stop.preservePauseDeferred) return false;
+/** The route and the lifecycle worker must agree on which queued runs to leave in place. */
+export async function keepQueuedRunForPause(db: Db, runId: string, reason: string, stop: StopInvocationOptions = {}): Promise<boolean> {
+  const direct = reason === AGENT_PAUSE_STOP_REASON;
+  if (!direct && (reason !== AGENT_LIFECYCLE_STOP_REASON || !stop.preservePauseDeferred)) return false;
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-  return Boolean(run) && (await queuedRunsKeptForCompanyPause(db, [run!], stop)).has(runId);
+  return Boolean(run) && (await queuedRunsKeptForPause(db, [run!], stop, direct)).has(runId);
 }
 
-/** The runs a stop waits for, without the queued runs this stop, an ordinary company pause's own, keeps. */
+/** The runs a lifecycle stop waits for, without the queued runs this stop keeps. */
 export async function withoutQueuedRunsKeptForCompanyPause<T extends QueuedRun>(db: Db, runs: T[], stop: StopInvocationOptions = {}): Promise<T[]> {
-  const kept = await queuedRunsKeptForCompanyPause(db, runs, stop);
+  const kept = await queuedRunsKeptForPause(db, runs, stop);
   return kept.size ? runs.filter(run => !kept.has(run.id)) : runs;
 }
 

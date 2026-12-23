@@ -16,6 +16,8 @@ packages:
 # Keep in sync with package.json#pnpm.patchedDependencies. Newer pnpm
 # versions read patch configuration only from the workspace manifest.
 patchedDependencies:
+  "@grpc/grpc-js@1.14.5": patches/@grpc__grpc-js@1.14.5.patch
+  "@photon-ai/advanced-imessage@2.2.0": patches/@photon-ai__advanced-imessage@2.2.0.patch
   postgres@3.4.9: patches/postgres@3.4.9.patch
   drizzle-orm@0.45.2: patches/drizzle-orm@0.45.2.patch
   embedded-postgres@18.1.0-beta.16: patches/embedded-postgres@18.1.0-beta.16.patch
@@ -33,7 +35,7 @@ patchedDependencies:
 # Agent CLIs share the current runtime used by the native provider pack.
 # pnpm patches change package files, but overrides control dependency resolution.
 overrides:
-  "@agentclientprotocol/codex-acp@1.6.2>@openai/codex": "0.170.0"
+  "@agentclientprotocol/codex-acp@1.6.2>@openai/codex": "0.177.4"
   "@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk": "0.3.328"
   rollup: ">=4.59.0"
   react: "^19.2.8"
@@ -54,6 +56,8 @@ overrides:
   # lockfile refresh's release-age check; widen them once newer ones qualify.
   "body-parser@>=2.0.0 <2.4.0": "^2.4.0"
   "follow-redirects@<1.16.2": "^1.16.2"
+  # Remove after 2026-12-21 02:15Z, when global-agent 4.1.11 qualifies for the three-day release-age policy.
+  global-agent: "4.1.10"
   "undici@>=6.0.0 <6.29.1": "^6.29.1"
   "undici@>=7.0.0 <7.30.1": "^7.30.1"
   "undici@>=8.0.0 <8.12.2": "^8.12.2"
@@ -72,3 +76,6 @@ overrides:
   "ip-address@>=10.0.0 <10.7.4": "^10.7.4"
   "qs@>=6.0.0 <6.16.1": "6.17.1"
   "ws@>=8.0.0 <9.0.0": "8.23.1"
+  "@azure/msal-node@<7.1.0": "^7.1.0"
+  "form-data@>=4.0.0 <4.0.6": "^4.0.6"
+  "better-auth>drizzle-kit": "-"

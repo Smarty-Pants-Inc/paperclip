@@ -51,7 +51,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
   const awsJobs = Object.values(full.jobs).reduce((sum, lane) => sum + lane.total, 0);
   const hostedJobs = Object.values(full.jobs).reduce((sum, lane) => sum + (lane.hosted_total ?? lane.total), 0);
   assert.equal(awsJobs, 72);
-  assert.equal(hostedJobs, 33);
+  assert.equal(hostedJobs, 34);
   assert.ok(Buffer.byteLength(JSON.stringify(full)) < 32_768, "dual-profile plan stays compact for GITHUB_OUTPUT/env");
 
   for (const [job, lane] of Object.entries(full.jobs)) {
@@ -95,7 +95,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
     { group: "general-workspaces-a", group_label: "workspaces-a (1/1)", shard_index: 0, shard_count: 1, task: "ci:workspaces-a" },
   ]);
   assert.equal(uiPr.jobs.e2e_shards.selected, 16);
-  assert.equal(uiPr.jobs.e2e_shards.hosted_selected, 4);
+  assert.equal(uiPr.jobs.e2e_shards.hosted_selected, 5);
 
   const futureEntries = Array.from({ length: 10 }, (_, shard_index) => ({
     task: "ci:future", shard_index, shard_count: 10, shard_label: `${shard_index + 1}/10`,
@@ -106,7 +106,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
 
   const summary = planSummary(full);
   assert.match(summary, /28\/28 \(hosted: 12\/12\)/);
-  assert.match(summary, /16\/16 \(hosted: 4\/4\)/);
+  assert.match(summary, /16\/16 \(hosted: 5\/5\)/);
 });
 
 test("a UI component retains browser and build coverage without unrelated server/Rust jobs", () => {
@@ -545,8 +545,24 @@ const r=spawnSync(${JSON.stringify(gitBin)},args,{stdio:'inherit'});process.exit
     const gh = path.join(directory, "gh");
     writeFileSync(gh, `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
-const endpoint = process.argv.find(arg => arg.startsWith('/repos/'));
+const args = process.argv.slice(2);
+const endpoint = args.find(arg => arg.startsWith('/repos/'));
 if (endpoint?.endsWith('/git/ref/heads/master')) console.log('a'.repeat(40));
+else if (args[0] === 'api' && args[1] === 'graphql') {
+  if (process.env.TEST_FETCH_FAILURE === 'true') process.exit(1);
+  const repo = {};
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '-F' && args[i + 1]?.includes('=')) {
+      const [key, expr] = args[i + 1].split('=');
+      const colon = expr.indexOf(':');
+      const ref = expr.slice(0, colon);
+      const file = expr.slice(colon + 1);
+      if (ref !== 'a'.repeat(40)) process.exit(2);
+      repo[key] = { text: fs.readFileSync(path.join(process.env.TEST_TRUSTED_ROOT, file), 'utf8') };
+    }
+  }
+  process.stdout.write(JSON.stringify({ data: { repository: repo } }));
+}
 else if (endpoint?.includes('/contents/')) {
   if (process.env.TEST_FETCH_FAILURE === 'true') process.exit(1);
   const [file, query] = endpoint.split('/contents/')[1].split('?');

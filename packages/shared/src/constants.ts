@@ -240,6 +240,12 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  * users are not limited, and existing deeper trees stay valid.
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
+/**
+ * Parent links to follow from a target when checking whether a comment or
+ * update falls under the run's source task. This covers agent-created children
+ * and leaves room for deeper trees created on the board.
+ */
+export const CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT = 3;
 
 export const SUMMARY_SLOT_SCOPE_KINDS = [
   "project",
@@ -286,6 +292,7 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
   "connection_intent",
   // Server-authored offer to repeat a finished task as a routine
   // (experimental `enableResponsibilities`). Not creatable through the generic
@@ -370,6 +377,15 @@ export function legacyIssueThreadInteractionResolverPolicyAlias(
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
 export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
+export const REQUEST_DECISION_VIEW_MAX_HTML_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_DATA_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT = 24;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES = 1024 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS = 2000;
+export const REQUEST_DECISION_VIEW_MIN_HEIGHT = 160;
+export const REQUEST_DECISION_VIEW_MAX_HEIGHT = 640;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [
   "pending",
@@ -424,6 +440,8 @@ export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
 export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
+/** The private thread of one person's primary agent link half: its origin id is the half's id. */
+export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -441,6 +459,7 @@ export const ISSUE_ORIGIN_KINDS = [
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -851,8 +870,12 @@ export type RoutineRunSource = (typeof ROUTINE_RUN_SOURCES)[number];
 // "import" marks agents parked by a company import (safety default) so the UI
 // can explain the pause and offer a scoped bulk-resume; "system" remains the
 // reason for platform-managed pauses (plugins, built-ins).
-export const PAUSE_REASONS = ["manual", "budget", "system", "company_archived", "import", "setup"] as const;
+export const PAUSE_REASONS = ["manual", "budget", "emergency_stop", "system", "company_archived", "import", "setup"] as const;
 export type PauseReason = (typeof PAUSE_REASONS)[number];
+
+export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
+export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
+export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo
@@ -889,6 +912,7 @@ export const SECRET_PROVIDERS = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "onepassword",
 ] as const;
 export type SecretProvider = (typeof SECRET_PROVIDERS)[number];
 
@@ -1056,11 +1080,30 @@ export type FinanceUnit = (typeof FINANCE_UNITS)[number];
 export const BUDGET_SCOPE_TYPES = ["company", "agent", "project"] as const;
 export type BudgetScopeType = (typeof BUDGET_SCOPE_TYPES)[number];
 
-export const BUDGET_METRICS = ["billed_cents"] as const;
+export const BUDGET_METRICS = ["billed_cents", "attempted_runs"] as const;
 export type BudgetMetric = (typeof BUDGET_METRICS)[number];
 
-export const BUDGET_WINDOW_KINDS = ["calendar_month_utc", "lifetime"] as const;
+export const BUDGET_WINDOW_KINDS = [
+  "calendar_month_utc",
+  "lifetime",
+  "rolling_24h",
+  "rolling_72h",
+  "rolling_7d",
+] as const;
 export type BudgetWindowKind = (typeof BUDGET_WINDOW_KINDS)[number];
+
+export const BUDGET_RUN_ATTEMPT_TRIGGERS = [
+  "manual",
+  "scheduled",
+  "delegated",
+  "webhook",
+  "retried",
+  "pre_lease_failed",
+] as const;
+export type BudgetRunAttemptTrigger = (typeof BUDGET_RUN_ATTEMPT_TRIGGERS)[number];
+
+export const BUDGET_RUN_ATTEMPT_OUTCOMES = ["admitted", "blocked", "pre_lease_failed"] as const;
+export type BudgetRunAttemptOutcome = (typeof BUDGET_RUN_ATTEMPT_OUTCOMES)[number];
 
 export const BUDGET_THRESHOLD_TYPES = ["soft", "hard"] as const;
 export type BudgetThresholdType = (typeof BUDGET_THRESHOLD_TYPES)[number];
@@ -1130,6 +1173,8 @@ export const RUN_STARTUP_STAGES = [
   "getting_ready",
   "starting_environment",
   "preparing_workspace",
+  // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
+  "saving_last_turn",
   "restoring_session",
   "connecting_tools",
   "starting_agent",
@@ -1223,6 +1268,9 @@ export const PERMISSION_KEYS = [
   "tools:use",
   "tools:manage_runtime",
   "inbox:manage",
+  // Fork: read (never change) another person's Mine inbox. Granted as data, never by default; only a
+  // board user grants it. Unscoped (every member) or exactly { userId }; see inbox-read-grant-scope.ts.
+  "inbox:read",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",
@@ -1531,6 +1579,7 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
  */
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
+  "ai.providers.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1701,6 +1750,9 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "globalToolbarButton",
   "appShellOverlay",
   "organizationSwitcher",
+  "companyMembersHeaderAction",
+  "sidebarFooterAction",
+  "sidebarAccountMenuAction",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
@@ -1914,6 +1966,8 @@ export const PLUGIN_EVENT_TYPES = [
   "issue.document.updated",
   "issue.document.deleted",
   "issue.relations.updated",
+  // A recovery action was created for, or handed to, the board or a specific person.
+  "issue.recovery.assigned",
   "issue.checked_out",
   "issue.released",
   "issue.assignment_wakeup_requested",
@@ -1950,5 +2004,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "UNKNOWN",
   /** The person may not do this: Core refused a host call the action or data handler made for them. */
   "ACCESS_DENIED",
+  /** A hidden operator setting refused the action. */
+  "settings_operator_managed",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

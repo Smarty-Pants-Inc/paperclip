@@ -29,6 +29,7 @@ import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteRunnerState } from "./native-runtime/native-session-executor.js";
 import { notFound } from "../errors.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -1082,14 +1083,17 @@ require('node:module').syncBuiltinESMExports();`);
       await db.update(executionWorkspaces).set({ metadata: { ...current.metadata, remoteWorkspace: { ...authority, location: null } } })
         .where(eq(executionWorkspaces.id, reserved.id));
       const files = workspaceFileResourceService(db, undefined, { remoteFiles: createRemoteWorkspaceFiles(db, { loadSavedWorkspace }) });
+      const remainingExtractionScratch = async () =>
+        (await fs.readdir(savedTemp)).filter(entry => !entry.startsWith("pc-workspace-snapshot-cache-"));
       expect(await files.readContent(ids.issue, { workspace: "execution", path: "locked/report.txt" }))
         .toMatchObject({ content: { data: "saved read-only result\n" }, resource: { source: { kind: "saved" } } });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       expect(await files.list(ids.issue, { workspace: "execution", mode: "all" })).toMatchObject({ state: "available" });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       await expect(files.readContent(ids.issue, { workspace: "execution", path: "missing.txt" })).rejects.toMatchObject({ status: 404 });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
     } finally {
+      await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
       if (extraction) {
         await fs.chmod(path.join(extraction.root, "locked"), 0o700).catch(() => undefined);
         await fs.rm(path.dirname(extraction.root), { recursive: true, force: true });
@@ -1566,7 +1570,7 @@ require('node:module').syncBuiltinESMExports();`);
     const abandonedUploads = pending!.metadata!.uploads as Array<{ objectKey: string }>;
     expect(abandonedUploads).toHaveLength(1);
     expect((await storage.headObject(ids.company, abandonedUploads[0]!.objectKey)).exists).toBe(true);
-    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage,
+    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on",
       now: () => new Date(Date.now() + 8 * 86_400_000) });
     await retention.tick();
     expect((await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, pending!.id)))[0]?.status)
@@ -1708,7 +1712,7 @@ require('node:module').syncBuiltinESMExports();`);
       expect(final.generation).toBe(3);
       const staging = path.join(prepared.remoteRoot, ".paperclip-runtime", "workspace-snapshots");
       expect(await fs.readdir(staging)).toContain(olderOperation!.id);
-      const retention = remoteWorkspaceSnapshotRetentionService(db, { storage,
+      const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on",
         now: () => new Date(Date.now() + 8 * 86_400_000) });
       const tick = vi.spyOn(retention, "tick");
       coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
@@ -1768,7 +1772,7 @@ require('node:module').syncBuiltinESMExports();`);
     const [held] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, old!.sourceOperationId));
     expect(held).toMatchObject({ status: "succeeded", metadata: { exportCleanup: { state: "pending" } } });
     if (marker === "untracked") expect(held!.metadata?.saveWork).toMatchObject({ activeIds: [], unknown: true });
-    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => new Date(Date.now() + 8 * 86_400_000) });
+    const retention = remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", now: () => new Date(Date.now() + 8 * 86_400_000) });
     await retention.tick();
     expect((await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, old!.id)))[0]?.status).toBe("superseded");
     expect(await fs.readdir(path.join(prepared.remoteRoot, ".paperclip-runtime", "workspace-snapshots"))).toContain(old!.sourceOperationId);

@@ -1,4 +1,4 @@
-import { sql, type SQL, type AnyColumn } from "drizzle-orm";
+import { and, eq, sql, type SQL, type AnyColumn } from "drizzle-orm";
 import type { PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { nativeAcceptedResultOutlivesProviderFailure } from "./native-provider-failure.js";
@@ -81,6 +81,14 @@ export function nativeEffectiveRunTerminalStateSql(resultJson: AnyColumn | SQL, 
     then ${SETTLED[field]} else ${resultJson}->'terminal'->>${field} end)`;
 }
 
+/** An interrupted turn also ends its run as cancelled, but keeps ordinary queue recovery. */
+export function nativeCancelledTerminalCondition(resultJson: AnyColumn | SQL) {
+  return and(
+    eq(nativeEffectiveRunTerminalStateSql(resultJson), "cancelled"),
+    eq(nativeEffectiveRunTerminalStateSql(resultJson, "turnTerminalState"), "cancelled"),
+  )!;
+}
+
 export function nativeSuccessfulTerminalCondition(resultJson: AnyColumn | SQL) {
   return sql`(${acceptedOutcomeCondition(resultJson)} or ${resultJson}->'terminal' @> ${settledTerminalJson})`;
 }
@@ -93,6 +101,15 @@ export function nativeRetainsWarmSession(input: {
 }) {
   return (input.terminal.runTerminalState === "succeeded" || input.acceptedOutcome !== null)
     && input.continuationKind !== "case_handoff";
+}
+
+/**
+ * A runner session checkpoint whose run ended failed, read at the checkpoint that follows an accepted result. It is the
+ * runner's own terminal, not a stored result: a failed result whose report was accepted keeps the session its turn used,
+ * as run completion saves it, whatever outcome the accepted result settles.
+ */
+export function nativeCheckpointRunFailed(terminal: { runTerminalState?: unknown } | null | undefined): boolean {
+  return terminal?.runTerminalState === "failed";
 }
 
 /** A person's Stop asks whether the run already ended well. Neither read is a stored result: the saved

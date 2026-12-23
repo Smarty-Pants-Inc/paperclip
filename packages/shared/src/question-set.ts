@@ -51,6 +51,66 @@ export function questionSetToAskUserQuestionsPayload(
 }
 
 
+// Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key.
+export const DISABLED_CUSTOM_ANSWER_STORAGE_STAMP =
+  "paperclip.ask_user_questions.v1.disabled-custom-answer" as const;
+
+// Fork: drop customAnswer {enabled: false} for the previous build, write allowOther: false and the stamp for those questions only; a caller's stamp is kept only when it matches.
+/**
+ * Normalize a question interaction payload before it is stored. `enabled: false`
+ * has the same meaning as an omitted custom answer, and older builds only read
+ * `{ enabled: true }` when customAnswer is present. Drop the disabled object,
+ * keep the legacy closed flag explicit, and stamp only those questions so a
+ * read can never mistake an older stored card that is missing a key for closed.
+ */
+export function normalizeAskUserQuestionsPayloadForStorage(
+  payload: AskUserQuestionsPayload,
+): AskUserQuestionsPayload {
+  const hasStamp = payload.disabledCustomAnswerStamp !== undefined;
+  if (!payload.questionSet) {
+    if (!hasStamp) return payload;
+    const { disabledCustomAnswerStamp: _stamp, ...rest } = payload;
+    return rest;
+  }
+  const questionSet = payload.questionSet;
+  const derivedQuestionIds = questionSet.questions
+    .filter((question) => question.customAnswer?.enabled === false)
+    .map((question) => question.id);
+  const incomingStamp = payload.disabledCustomAnswerStamp;
+  const incomingQuestionIds = incomingStamp?.stamp === DISABLED_CUSTOM_ANSWER_STORAGE_STAMP
+    && new Set(incomingStamp.questionIds).size === incomingStamp.questionIds.length
+    && incomingStamp.questionIds.every((questionId) => {
+      const canonical = questionSet.questions.find((question) => question.id === questionId);
+      const legacy = payload.questions.find((question) => question.id === questionId);
+      return canonical !== undefined && canonical.customAnswer === undefined && legacy?.allowOther === false;
+    })
+    ? incomingStamp.questionIds
+    : [];
+  const disabledQuestionIds = derivedQuestionIds.length > 0 ? derivedQuestionIds : incomingQuestionIds;
+  if (disabledQuestionIds.length === 0 && !hasStamp) return payload;
+  if (derivedQuestionIds.length === 0 && incomingQuestionIds.length > 0) return payload;
+  const { disabledCustomAnswerStamp: _stamp, ...base } = payload;
+  if (disabledQuestionIds.length === 0) return base;
+  const disabled = new Set(disabledQuestionIds);
+  return {
+    ...base,
+    questions: base.questions.map((question) =>
+      disabled.has(question.id) ? { ...question, allowOther: false } : question),
+    questionSet: {
+      ...questionSet,
+      questions: questionSet.questions.map((question) => {
+        if (!disabled.has(question.id)) return question;
+        const { customAnswer: _customAnswer, ...rest } = question;
+        return rest;
+      }),
+    },
+    disabledCustomAnswerStamp: {
+      stamp: DISABLED_CUSTOM_ANSWER_STORAGE_STAMP,
+      questionIds: disabledQuestionIds,
+    },
+  };
+}
+
 export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
   return questionSetToAskUserQuestionsPayload({
     schema: "paperclip.question_set.v1",
@@ -62,7 +122,7 @@ export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
       answerMode: "single_select",
       required: true,
       options: [
-        { id: "interview", label: "Interview me about my goals" },
+        { id: "interview", label: "Interview me about my goals", recommended: true },
         { id: "show_capabilities", label: "Tell me what Paperclip can do" },
         { id: "do_task", label: "Help me accomplish a task" },
       ],

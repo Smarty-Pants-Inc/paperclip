@@ -38,6 +38,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -107,6 +108,23 @@ function readPauseSuppressionHoldId(resultJson: Record<string, unknown> | null) 
 const ACTIVE_RUN_STATUSES = ["queued", "running"] as const;
 const DEFAULT_RELEASE_POLICY: IssueTreeHoldReleasePolicy = { strategy: "manual" };
 const MAX_PAUSE_HOLD_ANCESTOR_DEPTH = 100;
+
+function activePauseHoldQuery(db: Db, companyId: string | ReturnType<typeof sql.placeholder>) {
+  return db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+    eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"),
+  )).limit(1);
+}
+
+const activePauseHoldStatement = preparedStatement((db: Db) =>
+  activePauseHoldQuery(db, sql.placeholder("companyId")).prepare("issue_tree_active_pause_hold"),
+);
+
+async function hasActivePauseHold(db: Db, companyId: string) {
+  const rows = supportsPreparedStatements(db)
+    ? await activePauseHoldStatement(db).execute({ companyId })
+    : await activePauseHoldQuery(db, companyId);
+  return rows.length > 0;
+}
 export const ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS: ReadonlySet<string> = new Set([
   "issue_commented",
   "issue_reopened_via_comment",
@@ -622,63 +640,70 @@ export function issueTreeControlService(db: Db) {
     companyId: string,
     issueId: string,
   ): Promise<ActiveIssueTreePauseHoldGate | null> {
-    const activePauseHolds = await db
-      .select({
-        id: issueTreeHolds.id,
-        rootIssueId: issueTreeHolds.rootIssueId,
-        reason: issueTreeHolds.reason,
-        releasePolicy: issueTreeHolds.releasePolicy,
-      })
-      .from(issueTreeHolds)
-      .where(
-        and(
-          eq(issueTreeHolds.companyId, companyId),
-          eq(issueTreeHolds.status, "active"),
-          eq(issueTreeHolds.mode, "pause"),
-        ),
+    const result = await db.execute<{
+      holdId: string;
+      rootIssueId: string;
+      reason: string | null;
+      releasePolicy: IssueTreeHoldReleasePolicy | null;
+    }>(sql`
+      with recursive chain(id, depth, path) as (
+        select ${issueId}::uuid, 1, array[${issueId}::uuid]
+        where exists (
+          select 1
+          from issue_tree_holds hold
+          where hold.company_id = ${companyId}::uuid
+            and hold.status = 'active'
+            and hold.mode = 'pause'
+        )
+        union all
+        select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+        from chain
+        join issues parent
+          on parent.id = chain.id
+         and parent.company_id = ${companyId}::uuid
+        where parent.parent_id is not null
+          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+          and not (parent.parent_id = any(chain.path))
       )
-      .orderBy(asc(issueTreeHolds.createdAt), asc(issueTreeHolds.id));
-    if (activePauseHolds.length === 0) return null;
-
-    const holdByRootIssueId = new Map(activePauseHolds.map((hold) => [hold.rootIssueId, hold]));
-    let currentIssueId: string | null = issueId;
-    const visited = new Set<string>();
-
-    while (
-      currentIssueId
-      && !visited.has(currentIssueId)
-      && visited.size < MAX_PAUSE_HOLD_ANCESTOR_DEPTH
-    ) {
-      visited.add(currentIssueId);
-      const hold = holdByRootIssueId.get(currentIssueId);
-      if (hold) {
-        return {
-          holdId: hold.id,
-          rootIssueId: hold.rootIssueId,
-          issueId,
-          isRoot: hold.rootIssueId === issueId,
-          mode: "pause",
-          reason: hold.reason,
-          releasePolicy: (hold.releasePolicy as IssueTreeHoldReleasePolicy | null) ?? null,
-        };
-      }
-
-      const parent: { parentId: string | null } | null = await db
-        .select({ parentId: issues.parentId })
-        .from(issues)
-        .where(and(eq(issues.id, currentIssueId), eq(issues.companyId, companyId)))
-        .then((rows) => rows[0] ?? null);
-      currentIssueId = parent?.parentId ?? null;
-    }
-
-    return null;
+      select
+        hold.id::text as "holdId",
+        hold.root_issue_id::text as "rootIssueId",
+        hold.reason as "reason",
+        hold.release_policy as "releasePolicy"
+      from chain
+      join issue_tree_holds hold
+        on hold.company_id = ${companyId}::uuid
+       and hold.status = 'active'
+       and hold.mode = 'pause'
+       and hold.root_issue_id = chain.id
+      order by chain.depth asc, hold.created_at desc, hold.id desc
+      limit 1
+    `);
+    const rows = Array.isArray(result)
+      ? result
+      : (result as {
+          rows?: Array<{
+            holdId: string;
+            rootIssueId: string;
+            reason: string | null;
+            releasePolicy: IssueTreeHoldReleasePolicy | null;
+          }>;
+        }).rows ?? [];
+    const hold = rows[0];
+    if (!hold) return null;
+    return {
+      holdId: hold.holdId,
+      rootIssueId: hold.rootIssueId,
+      issueId,
+      isRoot: hold.rootIssueId === issueId,
+      mode: "pause",
+      reason: hold.reason ?? null,
+      releasePolicy: (hold.releasePolicy as IssueTreeHoldReleasePolicy | null) ?? null,
+    };
   }
 
   async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[]): Promise<Set<string>> {
-    if (issueIds.length === 0) return new Set();
-    const [anyHold] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
-      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
-    if (!anyHold) return new Set();
+    if (issueIds.length === 0 || !await hasActivePauseHold(db, companyId)) return new Set();
     const result = await db.execute<{ issueId: string }>(sql`
       with recursive chain(start_id, id, depth, path) as (
         select requested.id, requested.id, 1, array[requested.id]
@@ -697,13 +722,13 @@ export function issueTreeControlService(db: Db) {
     return new Set(rows.map(row => row.issueId));
   }
 
-  /** The nearest active pause hold on each task or any ancestor (the same hold getActivePauseHoldGate finds), in one query. */
-  async function listActivePauseHoldGates(companyId: string, issueIds: string[]): Promise<Map<string, {
+  /** The nearest active pause hold on each task or any ancestor (the same hold getActivePauseHoldGate finds), in one query.
+   * A caller that already read whether the company has any active pause hold passes it as `anyActivePauseHold`
+   * to skip the probe. */
+  async function listActivePauseHoldGates(companyId: string, issueIds: string[], options?: { anyActivePauseHold?: boolean }): Promise<Map<string, {
     holdId: string; rootIssueId: string; reason: string | null }>> {
-    if (issueIds.length === 0) return new Map();
-    const [anyHold] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
-      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
-    if (!anyHold) return new Map();
+    if (issueIds.length === 0 || options?.anyActivePauseHold === false) return new Map();
+    if (options?.anyActivePauseHold === undefined && !await hasActivePauseHold(db, companyId)) return new Map();
     const result = await db.execute<{ issueId: string; holdId: string; rootIssueId: string; reason: string | null }>(sql`
       with recursive chain(start_id, id, depth, path) as (
         select requested.id, requested.id, 1, array[requested.id]
@@ -1312,7 +1337,7 @@ export function issueTreeControlService(db: Db) {
    * must be executable by the same agent, and the claim marker makes the
    * resume happen at most once. Execution blockers are the caller's.
    */
-  async function findOwedPauseResume(companyId: string, issueId: string) {
+  async function findOwedPauseResume(companyId: string, issueId: string, queueWhilePausedForRunId?: string) {
     const [issue] = await db.select({
       status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
     }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
@@ -1365,7 +1390,9 @@ export function issueTreeControlService(db: Db) {
       if (run.status !== "cancelled" && hold?.id !== turnStopHoldId) hold = undefined;
     }
     if (!hold) return null;
-    if (await getActivePauseHoldGate(companyId, issueId)) return null;
+    // The receipt transaction can queue this exact obligation even while the
+    // pause is visible. Only the worker may dispatch it, after checking every hold.
+    if (queueWhilePausedForRunId !== run.id && await getActivePauseHoldGate(companyId, issueId)) return null;
     return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
   }
 

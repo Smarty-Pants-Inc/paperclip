@@ -8,6 +8,14 @@ function completedIngress(a: string): string {
       AND ${a}.result->>'code' IN ('github_webhook_ingress_runtime_superseded', 'github_webhook_recovery_source_changed'))`;
 }
 
+/**
+ * A review request line (kind github_review_request) is a receipt: its review,
+ * wake and check hold their own state. A review sweep claim (kind
+ * github_review_sweep) is settled once its result says whether it started; one
+ * with no result holds while its start may still run, and no longer once the
+ * sweep's 15 minutes of grace have passed, the mark of a server that stopped
+ * between the claim and its result.
+ */
 export function completedGithubAction(a: string): string {
   return `(${a}.kind = 'github_omission_navigation' AND ${a}.status = 'processed' AND ${a}.result IS NULL
       AND ${a}.payload->>'version' = '1' AND ${a}.payload->>'preparedTextSha256' ~ '^[a-f0-9]{64}$'
@@ -24,7 +32,7 @@ export function completedGithubAction(a: string): string {
             OR (publication.state IN ('failed', 'cancelled') AND publication.next_attempt_at IS NULL))))
     OR (${a}.kind = 'github_response_comment' AND ${a}.result->>'final' = 'true'
       AND (${a}.status = 'processed' OR (${a}.status = 'cancelled' AND ${a}.result->>'code'
-        IN ('run_already_answered', 'passive_response_wait', 'response_deleted', 'stale_head'))))
+        IN ('run_already_answered', 'passive_response_wait', 'response_deleted'))))
     OR (${a}.kind = 'github_pr_response_comment' AND ${a}.status = 'processed'
       AND (${a}.result IS NULL OR (${a}.result->>'final' = 'true' AND length(${a}.result->>'id') > 0
         AND length(${a}.result->>'url') > 0))
@@ -36,10 +44,11 @@ export function completedGithubAction(a: string): string {
     OR (${a}.kind = 'github_webhook_ingress' AND (${completedIngress(a)}))
     OR (${a}.kind = 'github_review_check' AND (
       (${a}.status = 'processed' AND (${a}.result->>'state' IN ('manual_required', 'incomplete', 'error')
+        OR ${a}.result->>'code' = 'head_owned_by_other_pr'
         OR (${a}.result->>'code' = 'assessment_owns_check' AND EXISTS (
           SELECT 1 FROM chat_github_reviews review WHERE review.id::text = ${a}.result->>'reviewId'
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id AND review.assessment IS NOT NULL))))
-      OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('connection_changed', 'stale_head', 'pull_closed')
+      OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('connection_changed', 'stale_head')
         AND (${a}.result->>'code' <> 'stale_head' OR NOT EXISTS (
           SELECT 1 FROM chat_github_reviews review JOIN chat_deliveries delivery
             ON delivery.id::text = review.delivery_id AND delivery.endpoint_id = review.endpoint_id
@@ -48,14 +57,22 @@ export function completedGithubAction(a: string): string {
             AND delivery.normalized_event->'githubAutomatic'->'context'->>'deliveryId' = ${a}.payload->'event'->>'deliveryId')))))
     OR (${a}.kind = 'github_review_publication' AND (
       (${a}.status = 'processed' AND (
-        (${a}.payload->>'operation' IN ('comment', 'update_comment', 'formal_review')
+        (${a}.payload->>'operation' IN ('comment', 'update_comment', 'formal_review', 'publish_artifact')
           AND length(${a}.result->>'id') > 0 AND length(${a}.result->>'url') > 0)
         OR (${a}.payload->>'operation' = 'assessment' AND EXISTS (SELECT 1 FROM chat_github_reviews review
           WHERE review.id::text = ${a}.payload->>'reviewId' AND review.id::text = ${a}.result->>'reviewId'
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id
             AND review.assessment IS NOT NULL AND review.check_url = ${a}.result->>'checkUrl'))))
       OR (${a}.status = 'cancelled' AND ${a}.result->>'retryable' = 'false'
-        AND ${a}.result->>'code' IN ('publication_binding_unavailable', 'stale_head', 'authorization_changed'))))
+        AND ${a}.result->>'code' IN ('publication_binding_unavailable', 'stale_head', 'authorization_changed', 'head_owned_by_other_pr'))))
+    OR (${a}.kind = 'github_review_release' AND (${a}.status = 'processed'
+      OR (${a}.status = 'failed' AND ${a}.result->>'retryable' = 'false' AND EXISTS (
+        SELECT 1 FROM chat_github_release_alarms alarm WHERE alarm.endpoint_id = ${a}.endpoint_id
+          AND alarm.alarm_key = ${a}.result->>'alarm'))))
+    OR (${a}.kind = 'github_review_request' AND ${a}.status = 'processed'
+      AND ${a}.provider_action_id = 'github-review-request:' || (${a}.payload->>'deliveryId'))
+    OR (${a}.kind = 'github_review_sweep' AND ${a}.status = 'processed' AND (jsonb_typeof(${a}.result->'started') = 'boolean'
+      OR (${a}.result IS NULL AND ${a}.created_at <= now() - interval '15 minutes')))
     OR (${a}.kind = 'github_webhook_recovery' AND (
       (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('not_eligible_for_recovery', 'source_changed_or_unavailable'))
       OR (${a}.status = 'processed' AND EXISTS (SELECT 1 FROM chat_actions ingress

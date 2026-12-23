@@ -61,7 +61,6 @@ vi.mock("../services/delivery-work-notifications.js", async () => ({
 }));
 
 const {
-  caseHandoffDeliveryServiceFactoryMock,
   completionSweepMock,
   createAppMock,
   createBetterAuthInstanceMock,
@@ -80,11 +79,6 @@ const {
   resolveHeartbeatSchedulingSuppressionMock,
   routineServiceFactoryMock,
 } = vi.hoisted(() => {
-  const caseHandoffDeliveryServiceMock = {
-    hasPending: vi.fn(async () => false),
-    sweepPending: vi.fn(async (_signal?: AbortSignal) => undefined),
-  };
-  const caseHandoffDeliveryServiceFactoryMock = vi.fn(() => caseHandoffDeliveryServiceMock);
   const completionSweepMock = vi.fn(async () => undefined);
   const deliveryWorkRegisterMock = vi.fn((_queue: string, task: {
     retryMs?: number;
@@ -276,7 +270,6 @@ const {
   const loadConfigMock = vi.fn();
 
   return {
-    caseHandoffDeliveryServiceFactoryMock,
     completionSweepMock,
     createAppMock,
     createBetterAuthInstanceMock,
@@ -340,7 +333,8 @@ function buildTestConfig(overrides: Record<string, unknown> = {}) {
   };
 }
 
-vi.mock("node:http", () => ({
+vi.mock("node:http", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:http")>()),
   createServer: vi.fn(() => fakeServer),
 }));
 
@@ -447,6 +441,10 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
+  recordExistingCredentialDestinations: vi.fn(async () => ({
+    recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},
+  })),
   backfillLegacyToolOAuthTokens: vi.fn(async () => ({
     scannedConnections: 0,
     migratedConnections: 0,
@@ -554,12 +552,6 @@ vi.mock("../services/index.js", () => ({
 vi.mock("../services/chat-completion-delivery.js", () => ({
   CHAT_COMPLETION_WAKE_REASON: "chat_task_completed",
   chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock }),
-}));
-
-// Only startup registration belongs here; real handoff persistence, authority,
-// and provider settlement are covered by the database-backed workflow suites.
-vi.mock("../services/case-handoff-delivery.js", () => ({
-  caseHandoffDeliveryService: caseHandoffDeliveryServiceFactoryMock,
 }));
 
 vi.mock("../services/connection-intent-delivery.js", () => ({

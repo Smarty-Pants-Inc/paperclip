@@ -28,6 +28,12 @@ const githubReviewPolicyObject = z
     // Retired setting. Policies saved before it was removed still carry it, so it is accepted
     // and then dropped by dropRetiredReviewPolicyKeys: it is never stored or acted on.
     returnFailuresToRegisteredTask: z.boolean().optional(),
+    checkName: z
+      .string()
+      .trim()
+      .max(100)
+      .refine((value) => !/[\r\n]/.test(value), "Check name must be a single line.")
+      .optional(),
     reviewDrafts: z.boolean(),
     reviewBotAuthors: z.boolean(),
     includeAuthors: shortList,
@@ -37,7 +43,7 @@ const githubReviewPolicyObject = z
     requiredLabels: shortList,
     excludedLabels: shortList,
     ignoredPaths: shortList,
-    instructions: z.string().max(24000),
+    instructions: z.string().max(60000),
     prompts,
     findingCategories: shortList,
     minimumCommentSeverity: z.enum(["info", "warning", "error"]),

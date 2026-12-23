@@ -1,7 +1,9 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
-import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -22,7 +24,8 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
     status: heartbeatRuns.status,
     result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
-    context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')`,
+    context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds',
+      'interactionId', ${heartbeatRuns.contextSnapshot}->'interactionId', 'sourceCommentId', ${heartbeatRuns.contextSnapshot}->'sourceCommentId')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
       and (select e.payload->'remoteRunnerRecovery' @> '{"stage":"process_verification","reason":"process_not_running","runnerLifecycle":"connecting"}' from heartbeat_run_events e where e.run_id = heartbeat_runs.id and e.event_type = 'native.remote_runner_recovery_failed' order by e.seq desc limit 1)
       and not exists (select 1 from heartbeat_run_events e where e.run_id = heartbeat_runs.id and (e.event_type like 'turn.%' or e.event_type like 'tool.%')))`,
@@ -50,6 +53,11 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   const ids = systemCut ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
     ...acknowledged,
+    // A card's answer run owes the message its card took up (its source) and what it carried, though it presents neither as new input.
+    ...(typeof source.context.interactionId === "string" ? [
+      ...queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }),
+      ...(typeof source.context.sourceCommentId === "string" ? [source.context.sourceCommentId] : []),
+    ] : []),
     ...(inherited.runId === source.id && inherited.sessionId === source.sessionId && Array.isArray(inherited.commentIds)
       ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [])]);
   const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
@@ -134,31 +142,63 @@ export async function foldWaitingRetriesIntoRecordedContinuation(tx: Db, input: 
   if (record) await foldWaitingRetriesIntoContinuation(tx, input);
 }
 
-export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null };
+/** Assignment and admission take the same issue lock. Retire the old assignee's undelivered
+ * crash decision here, including coalesced work, before a new assignment can take the lock. */
+export async function invalidateReassignedCrash(tx: Db, companyId: string, issueId: string, agentId: string) {
+  const retired = await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+    || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"reassigned"}'::jsonb` })
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`))
+    .returning({ id: issueRecoveryActions.id });
+  for (const row of retired) await settleCoalescedFreshContinuationHolds(tx, { companyId, primaryId: row.id, delivery: "invalidated" });
+}
+
+export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
+  /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
+  sessionKept: boolean; requireSameSession?: true };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
-export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string }): Promise<UndeliveredContinuation | null> {
+export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
   const [record] = await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    eq(issueRecoveryActions.status, "resolved"),
+    eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), eq(issueRecoveryActions.status, "resolved"),
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`))
     .orderBy(desc(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`)).limit(1).for("update");
   if (!record) return null;
-  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown } | undefined;
+  // A person can still send a message or press Retry after parking a task. The old
+  // system continuation no longer supplies the lineage or policy for that request.
+  if (requiresCrashResume(record.evidence)) {
+    const [task] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion,
+      lastStatusDecisionId: issues.lastStatusDecisionId }).from(issues).where(and(eq(issues.companyId, input.companyId),
+      eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
+    if (!task || !crashDecisionCurrent(task, record.evidence)) return null;
+  }
+  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; preTurnWriter?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
+  if (requiresCrashResume(record.evidence)) {
+    if (!await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
+  } else if (!restartOwnsKeep(record.evidence) && freshContinuationKeepsSession(record.evidence) && !samePreTurnWriter(fresh.preTurnWriter,
+    await preTurnRetrySession(tx, { ...input, runId: sourceRunId }, true))) return null;
   const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`),
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
-  return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null };
+  return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
+    sessionKept: freshContinuationKeepsSession(record.evidence),
+    ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
 
 export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {
-  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId, forceFreshSession: true,
+  // A continuation that keeps the task's session adds no fresh-session request; the wake's own request (a person's
+  // reset) stays as it was.
+  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId,
+    ...(continuation.sessionKept ? {} : { forceFreshSession: true }),
     ...(typeof context.previousRunId === "string" ? {} : { previousRunId: continuation.sourceRunId }),
     ...(continuation.isolation === "fresh_isolated_workspace" ? { freshContinuationIsolation: continuation.recoveryActionId } : {}) };
 }
@@ -167,12 +207,15 @@ export function undeliveredContinuationContext(continuation: UndeliveredContinua
 export async function deliverContinuationAsRun(tx: Db, input: { companyId: string; issueId: string; runId: string;
   continuation: UndeliveredContinuation }) {
   const { continuation } = input;
-  await tx.update(heartbeatRuns).set({ retryOfRunId: continuation.sourceRunId })
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
-  await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+  const [run] = await tx.update(heartbeatRuns).set({ retryOfRunId: continuation.sourceRunId })
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).returning({ agentId: heartbeatRuns.agentId });
+  if (!run) throw new Error("continuation_delivery_run_missing");
+  const [delivered] = await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
     continuationDelivery: "delivered", continuationRunId: input.runId, continuationDeliveredByPersonRun: true })}::jsonb` })
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, continuation.recoveryActionId),
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`));
+      eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.returnOwnerAgentId, run.agentId),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`)).returning({ id: issueRecoveryActions.id });
+  if (!delivered) throw new Error("continuation_delivery_owner_changed");
   await settleCoalescedFreshContinuationHolds(tx, { companyId: input.companyId, primaryId: continuation.recoveryActionId,
     delivery: "delivered", continuationRunId: input.runId });
   await foldWaitingRetriesIntoContinuation(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId,

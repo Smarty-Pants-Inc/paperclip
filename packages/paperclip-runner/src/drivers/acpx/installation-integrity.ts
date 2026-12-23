@@ -1,5 +1,5 @@
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES, ACPX_PRIVATE_SNAPSHOT_ENV, createAcpxPrivateSnapshot, type AcpxPrivateSnapshot } from "./private-snapshot.js";
-import { createNativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
+import { createNativeAcpxDistributionSnapshot, createNativeLaunch, type NativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 export type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 import { createHash } from "node:crypto";
 import { executableDigestCache, type ExecutableFileIdentity } from "../../executable-digest-cache.js";
@@ -84,13 +84,13 @@ const QUALIFIED_CLAUDE_DARWIN_RUNTIMES = {
 
 const QUALIFIED_CODEX_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@openai/codex",
-  runtimePackageVersion: "0.170.0",
+  runtimePackageVersion: "0.177.4",
   packageName: "@openai/codex-linux-x64",
-  packageVersion: "0.170.0-linux-x64",
-  dependencyDeclaration: "npm:@openai/codex@0.170.0-linux-x64",
+  packageVersion: "0.177.4-linux-x64",
+  dependencyDeclaration: "npm:@openai/codex@0.177.4-linux-x64",
   relativeExecutable: "vendor/x86_64-unknown-linux-musl/bin/codex",
   executableDigest:
-    "sha256:880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971",
+    "sha256:3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
   environmentVariable: "CODEX_PATH",
 });
 
@@ -505,6 +505,7 @@ export interface VerifiedAcpxInstallation {
  */
 export async function verifyNativeAcpxInstallation(
   input: NativeAcpxDistributionInput,
+  options?: { resolveExtraArguments?: () => readonly string[] },
 ): Promise<VerifiedAcpxInstallation> {
   const declaration: NativeAcpxDistributionInput = Object.freeze({
     ...input, fixedArguments: Object.freeze([...input.fixedArguments]),
@@ -514,28 +515,53 @@ export async function verifyNativeAcpxInstallation(
     commandDigest: `sha256:${declaration.expectedClosureSha256}`,
     agentServerPackageJsonPath: declaration.manifestPath,
     agentRuntimePackageJsonPath: null,
-    async openCommand(options?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
-      const native = await createNativeAcpxDistributionSnapshot(declaration, entries, options?.signal);
-      const lease = commandLease(
-        native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
-        native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],
-        null, null, native.snapshot,
-      );
-      return {
-        spawn(args = [], options = {}, lifetime) {
-          if (args.length !== 0) throw new Error("Native ACPX distribution accepts only its fixed profile arguments");
-          return lease.spawn([], { ...options, env: {
-            ...(options.env ?? process.env),
-            PAPERCLIP_ACPX_NATIVE_GUARDED: lifetime === undefined ? "0" : "1",
-          } }, lifetime);
-        },
-        close: () => lease.close(),
-      };
+    async openCommand(open?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
+      const extraArgs = options?.resolveExtraArguments ? options.resolveExtraArguments() : [];
+      if (!Array.isArray(extraArgs) || extraArgs.length > 64 || extraArgs.some(arg => typeof arg !== "string" || arg.length > 16_384 || arg.includes("\0"))) {
+        throw new Error("Native ACPX launch arguments are invalid");
+      }
+      const effectiveDeclaration = extraArgs.length > 0
+        ? Object.freeze({ ...declaration, fixedArguments: Object.freeze([...declaration.fixedArguments, ...extraArgs]) })
+        : declaration;
+      const native = await createNativeAcpxDistributionSnapshot(effectiveDeclaration, entries, open?.signal);
+      return nativeCommandLease(native);
     },
   });
 }
 
+/** Execute an operator-installed single binary in place. The native bootstrap
+ * rehashes its exact descriptor before spawn and keeps the usual lifetime fences. */
+export async function openInstalledNativeCommand(
+  path: string, sha256: string, size: number, fixedArguments: readonly string[],
+): Promise<VerifiedAcpxCommandLease> {
+  const executable = basename(path);
+  const args = Object.freeze([...fixedArguments]);
+  const command = nativeCommandLease(await createNativeLaunch({ executable, fixedArguments: args },
+    [{ path: executable, sha256, size, executable: true }], dirname(path)));
+  return Object.freeze({ ...command, fixedArguments: args });
+}
+
+function nativeCommandLease(native: NativeAcpxDistributionSnapshot): VerifiedAcpxCommandLease {
+  const lease = commandLease(
+    native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
+    native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],
+    null, null, native.snapshot,
+  );
+  return {
+    spawn(args = [], options = {}, lifetime) {
+      if (args.length !== 0) throw new Error("Native ACPX distribution accepts only its fixed profile arguments");
+      return lease.spawn([], { ...options, env: {
+        ...(options.env ?? process.env),
+        PAPERCLIP_ACPX_NATIVE_GUARDED: lifetime === undefined ? "0" : "1",
+      } }, lifetime);
+    },
+    close: () => lease.close(),
+  };
+}
+
 export interface VerifiedAcpxCommandLease {
+  /** Exact arguments sealed into an installed native command, if available. */
+  readonly fixedArguments?: readonly string[];
   /**
    * Launch with a Linux descriptor-backed entry identity. Callers must not
    * admit a provider that requires its mutable installation pathname; that
@@ -1246,21 +1272,49 @@ export async function openVerifiedRuntimeExecutable(
     let position = 0;
     if (digest === null) {
       const hash = createHash("sha256");
-      const buffer = Buffer.alloc(1024 * 1024);
+      const totalSize = Number(before.size);
+      const chunkSize = Math.min(4 * 1024 * 1024, Math.max(1, totalSize));
+      let currentBuffer = Buffer.allocUnsafe(chunkSize);
+      let nextBuffer = totalSize > chunkSize ? Buffer.allocUnsafe(chunkSize) : null;
       try {
-        while (position < Number(before.size)) {
-          const { bytesRead } = await handle.read(
-            buffer,
-            0,
-            Math.min(buffer.length, Number(before.size) - position),
-            position,
-          );
-          if (bytesRead === 0) break;
-          hash.update(buffer.subarray(0, bytesRead));
-          position += bytesRead;
+        let readResult = await handle.read(
+          currentBuffer,
+          0,
+          Math.min(chunkSize, totalSize),
+          0,
+        );
+        while (position < totalSize) {
+          if (readResult.bytesRead === 0) break;
+          const bytesRead = readResult.bytesRead;
+          const nextPosition = position + bytesRead;
+          const hasMore = nextPosition < totalSize;
+          const nextReadPromise = hasMore && nextBuffer !== null
+            ? handle.read(
+                nextBuffer,
+                0,
+                Math.min(chunkSize, totalSize - nextPosition),
+                nextPosition,
+              )
+            : null;
+          hash.update(currentBuffer.subarray(0, bytesRead));
+          position = nextPosition;
+          if (nextReadPromise !== null) {
+            readResult = await nextReadPromise;
+            const swapped = currentBuffer;
+            currentBuffer = nextBuffer!;
+            nextBuffer = swapped;
+          } else if (hasMore) {
+            readResult = await handle.read(
+              currentBuffer,
+              0,
+              Math.min(chunkSize, totalSize - position),
+              position,
+            );
+          }
         }
       } finally {
-        buffer.fill(0);
+        currentBuffer.fill(0);
+        nextBuffer?.fill(0);
       }
       digest = `sha256:${hash.digest("hex")}`;
     }
@@ -2044,7 +2098,10 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false): string {
     "} finally { fs.closeSync(moduleFd); }",
     "});",
     "} });",
-    "import(target).catch((error) => { console.error(error); process.exitCode = 1; });",
+    // A failed import prints the error as before, then one refusal line that carries only the error's code (a closed
+    // set of characters, never the error's text), and exits. Literal values only: this source is compiled into a
+    // self-contained launcher.
+    'import(target).catch((error) => { try{fs.writeSync(2,(error instanceof Error&&error.stack?error.stack:String(error))+"\\n");}catch{} const code=typeof error?.code==="string"&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)?error.code:"ERR_ACPX_BOOTSTRAP_FAILED"; try{fs.writeSync(2,"PAPERCLIP_ACPX_BOOTSTRAP_REFUSAL "+JSON.stringify({code})+"\\n");}catch{} process.exit(1); });',
   ].join("");
 }
 

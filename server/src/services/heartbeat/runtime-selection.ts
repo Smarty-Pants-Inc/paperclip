@@ -1,4 +1,9 @@
-import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
+import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
+import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
@@ -20,6 +25,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { isConversation } from "../agent-conversations.js";
 import { renewLegacyControllerLease } from "../legacy-controller-lease.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
 import { resolveWarmProviderSelection } from "../native-runtime/native-warm-capability.js";
@@ -28,9 +34,9 @@ import {
   readNativeReviewAssignmentContext,
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
-import type { CaseExecutionContext } from "../case-context.js";
-import { projectHumanInteractionResponse, type buildExecutionContinuation } from "../execution-continuation.js";
+import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -39,9 +45,11 @@ import type { Db } from "@paperclipai/db";
 import { agentHarnessType, CHAT_PROVIDERS } from "@paperclipai/shared";
 import {
   type agents,
+  type executionWorkspaces,
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
+  issues,
   issueThreadInteractions,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -54,6 +62,7 @@ import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
+  piRuntimePromptRefreshMatches,
   buildNativeRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
@@ -97,14 +106,110 @@ import { buildPlanReviewContext } from "../plan-review-context.js";
 import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
+import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
+import { failRefusedWakeAnswers } from "../question-response-delivery.js";
+import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & Parameters<typeof buildNativeExecutionInput>[0]["issue"];
+
+/**
+ * The digest of the brief a kept session holds, as a run's full opening prints it: the task's brief as task-context
+ * renders it without the wake's comments (paperclipTaskBriefSha256), the sections runtime selection adds to it
+ * (worktree, repositories, secret names), and the task's own fields the wake prints (title, description, status,
+ * priority, work mode). Versioned: a digest of another version never matches. Without a recorded brief the digest
+ * matches nothing (fail closed).
+ */
+export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown; wakeDecisions?: unknown;
+  wakeOutcomes?: unknown }) {
+  const brief = readNonEmptyString(input.brief);
+  if (!brief) return `unproven:${randomUUID()}`;
+  const issue = parseObject(input.wakeIssue);
+  const field = (key: string) => issue[key] ?? null;
+  // People's decisions on the task's questions and confirmations (the wake's verified human responses): one made
+  // between two turns may wake no one, and only the full framing renders every decision, so a new or changed one
+  // changes the digest.
+  const decisions = (Array.isArray(input.wakeDecisions) ? input.wakeDecisions : []).map((entry) => {
+    const decision = parseObject(entry);
+    return { id: decision.id ?? null, status: decision.status ?? null, resolvedAt: decision.resolvedAt ?? null, result: decision.result ?? null };
+  }).sort((left, right) => String(left.id).localeCompare(String(right.id)));
+  // Every other card's outcome the full framing renders (the wake's interaction outcomes): an item verdict, a
+  // cancelled or expired card, a child's review. One that changed between two turns may wake no one either.
+  const outcomes = (Array.isArray(input.wakeOutcomes) ? input.wakeOutcomes : []).map((entry) => {
+    const outcome = parseObject(entry);
+    return { id: outcome.id ?? null, kind: outcome.kind ?? null, status: outcome.status ?? null, result: outcome.result ?? null };
+  }).sort((left, right) => String(left.id).localeCompare(String(right.id)));
+  return "v3:" + createHash("sha256").update(JSON.stringify({ brief, sections: input.sections, issue: {
+    title: field("title"), description: field("description"), descriptionTruncated: field("descriptionTruncated"),
+    status: field("status"), priority: field("priority"), workMode: field("workMode"),
+  }, ...(decisions.length ? { decisions } : {}), ...(outcomes.length ? { outcomes } : {}) })).digest("hex");
+}
+
+/**
+ * The assignment digest a run records as the brief its session now holds: its own when it submits the task's opening
+ * (whole, or compact only when the digest is unchanged); a session control run's predecessor's, which it only carries,
+ * and only when that predecessor submitted a turn.
+ */
+export function nativeAssignmentDigestToRecord(input: {
+  context: unknown;
+  assignmentDigest: string;
+  previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null;
+}) {
+  if (!submitsNoTaskOpening(input.context)) return input.assignmentDigest;
+  return input.previous?.submitted
+    ? readNonEmptyString(parseObject(input.previous.run.runnerProfileJson).nativeDeliveredAssignmentDigest) : null;
+}
+
+/** Whether a run's turn was accepted by its session (an autonomous turn.started alone proves no submission). */
+export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyId: string }) {
+  const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    eq(heartbeatRunEvents.eventType, "turn.accepted"))).limit(1);
+  return !!turn;
+}
+
+/**
+ * The previous turn a kept native session's next opening is measured against: its run, the task brief it carries
+ * (the saved canonical brief for external chat, whose native inputs use a neutral title), and whether that run
+ * delivered no brief at all (a session control run prepares the task but submits only the control).
+ * Only an unchanged assignment keeps it: the compact turn carries events, not the brief, so a run whose recorded
+ * assignment digest differs from the current one, or that recorded none or submitted no turn, gets none (the full
+ * framing).
+ */
+export function previousNativeTurn(
+  previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
+  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean },
+) {
+  const recordedDigest = readNonEmptyString(parseObject(previousNativeRun.runnerProfileJson).nativeDeliveredAssignmentDigest);
+  if (!input.previousSubmitted || !recordedDigest || recordedDigest !== input.assignmentDigest) return null;
+  try {
+    const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
+    const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
+    const deliveredNoBrief = submitsNoTaskOpening(previousNativeRun.contextSnapshot);
+    // A session control run submitted none of its wake's review configurations either.
+    const githubReviewConfigurationKeys = deliveredNoBrief ? undefined : previousWake?.githubReviewConfigurations.map((config) => config.key);
+    if (input.currentExternalChat || previousWake?.externalChatProvider) {
+      // External native inputs use a neutral task title. Compare the saved canonical brief so old provider text is
+      // not repeated as a change, while genuine edits still arrive.
+      const savedIssue = parseObject(parseObject(previousNativeRun.contextSnapshot).paperclipIssue);
+      if (savedIssue.id !== input.issueId || typeof savedIssue.title !== "string" ||
+        (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
+      return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description as string | null },
+        githubReviewConfigurationKeys, nativeExecutionInput: previousInput, deliveredNoBrief };
+    }
+    return { runId: previousNativeRun.id, task: previousInput.task, githubReviewConfigurationKeys, nativeExecutionInput: previousInput,
+      deliveredNoBrief };
+  } catch {
+    // An invalid prior snapshot must use the fresh bootstrap.
+    return null;
+  }
+}
 
 export interface NativeLifecycleTelemetry {
   provider: string;
@@ -125,6 +230,7 @@ export interface HeartbeatRuntimeSelectionInput {
     safeWakeComments: Parameters<typeof nativeCompletionRequestsWithSources>[0];
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
+    providerExcerpts?: ProviderExcerpts;
     acceptedPlanContinuationWake: boolean;
   };
   session: {
@@ -136,11 +242,24 @@ export interface HeartbeatRuntimeSelectionInput {
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
+    /** Fork: the keep rule kept the saved session, whatever its settings (conversation-keep-rule.fork.ts). */
+    settingsKept?: boolean;
+    /** Fork: the one line that tells the kept conversation what changed, when something did. */
+    settingsNotice?: string | null;
+    /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
+    connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
+    authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
+      connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
+      connectionAvailability?: ConnectionAvailability;
+      skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+    }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
   workspace: {
-    persistedExecutionWorkspace: { id: string; companyId?: string; metadata?: Record<string, unknown> | null } | null;
+    persistedExecutionWorkspace: Pick<typeof executionWorkspaces.$inferSelect,
+      "id" | "companyId" | "mode" | "strategyType" | "providerType" | "metadata"> | null;
     executionWorkspace: Omit<Parameters<typeof buildNativeExecutionInput>[0]["workspace"], "id">;
     executionTarget: Parameters<typeof prepareNativeWorkspaceSync>[0]["target"];
     activeEnvironmentLease: (Pick<Parameters<typeof prepareNativeWorkspaceSync>[0], "lease"> & {
@@ -162,7 +281,10 @@ export interface HeartbeatRuntimeSelectionInput {
     agentIdentity: { keyId: string } | undefined;
     issueAssigneeOverrides: { adapterConfig: Record<string, unknown> | null } | null;
     resolvedConfig: Record<string, unknown>;
-    managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
+    // Selection receives an acquired runtime. Only configuration can accept a prefetch.
+    managedAiRuntime: Omit<Awaited<ReturnType<typeof prepareManagedAiRuntime>>, "isCurrentForHandoff"> | undefined;
+    codeModeEnabled?: boolean;
+    preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
   trace: { providerTraceRequested: boolean; providerTraceCapture: { metadata: { id: string } } | null };
@@ -183,8 +305,18 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
+  piLegacyMcpDigest?: string;
+  /** The checkpoint selection's verified change in available connections or notice composition. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
+  /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
+  allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
+  /** Fork: the checkpoint selection's authorization for any change of settings. */
+  allowPiSettingsChange?: boolean;
+  /** Fork, memory only: every value registered for the task's runs, as read to mask the provider's input. */
+  registeredTaskValues?: readonly string[];
 };
 
 export interface NativeSandboxLifecycle {
@@ -285,8 +417,26 @@ export async function postNativeModelFallbackWarning(input: {
   });
 }
 
+function unwrapSettled<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
+
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function worktreeGuidance(workspace: HeartbeatRuntimeSelectionInput["workspace"]["persistedExecutionWorkspace"]): string | null {
+  if (workspace?.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree") return null;
+  const canChangeBranch = workspace.providerType === "plugin" && !isPinnedPluginWorkspaceBranch(workspace.metadata);
+  return [
+    "## Task workspace",
+    "Your working directory is already an isolated Git worktree for this task. Use it directly for dependency installs, edits, tests, and commits. Preserve existing changes.",
+    canChangeBranch
+      ? "You can switch or rename branches here. End each turn on a named branch."
+      : "Keep the assigned branch checked out.",
+    "Create another worktree or clone only if you need multiple revisions checked out at once.",
+  ].join("\n");
 }
 
 function resolveRuntimeLifecyclePolicy(input: HeartbeatRuntimeSelectionInput): NativeLifecyclePolicy | null {
@@ -323,6 +473,20 @@ export async function prepareAndSelectHeartbeatRuntime(
   },
 ): Promise<HeartbeatRuntimeSelectionResult> {
   const nativeLifecyclePolicy = resolveRuntimeLifecyclePolicy(input);
+  if (input.nativeRuntimeResolution.kind === "native") {
+    const preparedInstructionsPromise = preparation.measure("instructions", () =>
+      preparation.prepareInstructions(nativeLifecyclePolicy),
+    );
+    preparedInstructionsPromise.catch(() => {});
+    try {
+      return await preparation.measure("runtime_selection", () => selectHeartbeatRuntime(db, {
+        ...input,
+        config: { ...input.config, nativeLifecyclePolicy, preparedInstructionsPromise },
+      }));
+    } finally {
+      await preparedInstructionsPromise.catch(() => {});
+    }
+  }
   const prepared = await preparation.measure("instructions", () => preparation.prepareInstructions(nativeLifecyclePolicy));
   return preparation.measure("runtime_selection", () => selectHeartbeatRuntime(db, {
     ...input,
@@ -330,15 +494,41 @@ export async function prepareAndSelectHeartbeatRuntime(
   }));
 }
 
+/**
+ * Ours: a selection that refuses what it would send (an id or a key that holds a registered value) sends nothing, so the
+ * answers this run was woken to carry (its wake-fallback deliveries) were not sent either. They fail, bounded, and the
+ * person is told once (question-response-delivery.ts), rather than the answer being lost with no word. The refusal stands.
+ */
 export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
+  try {
+    return await selectHeartbeatRuntimeOnce(db, input);
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    // An id that holds a value fails only the carried answers whose own card holds it (withheld-answers.ts); values that
+    // cannot be checked at all leave every carried answer unsent.
+    if (code === PROVIDER_INPUT_ID_HOLDS_VALUE) {
+      await failRefusedCarriedAnswers(db, { companyId: input.agent.companyId, runId: input.run.id });
+    } else if (PROVIDER_INPUT_NOT_SENT_CODES.includes(code)) {
+      await failRefusedWakeAnswers(db, { companyId: input.agent.companyId, runId: input.run.id, errorCode: code });
+    }
+    throw error;
+  }
+}
+
+async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
   const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
   const { issueContext, context, acceptedPlanContinuationWake } = input.task;
   // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
   // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
   // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
-  // answers keep their text, and ids and revision receipts are not text a value can match.
-  const maskForProvider = await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
+  // answers keep their text, and ids and revision receipts are not text a value can match. Only a native run with a task
+  // sends them to a model (every use is in the native branch below, after its eligibility checks), so only that run reads
+  // the registries; any other run keeps them as they are and reads nothing here, as before this mask.
+  const providerExcerpts = input.task.providerExcerpts ?? new WeakMap();
+  const maskForProvider = nativeRuntimeResolution.kind === "native" && input.task.issueRef
+    ? await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef.id, runId: run.id, providerExcerpts })
+    : Object.assign(<T>(value: T): T => value, { values: [] as string[] });
   const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
     executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
     safeWakeCommentContext: input.task.safeWakeCommentContext, paperclipWakePayload: input.task.paperclipWakePayload,
@@ -392,8 +582,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let nativeExecution: NativeExecutionInput | null = null;
   // Delivered continuation messages per built task prompt, reported by the builder.
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
+  const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
+  let piLegacyMcpDigest: string | undefined;
+  let allowPiConnectionNotice: ReadonlyArray<ConnectionReplay> | undefined;
+  let allowPiInstructionRecovery: boolean | undefined;
+  let allowPiSkillRecovery: boolean | undefined;
+  let allowPiSettingsRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -417,10 +614,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? persistedNativeExecutionInput.binding.executionWorkspaceId
         : persistedExecutionWorkspace?.id ?? run.id;
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
-    const nativeReview = nativeReviewContext ? await measureRunPhase("runtime_selection.review", () => getNativeReviewAssignment(db, {
-      companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id,
-      contextSnapshot: nativeReviewContext,
-    })) : null;
+    const nativeReview = nativeReviewContext
+      ? await measureRunPhase("runtime_selection.review", () => getNativeReviewAssignment(db, {
+          companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id,
+          contextSnapshot: nativeReviewContext,
+        }))
+      : null;
     if (nativeReviewContext && !nativeReview) throw new Error("native_review_assignment_no_longer_available");
     const nativeReviewRequest = nativeReview
       ? buildNativeReviewRequest({
@@ -428,20 +627,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           summary: nativeReview.interaction.summary,
           payload: nativeReview.interaction.payload,
         })
-      : null;
-    const persistedContract = run.completionContractId
-      ? await measureRunPhase("runtime_selection.contract_read", () => db
-          .select()
-          .from(completionContracts)
-          .where(
-            and(
-              eq(completionContracts.id, run.completionContractId!),
-              eq(completionContracts.companyId, agent.companyId),
-              eq(completionContracts.issueId, issueRef.id),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null))
       : null;
     // Only a server-verified human resolution may supply a current answer
     // reference. Tool/agent results and generated summaries stay evidence.
@@ -505,135 +690,343 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
       return { requests: requests.length > 0 ? requests : undefined, sources };
     })();
+    const effectiveLifecyclePolicy = input.config.nativeLifecyclePolicy ?? resolveRuntimeLifecyclePolicy(input)!;
+    if (
+      effectiveLifecyclePolicy.mode === "warm" &&
+      executionTarget?.kind === "remote" &&
+      executionTarget.transport === "sandbox" &&
+      (executionTarget.reusableLeaseConfigured !== true ||
+        executionTarget.effectiveCapabilities?.reusableLeases !== true)
+    ) {
+      throw new Error("runner_warm_environment_requires_reusable_lease");
+    }
     // Rebuilding a default contract is not a change in user direction.
     // In particular, an upgraded checkpoint may have an intentionally
     // authored contract and no continuation envelope yet.
-    const completionContract =
-      persistedContract && persistedNativeExecutionInput
-        ? {
+    const loadCompletionContract = async () => {
+      if (run.completionContractId && persistedNativeExecutionInput) {
+        const persistedContract = await measureRunPhase("runtime_selection.contract_read", () => db
+          .select()
+          .from(completionContracts)
+          .where(
+            and(
+              eq(completionContracts.id, run.completionContractId!),
+              eq(completionContracts.companyId, agent.companyId),
+              eq(completionContracts.issueId, issueRef.id),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null));
+        if (persistedContract) {
+          return {
             row: persistedContract,
             contract: persistedContract.contractJson as never,
-          }
-        : await measureRunPhase("runtime_selection.contract_ensure", () => ensureNativeCompletionContract({
+          };
+        }
+      }
+      return measureRunPhase("runtime_selection.contract_ensure", () => ensureNativeCompletionContract({
+        db,
+        companyId: agent.companyId,
+        issue: issueRef,
+        actorId: agent.id,
+        immediateRequest:
+          nativeReviewRequest ?? (currentHumanResponseId
+            ? null
+            : executionContinuation?.objective ?? safeWakeCommentContext?.body ?? null),
+        immediateRequestSource: nativeImmediateObjectiveSource({
+          issueId: issueRef.id,
+          objectiveSource: executionContinuation?.objectiveSource,
+          excluded: Boolean(nativeReviewRequest || currentHumanResponseId),
+        }),
+        humanResponseId: currentHumanResponseId,
+        immediateRequests: immediateCompletion.requests,
+        immediateRequestSources: immediateCompletion.sources,
+      }));
+    };
+    const loadResumeState = async () => {
+      const portableLease = activeEnvironmentLease?.lease;
+      const runnerTask = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" &&
+        executionTarget.leaseId === portableLease?.id ? executionTarget.runnerTask : undefined;
+      const needProviderEvidenceKnown = Boolean(run.nativeSessionId || persistedNativeExecutionInput);
+      const speculativeSessionId = isDotRun ? null : (run.nativeSessionId ?? taskResumeSessionId ?? null);
+      const canSpeculateResumeRun = Boolean(speculativeSessionId && isUnusedNativeSessionBootstrap(run, false));
+      const readProviderEvidence = () => measureRunPhase("runtime_selection.resume", () => db
+        .select({ id: heartbeatRunEvents.id })
+        .from(heartbeatRunEvents)
+        .where(
+          and(
+            eq(heartbeatRunEvents.runId, run.id),
+            inArray(heartbeatRunEvents.eventType, [
+              "harness.ready",
+              "session.started",
+              "session.resumed",
+              "session.updated",
+              "turn.started",
+              "provider.event",
+              "provider.rpc_result",
+            ]),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows.length > 0));
+      const [portable, legacyRetrySource, knownProviderEvidence, speculativePreviousNativeRun] = await Promise.all([
+        portableLease && runnerTask ? readPortableTaskReseed(db, {
+          companyId: agent.companyId, runId: run.id, lease: portableLease, description: pluginTaskDescription,
+          runnerTask,
+        }) : Promise.resolve(null),
+        // An exact crash resume requires the task's current pointer. Reset Sessions
+        // removes that authority even though retryOfRunId still names a checkpoint.
+        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true && context.preTurnRetrySession == null
+          ? measureRunPhase("runtime_selection.resume", () => db
+              .select({
+                id: heartbeatRuns.id,
+                companyId: heartbeatRuns.companyId,
+                agentId: heartbeatRuns.agentId,
+                runnerInstanceId: heartbeatRuns.runnerInstanceId,
+                nativeSessionId: heartbeatRuns.nativeSessionId,
+                runnerProfileJson: heartbeatRuns.runnerProfileJson,
+                runtimeMode: heartbeatRuns.runtimeMode,
+                status: heartbeatRuns.status,
+              })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.id, run.retryOfRunId!),
+                  eq(heartbeatRuns.companyId, agent.companyId),
+                  eq(heartbeatRuns.agentId, agent.id),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null))
+          : Promise.resolve(null),
+        needProviderEvidenceKnown ? readProviderEvidence() : Promise.resolve(false),
+        canSpeculateResumeRun
+          ? measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueRef.id,
+              normalizedSessionId: speculativeSessionId!,
+              currentRunId: run.id,
+              beforeCreatedAt: run.createdAt,
+            }))
+          : Promise.resolve(null),
+      ]);
+      const reseed = portable?.reseed;
+      if (reseed && run.nativeSessionId && (!reseed.previousSessionId || run.nativeSessionId === reseed.previousSessionId ||
+          persistedNativeExecutionInput?.session.normalizedSessionId !== run.nativeSessionId)) {
+        throw new Error("native_portable_reseed_session_already_attached");
+      }
+      const reseedPortableSession = Boolean(reseed);
+      const nativeBootstrapHasProviderEvidence = needProviderEvidenceKnown
+        ? knownProviderEvidence
+        : legacyRetrySource
+          ? await readProviderEvidence()
+          : false;
+      const compatibleLegacyRetrySource =
+        !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
+          replacement: run,
+          source: legacyRetrySource,
+          hasProviderEvents: nativeBootstrapHasProviderEvidence,
+        })
+          ? legacyRetrySource
+          : null;
+      const legacyRetrySessionId =
+        compatibleLegacyRetrySource?.nativeSessionId;
+      const resumableTaskSessionId = reseedPortableSession || isDotRun ? null : taskResumeSessionId ?? legacyRetrySessionId ?? null;
+      const requestedNativeSessionId =
+        run.nativeSessionId ?? resumableTaskSessionId;
+      const needsPreviousNativeRun = Boolean(
+        requestedNativeSessionId &&
+        isUnusedNativeSessionBootstrap(
+          run,
+          nativeBootstrapHasProviderEvidence,
+        ),
+      );
+      const previousNativeRun = !needsPreviousNativeRun
+        ? null
+        : canSpeculateResumeRun && requestedNativeSessionId === speculativeSessionId
+          ? speculativePreviousNativeRun
+          : await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueRef.id,
+              normalizedSessionId: requestedNativeSessionId!,
+              currentRunId: run.id,
+              beforeCreatedAt: run.createdAt,
+            }));
+      // Fork: the stock selector must independently find the pinned writer.
+      // A late turn on the failed follower cannot promote its staged copy.
+      const retry = parseObject(persistedRunnerProfile.personRetryCheckpoint);
+      if (retry.digest && previousNativeRun && (previousNativeRun.id !== retry.writerId ||
+        nativeSha256(previousNativeRun.runnerProfileJson.sessionCheckpoint) !== retry.writerDigest ||
+        nativeSha256(await checkpointEvents(db, agent.companyId, [previousNativeRun.id])) !== retry.writerEventsDigest)) {
+        return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
+      }
+      return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
+    };
+    const executionMode =
+      issueRef.workMode === "planning" && !isConversation(issueContext) && !acceptedPlanContinuationWake
+        ? ("plan" as const)
+        : ("default" as const);
+    const runnerAdapterConfig = parseObject(agent.adapterConfig);
+    const interactionId = readNonEmptyString(context.interactionId);
+    const precomputedCodexModel = (() => {
+      if (persistedNativeExecutionInput || agent.adapterType !== "paperclip_runner" || nativeRuntimeResolution.profile.backend !== "codex_app_server") {
+        return null;
+      }
+      const projected = projectPaperclipRunnerTaskConfig(
+        nativeRuntimeResolution.profile.backend,
+        agent.adapterConfig,
+        issueAssigneeOverrides?.adapterConfig,
+        managedAiRuntime ? readNonEmptyString(resolvedConfig.model) ?? undefined : undefined,
+      );
+      const homeMode = runtimeConfig.homeMode === "preconfigured" && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+        && !supportsPaperclipRunnerPreconfiguredHome(projected, { companyId: agent.companyId })
+        ? "isolated" : runtimeConfig.homeMode;
+      const cfg = homeMode !== undefined ? { ...parseObject(projected), homeMode } : projected;
+      const requested = resolvePaperclipRunnerNativeProviderInput({
+        companyId: agent.companyId,
+        backend: nativeRuntimeResolution.profile.backend,
+        adapterConfig: cfg,
+      });
+      return requested.provider === "codex" ? { model: requested.model } : null;
+    })();
+    const loadFreshReadOnlyInputs = () => Promise.allSettled([
+      nativeRuntimeResolution.profile.backend === "claude_managed_agents_api"
+        ? measureRunPhase("runtime_selection.profile", () => managedAgentProfileService(db).requireQualified(
+            agent.companyId,
+            readNonEmptyString(runnerAdapterConfig.managedProfileId) ?? "",
+          ))
+        : Promise.resolve(null),
+      nativeRuntimeResolution.profile.backend === "aws_agentcore_harness_api"
+        ? measureRunPhase("runtime_selection.profile", () => remoteAgentProfileService(db).requireQualified(
+            agent.companyId,
+            readNonEmptyString(runnerAdapterConfig.agentCoreProfileId) ?? "",
+            "aws_bedrock_agentcore_harness",
+          ))
+        : Promise.resolve(null),
+      executionMode === "plan"
+        ? documentService(db).getIssueDocumentByKey(issueRef.id, "plan")
+        : Promise.resolve(null),
+      executionMode === "plan"
+        ? buildPlanReviewContext({
+            db,
+            maskForProvider, providerExcerpts,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            issueWorkMode: issueRef.workMode,
+            interactionId,
+          })
+        : Promise.resolve(null),
+      persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
+        ? measureRunPhase("runtime_selection.workspace_migration", () =>
+            readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }),
+          )
+        : Promise.resolve(null),
+      precomputedCodexModel
+        ? measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
+            model: precomputedCodexModel.model,
+            target: executionTarget,
+            remoteCodexPath: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH,
+            remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
+          }))
+        : Promise.resolve(null),
+      nativeRuntimeResolution.profile.backend === "muse_external"
+        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
+        : Promise.resolve(undefined),
+      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
+        ? dotRunnerBroker(db).snapshot(
+            agent.companyId,
+            agent.id,
+            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
+            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+          )
+        : Promise.resolve(undefined),
+    ]);
+    const resumeStatePromise = loadResumeState();
+    const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
+    resumeStatePromise.catch(() => {});
+    readOnlyInputsPromise.catch(() => {});
+    let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
+    try {
+      preparedInstructions = input.config.preparedInstructionsPromise
+        ? await input.config.preparedInstructionsPromise
+        : { runtimeConfig, instructionCopy };
+    } catch (error) {
+      await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
+      throw error;
+    }
+    const preparedRuntimeConfig = preparedInstructions.runtimeConfig;
+    const preparedInstructionCopy = preparedInstructions.instructionCopy;
+    const loadFreshPostInstructionInputs = () => Promise.allSettled([
+      context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
+        ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
+            db,
+            binding: {
+              companyId: agent.companyId,
+              issueId: issueRef.id,
+              runId: run.id,
+              agentId: agent.id,
+            },
+            contextSnapshot: context,
+          }))
+        : measureRunPhase("runtime_selection.interactions", () => materializeNativeInteractionResponses({
             db,
             companyId: agent.companyId,
-            issue: issueRef,
-            actorId: agent.id,
-            immediateRequest:
-              nativeReviewRequest ?? (currentHumanResponseId
-                ? null
-                : executionContinuation?.objective ?? safeWakeCommentContext?.body ?? null),
-            // The ordinary initial objective is selected by the server-owned
-            // continuation envelope. Carry its explicit description source
-            // through the singular-request compatibility path; do not infer
-            // provenance for review requests, answers, or wake fallbacks.
-            immediateRequestSource: nativeImmediateObjectiveSource({
-              issueId: issueRef.id,
-              objectiveSource: executionContinuation?.objectiveSource,
-              excluded: Boolean(nativeReviewRequest || currentHumanResponseId),
+            issueId: issueRef.id,
+            runId: run.id,
+            agentId: agent.id,
+            interactionIds: Array.isArray(context.interactionIds)
+              ? [
+                  ...new Set([
+                    ...(interactionId ? [interactionId] : []),
+                    ...context.interactionIds.filter(
+                      (id): id is string => typeof id === "string",
+                    ),
+                  ]),
+                ]
+              : interactionId
+                ? [interactionId]
+                : [],
+          })),
+      measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        appTools: nativeReview || issueRef.workMode === "skill_test" ||
+          ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
+        db,
+        agent,
+        runId: run.id,
+        runtimeConfig: preparedRuntimeConfig,
+        runtimeSkillEntries,
+        instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
+      })),
+      agent.adapterType === "paperclip_runner"
+        ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
+            resolveAntigravitySwarmRun(db, {
+              companyId: agent.companyId, issueId: issueRef.id, runId: run.id, retryOfRunId: run.retryOfRunId, agent,
+              context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
             }),
-            humanResponseId: currentHumanResponseId,
-            immediateRequests: immediateCompletion.requests,
-            immediateRequestSources: immediateCompletion.sources,
-          }));
-    const portableLease = activeEnvironmentLease?.lease;
-    const runnerTask = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" &&
-      executionTarget.leaseId === portableLease?.id ? executionTarget.runnerTask : undefined;
-    const portable = portableLease && runnerTask ? await readPortableTaskReseed(db, {
-      companyId: agent.companyId, runId: run.id, lease: portableLease, description: pluginTaskDescription,
-      runnerTask,
-    }) : null;
-    if (portable) pluginTaskDescription = portable.description;
-    const reseed = portable?.reseed;
-    if (reseed && run.nativeSessionId && (!reseed.previousSessionId || run.nativeSessionId === reseed.previousSessionId ||
-        persistedNativeExecutionInput?.session.normalizedSessionId !== run.nativeSessionId)) {
-      throw new Error("native_portable_reseed_session_already_attached");
-    }
-    const reseedPortableSession = Boolean(reseed);
-    // Compatibility for native retry rows created before same-run restart
-    // recovery existed. Only an entirely unused replacement row may
-    // inherit its source checkpoint; any process/provider evidence on the
-    // replacement makes the ownership ambiguous and therefore ineligible.
-    const legacyRetrySource =
-      run.retryOfRunId && !isFailedChatRunRetry
-        ? await measureRunPhase("runtime_selection.resume", () => db
-            .select({
-              id: heartbeatRuns.id,
-              companyId: heartbeatRuns.companyId,
-              agentId: heartbeatRuns.agentId,
-              runnerInstanceId: heartbeatRuns.runnerInstanceId,
-              nativeSessionId: heartbeatRuns.nativeSessionId,
-              runnerProfileJson: heartbeatRuns.runnerProfileJson,
-              runtimeMode: heartbeatRuns.runtimeMode,
-              status: heartbeatRuns.status,
-            })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.id, run.retryOfRunId!),
-                eq(heartbeatRuns.companyId, agent.companyId),
-                eq(heartbeatRuns.agentId, agent.id),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null))
-        : null;
-    const nativeBootstrapHasProviderEvidence =
-      legacyRetrySource ||
-      run.nativeSessionId ||
-      persistedNativeExecutionInput
-        ? await measureRunPhase("runtime_selection.resume", () => db
-            .select({ id: heartbeatRunEvents.id })
-            .from(heartbeatRunEvents)
-            .where(
-              and(
-                eq(heartbeatRunEvents.runId, run.id),
-                inArray(heartbeatRunEvents.eventType, [
-                  "harness.ready",
-                  "session.started",
-                  "session.resumed",
-                  "session.updated",
-                  "turn.started",
-                  "provider.event",
-                  "provider.rpc_result",
-                ]),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows.length > 0))
-        : false;
-    const compatibleLegacyRetrySource =
-      !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
-        replacement: run,
-        source: legacyRetrySource,
-        hasProviderEvents: nativeBootstrapHasProviderEvidence,
-      })
-        ? legacyRetrySource
-        : null;
-    const legacyRetrySessionId =
-      compatibleLegacyRetrySource?.nativeSessionId;
-    const resumableTaskSessionId = reseedPortableSession || isDotRun ? null : taskResumeSessionId ?? legacyRetrySessionId ?? null;
+          )
+        : Promise.resolve(false as const),
+    ]);
+    const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
+      resumeStatePromise,
+      readOnlyInputsPromise,
+      loadCompletionContract(),
+      persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshPostInstructionInputs(),
+    ]);
+    if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
+    if (readOnlyInputsResult.status === "rejected") throw readOnlyInputsResult.reason;
+    if (completionContractResult.status === "rejected") throw completionContractResult.reason;
+    if (postInstructionInputsResult.status === "rejected") throw postInstructionInputsResult.reason;
+    const completionContract = completionContractResult.value;
+    const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
     const requestedNativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId;
-    // A task-session lastRunId can lag a failed turn or point at an older
-    // normalized session. Find the newest exact-session authority instead.
-    // Rows that already acquired provider authority are progress barriers,
-    // even when they do not contain a usable checkpoint.
-    const previousNativeRun =
-      requestedNativeSessionId &&
-      isUnusedNativeSessionBootstrap(
-        run,
-        nativeBootstrapHasProviderEvidence,
-      )
-        ? await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            issueId: issueRef.id,
-            normalizedSessionId: requestedNativeSessionId,
-            currentRunId: run.id,
-            beforeCreatedAt: run.createdAt,
-          }))
-        : null;
+    // The wake requests an exact resume; the committed watchdog delivery authorizes it.
+    const keepPreTurnSession = context.preTurnRetrySession != null;
+    const crash = context.requireSameSession === true
+      ? await readKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }) : undefined;
+    if (portable) pluginTaskDescription = portable.description;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
       previousNativeRun.nativeSessionId ===
@@ -645,16 +1038,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
-    const effectiveLifecyclePolicy = input.config.nativeLifecyclePolicy ?? resolveRuntimeLifecyclePolicy(input)!;
-    if (
-      effectiveLifecyclePolicy.mode === "warm" &&
-      executionTarget?.kind === "remote" &&
-      executionTarget.transport === "sandbox" &&
-      (executionTarget.reusableLeaseConfigured !== true ||
-        executionTarget.effectiveCapabilities?.reusableLeases !== true)
-    ) {
-      throw new Error("runner_warm_environment_requires_reusable_lease");
-    }
     const persistedProfile = persistedRunnerProfile;
     if (persistedNativeExecutionInput) {
       nativeExecution = persistedNativeExecutionInput;
@@ -709,6 +1092,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           previousRun: previousNativeRun,
           currentExecution: nativeExecution,
           executionTargetKind: executionTarget?.kind ?? "local",
+          codeModeEnabled: input.config.codeModeEnabled === true,
+          lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
+          requireSameSession: keepPreTurnSession || crash !== undefined, keptPiCrash: crash,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -740,60 +1126,39 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         });
       }
     } else {
-      const interactionId = readNonEmptyString(context.interactionId);
-      const interactionResponses = maskForProvider(context[
-        EXTERNAL_CHAT_QUESTION_RESPONSE_KEY
-      ]
-        ? await measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
-            db,
-            binding: {
-              companyId: agent.companyId,
-              issueId: issueRef.id,
-              runId: run.id,
-              agentId: agent.id,
-            },
-            contextSnapshot: context,
-          }))
-        : await measureRunPhase("runtime_selection.interactions", () => materializeNativeInteractionResponses({
-            db,
-            companyId: agent.companyId,
-            issueId: issueRef.id,
-            runId: run.id,
-            agentId: agent.id,
-            interactionIds: Array.isArray(context.interactionIds)
-              ? [
-                  ...new Set([
-                    ...(interactionId ? [interactionId] : []),
-                    ...context.interactionIds.filter(
-                      (id): id is string => typeof id === "string",
-                    ),
-                  ]),
-                ]
-              : interactionId
-                ? [interactionId]
-                : [],
-          })));
-      const runnerAdapterConfig = parseObject(agent.adapterConfig);
-      const managedProfile =
-        nativeRuntimeResolution.profile.backend ===
-        "claude_managed_agents_api"
-          ? await measureRunPhase("runtime_selection.profile", () => managedAgentProfileService(db).requireQualified(
-              agent.companyId,
-              readNonEmptyString(runnerAdapterConfig.managedProfileId) ??
-                "",
-            ))
-          : null;
-      const agentCoreProfile =
-        nativeRuntimeResolution.profile.backend ===
-        "aws_agentcore_harness_api"
-          ? await measureRunPhase("runtime_selection.profile", () => remoteAgentProfileService(db).requireQualified(
-              agent.companyId,
-              readNonEmptyString(
-                runnerAdapterConfig.agentCoreProfileId,
-              ) ?? "",
-              "aws_bedrock_agentcore_harness",
-            ))
-          : null;
+      const [
+        managedProfileResult,
+        agentCoreProfileResult,
+        pinnedPlanResult,
+        pinnedReviewContextResult,
+        workspaceMigrationResult,
+        codexCliVersionResult,
+        museBindingResult,
+        dotBindingResult,
+      ] = readOnlyInputsResult.value!;
+      const [
+        interactionResponsesResult,
+        nativeRuntimeContextResult,
+        antigravitySwarmResult,
+      ] = postInstructionInputsResult.value!;
+      // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
+      const verifiedResponses = unwrapSettled(interactionResponsesResult);
+      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, verifiedResponses,
+        { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      const latest = verifiedResponses.at(-1);
+      const withheldExternalChatAnswer = Boolean(context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] && interactionId
+        && latest?.interactionId === interactionId && latest.kind === "ask_user_questions" && latest.response.status === "answered"
+        && !interactionResponses.some(response => response.interactionId === interactionId));
+      const managedProfile = unwrapSettled(managedProfileResult);
+      const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
+      const pinnedPlan = unwrapSettled(pinnedPlanResult);
+      const pinnedReviewContext = unwrapSettled(pinnedReviewContextResult);
+      const museBinding = unwrapSettled(museBindingResult);
+      const dotBinding = unwrapSettled(dotBindingResult);
+      const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
+      const workspaceMigration = unwrapSettled(workspaceMigrationResult);
+      const antigravitySwarm = unwrapSettled(antigravitySwarmResult);
+      const preloadedCodexCliVersion = unwrapSettled(codexCliVersionResult);
       if (managedProfile) {
         const rawApiKeyBinding = parseObject(
           runnerAdapterConfig.env,
@@ -820,49 +1185,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           );
         }
       }
-      const executionMode =
-        issueRef.workMode === "planning" && !isConversation(issueContext) && !acceptedPlanContinuationWake
-          ? ("plan" as const)
-          : ("default" as const);
-      const pinnedPlan =
-        executionMode === "plan"
-          ? await documentService(db).getIssueDocumentByKey(
-              issueRef.id,
-              "plan",
-            )
-          : null;
-      const pinnedReviewContext =
-        executionMode === "plan"
-          ? await buildPlanReviewContext({
-              db,
-              companyId: agent.companyId,
-              issueId: issueRef.id,
-              issueWorkMode: issueRef.workMode,
-              interactionId: readNonEmptyString(context.interactionId),
-            })
-          : null;
       // The plan's text and its review context (a person's annotations, selected text, rejection reasons) are masked;
       // planningContext.sha256 below stays the stored plan's receipt.
       const storedPlanMarkdown = pinnedPlan?.body ?? "";
       const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
-      const museBinding = nativeRuntimeResolution.profile.backend === "muse_external"
-        ? await museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(parseObject(agent.adapterConfig).museBindingId ?? "")) : undefined;
-      const dotBinding = ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
-        ? await dotRunnerBroker(db).snapshot(
-            agent.companyId,
-            agent.id,
-            String(parseObject(agent.adapterConfig)[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
-            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
-          )
-        : undefined;
-      const nativeRuntimeContext = await measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
-        db,
-        agent,
-        runId: run.id,
-        runtimeConfig,
-        runtimeSkillEntries,
-        instructionWorkingCopy: instructionCopy ? { rootPath: instructionCopy.executionRoot, entryPath: instructionCopy.entryFile, ...(isAgentDirectoryCopy(instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
-      }));
       // The handoff masks its own text with the same strict union (native-session-handoff.ts).
       getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
@@ -879,9 +1205,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             managedAiRuntime ? readNonEmptyString(resolvedConfig.model) ?? undefined : undefined,
           )
         : agent.adapterConfig;
-      const runnerHomeMode = runtimeConfig.homeMode === "preconfigured" && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+      const runnerHomeMode = preparedRuntimeConfig.homeMode === "preconfigured" && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
         && !supportsPaperclipRunnerPreconfiguredHome(projectedNativeProviderConfig, { companyId: agent.companyId })
-        ? "isolated" : runtimeConfig.homeMode;
+        ? "isolated" : preparedRuntimeConfig.homeMode;
       const nativeProviderConfig = agent.adapterType === "paperclip_runner" && runnerHomeMode !== undefined
         ? { ...parseObject(projectedNativeProviderConfig), homeMode: runnerHomeMode }
         : projectedNativeProviderConfig;
@@ -891,12 +1217,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding,
       });
       const codexCliVersion = agent.adapterType === "paperclip_runner" && requestedNativeProvider.provider === "codex"
-        ? await measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
-            model: requestedNativeProvider.model,
-            target: executionTarget,
-            remoteCodexPath: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH,
-            remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
-          })) : null;
+        ? precomputedCodexModel && requestedNativeProvider.model === precomputedCodexModel.model
+          ? preloadedCodexCliVersion
+          : await measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
+              model: requestedNativeProvider.model,
+              target: executionTarget,
+              remoteCodexPath: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH,
+              remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
+            }))
+        : null;
       const nativeProvider = codexCliVersion
         ? resolvePaperclipRunnerNativeProviderInput({
             companyId: agent.companyId,
@@ -910,66 +1239,69 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           codexCliVersion: codexCliVersion!,
         });
       }
-      const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
-        ? await readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }) : null;
-      // A trusted /swarm runs Google Antigravity's native swarm on the CLI route.
-      const antigravitySwarm = agent.adapterType === "paperclip_runner"
-        && await resolveAntigravitySwarmRun(db, {
-          companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
-          context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
-        });
-      const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
-            buildNativeExecutionInput({
-              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
-              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
-              agentKeyId: agentIdentity?.keyId,
-              companyId: agent.companyId,
-              runId: run.id,
-              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
-              taskPrompt: [
+      // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
+      // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt
+      // is built, so its conversation never continues for another person (managed-ai-session-personal-use.ts).
+      await recordRunPromptSources(db, { companyId: agent.companyId, runId: run.id, context, projectRepositoryPaths,
+        nativeReview: Boolean(nativeReviewRequest),
+        // Every other prompt-bearing input of the native execution below, under the same default-deny list.
+        otherInputs: {
+          communicationGuidance: context.paperclipTaskCommunicationGuidance,
+          turnContext: context.paperclipTurnContext,
+          caseContext: nativeReviewRequest ? null : context.paperclipCase,
+          planningContext: executionMode === "plan" ? pinnedPlanMarkdown : null,
+          interactionResponses,
+          swarmRequest: antigravitySwarm ? antigravitySwarm.request : null,
+          configuredSecretNames: input.config.configuredSecretNames ?? [],
+        } });
+      const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
+      const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+            const taskMarkdownText =
                 nativeReviewRequest ?? readNonEmptyString(maskForProvider(
                   selectPaperclipTaskMarkdown(context, {
                     resumedSession: false,
                     includeCommunicationGuidance: false,
                   }),
                 )) ??
-                `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`,
+                `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`;
+            // The sections runtime selection adds to the task's brief.
+            const ownSections = [
+                !nativeReviewRequest && executionMode !== "plan" && issueRef.workMode !== "ask" &&
+                ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
+                  ? worktreeGuidance(persistedExecutionWorkspace)
+                  : null,
                 !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
-              ].filter(Boolean).join("\n\n"),
+              ].filter(Boolean).join("\n\n");
+            const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
+            // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
+            // Fork: masked once for this prompt. It holds the task's whole history.
+            const maskedWake = maskForProvider(context.paperclipWake);
+            const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
+            const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
+              sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
+              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
+            const built = buildNativeExecutionInput({
+              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
+              agentKeyId: agentIdentity?.keyId,
+              companyId: agent.companyId,
+              runId: run.id,
+              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
+              taskPrompt: assignment,
+              // Fork: a failed provider terminal can only be rebound with the accepted-transport pin.
+              resumeAcceptedTurn: resumedSession && previousNativeRun?.errorCode === "native_provider_terminal_failed",
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
-              // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
-              wakePayload: maskForProvider(context.paperclipWake),
-              caseContext: nativeReviewRequest ? null : maskForProvider(context.paperclipCase) as CaseExecutionContext | undefined,
+              wakePayload: maskedWake,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
-              previousTurn: (() => {
-                if (!previousNativeRun || nativeReviewRequest) return null;
-                try {
-                  const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
-                  const previousTask = previousInput.task;
-                  const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
-                  const githubReviewConfigurationKeys = previousWake?.githubReviewConfigurations.map((config) => config.key);
-                  if (paperclipWakePayload?.externalChatProvider || previousWake?.externalChatProvider) {
-                    // External native inputs use a neutral task title. Compare
-                    // the saved canonical brief so old provider text is not
-                    // repeated as a change, while genuine edits still arrive.
-                    const savedIssue = parseObject(parseObject(previousNativeRun.contextSnapshot).paperclipIssue);
-                    if (savedIssue.id !== issueRef.id || typeof savedIssue.title !== "string" ||
-                      (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
-                    return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description },
-                      githubReviewConfigurationKeys, nativeExecutionInput: previousInput,
-                    };
-                  }
-                  return { runId: previousNativeRun.id, task: previousTask, githubReviewConfigurationKeys, nativeExecutionInput: previousInput };
-                } catch {
-                  // An invalid prior snapshot must use the fresh bootstrap.
-                  return null;
-                }
-              })(),
+              previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
+                issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
+                assignmentDigest, previousSubmitted: previousTurnSubmitted,
+              }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,
               workspace: {
@@ -997,9 +1329,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                         .update(storedPlanMarkdown)
                         .digest("hex"),
                       reviewContext: pinnedReviewContext
-                        ? (maskForProvider(structuredClone(
-                            pinnedReviewContext,
-                          )) as unknown as Record<string, unknown>)
+                        ? (structuredClone(maskForProvider(pinnedReviewContext)) as unknown as Record<string, unknown>)
                         : {},
                     }
                   : null,
@@ -1008,6 +1338,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               ...(antigravitySwarm ? { antigravitySwarmRequest: antigravitySwarm.request } : {}),
               lifecyclePolicy: effectiveLifecyclePolicy,
               interactionResponses,
+              withheldExternalChatAnswer,
               completionContract: {
                 id: completionContract.row.id,
                 sha256: completionContract.row.canonicalSha256,
@@ -1017,6 +1348,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               },
               runtimeContext: nativeRuntimeContext,
             });
+            deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
+              previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
+            return built;
+      };
       const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({
         normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
       })));
@@ -1024,7 +1359,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // The native skill-version exception needs the fingerprint's own authorization:
       // replayed skills for exactly the saved task session. A legacy retry source or a
       // preassigned native id never receives it.
-      const replayed = input.session.skillVersionsReplayed ?? [];
+      // A run live across an install can leave a row the fingerprint accepts and a checkpoint it does not account for: when the saved
+      // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
+      const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
+      const replayed = authorized.skillVersionsReplayed;
+      const noticeReplayed = authorized.connectionAvailability
+        ? [{ availability: authorized.connectionAvailability }] : authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
@@ -1034,24 +1374,56 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         && requestedNativeSessionId === taskResumeSessionId
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
+      // Fork: one authority for every change of settings, for exactly the saved session that the keep rule kept. The turn
+      // tells the conversation what changed; the changed text itself comes with the new launch.
+      const allowPiSettingsChange = input.session.settingsKept === true && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId;
+      allowPiSettingsRecovery = allowPiSettingsChange ? true : undefined;
+      const settingsChangeNotice = allowPiSettingsChange ? input.session.settingsNotice : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      allowPiInstructionRecovery = allowPiInstructionChange ? true : undefined;
+      // The same authority for a session saved while this run's availability notice was in its connection instructions.
+      allowPiConnectionNotice = (noticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId ? noticeReplayed : undefined;
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
-      const keptSessionBlockerContinuation = context.forceFreshSession !== true
+      const keptSessionBlockerContinuation = keepPreTurnSession || context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
-          || context.livenessContinuationReason === "native_agent_blocker_continuation");
-      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+          || context.livenessContinuationReason === "native_agent_blocker_continuation"
+          // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
+          || context.livenessContinuationReason === "pi_tool_call_limit_reached");
+      // A legacy retry can still name the prior session after preparation reset it.
+      // That id cannot authorize a combined prompt refresh, whatever caused the reset.
+      const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
+      // Fork: bind the comparison to the selected checkpoint, not today's grants.
+      // Pi refreshes declarations on resume; the gateway checks access on each call.
+      const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
+      if (toolRefreshOnResume && !vetoPiPromptComposition && taskResumeSessionId && taskResumeSessionId === requestedNativeSessionId &&
+          nativeRuntimeResolution.profile.backend === "pi_rpc" && liveAppContext(nativeRuntimeContext) &&
+          "runtimeContext" in savedExecution && ASSIGNED_TOOL_PROMPT_REVISIONS.has(savedExecution.runtimeContext?.prompt?.revision) &&
+          savedExecution.runtimeContext.mcp?.assignmentSetId?.startsWith("sha256:")) {
+        piLegacyMcpDigest = savedExecution.runtimeContext.mcp.digest;
+      }
+      // One input for both selections below: a field that only one of them had would make the second refuse the checkpoint.
+      const checkpointSelection = {
+        piLegacyMcpDigest, vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
-        previousRun: previousNativeRun,
+        allowPiSettingsChange,
+        allowPiConnectionNotice,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
-        requireSameSession: keptSessionBlockerContinuation,
+        requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
+        codeModeEnabled: input.config.codeModeEnabled === true,
         buildExecution,
+      };
+      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        ...checkpointSelection,
+        previousRun: previousNativeRun,
       });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
@@ -1060,29 +1432,42 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // records it once the run really ended on this provider session.
       if (allowPiSkillVersionChange && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        allowPiSkillRecovery = true;
         nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
       }
       // Deliver the changed instructions once, in this turn: the session's saved
       // fingerprint takes the new instructions when this run settles.
-      if (instructionsUpdateNotice !== null && nativeResumeCheckpoint
+      if ((settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
-        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
+        // Fork: the settings line has a field of its own. The compact turn carries it; an instructions edit still takes
+        // the full turn framing, whose history gives the conversation its answered messages again.
+        context.paperclipWake = { ...parseObject(context.paperclipWake),
+          ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+          ...(instructionsUpdateNotice ? { agentInstructionsUpdate: instructionsUpdateNotice } : {}) };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
-          allowPiSkillVersionChange,
-          allowPiInstructionChange,
+          ...checkpointSelection,
           previousRun: previousNativeRun,
-          normalizedSessionId: nativeSessionId,
-          executionTargetKind: executionTarget?.kind ?? "local",
-          assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
-          toolRefreshOnResume,
-          refreshTools: context.refreshTools === true,
-          requireSameSession: keptSessionBlockerContinuation,
-          buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
+      }
+      // Fork (pi_rpc): a kept session that takes a changed runtime prompt from this launch (a release) is recorded on the run, once its
+      // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
+      if (!nativeResumeCheckpoint) piLegacyMcpDigest = undefined;
+      // Fork: the keep rule leaves the folder to the native check; when the folder is what differs, the person reads that.
+      if (!nativeResumeCheckpoint && allowPiSettingsChange && previousNativeRun && nativeWorkspaceDiffers(previousNativeRun, nativeExecution,
+        executionTarget?.kind === "remote" ? executionTarget.remoteCwd ?? null : null)) {
+        parseObject(input.session.configFreshness?.session).refusedReason = FOLDER_RESET_REASON;
+      }
+      if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
+        && piRuntimePromptRefreshMatches(piLiveAppComparison(savedExecution, nativeExecution, { toolRefreshOnResume, piLegacyMcpDigest }),
+          nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
+        await onAdapterEvent({ eventType: "native.runtime_context_refreshed", stream: "system", level: "info",
+          message: "The kept session takes this release's runtime prompt.",
+          payload: { priorRunId: previousNativeRun.id, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
+            fromPromptRevision: savedExecution.runtimeContext.prompt.revision, toPromptRevision: nativeExecution.runtimeContext.prompt.revision } });
       }
       if (
         nativeSessionId !==
@@ -1139,17 +1524,32 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     }));
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
-    const nativeSelected = await measureRunTransaction(db, "runtime_selection", async (tx) => {
-      // Task before run, in a checkout's order. After a legacy lease renewal the run write below
-      // re-checks the run's task foreign key, and must not wait for the task while holding the run.
-      await tx.execute(sql`select 1 from issues where id = ${issueRef.id} and company_id = ${agent.companyId} for key share`);
-      const lockedRun = await measureRunPhase("runtime_selection.row_lock", () => tx
-        .select()
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, run.id))
-        .for("update")
-        .limit(1)
-        .then((rows) => rows[0] ?? null));
+    // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).
+    const storedContinuation = await storedContinuationProjection(db, context.executionContinuation,
+      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts });
+    let ownershipHeld = false;
+    const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
+      ownershipHeld = false;
+      const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
+        // Pipeline both row locks on the same transaction connection while
+        // preserving strict lock acquisition order (issues -> heartbeat_runs).
+        // Keep both Drizzle queries lazy (no chained .then()) so Promise.all
+        // dispatches the issue lock strictly before the run lock.
+        const [, rows] = await Promise.all([
+          tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+            .for("key share"),
+          tx
+            .select()
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, run.id))
+            .for("update")
+            .limit(1),
+        ]);
+        return rows[0] ?? null;
+      });
       if (!lockedRun) throw new Error("native_runtime_run_missing");
       // Cancellation and runtime selection serialize on this row. A
       // stopped preparation must never create a new native coordinator.
@@ -1160,7 +1560,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       if (lockedRun.status !== "running" || (lockedRun.resultJson?.startupCancellation && !stopRecovery)) return false;
       if (lockedRun.runtimeMode === "legacy" && lockedRun.controllerBootId &&
           !(await renewLegacyControllerLease(tx as unknown as Db, lockedRun))) {
-        onNativeOwnershipHeld();
+        ownershipHeld = true;
         return false;
       }
       if (
@@ -1172,17 +1572,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
       const openingWitness = lockedProfile.nativeExecutionInput ? null
         : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
-      const runtimeSkillPreservation = await bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
-        companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
-        execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
-      });
-      const persistedNativeSessionId =
-        await measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
+      const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
+        bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
+          companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
+          execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
+        }),
+        measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
           run: lockedRun,
           selectedSessionId: nativeSessionId,
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
-        }));
+        })),
+      ]);
       freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
       // TEST build only (tracker #4605): display IDs never become resume inputs.
       try {
@@ -1206,144 +1607,164 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           }
         }
       } catch { /* measuring only */ }
-      const [selectionWrite] = await measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
-        .update(heartbeatRuns)
-        .set({
-          runtimeMode: "native",
-          // Full renders save their bounded projection; delta renders keep
-          // the full baseline of messages already held by the same session.
-          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
-          legacyProcessSettlement: null,
-          controllerBootId: null,
-          controllerLeaseExpiresAt: null,
-          executionStage: null,
-          runtimeModeResolverVersion:
-            lockedRun.runtimeModeResolverVersion ??
-            nativeRuntimeResolution.resolverVersion,
-          runtimeModeReason:
-            lockedRun.runtimeModeReason ?? nativeRuntimeResolution.reason,
-          runtimeModeResolvedAt:
-            lockedRun.runtimeModeResolvedAt ?? new Date(),
-          runnerProfileJson: {
-            ...nativeRuntimeResolution.profile,
-            ...lockedProfile,
-            ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
-            ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
-            nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
-              ? NATIVE_PREPARATION_FENCING_VERSION
-              : lockedProfile.nativePreparationFencingVersion,
-            ...(lockedProfile.nativeExecutionInput
-              ? {}
-              : { recoveryEventInventoryVersion: 1 }),
-            ...(providerTraceRequested
-              ? {
-                  providerTrace: {
-                    mode: "raw",
-                    traceId: providerTraceCapture?.metadata.id ?? null,
-                    maxBytes: PROVIDER_TRACE_MAX_BYTES,
-                  },
-                }
-              : {}),
-            nativeExecutionInput:
-              lockedProfile.nativeExecutionInput ?? nativeExecution,
-            // The continuation messages this turn delivered whole, as the input
-            // builder reported them from the structures it submits (the resume
-            // delta or the bounded bootstrap history). Queued-comment delivery
-            // trusts only these for a retry.
-            nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeDeliveredContinuationMessages ?? null
-              : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},
-            // A failed resume can fall back to the bootstrap envelope in the
-            // runner; delivery then follows the turn it actually submitted.
-            nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
-              : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
-            nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeOpeningHumanResponses ?? null
-              : openingWitness,
-            nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
-            ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
-              ? { inheritedProcessIdentityRunId: lockedProfile.inheritedProcessIdentityRunId }
-              : lockedRun.processPid == null && lockedRun.processGroupId == null && lockedRun.processStartedAt == null
-                && previousNativeRun?.nativeSessionId === nativeSessionId
-                && (previousNativeRun.processPid != null || previousNativeRun.processGroupId != null)
-                ? { inheritedProcessIdentityRunId: previousNativeRun.id }
-                : {}),
-            nativeResourceDisposition: providerResourceDispositionForRun,
-            nativeToolContractFingerprint:
-              nativeToolContractFingerprintForTarget(
-                executionTarget?.kind ?? "local",
-                nativeExecution!.provider.kind,
-              ),
-            ...(lockedProfile.sessionCheckpoint != null
-              ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
-              : nativeResumeCheckpoint
+      // Upstream (ffdc74d8): the run write and the finalization write run in parallel. Fork: the run
+      // write keeps its fresh-session statement timing and its recorded selection.
+      const [[selectionWrite]] = await Promise.all([
+        measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
+          .update(heartbeatRuns)
+          .set({
+            runtimeMode: "native",
+            // Full renders save their bounded projection; delta renders keep
+            // the full baseline of messages already held by the same session.
+            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+              executionContinuation: storedContinuation,
+              // Fork: retire the compatibility reset only together with an
+              // actual rebound checkpoint. A lost Retry can then be retried.
+              ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&
+                parseObject(lockedProfile.personRetryCheckpoint).writerId === previousNativeRun.id
+                ? { forceFreshSession: false } : {}),
+            })}::jsonb` } : {}),
+            legacyProcessSettlement: null,
+            controllerBootId: null,
+            controllerLeaseExpiresAt: null,
+            executionStage: null,
+            runtimeModeResolverVersion:
+              lockedRun.runtimeModeResolverVersion ??
+              nativeRuntimeResolution.resolverVersion,
+            runtimeModeReason:
+              lockedRun.runtimeModeReason ?? nativeRuntimeResolution.reason,
+            runtimeModeResolvedAt:
+              lockedRun.runtimeModeResolvedAt ?? new Date(),
+            runnerProfileJson: {
+              ...nativeRuntimeResolution.profile,
+              ...lockedProfile,
+              ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
+              ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
+              nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
+                ? NATIVE_PREPARATION_FENCING_VERSION
+                : lockedProfile.nativePreparationFencingVersion,
+              ...(lockedProfile.nativeExecutionInput
+                ? {}
+                : { recoveryEventInventoryVersion: 1 }),
+              ...(providerTraceRequested
                 ? {
-                    sessionCheckpoint:
-                      nativeResumeCheckpoint as unknown as Record<
-                        string,
-                        unknown
-                      >,
+                    providerTrace: {
+                      mode: "raw",
+                      traceId: providerTraceCapture?.metadata.id ?? null,
+                      maxBytes: PROVIDER_TRACE_MAX_BYTES,
+                    },
                   }
                 : {}),
-          },
-          runnerInstanceId:
-            previousNativeRun?.runnerInstanceId &&
-            persistedNativeSessionId === previousNativeRun.nativeSessionId
-              ? previousNativeRun.runnerInstanceId
-              : lockedRun.nativeSessionId !== persistedNativeSessionId
-                ? nativeRunnerInstanceId
-                : (lockedRun.runnerInstanceId ?? nativeRunnerInstanceId),
-          nativeSessionId: persistedNativeSessionId,
-          processPid:
-            lockedRun.processPid ??
-            (previousNativeRun?.nativeSessionId === nativeSessionId
-              ? previousNativeRun.processPid
-              : null),
-          processGroupId:
-            lockedRun.processGroupId ??
-            (previousNativeRun?.nativeSessionId === nativeSessionId
-              ? previousNativeRun.processGroupId
-              : null),
-          processStartedAt:
-            lockedRun.processStartedAt ??
-            (previousNativeRun?.nativeSessionId === nativeSessionId
-              ? previousNativeRun.processStartedAt
-              : null),
-          ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
-            && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
-            ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
-              where predecessor.id = ${previousNativeRun.id})` } : {}),
-          nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
-          driverKind:
-            lockedRun.driverKind ??
-            nativeExecution?.session.driverKind ??
-            "codex_app_server",
-          driverVersion: lockedRun.driverVersion ?? "phase6-v1",
-          completionContractId:
-            lockedRun.completionContractId ?? completionContract.row.id,
-          completionContractSha256:
-            lockedRun.completionContractSha256 ??
-            completionContract.row.canonicalSha256,
-          nativePhase: lockedRun.nativePhase ?? "observed",
-          nativePhaseUpdatedAt:
-            lockedRun.nativePhaseUpdatedAt ?? new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, run.id)).returning(fields)));
+              nativeExecutionInput:
+                lockedProfile.nativeExecutionInput ?? nativeExecution,
+              // The continuation messages this turn delivered whole, as the input
+              // builder reported them from the structures it submits (the resume
+              // delta or the bounded bootstrap history). Queued-comment delivery
+              // trusts only these for a retry.
+              nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeDeliveredContinuationMessages ?? null
+                : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},
+              // A failed resume can fall back to the bootstrap envelope in the
+              // runner; delivery then follows the turn it actually submitted.
+              nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
+                : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
+              nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
+                : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
+              nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeOpeningHumanResponses ?? null
+                : openingWitness,
+              nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
+              ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
+                ? { inheritedProcessIdentityRunId: lockedProfile.inheritedProcessIdentityRunId }
+                : lockedRun.processPid == null && lockedRun.processGroupId == null && lockedRun.processStartedAt == null
+                  && previousNativeRun?.nativeSessionId === nativeSessionId
+                  && (previousNativeRun.processPid != null || previousNativeRun.processGroupId != null)
+                  ? { inheritedProcessIdentityRunId: previousNativeRun.id }
+                  : {}),
+              nativeResourceDisposition: providerResourceDispositionForRun,
+              nativeToolContractFingerprint:
+                lockedProfile.nativeExecutionInput &&
+                typeof lockedProfile.nativeToolContractFingerprint === "string"
+                  ? lockedProfile.nativeToolContractFingerprint
+                  : nativeToolContractFingerprintForTarget(
+                      executionTarget?.kind ?? "local",
+                      nativeExecution!.provider.kind,
+                      { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
+                    ),
+              ...(lockedProfile.sessionCheckpoint != null
+                ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
+                : nativeResumeCheckpoint
+                  ? {
+                      sessionCheckpoint:
+                        nativeResumeCheckpoint as unknown as Record<
+                          string,
+                          unknown
+                        >,
+                    }
+                  : {}),
+            },
+            runnerInstanceId:
+              previousNativeRun?.runnerInstanceId &&
+              persistedNativeSessionId === previousNativeRun.nativeSessionId
+                ? previousNativeRun.runnerInstanceId
+                : lockedRun.nativeSessionId !== persistedNativeSessionId
+                  ? nativeRunnerInstanceId
+                  : (lockedRun.runnerInstanceId ?? nativeRunnerInstanceId),
+            nativeSessionId: persistedNativeSessionId,
+            processPid:
+              lockedRun.processPid ??
+              (previousNativeRun?.nativeSessionId === nativeSessionId
+                ? previousNativeRun.processPid
+                : null),
+            processGroupId:
+              lockedRun.processGroupId ??
+              (previousNativeRun?.nativeSessionId === nativeSessionId
+                ? previousNativeRun.processGroupId
+                : null),
+            processStartedAt:
+              lockedRun.processStartedAt ??
+              (previousNativeRun?.nativeSessionId === nativeSessionId
+                ? previousNativeRun.processStartedAt
+                : null),
+            ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
+              && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
+              ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
+                where predecessor.id = ${previousNativeRun.id})` } : {}),
+            nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
+            driverKind:
+              lockedRun.driverKind ??
+              nativeExecution?.session.driverKind ??
+              "codex_app_server",
+            driverVersion: lockedRun.driverVersion ?? "phase6-v1",
+            completionContractId:
+              lockedRun.completionContractId ?? completionContract.row.id,
+            completionContractSha256:
+              lockedRun.completionContractSha256 ??
+              completionContract.row.canonicalSha256,
+            nativePhase: lockedRun.nativePhase ?? "observed",
+            nativePhaseUpdatedAt:
+              lockedRun.nativePhaseUpdatedAt ?? new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, run.id)).returning(fields))),
+        measureRunPhase("runtime_selection.finalization_write", () => tx
+          .insert(nativeRunFinalizations)
+          .values({
+            runId: run.id,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            phase: "observed",
+          })
+          .onConflictDoNothing()),
+      ]);
       freshSelection.recordedAt(selectionWrite!);
-      await measureRunPhase("runtime_selection.finalization_write", () => tx
-        .insert(nativeRunFinalizations)
-        .values({
-          runId: run.id,
-          companyId: agent.companyId,
-          issueId: issueRef.id,
-          phase: "observed",
-        })
-        .onConflictDoNothing());
       return true;
     });
+    const nativeSelected = await retryTransientLockContention(selectNative);
+    if (ownershipHeld) onNativeOwnershipHeld();
     if (!nativeSelected) return { selected: false };
     freshSelection.dispatch();
     stopControllerLease();
@@ -1361,6 +1782,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
+      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,
@@ -1402,8 +1825,33 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
+    allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync,
+    allowPiSettingsChange: allowPiSettingsRecovery, registeredTaskValues: maskForProvider.values };
 }
+
+/**
+ * The selection's authorizations for a kept Pi session, as the runtime execution takes them (warm recovery reuses them). One object built
+ * by one function: the heartbeat hands it over whole, so no authorization is dropped by a hand-written copy.
+ */
+export function resumeAuthorizationsFor(selection: {
+  piLegacyMcpDigest?: string;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
+  allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
+  allowPiSettingsChange?: boolean;
+}) {
+  return {
+    piLegacyMcpDigest: selection.piLegacyMcpDigest,
+    allowPiConnectionNotice: selection.allowPiConnectionNotice,
+    allowPiInstructionChange: selection.allowPiInstructionChange,
+    allowPiSkillVersionChange: selection.allowPiSkillVersionChange,
+    allowPiSettingsChange: selection.allowPiSettingsChange,
+  };
+}
+
+/** What the heartbeat's handoff must carry whole: its caller proves it by type (`satisfies`), so a dropped spread is a compile error. */
+export type ResumeAuthorizations = ReturnType<typeof resumeAuthorizationsFor>;
 
 /**
  * The note that carries an edited instruction entry into a kept Pi conversation.
@@ -1411,7 +1859,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
  * the change and gives the whole current entry. Null when the entry cannot be read:
  * then the session is not kept and a fresh one starts with the current text.
  */
-async function readAgentInstructionsUpdateNotice(
+export async function readAgentInstructionsUpdateNotice(
   db: Db,
   agent: Parameters<ReturnType<typeof agentInstructionsService>["readFile"]>[0],
   runtimeConfig: Record<string, unknown>,

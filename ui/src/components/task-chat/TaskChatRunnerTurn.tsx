@@ -10,7 +10,7 @@ import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Fragment, lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -32,12 +32,26 @@ import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { CoordinatorChatTaskHandoff } from "../coordinator/CoordinatorChatTaskHandoffs";
-import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
+
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
+const LazyTaskChatTaskCreatedCard = lazy(() =>
+  import("./TaskChatTaskCreatedCard").then((m) => ({
+    default: m.TaskChatTaskCreatedCard,
+  })),
+);
+const LazyTaskChatProtocolCard = lazy(() =>
+  import("./TaskChatProtocolCard").then((m) => ({
+    default: m.TaskChatProtocolCard,
+  })),
+);
 import {
   buildTurnTimelineRows,
   isTerminalRunStatus,
@@ -311,6 +325,9 @@ function RunnerTurnContent({
   stopReturnNotice = null,
   showHeader = true,
   header,
+  fastReplyText,
+  hasContinuation,
+  renderFastReplyActions,
   turnId = `${runId}:turn`,
   onRuntimeRequestDecision,
 }: {
@@ -374,6 +391,9 @@ function RunnerTurnContent({
   showHeader?: boolean;
   /** The page's already-computed shared header stays at its base location. */
   header?: ReactNode;
+  fastReplyText?: string;
+  hasContinuation?: boolean;
+  renderFastReplyActions?: (item: TaskChatMessageItem) => ReactNode;
   turnId?: string;
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
@@ -527,10 +547,14 @@ function RunnerTurnContent({
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
-      : row.kind === "task_created" ? <TaskChatTaskCreatedCard item={row} />
+      : row.kind === "task_created" ? <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={row} /></Suspense>
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
-      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null;
+      : row.kind === "protocol" ? (
+        <Suspense fallback={null}>
+          <LazyTaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} />
+        </Suspense>
+      ) : null;
 
   const renderRow = (row: (typeof timelineRows)[number], history?: typeof workHistory) => {
     const disclosureRow = row.kind === "activity_phase" || row.kind === "subagent_group";
@@ -634,12 +658,18 @@ function RunnerTurnContent({
       content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} />,
     });
   }
+  // A fork segment can own earlier saved paragraphs not in the outer list.
+  // Preserve their anchors and fold only this answer's paragraphs into Copy.
+  const opening = fastReplyText && final && !failed && !personStopped ? [fastReplyText] : undefined;
   // Earlier saved answers remain in this segment when a newer final arrives.
   // Their native first-authored times choose insertion points independently of
   // the current final's completion clock or the order of persistence receipts.
   for (const reply of savedResponses ?? []) {
     const savedStopMarker = reply.id === savedStopMarkerId;
     if (reply.id === final?.id || (savedStopMarker && replacesSavedStopMarker)) continue;
+    const grouped = opening && !savedStopMarker && !reply.chatMessage && reply.author === "agent" &&
+      agent?.id && reply.agent?.id === agent.id && runId && reply.sourceRunId === runId;
+    if (grouped) opening.push(reply.text);
     const authoredAtMs = reply.authoredAtMs ?? taskChatAuthoredAt(reply);
     const laterIndex = authoredAtMs === undefined ? -1 : parts.findIndex(part =>
       part.authoredAtMs !== undefined && part.authoredAtMs > authoredAtMs);
@@ -650,7 +680,7 @@ function RunnerTurnContent({
         id={savedResponseAnchorIds?.includes(reply.id) ? `comment-${reply.id}` : undefined}>
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
-          animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
+          animateEntry={false} hideAgentIdentity footer={savedStopMarker || grouped ? null :
             <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} runClock={finalRunClock} />
           } />
       </div>,
@@ -665,9 +695,11 @@ function RunnerTurnContent({
   // and later reports success. A failed or cancelled run also owns its ending:
   // its saved final never adds a second "Worked for" line under "Couldn't finish".
   // Keep the answer's reserved slot, not a second ending.
-  const answerFooter = response
+  const answer = response && { ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso,
+    fastReplyText: opening?.join("\n\n"), hasContinuation };
+  const answerFooter = answer && !hasContinuation
     // The native completion ends the answer in every view; saving it keeps that time.
-    ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
+    ? <TaskChatSealedAnswerFooter answer={answer} actions={opening ? renderFastReplyActions?.(answer) : undefined}
         runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
@@ -705,7 +737,12 @@ function RunnerTurnContent({
 
   const renderParts = (parts: readonly AnswerGroupPart[]) => {
     const groups: AnswerGroupPart[][] = [];
-    for (const part of parts) {
+    // Only the answer's own placement block can put its activity below it.
+    // Never move work across a question, a steering boundary or a task card.
+    const work = (part: AnswerGroupPart) => part.timeline || part.key.startsWith("inspect-work-history");
+    const appendWork = opening && !carriesTaskCards && parts.some(part => part.key === "response-shell");
+    const ordered = appendWork ? [...parts.filter(part => !work(part)), ...parts.filter(work)] : parts;
+    for (const part of ordered) {
       if (part.timeline && groups.at(-1)?.at(-1)?.timeline) groups.at(-1)!.push(part);
       else groups.push([part]);
     }
@@ -726,10 +763,13 @@ function RunnerTurnContent({
         header={hasContent || dockRunId === undefined ? header ?? (showHeader ? <TaskChatRunnerHeader hasContent={hasContent} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
           status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
           finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null) : null}
-        identity={<TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} /></TaskChatAnswerIdentity>}
+        identity={fastReplyText ? null : <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} /></TaskChatAnswerIdentity>}
         parts={parts} renderParts={renderParts}
       />
       {footer}
+      <Suspense fallback={null}>
+        <LazyPluginChatTurnEmbeds runId={runId} />
+      </Suspense>
       {stopReturnNotice ? <p className="px-1 pt-1 text-xs text-muted-foreground" data-testid="task-chat-stop-returned">{stopReturnNotice}</p> : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}

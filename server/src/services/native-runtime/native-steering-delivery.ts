@@ -34,7 +34,7 @@ const sameCommand = (saved: NativeSteeringCommand, input: SteerQueuedCommentInpu
 /** An automatic steer recorded before its send by the run's owner (boot and generation) for the turn it
  * targets (written only by the sending process, never by the owner's steering worker). Pending until its
  * receipt, its refusal, or the end of the run. */
-export type AutomaticSteeringSend = { attemptId: string; queueId: string; commentId: string; ownerBootId: string;
+export type AutomaticSteeringSend = { attemptId: string; queueId: string; commentId: string; combinedOpeningId?: string; ownerBootId: string;
   ownerGeneration: number; turnId: string; state: "pending" | "acknowledged" | "rejected"; recordedAt: string };
 export const automaticSteeringSends = (result: Record<string, unknown> | null | undefined): AutomaticSteeringSend[] =>
   Array.isArray(result?.automaticSteeringSends) ? result.automaticSteeringSends : [];

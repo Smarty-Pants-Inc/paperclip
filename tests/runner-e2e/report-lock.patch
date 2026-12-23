@@ -1,8 +1,16 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index e622e3e8..a841ff90 100644
+index 2601efb4..8f653544 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -923,6 +923,34 @@ importers:
+@@ -15,6 +15,7 @@ overrides:
+   '@lezer/common': ^1.5.2
+   body-parser@>=2.0.0 <2.4.0: ^2.4.0
+   follow-redirects@<1.16.2: ^1.16.2
++  global-agent: 4.1.10
+   undici@>=6.0.0 <6.29.1: ^6.29.1
+   undici@>=7.0.0 <7.30.1: ^7.30.1
+   undici@>=8.0.0 <8.12.2: ^8.12.2
+@@ -935,6 +936,34 @@ importers:
          specifier: ^24.0.0
          version: 24.13.3
  
@@ -37,7 +45,7 @@ index e622e3e8..a841ff90 100644
    server:
      dependencies:
        '@1password/sdk':
-@@ -1176,6 +1204,9 @@ importers:
+@@ -1191,6 +1220,9 @@ importers:
        '@paperclipai/paperclip-runner':
          specifier: workspace:*
          version: link:../packages/paperclip-runner
@@ -47,7 +55,7 @@ index e622e3e8..a841ff90 100644
        '@types/compression':
          specifier: ^1.8.1
          version: 1.8.1
-@@ -1680,6 +1711,10 @@ packages:
+@@ -1692,6 +1724,10 @@ packages:
      resolution: {integrity: sha512-uOVH37xGLenAdJkCPCin/JJG2PgWrFcSsDnQ9+C9Zq8N9Oalo5ol4xmn5fG28iWAlA/b/9boQZgHbMh+UsIhcg==}
      engines: {node: '>=20.0.0'}
  
@@ -58,7 +66,7 @@ index e622e3e8..a841ff90 100644
    '@aws-sdk/client-signin@3.1171.0':
      resolution: {integrity: sha512-uHTsd6X1s0Hc4JGKcJBWOTWluwRb/QSkfVGqCTCx7Xq6VX6F+FiNHhe1sAG33mXN4FhVG0+qqAELPVFXyRKmCA==}
      engines: {node: '>=20.0.0'}
-@@ -2919,6 +2954,16 @@ packages:
+@@ -2931,6 +2967,16 @@ packages:
      peerDependencies:
        hono: ^4.13.16
  
@@ -75,7 +83,7 @@ index e622e3e8..a841ff90 100644
    '@iconify/types@2.0.0':
      resolution: {integrity: sha512-+wluvCrRhXrhyOmRDJ3q8mux9JkKy5SJ/v8ol2tu4FVjyYvtEzkc/3pK15ET6RKg4b4w4BmTk1+gsCUhf21Ykg==}
  
-@@ -6083,6 +6128,10 @@ packages:
+@@ -6095,6 +6141,10 @@ packages:
      resolution: {integrity: sha512-XNAb/a6TCqou+TufU8/u11HCu9x1gYvOoxLwtlXgIqmkrYQADVv6ljyW2zwiPhHz9R1gItAWpuDrdJMmrOBFEA==}
      engines: {node: '>= 16.0.0'}
  
@@ -86,7 +94,7 @@ index e622e3e8..a841ff90 100644
    agent-base@6.0.2:
      resolution: {integrity: sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==}
      engines: {node: '>= 6.0.0'}
-@@ -6811,10 +6860,18 @@ packages:
+@@ -6823,10 +6873,18 @@ packages:
      resolution: {integrity: sha512-m1pAzaJgZ/gssEqlOhJkPJp8Xly7QyW6xcrkUa2KKcDeDSEMP7X8xipU3snUcfisTQx0w1AGae+9UtJSfVnXGw==}
      engines: {node: '>=18'}
  
@@ -105,7 +113,7 @@ index e622e3e8..a841ff90 100644
    defu@6.1.7:
      resolution: {integrity: sha512-7z22QmUWiQ/2d0KkdYmANbRUVABpZ9SNYyH5vx6PZ+nE5bcC0l7uFvEfHlyld/HcGBFTL536ClDt3DEcSlEJAQ==}
  
-@@ -7087,6 +7144,10 @@ packages:
+@@ -7099,6 +7157,10 @@ packages:
    escape-html@1.0.3:
      resolution: {integrity: sha512-NiSupZ4OeuGwr68lGIeym/ksIZMJodUGOSCZ/FSnTxcrekbvqrgdUxlJOMpijaKZVjAJrWrGs/6Jy8OMuyj9ow==}
  
@@ -116,7 +124,7 @@ index e622e3e8..a841ff90 100644
    escape-string-regexp@5.0.0:
      resolution: {integrity: sha512-/veY75JbMK4j1yjvuUxuVsiS/hr/4iHs9FTT6cgTexxdE0Ly/glccBAkloH/DofkjRbZU3bnoj38mOmhkZ0lHw==}
      engines: {node: '>=12'}
-@@ -7212,6 +7273,9 @@ packages:
+@@ -7224,6 +7286,9 @@ packages:
      resolution: {integrity: sha512-S8KoZgRZN+a5rNwqTxlZZePjT/4cnm0ROV70LedRHZ0p8u9fRID0hJUZQpkKLzro8LfmC8sx23bY6tVNxv8pQA==}
      engines: {node: '>= 18.0.0'}
  
@@ -126,7 +134,7 @@ index e622e3e8..a841ff90 100644
    follow-redirects@1.16.3:
      resolution: {integrity: sha512-toOSoqN6d51Wjf1aOFJYcoVv1aND9rj/CwjLU0Vz40oDuSpWDayCeKe4JpL5NL0WdFvoOOCI3BRo69HahjbR1A==}
      engines: {node: '>=4.0'}
-@@ -7313,6 +7377,14 @@ packages:
+@@ -7321,6 +7386,14 @@ packages:
      engines: {node: 18 || 20 || >=22}
      deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
  
@@ -141,7 +149,7 @@ index e622e3e8..a841ff90 100644
    google-auth-library@11.1.0:
      resolution: {integrity: sha512-YIBq5KNoHQrZ9PM4PeodDBqqBGlSTIxh1zibN8u3zNIO9UJg8gvKuCpdKV7fWXhsZ2zRkU6FhGrgKNgLJ2IRgw==}
      engines: {node: '>=22'}
-@@ -7336,9 +7408,15 @@ packages:
+@@ -7344,9 +7417,15 @@ packages:
    graceful-fs@4.2.11:
      resolution: {integrity: sha512-RbJ5/jmFcNNCcDV5o9eTnBLJ/HszWV0P73bc+Ff4nS/rJj+YaS6IGyiOL0VoBYX+l1Wrl3k63h/KrH+nhJ0XvQ==}
  
@@ -157,7 +165,7 @@ index e622e3e8..a841ff90 100644
    has-symbols@1.1.0:
      resolution: {integrity: sha512-1cDNdwJ2Jaohmb3sg4OmKaMBwuC48sYni5HUw2DvsC8LjGTLK9h+eb1X6RyuOHe4hT0ULCW68iomhjUoKUqlPQ==}
      engines: {node: '>= 0.4'}
-@@ -7900,6 +7978,10 @@ packages:
+@@ -7908,6 +7987,10 @@ packages:
      engines: {node: '>= 20'}
      hasBin: true
  
@@ -168,7 +176,7 @@ index e622e3e8..a841ff90 100644
    math-intrinsics@1.1.0:
      resolution: {integrity: sha512-/IXtbwEk5HTPyEwyKX6hGkYXxM9nbj64B+ilVJnC/R6B0pH5G4V3b0pVbL7DBj4tkhBAppbQUlf6F6Xl9LHu1g==}
      engines: {node: '>= 0.4'}
-@@ -8245,6 +8327,10 @@ packages:
+@@ -8248,6 +8331,10 @@ packages:
      resolution: {integrity: sha512-W67iLl4J2EXEGTbfeHCffrjDfitvLANg0UlX3wFUUSTx92KXRFegMHUVgSqE+wvhAbi4WqjGg9czysTV2Epbew==}
      engines: {node: '>= 0.4'}
  
@@ -179,7 +187,7 @@ index e622e3e8..a841ff90 100644
    obug@2.2.1:
      resolution: {integrity: sha512-XrsrhT5sybtKI6wakr2SPOlGZWWYbUXZ7a0jT8/QOeAPau+1X/bSegNe5YR75oJmEZQbKningirmGOEJCIk61Q==}
      engines: {node: '>=12.20.0'}
-@@ -8274,6 +8360,19 @@ packages:
+@@ -8277,6 +8364,19 @@ packages:
    oniguruma-to-es@4.3.6:
      resolution: {integrity: sha512-csuQ9x3Yr0cEIs/Zgx/OEt9iBw9vqIunAPQkx19R/fiMq2oGVTgcMqO/V3Ybqefr1TBvosI6jU539ksaBULJyA==}
  
@@ -199,7 +207,7 @@ index e622e3e8..a841ff90 100644
    open@10.2.0:
      resolution: {integrity: sha512-YgBpdJHPyQ2UE5x+hlSXcnejzAvD0b22U2OuAP+8OnlJT+PjWPxtgmGqKKc+RgTM63U9gN0YzrYc71R2WT/hTA==}
      engines: {node: '>=18'}
-@@ -8478,6 +8577,9 @@ packages:
+@@ -8481,6 +8581,9 @@ packages:
      resolution: {integrity: sha512-wQ0b/W4Fr01qtpHlqSqspcj3EhBvimsdh0KlHhH8HRZnMsEa0ea2fTULOXOS9ccQr3om+GcGRk4e+isrZWV8qQ==}
      engines: {node: '>=16.20.0'}
  
@@ -209,7 +217,7 @@ index e622e3e8..a841ff90 100644
    playwright-core@1.62.1:
      resolution: {integrity: sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==}
      engines: {node: '>=20'}
-@@ -8906,6 +9008,10 @@ packages:
+@@ -8905,6 +9008,10 @@ packages:
      resolution: {integrity: sha512-1gnZf7DFcoIcajTjTwjwuDjzuz4PPcY2StKPlsGAQ1+YH20IRVrBaXSWmdjowTJ6u8Rc01PoYOGHXfP1mYcZNQ==}
      engines: {node: '>= 18'}
  
@@ -220,7 +228,7 @@ index e622e3e8..a841ff90 100644
    serve-static@2.2.1:
      resolution: {integrity: sha512-xRXBn0pPqQTVQiC8wyQrKs2MOlX24zQ0POGaj0kultvoOCstBQM5yvOhAVSUwOMjQtTvsPWoNCHfPGwaaQJhTw==}
      engines: {node: '>= 18'}
-@@ -9208,6 +9314,10 @@ packages:
+@@ -9207,6 +9314,10 @@ packages:
    tweetnacl@0.14.5:
      resolution: {integrity: sha512-KXXFFdAbFXY4geFIwoyNK+f5Z1b7swfXABfL7HXCmoIWMKU3dmS26672A4EeQtDzLKy7SXmfBu51JolvEKwtGA==}
  
@@ -231,7 +239,7 @@ index e622e3e8..a841ff90 100644
    type-is@1.6.18:
      resolution: {integrity: sha512-TkRKr9sUTxEH8MdfuCSP7VizJyzRNMjj2J2do2Jr3Kym598JVdEksuzPQCnlFPW4ky9Q+iA+ma9BGm06XQBy8g==}
      engines: {node: '>= 0.6'}
-@@ -9895,10 +10005,10 @@ snapshots:
+@@ -9894,10 +10005,10 @@ snapshots:
  
    '@aws-sdk/checksums@3.1001.1':
      dependencies:
@@ -246,7 +254,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/client-s3@3.1141.0':
-@@ -9915,6 +10025,17 @@ snapshots:
+@@ -9914,6 +10025,17 @@ snapshots:
        '@smithy/types': 4.19.0
        tslib: 2.8.1
  
@@ -264,7 +272,7 @@ index e622e3e8..a841ff90 100644
    '@aws-sdk/client-signin@3.1171.0':
      dependencies:
        '@aws-sdk/core': 3.981.0
-@@ -9940,12 +10061,12 @@ snapshots:
+@@ -9939,12 +10061,12 @@ snapshots:
  
    '@aws-sdk/core@3.978.1':
      dependencies:
@@ -280,7 +288,7 @@ index e622e3e8..a841ff90 100644
        bowser: 2.14.1
        tslib: 2.8.1
  
-@@ -9962,10 +10083,10 @@ snapshots:
+@@ -9961,10 +10083,10 @@ snapshots:
  
    '@aws-sdk/credential-provider-env@3.972.72':
      dependencies:
@@ -295,7 +303,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-env@3.972.84':
-@@ -9978,12 +10099,12 @@ snapshots:
+@@ -9977,12 +10099,12 @@ snapshots:
  
    '@aws-sdk/credential-provider-http@3.972.74':
      dependencies:
@@ -314,7 +322,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-http@3.972.86':
-@@ -9998,18 +10119,18 @@ snapshots:
+@@ -9997,18 +10119,18 @@ snapshots:
  
    '@aws-sdk/credential-provider-ini@3.973.17':
      dependencies:
@@ -342,7 +350,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-ini@3.973.30':
-@@ -10030,11 +10151,11 @@ snapshots:
+@@ -10029,11 +10151,11 @@ snapshots:
  
    '@aws-sdk/credential-provider-login@3.972.79':
      dependencies:
@@ -359,7 +367,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-login@3.972.92':
-@@ -10054,10 +10175,10 @@ snapshots:
+@@ -10053,10 +10175,10 @@ snapshots:
        '@aws-sdk/credential-provider-process': 3.972.72
        '@aws-sdk/credential-provider-sso': 3.973.16
        '@aws-sdk/credential-provider-web-identity': 3.972.78
@@ -373,7 +381,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-node@3.972.97':
-@@ -10076,10 +10197,10 @@ snapshots:
+@@ -10075,10 +10197,10 @@ snapshots:
  
    '@aws-sdk/credential-provider-process@3.972.72':
      dependencies:
@@ -388,7 +396,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-process@3.972.84':
-@@ -10092,12 +10213,12 @@ snapshots:
+@@ -10091,12 +10213,12 @@ snapshots:
  
    '@aws-sdk/credential-provider-sso@3.973.16':
      dependencies:
@@ -405,7 +413,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-sso@3.973.28':
-@@ -10112,11 +10233,11 @@ snapshots:
+@@ -10111,11 +10233,11 @@ snapshots:
  
    '@aws-sdk/credential-provider-web-identity@3.972.78':
      dependencies:
@@ -421,7 +429,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/credential-provider-web-identity@3.972.90':
-@@ -10130,22 +10251,22 @@ snapshots:
+@@ -10129,22 +10251,22 @@ snapshots:
  
    '@aws-sdk/middleware-sdk-s3@3.972.77':
      dependencies:
@@ -456,7 +464,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/nested-clients@3.998.3':
-@@ -10161,9 +10282,9 @@ snapshots:
+@@ -10160,9 +10282,9 @@ snapshots:
  
    '@aws-sdk/signature-v4-multi-region@3.996.47':
      dependencies:
@@ -468,7 +476,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/signature-v4-multi-region@3.996.52':
-@@ -10175,11 +10296,11 @@ snapshots:
+@@ -10174,11 +10296,11 @@ snapshots:
  
    '@aws-sdk/token-providers@3.1138.0':
      dependencies:
@@ -485,7 +493,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/token-providers@3.1166.0':
-@@ -10193,7 +10314,7 @@ snapshots:
+@@ -10192,7 +10314,7 @@ snapshots:
  
    '@aws-sdk/types@3.974.6':
      dependencies:
@@ -494,7 +502,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/types@3.975.1':
-@@ -10203,7 +10324,7 @@ snapshots:
+@@ -10202,7 +10324,7 @@ snapshots:
  
    '@aws-sdk/xml-builder@3.972.41':
      dependencies:
@@ -503,7 +511,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@aws-sdk/xml-builder@3.972.43':
-@@ -11298,6 +11419,20 @@ snapshots:
+@@ -11297,6 +11419,20 @@ snapshots:
      dependencies:
        hono: 4.13.24
  
@@ -524,7 +532,7 @@ index e622e3e8..a841ff90 100644
    '@iconify/types@2.0.0': {}
  
    '@iconify/utils@3.1.7':
-@@ -13609,7 +13744,7 @@ snapshots:
+@@ -13608,7 +13744,7 @@ snapshots:
  
    '@smithy/core@3.35.1':
      dependencies:
@@ -533,7 +541,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@smithy/core@3.41.0':
-@@ -13619,19 +13754,19 @@ snapshots:
+@@ -13618,19 +13754,19 @@ snapshots:
  
    '@smithy/credential-provider-imds@4.5.2':
      dependencies:
@@ -558,7 +566,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@smithy/fetch-http-handler@5.8.1':
-@@ -13642,8 +13777,8 @@ snapshots:
+@@ -13641,8 +13777,8 @@ snapshots:
  
    '@smithy/node-http-handler@4.12.1':
      dependencies:
@@ -569,7 +577,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@smithy/node-http-handler@4.14.2':
-@@ -13654,8 +13789,8 @@ snapshots:
+@@ -13653,8 +13789,8 @@ snapshots:
  
    '@smithy/signature-v4@5.7.4':
      dependencies:
@@ -580,7 +588,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@smithy/signature-v4@5.7.5':
-@@ -13674,7 +13809,7 @@ snapshots:
+@@ -13673,7 +13809,7 @@ snapshots:
  
    '@smithy/util-utf8@4.5.2':
      dependencies:
@@ -589,7 +597,7 @@ index e622e3e8..a841ff90 100644
        tslib: 2.8.1
  
    '@spekoai/client@0.0.13':
-@@ -14427,6 +14562,8 @@ snapshots:
+@@ -14426,6 +14562,8 @@ snapshots:
  
    address@2.0.3: {}
  
@@ -598,7 +606,7 @@ index e622e3e8..a841ff90 100644
    agent-base@6.0.2:
      dependencies:
        debug: 4.4.3
-@@ -15099,8 +15236,20 @@ snapshots:
+@@ -15097,8 +15235,20 @@ snapshots:
        bundle-name: 4.1.1
        default-browser-id: 5.0.1
  
@@ -619,7 +627,7 @@ index e622e3e8..a841ff90 100644
    defu@6.1.7: {}
  
    delaunator@5.1.0:
-@@ -15357,6 +15506,8 @@ snapshots:
+@@ -15355,6 +15505,8 @@ snapshots:
  
    escape-html@1.0.3: {}
  
@@ -628,7 +636,7 @@ index e622e3e8..a841ff90 100644
    escape-string-regexp@5.0.0: {}
  
    esprima@4.0.1: {}
-@@ -15503,6 +15654,8 @@ snapshots:
+@@ -15501,6 +15653,8 @@ snapshots:
      transitivePeerDependencies:
        - supports-color
  
@@ -636,8 +644,8 @@ index e622e3e8..a841ff90 100644
 +
    follow-redirects@1.16.3: {}
  
-   form-data@4.0.5:
-@@ -15606,6 +15759,18 @@ snapshots:
+   form-data@4.0.6:
+@@ -15596,6 +15750,18 @@ snapshots:
        minipass: 7.1.3
        path-scurry: 2.0.2
  
@@ -656,7 +664,7 @@ index e622e3e8..a841ff90 100644
    google-auth-library@11.1.0:
      dependencies:
        base64-js: 1.5.1
-@@ -15641,8 +15806,14 @@ snapshots:
+@@ -15631,8 +15797,14 @@ snapshots:
  
    graceful-fs@4.2.11: {}
  
@@ -671,7 +679,7 @@ index e622e3e8..a841ff90 100644
    has-symbols@1.1.0: {}
  
    has-tostringtag@1.0.2:
-@@ -16165,6 +16336,10 @@ snapshots:
+@@ -16155,6 +16327,10 @@ snapshots:
  
    marked@16.4.2: {}
  
@@ -682,7 +690,7 @@ index e622e3e8..a841ff90 100644
    math-intrinsics@1.1.0: {}
  
    mdast-util-directive@3.1.0:
-@@ -16789,6 +16964,8 @@ snapshots:
+@@ -16777,6 +16953,8 @@ snapshots:
  
    object-inspect@1.13.4: {}
  
@@ -691,7 +699,7 @@ index e622e3e8..a841ff90 100644
    obug@2.2.1: {}
  
    on-exit-leak-free@2.1.2: {}
-@@ -16815,6 +16992,25 @@ snapshots:
+@@ -16803,6 +16981,25 @@ snapshots:
        regex: 6.1.0
        regex-recursion: 6.0.2
  
@@ -717,7 +725,7 @@ index e622e3e8..a841ff90 100644
    open@10.2.0:
      dependencies:
        default-browser: 5.5.1
-@@ -17076,6 +17272,8 @@ snapshots:
+@@ -17064,6 +17261,8 @@ snapshots:
  
    pkce-challenge@5.0.1: {}
  
@@ -726,7 +734,7 @@ index e622e3e8..a841ff90 100644
    playwright-core@1.62.1: {}
  
    playwright@1.62.1:
-@@ -17628,6 +17826,10 @@ snapshots:
+@@ -17610,6 +17809,10 @@ snapshots:
      transitivePeerDependencies:
        - supports-color
  
@@ -737,7 +745,7 @@ index e622e3e8..a841ff90 100644
    serve-static@2.2.1:
      dependencies:
        encodeurl: 2.0.0
-@@ -17997,6 +18199,8 @@ snapshots:
+@@ -17979,6 +18182,8 @@ snapshots:
  
    tweetnacl@0.14.5: {}
  

@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
+import { cacheInvalidationBus, installDrizzleTableSettlementHooks, publishCacheInvalidation } from "./cache-invalidation-bus.js";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
+import {
+  getUserSecretDefinitionCoverageSummary,
+  listUserSecretDefinitionsWithCoverage,
+} from "./user-secret-coverage.js";
 import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -70,6 +77,29 @@ import type {
   SecretProviderWriteContext,
 } from "../secrets/types.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
+import {
+  assertOnePasswordLatestOnly,
+  assertOnePasswordTarget,
+  checkOnePasswordVault,
+  listOnePasswordVaultItems,
+  onePasswordGlobalHealth,
+  ONEPASSWORD_PROVIDER_ID,
+  ONEPASSWORD_REFUSALS,
+  prepareOnePasswordPointerVersion,
+  requireOnePasswordReference,
+  verifyOnePasswordField,
+} from "../secrets/onepassword-provider.js";
+import { onePasswordProviderError } from "../secrets/onepassword/client.js";
+import type { OnePasswordSafeCode, OnePasswordVerifyResult } from "../secrets/onepassword/operations.js";
+import {
+  formatOnePasswordReference,
+  onePasswordPointerIdentity,
+  parseOnePasswordReference,
+} from "../secrets/onepassword/reference.js";
+import { readOnePasswordProviderSettings } from "../secrets/onepassword/settings.js";
+import { isOnePasswordProviderToken } from "../secrets/onepassword-token.js";
+import { isOnePasswordConnection } from "./connectors/onepassword/catalog.js";
+import { isRemoteSecretProviderOutageCause, markRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
 import {
@@ -419,7 +449,8 @@ function remoteProviderHttpError(error: unknown, context: {
       },
       "remote secret provider request failed",
     );
-    return new HttpError(error.status, error.message, safeRemoteProviderErrorDetails(error, context));
+    const httpError = new HttpError(error.status, error.message, safeRemoteProviderErrorDetails(error, context));
+    return isRemoteSecretProviderOutageCause(error) ? markRemoteSecretProviderOutage(httpError) : httpError;
   }
   if (error instanceof HttpError) return error;
   logger.warn(
@@ -831,7 +862,27 @@ type SecretResolutionErrorCode =
   | "user_secret_missing"
   | "version_missing"
   | "version_inactive"
-  | "provider_error";
+  | "provider_error"
+  | OnePasswordSafeCode;
+
+// The 1Password provider's fixed safe codes. They are written to the access records instead of `provider_error`.
+const ONEPASSWORD_SAFE_CODES: ReadonlySet<string> = new Set<OnePasswordSafeCode>([
+  "not_found",
+  "invalid_request",
+  "throttled",
+  "access_denied",
+  "provider_unavailable",
+]);
+// The partial unique index: one live company-scope pointer per 1Password field.
+const ONEPASSWORD_POINTER_UNIQUE_CONSTRAINT = "company_secrets_onepassword_reference_uq";
+
+/** A 1Password provider refusal as the HTTP error a route returns: its status, its fixed message and its safe code. */
+function onePasswordHttpError(error: unknown): unknown {
+  if (isSecretProviderClientError(error) && error.provider === ONEPASSWORD_PROVIDER_ID) {
+    return new HttpError(error.status, error.message, { code: error.code, provider: ONEPASSWORD_PROVIDER_ID });
+  }
+  return error;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -849,6 +900,32 @@ export function normalizeSecretKey(input: string) {
     .replace(/[^a-z0-9_.-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 120);
+}
+
+const ONEPASSWORD_REFERENCE_ELSEWHERE = "This is a 1Password reference. Link it under a 1Password vault.";
+
+/**
+ * An `op://` reference names a 1Password field. Under another provider that takes links it could never resolve, and it
+ * would show the field as that provider's secret, so it is refused with one fixed message before anything is written.
+ * A provider that takes no links refuses every link itself.
+ */
+function assertNoOnePasswordReferenceElsewhere(provider: SecretProvider, externalRef: string | null | undefined) {
+  if (provider === ONEPASSWORD_PROVIDER_ID) return;
+  if (getSecretProvider(provider).descriptor().supportsExternalReferences === false) return;
+  if (externalRef?.trim().toLowerCase().startsWith("op://")) throw unprocessable(ONEPASSWORD_REFERENCE_ELSEWHERE);
+}
+
+/**
+ * The one door every link of a reference from a request passes (create, rotate, a personal value, the import preview
+ * and the import commit): it refuses an `op://` reference under another provider, then asks the provider to link it.
+ * Linking writes nothing, so a caller that calls this before its first write has refused before any write.
+ */
+async function linkExternalReference(
+  provider: SecretProviderModule,
+  input: Parameters<SecretProviderModule["linkExternalSecret"]>[0],
+): Promise<PreparedSecretVersion> {
+  assertNoOnePasswordReferenceElsewhere(provider.id, input.externalRef);
+  return provider.linkExternalSecret(input);
 }
 
 function deriveSecretNameFromExternalRef(externalRef: string) {
@@ -918,9 +995,16 @@ function defaultProviderConfigStatus(provider: SecretProvider): SecretProviderCo
 }
 
 function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
-  if (isSecretProviderClientError(error)) return "provider_error";
+  if (isSecretProviderClientError(error)) {
+    return error.provider === ONEPASSWORD_PROVIDER_ID && ONEPASSWORD_SAFE_CODES.has(error.code)
+      ? error.code as OnePasswordSafeCode
+      : "provider_error";
+  }
   if (error instanceof HttpError) {
     const details = asRecord(error.details);
+    if (details?.provider === ONEPASSWORD_PROVIDER_ID && typeof details.code === "string" && ONEPASSWORD_SAFE_CODES.has(details.code)) {
+      return details.code as OnePasswordSafeCode;
+    }
     switch (details?.code) {
       case "binding_missing":
       case "secret_deleted":
@@ -1077,8 +1161,143 @@ export type RemoveSecretOptions = {
   protectConnectionSignIn?: boolean;
 };
 
+const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during removal");
+const SECRET_READ_CACHE_TTL_MS = 15_000;
+const MAX_SECRET_BY_NAME_CACHE_ENTRIES = 1024;
+const SECRET_READ_CACHE_MUTATION_TABLES = new Set<unknown>([
+  companySecrets,
+  companySecretVersions,
+  companySecretBindings,
+  companySecretProviderConfigs,
+]);
+
+type CachedSecretByNameEntry = {
+  companyId: string;
+  secret: typeof companySecrets.$inferSelect | null;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type InFlightSecretByNameEntry = {
+  promise: Promise<typeof companySecrets.$inferSelect | null>;
+  version: number;
+  peerEpoch: number;
+};
+
+type SecretReadCacheState = {
+  version: number;
+  byName: Map<string, CachedSecretByNameEntry>;
+  byNameInFlight: Map<string, InFlightSecretByNameEntry>;
+};
+
+let globalSecretReadCachePeerEpoch = 0;
+const secretReadCaches = new WeakMap<object, SecretReadCacheState>();
+const hookedSecretReadCacheDbs = new WeakSet<object>();
+
+cacheInvalidationBus.subscribe(
+  "company_secrets",
+  () => {
+    globalSecretReadCachePeerEpoch += 1;
+  },
+  { includeLocal: false },
+);
+
+function isCacheableDrizzleDbHandle(db: unknown): boolean {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
+  try {
+    if (!Object.isExtensible(db)) return false;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
+    const candidate = db as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?: string): void {
+  cache.version += 1;
+  if (!companyId) {
+    cache.byName.clear();
+    cache.byNameInFlight.clear();
+    return;
+  }
+  for (const [key, entry] of cache.byName) {
+    if (entry.companyId === companyId) cache.byName.delete(key);
+  }
+  const companyPrefix = `${companyId}:`;
+  for (const key of cache.byNameInFlight.keys()) {
+    if (key.startsWith(companyPrefix)) cache.byNameInFlight.delete(key);
+  }
+}
+
+function getSecretReadCache(db: Db | DbTransaction): SecretReadCacheState | null {
+  if (!isCacheableDrizzleDbHandle(db)) {
+    return null;
+  }
+  let cache = secretReadCaches.get(db);
+  if (!cache) {
+    cache = {
+      version: 0,
+      byName: new Map(),
+      byNameInFlight: new Map(),
+    };
+    secretReadCaches.set(db, cache);
+    const cacheRef = cache;
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: SECRET_READ_CACHE_MUTATION_TABLES,
+      hookedDbs: hookedSecretReadCacheDbs,
+      onSettled: (hint) => {
+        invalidateSecretReadCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
+  }
+  return cache;
+}
+
+function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
+
 export function secretService(db: Db | DbTransaction) {
+  if (db && typeof db === "object") {
+    const cached = secretServiceCache.get(db);
+    if (cached) return cached;
+    const created = createSecretService(db);
+    secretServiceCache.set(db, created);
+    return created;
+  }
+  return createSecretService(db);
+}
+
+function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
+  // Cache name lookups only. Grants still read current versions and bindings live.
+  const readCache = getSecretReadCache(db);
+  if (!readCache && db && !utilTypes.isProxy(db) && Object.prototype.hasOwnProperty.call(db, "$client")) {
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: SECRET_READ_CACHE_MUTATION_TABLES,
+      hookedDbs: hookedSecretReadCacheDbs,
+      onSettled: (hint) => publishCacheInvalidation({ scope: "company_secrets", ...hint }),
+    });
+  }
 
   type NormalizeEnvOptions = {
     strictMode?: boolean;
@@ -1099,20 +1318,21 @@ export function secretService(db: Db | DbTransaction) {
     return secret ?? null;
   }
 
-  async function unavailableCompanyRefs<T extends { secretId: string }>(
+  /** Refs with no binding, plus bound refs whose company secret (this company, company scope) is disabled. */
+  function unavailableCompanyRefs<T extends { secretId: string }>(
     companyId: string, checks: Array<{ entry: T; found: typeof companySecretBindings.$inferSelect | null }>,
+    secretsById: ReadonlyMap<string, { companyId: string; scope: string; status: string }>,
   ) {
-    const boundIds = [...new Set(checks.flatMap(({ entry, found }) => found ? [entry.secretId] : []))];
-    const disabled = boundIds.length ? await db.select({ id: companySecrets.id }).from(companySecrets).where(and(
-      eq(companySecrets.companyId, companyId), eq(companySecrets.scope, "company"),
-      eq(companySecrets.status, "disabled"), inArray(companySecrets.id, boundIds),
-    )) : [];
-    const disabledIds = new Set(disabled.map(({ id }) => id));
-    return checks.filter(({ entry, found }) => !found || disabledIds.has(entry.secretId))
+    const isDisabled = (secretId: string) => {
+      if (!isUuidLike(secretId)) return false;
+      const secret = secretsById.get(normalizeUuidKey(secretId));
+      return secret?.companyId === companyId && secret.scope === "company" && secret.status === "disabled";
+    };
+    return checks.filter(({ entry, found }) => !found || isDisabled(entry.secretId))
       .map(({ entry, found }) => ({ ...entry, disabled: Boolean(found) }));
   }
 
-  async function getByName(companyId: string, name: string) {
+  async function getByNameUncached(companyId: string, name: string) {
     return db
       .select()
       .from(companySecrets)
@@ -1124,6 +1344,60 @@ export function secretService(db: Db | DbTransaction) {
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getByName(companyId: string, name: string) {
+    if (!readCache) {
+      return getByNameUncached(companyId, name);
+    }
+    const cacheKey = `${companyId}:${name}`;
+    const nowMs = Date.now();
+    const cached = readCache.byName.get(cacheKey);
+    if (cached) {
+      if (cached.peerEpoch === globalSecretReadCachePeerEpoch && cached.expiresAtMs > nowMs) {
+        readCache.byName.delete(cacheKey);
+        readCache.byName.set(cacheKey, cached);
+        return cached.secret ? { ...cached.secret } : null;
+      }
+      readCache.byName.delete(cacheKey);
+    }
+    const readVersion = readCache.version;
+    const readPeerEpoch = globalSecretReadCachePeerEpoch;
+    const inFlight = readCache.byNameInFlight.get(cacheKey);
+    if (inFlight) {
+      if (inFlight.version === readVersion && inFlight.peerEpoch === readPeerEpoch) {
+        const resolved = await inFlight.promise;
+        return resolved ? { ...resolved } : null;
+      }
+      readCache.byNameInFlight.delete(cacheKey);
+    }
+    let flightEntry: InFlightSecretByNameEntry;
+    const pending = getByNameUncached(companyId, name)
+      .then((row) => {
+        if (readCache.version === readVersion && globalSecretReadCachePeerEpoch === readPeerEpoch) {
+          setBoundedLruEntry(
+            readCache.byName,
+            cacheKey,
+            {
+              companyId,
+              secret: row ? { ...row } : null,
+              expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+              peerEpoch: readPeerEpoch,
+            },
+            MAX_SECRET_BY_NAME_CACHE_ENTRIES,
+          );
+        }
+        return row;
+      })
+      .finally(() => {
+        if (readCache.byNameInFlight.get(cacheKey) === flightEntry) {
+          readCache.byNameInFlight.delete(cacheKey);
+        }
+      });
+    flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+    readCache.byNameInFlight.set(cacheKey, flightEntry);
+    const resolved = await pending;
+    return resolved ? { ...resolved } : null;
   }
 
   async function getByKey(companyId: string, key: string) {
@@ -1191,6 +1465,25 @@ export function secretService(db: Db | DbTransaction) {
     return definition;
   }
 
+  async function getSecretWithVersion(
+    secretId: string,
+    version: number | "latest",
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    const versionCondition = version === "latest"
+      ? eq(companySecretVersions.version, companySecrets.latestVersion)
+      : eq(companySecretVersions.version, version);
+    const [row] = await source
+      .select({ secret: companySecrets, version: companySecretVersions })
+      .from(companySecrets)
+      .leftJoin(
+        companySecretVersions,
+        and(eq(companySecretVersions.secretId, companySecrets.id), versionCondition),
+      )
+      .where(eq(companySecrets.id, secretId));
+    return row ?? null;
+  }
+
   async function getUserSecretValue(input: {
     companyId: string;
     ownerUserId: string;
@@ -1207,6 +1500,32 @@ export function secretService(db: Db | DbTransaction) {
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getUserSecretValueWithVersion(input: {
+    companyId: string;
+    ownerUserId: string;
+    definitionId: string;
+    version: number | "latest";
+  }) {
+    const versionCondition = input.version === "latest"
+      ? eq(companySecretVersions.version, companySecrets.latestVersion)
+      : eq(companySecretVersions.version, input.version);
+    const [row] = await db
+      .select({ secret: companySecrets, version: companySecretVersions })
+      .from(companySecrets)
+      .leftJoin(
+        companySecretVersions,
+        and(eq(companySecretVersions.secretId, companySecrets.id), versionCondition),
+      )
+      .where(and(
+        eq(companySecrets.companyId, input.companyId),
+        eq(companySecrets.scope, "user"),
+        eq(companySecrets.ownerUserId, input.ownerUserId),
+        eq(companySecrets.userSecretDefinitionId, input.definitionId),
+        ne(companySecrets.status, "deleted"),
+      ));
+    return row ?? null;
   }
 
   async function getUserSecretValueById(companyId: string, ownerUserId: string, secretId: string) {
@@ -1255,22 +1574,37 @@ export function secretService(db: Db | DbTransaction) {
       .then((rows) => rows[0] ?? null);
   }
 
+  type SecretAccessEventInsert = typeof secretAccessEvents.$inferInsert;
+
+  type PreloadedSecretResolution = {
+    secret?: typeof companySecrets.$inferSelect | null;
+    secretLoaded?: boolean;
+    version?: typeof companySecretVersions.$inferSelect | null;
+    versionLoaded?: boolean;
+    binding?: typeof companySecretBindings.$inferSelect | null;
+    bindingLoaded?: boolean;
+    accessEventBatch?: SecretAccessEventInsert[];
+  };
+
   async function assertBindingContext(
     companyId: string,
     secretId: string,
     context: SecretBindingContext | undefined,
+    preloaded?: { loaded: boolean; binding: typeof companySecretBindings.$inferSelect | null },
   ) {
     if (!context) return null;
     if (!context.configPath) {
       throw unprocessable("Secret resolution requires a binding config path", { code: "binding_missing" });
     }
-    const binding = await getBinding({
-      companyId,
-      secretId,
-      consumerType: context.consumerType,
-      consumerId: context.consumerId,
-      configPath: context.configPath,
-    });
+    const binding = preloaded?.loaded
+      ? preloaded.binding
+      : await getBinding({
+          companyId,
+          secretId,
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: context.configPath,
+        });
     if (!binding) {
       throw unprocessable(
         `Secret is not bound to ${context.consumerType}:${context.consumerId} at ${context.configPath}`,
@@ -1295,7 +1629,7 @@ export function secretService(db: Db | DbTransaction) {
     return binding;
   }
 
-  async function recordAccessEvent(input: {
+  function buildAccessEventRow(input: {
     companyId: string;
     secretId: string;
     userSecretDefinitionId?: string | null;
@@ -1308,9 +1642,9 @@ export function secretService(db: Db | DbTransaction) {
     credentialSubjectId?: string | null;
     outcome: "success" | "failure";
     errorCode?: string | null;
-  }) {
-    if (!input.context) return;
-    await db.insert(secretAccessEvents).values({
+  }): SecretAccessEventInsert | null {
+    if (!input.context) return null;
+    return {
       companyId: input.companyId,
       secretId: input.secretId,
       userSecretDefinitionId: input.userSecretDefinitionId ?? null,
@@ -1331,28 +1665,104 @@ export function secretService(db: Db | DbTransaction) {
       pluginId: input.context.pluginId ?? null,
       outcome: input.outcome,
       errorCode: input.errorCode ?? null,
-    });
+    };
+  }
+
+  function normalizeUuidKey(id: string): string {
+    return id.toLowerCase();
+  }
+
+  async function flushAccessEventBatch(batch: SecretAccessEventInsert[]) {
+    if (batch.length === 0) return;
+    try {
+      await db.insert(secretAccessEvents).values(batch);
+    } catch {
+      if (batch.length === 1) return;
+      await Promise.all(
+        batch.map((row) => db.insert(secretAccessEvents).values(row).catch(() => undefined)),
+      );
+    }
+  }
+
+  async function recordAccessEvent(
+    input: Parameters<typeof buildAccessEventRow>[0],
+    batch?: SecretAccessEventInsert[],
+  ) {
+    const row = buildAccessEventRow(input);
+    if (!row) return;
+    if (batch) {
+      batch.push(row);
+      return;
+    }
+    await db.insert(secretAccessEvents).values(row);
   }
 
   async function assertSecretInCompany(
     companyId: string,
     secretId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
+    versionSelector?: unknown,
   ) {
-    const [secret] = await assertSecretsBindable(companyId, [secretId], source);
+    const [secret] = await assertSecretsBindable(companyId, [secretId], source, undefined,
+      versionSelector === undefined ? undefined : [{ secretId, versionSelector }]);
     return secret;
   }
 
-  /** Every check a secret must pass before anything binds it; the only binding validator. */
+  /**
+   * A 1Password pointer is bound only while it can be served: the provider is ready, the pointer's provider vault is
+   * the company's mapped vault in the `ready` state, its item is not refused, and the binding asks for `latest`.
+   * No call is made to 1Password.
+   */
+  async function assertOnePasswordPointersBindable(
+    companyId: string,
+    secrets: Array<typeof companySecrets.$inferSelect>,
+    source: Pick<Db | DbTransaction, "select">,
+    versionSelectors?: ReadonlyArray<{ secretId: string; versionSelector?: unknown }>,
+  ) {
+    const operation = "secret.bind";
+    try {
+      for (const secret of secrets) {
+        if (secret.provider !== ONEPASSWORD_PROVIDER_ID) continue;
+        for (const selector of versionSelectors ?? []) {
+          if (normalizeUuidKey(selector.secretId) !== normalizeUuidKey(secret.id)) continue;
+          const version = selector.versionSelector;
+          if (version !== undefined && version !== null && version !== "latest") {
+            assertOnePasswordLatestOnly({ version: version as number }, operation);
+          }
+        }
+        const providerConfig = secret.providerConfigId
+          ? await getCompanyProviderConfig(companyId, secret.providerConfigId, source)
+          : null;
+        assertOnePasswordTarget({
+          companyId,
+          providerConfig: providerConfig ? toProviderVaultRuntimeConfig(providerConfig) : null,
+          ids: requireOnePasswordReference(secret.externalRef, operation),
+          operation,
+        });
+      }
+    } catch (error) {
+      throw onePasswordHttpError(error);
+    }
+  }
+
   async function assertSecretsBindable(
     companyId: string,
     secretIds: string[],
     source: Pick<Db | DbTransaction, "select"> = db,
     lock?: "key share",
+    versionSelectors?: ReadonlyArray<{ secretId: string; versionSelector?: unknown }>,
   ) {
+    if (secretIds.length === 0) return [];
+    const uniqueIds = [...new Set(secretIds)];
+    const query = source
+      .select()
+      .from(companySecrets)
+      .where(inArray(companySecrets.id, uniqueIds));
+    const rows = await (lock ? query.orderBy(companySecrets.id).for(lock) : query);
+    const byId = new Map(rows.map((row) => [normalizeUuidKey(row.id), row]));
     const secrets = [];
     for (const secretId of secretIds) {
-      const secret = await getById(secretId, source, lock);
+      const secret = byId.get(normalizeUuidKey(secretId)) ?? null;
       if (!secret) throw notFound("Secret not found");
       if (secret.status === "deleted") throw notFound("Secret not found");
       if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
@@ -1361,6 +1771,7 @@ export function secretService(db: Db | DbTransaction) {
       secrets.push(secret);
     }
     await assertNoConnectionOAuthTokens(companyId, secretIds, source);
+    await assertOnePasswordPointersBindable(companyId, secrets, source, versionSelectors);
     return secrets;
   }
 
@@ -1380,6 +1791,21 @@ export function secretService(db: Db | DbTransaction) {
     if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size > 0) {
       throw forbidden("Connection sign-in tokens are used only by their connection", { code: "secret_connection_oauth" });
     }
+  }
+
+  // A release without the label can create connection tokens while a deploy
+  // overlaps; the first read by this release labels them.
+  async function labelUnlabelledConnectionToken(
+    companyId: string,
+    secret: { id: string; scope: string; systemPurpose?: string | null },
+    accessContext: { consumerType: string; consumerId: string; configPath?: string | null } | null | undefined,
+  ) {
+    if (secret.systemPurpose || secret.scope !== "company" || !accessContext || !isConnectionConsumer(accessContext)) return;
+    if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(accessContext.configPath ?? "")) return;
+    if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size === 0) return;
+    await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
+      eq(companySecrets.id, secret.id), eq(companySecrets.companyId, companyId), isNull(companySecrets.systemPurpose),
+    ));
   }
 
   async function assertNoConnectionOAuthTokens(
@@ -1419,9 +1845,13 @@ export function secretService(db: Db | DbTransaction) {
     return found;
   }
 
-  async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
+  async function lockCompanySecretsForBindings(
+    executor: SecretBindingDb,
+    companyId: string,
+    refs: Array<{ secretId: string; versionSelector?: unknown }>,
+  ) {
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
-    await assertSecretsBindable(companyId, secretIds, executor, "key share");
+    await assertSecretsBindable(companyId, secretIds, executor, "key share", refs);
   }
 
   async function getProviderConfigById(id: string) {
@@ -1432,13 +1862,41 @@ export function secretService(db: Db | DbTransaction) {
       .then((rows) => rows[0] ?? null);
   }
 
+  /** A provider vault of this company, read with the company in the query: another company's row is never read. */
+  async function getCompanyProviderConfig(
+    companyId: string,
+    id: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    return source
+      .select()
+      .from(companySecretProviderConfigs)
+      .where(and(eq(companySecretProviderConfigs.id, id), eq(companySecretProviderConfigs.companyId, companyId)))
+      .then((rows) => rows[0] ?? null);
+  }
+
+  /**
+   * A provider vault named for this company's secret. A 1Password provider vault is only ever read with the company in
+   * the query, so another company's is never read. For the other providers another company's row is still read, so
+   * their "same company" refusal stays as it was.
+   */
+  async function getProviderConfigForCompany(companyId: string, id: string) {
+    const own = await getCompanyProviderConfig(companyId, id);
+    if (own) return own;
+    return db
+      .select()
+      .from(companySecretProviderConfigs)
+      .where(and(eq(companySecretProviderConfigs.id, id), ne(companySecretProviderConfigs.provider, ONEPASSWORD_PROVIDER_ID)))
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function assertProviderConfigForSecret(
     companyId: string,
     provider: SecretProvider,
     providerConfigId: string | null | undefined,
   ) {
     if (!providerConfigId) return null;
-    const providerConfig = await getProviderConfigById(providerConfigId);
+    const providerConfig = await getProviderConfigForCompany(companyId, providerConfigId);
     if (!providerConfig) throw notFound("Provider vault not found");
     assertSelectableProviderConfig(providerConfig, companyId, provider);
     return providerConfig;
@@ -1553,17 +2011,127 @@ export function secretService(db: Db | DbTransaction) {
     };
   }
 
-  /** Newest successful resolution per secret, read backwards on (secret_id, created_at). */
-  async function lastSuccessfulResolutions(secretIds: string[]): Promise<Map<string, Date>> {
-    if (secretIds.length === 0) return new Map();
-    const rows = await db.execute<{ secret_id: string; used_at: string | Date | null }>(sql`
-      select ids.secret_id, (
-        select e.created_at from ${secretAccessEvents} e
-        where e.secret_id = ids.secret_id and e.outcome = 'success'
-        order by e.created_at desc limit 1
-      ) as used_at
-      from unnest(array[${sql.join(secretIds.map((id) => sql`${id}`), sql`, `)}]::uuid[]) as ids(secret_id)`);
-    return new Map(rows.flatMap((row) => row.used_at ? [[row.secret_id, new Date(row.used_at)] as const] : []));
+  /**
+   * A 1Password provider vault may be created, and its health checked, only for the vault the operator mapped this
+   * company to. A board user cannot change the mapping; it is a server setting.
+   */
+  function assertOnePasswordVaultMapped(companyId: string, config: Record<string, unknown>) {
+    const settings = readOnePasswordProviderSettings();
+    const mapped = settings.allowedVaults.get(companyId.toLowerCase()) ?? null;
+    const vaultId = typeof config.vaultId === "string" ? config.vaultId.trim().toLowerCase() : null;
+    if (!mapped || vaultId !== mapped) {
+      throw unprocessable(ONEPASSWORD_REFUSALS.notMapped, { code: "access_denied", provider: ONEPASSWORD_PROVIDER_ID });
+    }
+  }
+
+  /**
+   * For each 1Password connection of the company: whether its own credential is the provider's token. Both are
+   * compared by SHA-256 inside the server; neither is shown, logged or stored. A person's own grant does not count.
+   */
+  async function onePasswordConnectionTokenMatches(companyId: string) {
+    const connections = await db.select({
+      id: toolConnections.id,
+      name: toolConnections.name,
+      transport: toolConnections.transport,
+      config: toolConnections.config,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    }).from(toolConnections).where(eq(toolConnections.companyId, companyId));
+    const matches: Array<{ connectionId: string; name: string; credentialIsProviderToken: boolean | null }> = [];
+    for (const connection of connections) {
+      if (!isOnePasswordConnection({ transport: connection.transport, config: connection.config })) continue;
+      const ref = (connection.credentialSecretRefs ?? []).find((entry) => entry.configPath === "credentials.authorization");
+      let credentialIsProviderToken: boolean | null = null;
+      if (ref) {
+        try {
+          // The credential's secret is read with the company in the query, so another company's secret, and its
+          // versions, are never loaded. Only a secret of this company is resolved and compared.
+          const owned = await db
+            .select()
+            .from(companySecrets)
+            .where(and(eq(companySecrets.id, ref.secretId), eq(companySecrets.companyId, companyId)))
+            .then((rows) => rows[0] ?? null);
+          if (owned) {
+            const value = (await resolveSecretValueInternal(companyId, owned.id, "latest", {
+              accessContext: {
+                consumerType: "system",
+                consumerId: "onepassword-provider-health",
+                actorType: "system",
+                actorId: null,
+                configPath: ref.configPath,
+              },
+            }, false, { secret: owned, secretLoaded: true })).value;
+            credentialIsProviderToken = isOnePasswordProviderToken(value);
+          }
+        } catch {
+          credentialIsProviderToken = null;
+        }
+      }
+      matches.push({ connectionId: connection.id, name: connection.name, credentialIsProviderToken });
+    }
+    return matches;
+  }
+
+  /** This company's 1Password resolutions in the last 24 hours, by outcome code, from the access records. */
+  async function onePasswordAccessCodeCounts(companyId: string): Promise<Record<string, number>> {
+    const rows = await db
+      .select({ outcome: secretAccessEvents.outcome, errorCode: secretAccessEvents.errorCode, count: sql<number>`count(*)::int` })
+      .from(secretAccessEvents)
+      .where(and(
+        eq(secretAccessEvents.companyId, companyId),
+        eq(secretAccessEvents.provider, ONEPASSWORD_PROVIDER_ID),
+        sql`${secretAccessEvents.createdAt} > now() - interval '24 hours'`,
+      ))
+      .groupBy(secretAccessEvents.outcome, secretAccessEvents.errorCode);
+    return Object.fromEntries(rows.map((row) => [row.outcome === "success" ? "success" : row.errorCode ?? "failure", row.count]));
+  }
+
+  /** The per-vault health of a 1Password provider vault: the settings, the mapping, one read of the vault, the connections' tokens and the codes. */
+  async function onePasswordProviderConfigHealth(
+    existing: NonNullable<Awaited<ReturnType<typeof getProviderConfigById>>>,
+  ): Promise<Omit<SecretProviderConfigHealthResponse, "checkedAt">> {
+    const global = onePasswordGlobalHealth();
+    const runtime = toProviderVaultRuntimeConfig(existing);
+    const settings = readOnePasswordProviderSettings();
+    const mapped = settings.allowedVaults.get(existing.companyId.toLowerCase()) ?? null;
+    const vaultId = typeof existing.config?.vaultId === "string" ? existing.config.vaultId.toLowerCase() : null;
+    const vaultMapped = Boolean(mapped && vaultId === mapped);
+    let vault: { vaultVisible: boolean; code: string | null } = { vaultVisible: false, code: "provider_unavailable" };
+    try {
+      vault = await checkOnePasswordVault({ companyId: existing.companyId, providerConfig: runtime });
+    } catch (error) {
+      vault = { vaultVisible: false, code: isSecretProviderClientError(error) ? error.code : "provider_unavailable" };
+    }
+    const [connections, accessCodeCounts] = await Promise.all([
+      onePasswordConnectionTokenMatches(existing.companyId).catch(() => []),
+      onePasswordAccessCodeCounts(existing.companyId).catch(() => ({})),
+    ]);
+    const message = vault.vaultVisible
+      ? "The mapped 1Password vault is visible to the provider's token."
+      : !global.ready
+        ? "The 1Password provider is not ready: its token, company-to-vault mapping or refused item list is missing or invalid."
+        : !vaultMapped
+          ? ONEPASSWORD_REFUSALS.notMapped
+          : "The mapped 1Password vault could not be read with the provider's token.";
+    return {
+      configId: existing.id,
+      provider: ONEPASSWORD_PROVIDER_ID,
+      status: vault.vaultVisible ? (existing.status === "warning" ? "warning" : "ready") : "error",
+      message,
+      details: {
+        code: vault.vaultVisible ? "provider_ready" : vault.code ?? "provider_unavailable",
+        message,
+        onePassword: {
+          tokenPresent: global.tokenPresent,
+          allowedVaultsParse: global.allowedVaultsParse,
+          deniedItemsPresent: global.deniedItemsPresent,
+          deniedItemCount: global.deniedItemCount,
+          vaultMapped,
+          vaultVisible: vault.vaultVisible,
+          connections,
+          accessCodeCounts,
+        },
+      },
+    };
   }
 
   async function resolveSecretValueInternal(
@@ -1572,12 +2140,26 @@ export function secretService(db: Db | DbTransaction) {
     version: number | "latest",
     options?: SecretResolutionOptions,
     readOnlyEnvironmentInspection = false,
-    preloaded?: { secret: typeof companySecrets.$inferSelect; version: typeof companySecretVersions.$inferSelect | null },
+    preloaded?: PreloadedSecretResolution,
     systemPurpose?: SecretSystemPurpose,
   ): Promise<RuntimeSecretResolution> {
     const bindingContext = options?.bindingContext;
     const accessContext = options?.accessContext ?? bindingContext;
-    const secret = preloaded && preloaded.secret.id === secretId ? preloaded.secret : await getById(secretId);
+    let secret: typeof companySecrets.$inferSelect | null;
+    let joinedVersion: typeof companySecretVersions.$inferSelect | null = null;
+    let joinedVersionLoaded = false;
+    if (preloaded?.secretLoaded) {
+      secret = preloaded.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)
+        ? preloaded.secret
+        : null;
+    } else if (preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)) {
+      secret = preloaded.secret;
+    } else {
+      const loaded = await getSecretWithVersion(secretId, version);
+      secret = loaded?.secret ?? null;
+      joinedVersion = loaded?.version ?? null;
+      joinedVersionLoaded = true;
+    }
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
     const instanceOwned = secret.scope === "instance" && options?.instanceOwner &&
@@ -1591,6 +2173,7 @@ export function secretService(db: Db | DbTransaction) {
     const resolvedVersion = version === "latest" ? secret.latestVersion : version;
     const providerId = secret.provider as SecretProvider;
     const configPath = accessContext?.configPath ?? null;
+    const accessEventBatch = preloaded?.accessEventBatch;
     try {
       if (secret.status === "deleted") {
         throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
@@ -1604,19 +2187,45 @@ export function secretService(db: Db | DbTransaction) {
       ])) {
         throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
       }
+      if (providerId === ONEPASSWORD_PROVIDER_ID) {
+        // Company scope only. Only `latest`: a pinned version is refused before `latest` is turned into a number.
+        if (secret.scope !== "company") {
+          throw onePasswordProviderError("access_denied", "provider_resolve", ONEPASSWORD_REFUSALS.companyScopeOnly);
+        }
+        assertOnePasswordLatestOnly({ version }, "provider_resolve");
+      }
+      const trustPreloaded = secret.provider === "local_encrypted" && !secret.providerConfigId;
       await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
-      const binding = await assertBindingContext(companyId, secret.id, bindingContext);
-      const versionRow = preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
-        ? preloaded.version : await getSecretVersion(secret.id, resolvedVersion);
+      const binding = await assertBindingContext(
+        companyId,
+        secret.id,
+        bindingContext,
+        trustPreloaded && preloaded?.bindingLoaded ? { loaded: true, binding: preloaded.binding ?? null } : undefined,
+      );
+      if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
+      const versionRow = joinedVersionLoaded
+        ? joinedVersion
+        : trustPreloaded && preloaded?.versionLoaded
+          ? (preloaded.version?.version === resolvedVersion ? preloaded.version : null)
+          : trustPreloaded && preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
+            ? preloaded.version
+            : await getSecretVersion(secret.id, resolvedVersion);
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
       if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
         throw unprocessable("Secret version is not active", { code: "version_inactive" });
+      }
+      if (providerId === ONEPASSWORD_PROVIDER_ID) {
+        assertOnePasswordLatestOnly({ providerVersionRef: versionRow.providerVersionRef }, "provider_resolve");
       }
       const provider = getSecretProvider(providerId);
       const providerConfig = await getSelectableRuntimeProviderConfig({
         companyId,
         provider: providerId,
         providerConfigId: secret.providerConfigId,
+      }).catch((error: unknown) => {
+        // A 1Password pointer whose provider vault is disabled, missing or not its own: the safe code, not a generic one.
+        if (providerId !== ONEPASSWORD_PROVIDER_ID) throw error;
+        throw onePasswordProviderError("provider_unavailable", "provider_resolve", ONEPASSWORD_REFUSALS.vaultNotReady);
       });
       const value = await provider.resolveVersion({
         material: versionRow.material as Record<string, unknown>,
@@ -1633,11 +2242,6 @@ export function secretService(db: Db | DbTransaction) {
       if (isTailscaleNodeState(value) && systemPurpose !== "tailscale_network") {
         throw forbidden("Network node state requires its server-only consumer", { code: "secret_system_only" });
       }
-      // The access event is the usage record; "Last used" is derived from it
-      // in list(). A read must not write the secret row: admission paths
-      // (decisions, fast responses, browser use, prompt-injection checks)
-      // share-lock it under REPEATABLE READ to fence rotation, and a new row
-      // version would abort them with a serialization failure.
       if (!readOnlyEnvironmentInspection) await Promise.all([
         recordAccessEvent({
           companyId,
@@ -1646,13 +2250,12 @@ export function secretService(db: Db | DbTransaction) {
           secretScope: secret.scope,
           version: resolvedVersion,
           provider: providerId,
-          // A read without a consumer still counts as "Last used".
           context: accessContext ?? UNATTRIBUTED_SECRET_READ,
           credentialOwnerUserId: secret.ownerUserId ?? null,
           credentialSubjectType: secret.scope === "user" ? "user" : null,
           credentialSubjectId: secret.ownerUserId ?? null,
           outcome: "success",
-        }).catch(() => undefined),
+        }, accessEventBatch).catch(() => undefined),
       ]);
       return {
         value,
@@ -1688,7 +2291,7 @@ export function secretService(db: Db | DbTransaction) {
         credentialSubjectId: secret.ownerUserId ?? null,
         outcome: "failure",
         errorCode,
-      }).catch(() => undefined);
+      }, accessEventBatch).catch(() => undefined);
       throw err;
     }
   }
@@ -2003,7 +2606,8 @@ export function secretService(db: Db | DbTransaction) {
       if (errorCode === "binding_missing" || errorCode === "secret_scope_invalid") {
         throw forbidden("Secret access is not granted for this agent");
       }
-      throw error;
+      // A 1Password refusal or failure answers with its status, its fixed message and its safe code.
+      throw onePasswordHttpError(error);
     }
   }
 
@@ -2119,9 +2723,17 @@ export function secretService(db: Db | DbTransaction) {
     version: number | "latest",
     context?: SecretBindingContext,
   ): Promise<{ version: number; identityEpoch: number }> {
-    const secret = await getById(secretId);
+    const loaded = await getSecretWithVersion(secretId, version);
+    const secret = loaded?.secret ?? null;
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+    if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
+      try {
+        assertOnePasswordLatestOnly({ version, providerVersionRef: loaded?.version?.providerVersionRef }, "secret.identity");
+      } catch (error) {
+        throw onePasswordHttpError(error);
+      }
+    }
     const resolvedVersion = version === "latest" ? secret.latestVersion : version;
     if (secret.status === "deleted") {
       throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
@@ -2130,12 +2742,74 @@ export function secretService(db: Db | DbTransaction) {
       throw unprocessable("Secret is not active", { code: "secret_inactive" });
     }
     await assertBindingContext(companyId, secret.id, context);
-    const versionRow = await getSecretVersion(secret.id, resolvedVersion);
+    const versionRow = loaded?.version ?? null;
     if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
     if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
       throw unprocessable("Secret version is not active", { code: "version_inactive" });
     }
     return { version: resolvedVersion, identityEpoch: secret.aiSessionEpoch };
+  }
+
+  async function resolveSecretVersionIdentities(
+    companyId: string,
+    items: ReadonlyArray<{ secretId: string; version: number | "latest" }>,
+  ): Promise<Array<{ ok: true; version: number; identityEpoch: number } | { ok: false; error: unknown }>> {
+    if (items.length === 0) return [];
+    const uniqueIds = [...new Set(items.map((item) => item.secretId))];
+    const secretRows = await db
+      .select()
+      .from(companySecrets)
+      .where(inArray(companySecrets.id, uniqueIds));
+    const secretsById = new Map(secretRows.map((row) => [normalizeUuidKey(row.id), row]));
+
+    const versionPairs: Array<{ secretId: string; version: number }> = [];
+    for (const item of items) {
+      const secret = secretsById.get(normalizeUuidKey(item.secretId));
+      if (!secret || secret.companyId !== companyId || secret.status !== "active") continue;
+      const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
+      versionPairs.push({ secretId: secret.id, version: resolvedVersion });
+    }
+    const versionSecretIds = [...new Set(versionPairs.map((pair) => pair.secretId))];
+    const versionNumbers = [...new Set(versionPairs.map((pair) => pair.version))];
+    const versionRows = versionSecretIds.length > 0 && versionNumbers.length > 0
+      ? await db
+          .select()
+          .from(companySecretVersions)
+          .where(and(
+            inArray(companySecretVersions.secretId, versionSecretIds),
+            inArray(companySecretVersions.version, versionNumbers),
+          ))
+      : [];
+    const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
+
+    return items.map((item) => {
+      try {
+        const secret = secretsById.get(normalizeUuidKey(item.secretId)) ?? null;
+        if (!secret) throw notFound("Secret not found");
+        if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+        if (secret.provider === ONEPASSWORD_PROVIDER_ID && item.version !== "latest") {
+          throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.identity", ONEPASSWORD_REFUSALS.pinnedVersion));
+        }
+        const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
+        if (secret.status === "deleted") {
+          throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
+        }
+        if (secret.status !== "active") {
+          throw unprocessable("Secret is not active", { code: "secret_inactive" });
+        }
+        const versionRow = versionsByKey.get(`${normalizeUuidKey(secret.id)}:${resolvedVersion}`) ?? null;
+        if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
+        if (secret.provider === ONEPASSWORD_PROVIDER_ID && versionRow.providerVersionRef) {
+          throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.identity", ONEPASSWORD_REFUSALS.pinnedVersion));
+        }
+        if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
+          throw unprocessable("Secret version is not active", { code: "version_inactive" });
+        }
+        return { ok: true as const, version: resolvedVersion, identityEpoch: secret.aiSessionEpoch };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    });
   }
 
   async function resolveSecretVersion(
@@ -2154,6 +2828,7 @@ export function secretService(db: Db | DbTransaction) {
 
     const normalized: AgentEnvConfig = {};
     const referencedSecretIds: string[] = [];
+    const referencedVersions: Array<{ secretId: string; versionSelector: number | "latest" }> = [];
     for (const [key, rawBinding] of Object.entries(record)) {
       assertSafeEnvName(key);
 
@@ -2181,6 +2856,7 @@ export function secretService(db: Db | DbTransaction) {
       }
 
       referencedSecretIds.push(binding.secretId);
+      referencedVersions.push({ secretId: binding.secretId, versionSelector: binding.version });
       normalized[key] = {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2189,7 +2865,7 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: binding.projectionAllowlistKey,
       };
     }
-    await assertSecretsBindable(companyId, referencedSecretIds);
+    await assertSecretsBindable(companyId, referencedSecretIds, db, undefined, referencedVersions);
     return normalized;
   }
 
@@ -2303,7 +2979,7 @@ export function secretService(db: Db | DbTransaction) {
     }
     const binding = canonicalizeBinding(parsed.data as EnvBinding);
     if (binding.type === "secret_ref") {
-      await assertSecretInCompany(companyId, binding.secretId);
+      await assertSecretInCompany(companyId, binding.secretId, db, binding.version);
       return {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2369,7 +3045,7 @@ export function secretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
-    const existing = await getByName(companyId, input.name);
+    const existing = await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
     if (!key) throw unprocessable("Secret key is required");
@@ -2477,6 +3153,179 @@ export function secretService(db: Db | DbTransaction) {
     }
   }
 
+  async function findLiveOnePasswordPointer(
+    companyId: string,
+    reference: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    return source
+      .select()
+      .from(companySecrets)
+      .where(and(
+        eq(companySecrets.companyId, companyId),
+        eq(companySecrets.scope, "company"),
+        eq(companySecrets.provider, ONEPASSWORD_PROVIDER_ID),
+        eq(companySecrets.externalRef, reference),
+        isNull(companySecrets.deletedAt),
+      ))
+      .then((rows) => rows[0] ?? null);
+  }
+
+  /** One pointer per field: a live active pointer of the same provider vault is the answer; any other state is a conflict naming it. */
+  function reuseOnePasswordPointer(existing: typeof companySecrets.$inferSelect, providerConfigId: string) {
+    if (existing.status === "active" && existing.providerConfigId === providerConfigId) return existing;
+    throw conflict(`This 1Password field is already linked by secret ${existing.id}, which is ${existing.status}.`, {
+      code: "onepassword_pointer_exists",
+      existingSecretId: existing.id,
+    });
+  }
+
+  /**
+   * Links one 1Password field as a company pointer, or returns the live pointer that already links it. Every check is
+   * made before any call: the reference is ids only, `latest` only, the provider is ready, the provider vault is the
+   * company's mapped vault and `ready`, and the item is not refused. A new link is then verified with one read; the
+   * stored reference, key and name are built from the ids verification returned, never from the caller's text or the
+   * item's title. The partial unique index makes two links at once end on the same row.
+   */
+  async function linkOnePasswordPointer(
+    companyId: string,
+    input: {
+      providerConfigId?: string | null;
+      externalRef?: string | null;
+      providerVersionRef?: string | null;
+      description?: string | null;
+    },
+    actor: { userId?: string | null; agentId?: string | null } | undefined,
+    operation: string,
+  ): Promise<{ secret: typeof companySecrets.$inferSelect; created: boolean }> {
+    try {
+      assertOnePasswordLatestOnly({ providerVersionRef: input.providerVersionRef }, operation);
+      const ids = requireOnePasswordReference(input.externalRef?.trim(), operation);
+      const providerConfigRow = input.providerConfigId ? await getCompanyProviderConfig(companyId, input.providerConfigId) : null;
+      const providerConfig = providerConfigRow ? toProviderVaultRuntimeConfig(providerConfigRow) : null;
+      assertOnePasswordTarget({ companyId, providerConfig, ids, operation });
+      const requested = prepareOnePasswordPointerVersion(ids);
+      const existing = await findLiveOnePasswordPointer(companyId, requested.externalRef!);
+      if (existing) return { secret: reuseOnePasswordPointer(existing, providerConfig!.id), created: false };
+
+      const verified = await verifyOnePasswordField({ companyId, providerConfig, ids });
+      // The tags are a hint at link time only: an item tagged as a service's own key is refused.
+      if (verified.carriesServiceTags) {
+        throw onePasswordProviderError("access_denied", operation, ONEPASSWORD_REFUSALS.serviceTagged);
+      }
+      const verifiedIds = {
+        vaultId: verified.vaultId,
+        itemId: verified.itemId,
+        sectionId: verified.sectionId,
+        fieldId: verified.fieldId,
+      };
+      const prepared = prepareOnePasswordPointerVersion(verifiedIds);
+      const { name, key } = onePasswordPointerIdentity(verifiedIds);
+      const sameName = await getByNameUncached(companyId, name);
+      if (sameName && !(sameName.provider === ONEPASSWORD_PROVIDER_ID && sameName.externalRef === prepared.externalRef)) {
+        throw conflict(`Secret already exists: ${name}`);
+      }
+      const sameKey = await getByKey(companyId, key);
+      if (sameKey && !(sameKey.provider === ONEPASSWORD_PROVIDER_ID && sameKey.externalRef === prepared.externalRef)) {
+        throw conflict(`Secret key already exists: ${key}`);
+      }
+      try {
+        const secret = await db.transaction(async (tx) => {
+          const now = new Date();
+          const inserted = await tx
+            .insert(companySecrets)
+            .values({
+              companyId,
+              scope: "company",
+              key,
+              name,
+              provider: ONEPASSWORD_PROVIDER_ID,
+              providerConfigId: providerConfig!.id,
+              status: "active",
+              managedMode: "external_reference",
+              externalRef: prepared.externalRef,
+              providerMetadata: null,
+              latestVersion: 1,
+              description: input.description?.trim() || null,
+              lastRotatedAt: now,
+              createdByAgentId: actor?.agentId ?? null,
+              createdByUserId: actor?.userId ?? null,
+            })
+            .returning()
+            .then((rows) => rows[0]!);
+          await tx.insert(companySecretVersions).values({
+            secretId: inserted.id,
+            version: 1,
+            material: prepared.material,
+            valueSha256: prepared.valueSha256,
+            fingerprintSha256: prepared.fingerprintSha256 ?? prepared.valueSha256,
+            providerVersionRef: null,
+            status: "current",
+            createdByAgentId: actor?.agentId ?? null,
+            createdByUserId: actor?.userId ?? null,
+          });
+          return inserted;
+        });
+        return { secret, created: true };
+      } catch (error) {
+        if (
+          isUniqueConstraintViolation(error, ONEPASSWORD_POINTER_UNIQUE_CONSTRAINT)
+          || isUniqueConstraintViolation(error, "company_secrets_company_name_uq")
+          || isUniqueConstraintViolation(error, "company_secrets_company_key_uq")
+        ) {
+          const raced = await findLiveOnePasswordPointer(companyId, prepared.externalRef!);
+          if (raced) return { secret: reuseOnePasswordPointer(raced, providerConfig!.id), created: false };
+        }
+        throw error;
+      }
+    } catch (error) {
+      throw onePasswordHttpError(error);
+    }
+  }
+
+  /**
+   * Verifies a 1Password field with one read and returns the facts verification gives, its SHA-256 among them, for an
+   * internal comparison with a local version's `value_sha256`. Without `pointer` it verifies the secret's stored
+   * reference; with `pointer` it verifies that pointer instead (the secret may still be local), and stores nothing.
+   * Every rule of verification applies either way. Not routed: the SHA-256 is never stored and never returned to a
+   * caller of the API, and the field's value never leaves the provider's worker. Errors carry a fixed safe code.
+   */
+  async function verifyPointerField(input: {
+    companyId: string;
+    secretId: string;
+    pointer?: { providerConfigId: string; externalRef: string };
+  }): Promise<{ secretId: string; reference: string } & OnePasswordVerifyResult> {
+    const operation = "provider_verify";
+    try {
+      const secret = await db
+        .select()
+        .from(companySecrets)
+        .where(and(eq(companySecrets.id, input.secretId), eq(companySecrets.companyId, input.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!secret || secret.status === "deleted" || secret.scope !== "company") {
+        throw onePasswordProviderError("not_found", operation, "Secret not found.");
+      }
+      if (!input.pointer && secret.provider !== ONEPASSWORD_PROVIDER_ID) {
+        throw onePasswordProviderError("invalid_request", operation, "Secret is not a 1Password pointer; give the pointer to verify.");
+      }
+      const providerConfigId = input.pointer ? input.pointer.providerConfigId : secret.providerConfigId;
+      const externalRef = input.pointer ? input.pointer.externalRef : secret.externalRef;
+      const ids = requireOnePasswordReference(externalRef, operation);
+      const providerConfigRow = providerConfigId ? await getCompanyProviderConfig(input.companyId, providerConfigId) : null;
+      if (!providerConfigRow || providerConfigRow.provider !== ONEPASSWORD_PROVIDER_ID) {
+        throw onePasswordProviderError("invalid_request", operation, "The provider vault must be this company's 1Password provider vault.");
+      }
+      const verified = await verifyOnePasswordField({
+        companyId: input.companyId,
+        providerConfig: toProviderVaultRuntimeConfig(providerConfigRow),
+        ids,
+      });
+      return { secretId: secret.id, reference: formatOnePasswordReference(verified), ...verified };
+    } catch (error) {
+      throw onePasswordHttpError(error);
+    }
+  }
+
   // The body `create:` below runs, unchanged. Extracted to a named function so
   // `create:` can wrap it in `withAccountHomeSecretMutationLock` only for the
   // one provider (`local_encrypted`) that can hold a literal directory path,
@@ -2499,7 +3348,17 @@ export function secretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
-    const existing = instanceOwner ? null : await getByName(companyId, input.name);
+    if (input.provider === ONEPASSWORD_PROVIDER_ID) {
+      // Stage 1 links existing fields only, as company secrets. The name and key are built from the field's ids.
+      if (instanceOwner || systemPurpose) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.create", ONEPASSWORD_REFUSALS.companyScopeOnly));
+      }
+      if ((input.managedMode ?? "paperclip_managed") !== "external_reference" || input.value?.trim()) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.create", ONEPASSWORD_REFUSALS.linkOnly));
+      }
+      return (await linkOnePasswordPointer(companyId, input, actor, "secret.create")).secret;
+    }
+    const existing = instanceOwner ? null : await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
     if (!key) throw unprocessable("Secret key is required");
@@ -2537,6 +3396,26 @@ export function secretService(db: Db | DbTransaction) {
       secretName: input.name,
       version: 1,
     };
+    // A link writes nothing, so it is made, and refused if it must be, before the reserve row is inserted.
+    let linked: PreparedSecretVersion | null = null;
+    if (managedMode === "external_reference") {
+      try {
+        linked = await linkExternalReference(provider, {
+          externalRef: input.externalRef ?? "",
+          providerVersionRef: input.providerVersionRef ?? null,
+          providerConfig,
+          context: providerWriteContext,
+        });
+      } catch (error) {
+        throw remoteProviderWriteHttpError(error, {
+          companyId,
+          provider: provider.id,
+          providerConfigId: input.providerConfigId ?? null,
+          providerConfig,
+          operation: "secret.create",
+        });
+      }
+    }
     const reservedSecret = await db
       .insert(companySecrets)
       .values({
@@ -2565,19 +3444,13 @@ export function secretService(db: Db | DbTransaction) {
     let prepared: PreparedSecretVersion;
     try {
       prepared =
-        managedMode === "external_reference"
-          ? await provider.linkExternalSecret({
-              externalRef: input.externalRef ?? "",
-              providerVersionRef: input.providerVersionRef ?? null,
-              providerConfig,
-              context: providerWriteContext,
-            })
-          : await provider.createSecret({
-              value: input.value ?? "",
-              externalRef: null,
-              providerConfig,
-              context: providerWriteContext,
-            });
+        linked ??
+        (await provider.createSecret({
+          value: input.value ?? "",
+          externalRef: null,
+          providerConfig,
+          context: providerWriteContext,
+        }));
     } catch (error) {
       throw await throwProviderWriteOrReservedRowRollbackError({
         error,
@@ -2727,6 +3600,18 @@ export function secretService(db: Db | DbTransaction) {
     if (input.expectedLatestVersion !== undefined && secret.latestVersion !== input.expectedLatestVersion) {
       throw conflict(SECRET_VERSION_STALE_CONFLICT);
     }
+    if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
+      // Stage 1 writes nothing to 1Password, keeps each pointer on its field and vault, and serves only `latest`.
+      const refuse = (message: string) => {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.rotate", message));
+      };
+      if (input.value?.trim()) refuse(ONEPASSWORD_REFUSALS.linkOnly);
+      if (input.providerVersionRef?.trim()) refuse(ONEPASSWORD_REFUSALS.pinnedVersion);
+      if (input.externalRef?.trim() && input.externalRef.trim() !== secret.externalRef) refuse(ONEPASSWORD_REFUSALS.relink);
+      if (input.providerConfigId !== undefined && input.providerConfigId !== secret.providerConfigId) refuse(ONEPASSWORD_REFUSALS.relink);
+      // What is left changes nothing; recording it would be a rotation that did not happen.
+      refuse(ONEPASSWORD_REFUSALS.nothingToRotate);
+    }
     const providerId = secret.provider as SecretProvider;
     const provider = getSecretProvider(providerId);
     const providerConfigId =
@@ -2783,7 +3668,7 @@ export function secretService(db: Db | DbTransaction) {
             context: providerWriteContext,
           })
         : secret.managedMode === "external_reference"
-          ? await provider.linkExternalSecret({
+          ? await linkExternalReference(provider, {
               externalRef: input.externalRef ?? secret.externalRef ?? "",
               providerVersionRef: input.providerVersionRef ?? null,
               providerConfig,
@@ -2956,7 +3841,7 @@ export function secretService(db: Db | DbTransaction) {
     if (secret.status === "deleted") throw notFound("Secret not found");
 
     if (patch.name && patch.name !== secret.name) {
-      const duplicate = await getByName(secret.companyId, patch.name);
+      const duplicate = await getByNameUncached(secret.companyId, patch.name);
       if (duplicate && duplicate.id !== secret.id) {
         throw conflict(`Secret already exists: ${patch.name}`);
       }
@@ -2976,6 +3861,16 @@ export function secretService(db: Db | DbTransaction) {
         .then((rows) => rows[0] ?? null);
       if (duplicateKey && duplicateKey.id !== secret.id) {
         throw conflict(`Secret key already exists: ${nextKey}`);
+      }
+    }
+    if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
+      // A pointer keeps its field, its provider vault, and the name and key built from the field's ids.
+      const relink = (patch.externalRef !== undefined && patch.externalRef !== secret.externalRef)
+        || (patch.providerConfigId !== undefined && patch.providerConfigId !== secret.providerConfigId);
+      const renamed = (patch.name !== undefined && patch.name !== secret.name)
+        || (patch.key !== undefined && normalizeSecretKey(patch.key) !== secret.key);
+      if (relink || renamed) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.update", ONEPASSWORD_REFUSALS.relink));
       }
     }
     const deleting = patch.status === "deleted";
@@ -3246,6 +4141,10 @@ export function secretService(db: Db | DbTransaction) {
     provider: SecretProvider,
     metadata: Record<string, unknown> | null | undefined,
   ): Record<string, unknown> | null {
+    if (metadata && provider === ONEPASSWORD_PROVIDER_ID) {
+      // Minimal non-AWS metadata: the item's category only. No title, tag or field value.
+      return typeof metadata.category === "string" ? { category: metadata.category } : null;
+    }
     if (!metadata || provider !== "aws_secrets_manager") return null;
     const safe: Record<string, unknown> = {};
     for (const key of ["createdDate", "lastAccessedDate", "lastChangedDate", "deletedDate"]) {
@@ -3298,11 +4197,20 @@ export function secretService(db: Db | DbTransaction) {
   }
 
   async function getRemoteImportProviderConfig(companyId: string, providerConfigId: string) {
-    const providerConfig = await getProviderConfigById(providerConfigId);
+    const providerConfig = await getProviderConfigForCompany(companyId, providerConfigId);
     if (!providerConfig) throw notFound("Provider vault not found");
     const provider = providerConfig.provider as SecretProvider;
     assertSelectableProviderConfig(providerConfig, companyId, provider);
-    return { providerConfig, provider, runtimeConfig: toProviderVaultRuntimeConfig(providerConfig) };
+    const runtimeConfig = toProviderVaultRuntimeConfig(providerConfig);
+    if (provider === ONEPASSWORD_PROVIDER_ID) {
+      // Listing and linking need the company's mapped vault in the `ready` state.
+      try {
+        assertOnePasswordTarget({ companyId, providerConfig: runtimeConfig, operation: "remote_import" });
+      } catch (error) {
+        throw onePasswordHttpError(error);
+      }
+    }
+    return { providerConfig, provider, runtimeConfig };
   }
 
   async function createUserSecretValueInternal(
@@ -3330,6 +4238,9 @@ export function secretService(db: Db | DbTransaction) {
     if (existing) throw conflict("User secret value already exists");
 
     const providerId = definition.provider as SecretProvider;
+    if (providerId === ONEPASSWORD_PROVIDER_ID) {
+      throw onePasswordHttpError(onePasswordProviderError("invalid_request", "user_secret.create", ONEPASSWORD_REFUSALS.companyScopeOnly));
+    }
     const managedMode = definition.managedMode as "paperclip_managed" | "external_reference";
     if (managedMode === "external_reference" && !input.externalRef?.trim()) {
       throw unprocessable("External reference user secrets require externalRef");
@@ -3358,6 +4269,26 @@ export function secretService(db: Db | DbTransaction) {
       secretName: definition.name,
       version: 1,
     };
+    // A link writes nothing, so it is made, and refused if it must be, before the reserve row is inserted.
+    let linked: PreparedSecretVersion | null = null;
+    if (managedMode === "external_reference") {
+      try {
+        linked = await linkExternalReference(provider, {
+          externalRef: input.externalRef ?? "",
+          providerVersionRef: input.providerVersionRef ?? null,
+          providerConfig,
+          context: providerWriteContext,
+        });
+      } catch (error) {
+        throw remoteProviderWriteHttpError(error, {
+          companyId,
+          provider: provider.id,
+          providerConfigId,
+          providerConfig,
+          operation: "secret.create",
+        });
+      }
+    }
     let reservedSecret: typeof companySecrets.$inferSelect;
     try {
       reservedSecret = await db
@@ -3392,19 +4323,13 @@ export function secretService(db: Db | DbTransaction) {
     let prepared: PreparedSecretVersion;
     try {
       prepared =
-        managedMode === "external_reference"
-          ? await provider.linkExternalSecret({
-              externalRef: input.externalRef ?? "",
-              providerVersionRef: input.providerVersionRef ?? null,
-              providerConfig,
-              context: providerWriteContext,
-            })
-          : await provider.createSecret({
-              value: input.value ?? "",
-              externalRef: null,
-              providerConfig,
-              context: providerWriteContext,
-            });
+        linked ??
+        (await provider.createSecret({
+          value: input.value ?? "",
+          externalRef: null,
+          providerConfig,
+          context: providerWriteContext,
+        }));
     } catch (error) {
       throw await throwProviderWriteOrReservedRowRollbackError({
         error,
@@ -3714,8 +4639,6 @@ export function secretService(db: Db | DbTransaction) {
     return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
   }
 
-  const runtimeTargetsChanged = new Error("Secret runtime targets changed during removal");
-
   async function withSecretRemovalRetry<T>(apply: () => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -3723,15 +4646,14 @@ export function secretService(db: Db | DbTransaction) {
       } catch (error) {
         const failure = error as { code?: string; cause?: { code?: string } };
         const code = failure?.cause?.code ?? failure?.code;
-        if (error !== runtimeTargetsChanged && code !== "55P03" && code !== "40P01") throw error;
+        if (error !== RUNTIME_TARGETS_CHANGED && code !== "55P03" && code !== "40P01") throw error;
         if (attempt >= 2) throw conflict("Secret changed during removal. Retry removal.", { retryable: true });
       }
     }
   }
 
   function lockSecretRemovalAgents(tx: DbTransaction, companyId: string) {
-    return tx.select({ id: agents.id }).from(agents)
-      .where(eq(agents.companyId, companyId)).orderBy(agents.id).for("no key update");
+    return lockAgentRuntimeEvents(tx, companyId, { includeAllStatuses: true });
   }
 
   async function claimSecretRemoval(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions) {
@@ -3754,7 +4676,7 @@ export function secretService(db: Db | DbTransaction) {
       const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
       if (bindings.length) {
         if (!options.authorizeRuntimeRemoval) return null;
-        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw runtimeTargetsChanged;
+        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw RUNTIME_TARGETS_CHANGED;
         await options.authorizeRuntimeRemoval(tx, bindings.map(({ id: _id, ...binding }) => binding));
       }
       const removedRuntimeBindings = await removeSecretRuntimeBindings(tx, companyId, secretId, bindings);
@@ -3781,7 +4703,7 @@ export function secretService(db: Db | DbTransaction) {
     await options.beforeDelete?.(secret);
     await retireTailscaleSecret(db, secret.companyId, secretId);
     const providerConfig = secret.providerConfigId
-      ? await getProviderConfigById(secret.providerConfigId)
+      ? await getProviderConfigForCompany(secret.companyId, secret.providerConfigId)
       : null;
     const providerRuntimeConfig =
       providerConfig && providerConfig.status !== "disabled" && providerConfig.status !== "coming_soon"
@@ -3916,12 +4838,26 @@ export function secretService(db: Db | DbTransaction) {
           eq(companySecrets.scope, "instance"), scope.agentId !== undefined ? eq(companySecrets.ownerAgentId, scope.agentId) : eq(companySecrets.ownerProjectId, scope.projectId),
           eq(companySecrets.ownerPluginId, scope.pluginId), ne(companySecrets.status, "deleted")));
       const values: Record<string, string> = Object.create(null);
-      for (const row of rows) {
-        const resolved = await resolveSecretValueInternal(scope.companyId, row.secret.id, "latest", {
-          instanceOwner: scope, accessContext: { consumerType: "plugin_worker", consumerId: scope.pluginId,
-            actorType: "plugin", actorId: scope.pluginId, pluginId: scope.pluginId },
-        }, false, row);
-        values[row.secret.name] = resolved.value;
+      const allLocal = rows.every((row) => row.secret.provider === "local_encrypted" && !row.secret.providerConfigId);
+      const accessEventBatch: SecretAccessEventInsert[] = [];
+      try {
+        for (const row of rows) {
+          const resolved = await resolveSecretValueInternal(scope.companyId, row.secret.id, "latest", {
+            instanceOwner: scope, accessContext: { consumerType: "plugin_worker", consumerId: scope.pluginId,
+              actorType: "plugin", actorId: scope.pluginId, pluginId: scope.pluginId },
+          }, false, allLocal
+            ? {
+                secret: row.secret,
+                secretLoaded: true,
+                version: row.version,
+                versionLoaded: true,
+                accessEventBatch,
+              }
+            : { accessEventBatch });
+          values[row.secret.name] = resolved.value;
+        }
+      } finally {
+        await flushAccessEventBatch(accessEventBatch);
       }
       return values;
     },
@@ -3943,23 +4879,547 @@ export function secretService(db: Db | DbTransaction) {
     },
   };
 
+  type PreloadedUserSecretResolution = {
+    definition?: typeof userSecretDefinitions.$inferSelect | null;
+    definitionLoaded?: boolean;
+    declaration?: typeof userSecretDeclarations.$inferSelect | null;
+    declarationLoaded?: boolean;
+    secret?: typeof companySecrets.$inferSelect | null;
+    secretLoaded?: boolean;
+    version?: typeof companySecretVersions.$inferSelect | null;
+    versionLoaded?: boolean;
+    accessEventBatch?: SecretAccessEventInsert[];
+  };
+
+  async function resolveUserSecretValueInternal(
+    companyId: string,
+    input: {
+      definitionKey?: string | null;
+      definitionId?: string | null;
+      responsibleUserId?: string | null;
+      version?: SecretVersionSelector;
+      required?: boolean;
+      allowMissingOverride?: boolean;
+    },
+    context?: SecretConsumerContext,
+    preloaded?: PreloadedUserSecretResolution,
+  ): Promise<RuntimeSecretResolution | null> {
+    const responsibleUserId = input.responsibleUserId ?? context?.responsibleUserId ?? null;
+    const optionalBinding = input.allowMissingOverride || input.required === false;
+    let definition: typeof userSecretDefinitions.$inferSelect;
+    try {
+      if (preloaded?.definitionLoaded) {
+        const candidate = preloaded.definition ?? null;
+        if (!candidate || candidate.deletedAt || candidate.status === "deleted") {
+          throw notFound(userSecretDefinitionNotFoundMessage(input, {
+            configPath: context?.configPath ?? null,
+            consumerType: context?.consumerType ?? null,
+            consumerId: context?.consumerId ?? null,
+          }));
+        }
+        if (candidate.companyId !== companyId) {
+          throw unprocessable("User secret definition must belong to same company");
+        }
+        definition = candidate;
+      } else {
+        definition = await resolveUserSecretDefinition(companyId, input, db, {
+          configPath: context?.configPath ?? null,
+          consumerType: context?.consumerType ?? null,
+          consumerId: context?.consumerId ?? null,
+        });
+      }
+    } catch (error) {
+      if (optionalBinding && error instanceof HttpError && error.status === 404) return null;
+      throw error;
+    }
+    if (definition.status !== "active") {
+      if (optionalBinding) return null;
+      throw unprocessable("User secret definition is not active");
+    }
+    if (!responsibleUserId?.trim()) {
+      if (optionalBinding) return null;
+      throw unprocessable("Responsible user is required for user secret resolution", {
+        code: "responsible_user_missing",
+      });
+    }
+    let declaration: typeof userSecretDeclarations.$inferSelect | null = null;
+    if (context?.configPath) {
+      declaration = preloaded?.declarationLoaded
+        ? (preloaded.declaration ?? null)
+        : await db
+            .select()
+            .from(userSecretDeclarations)
+            .where(and(
+              eq(userSecretDeclarations.companyId, companyId),
+              eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
+              eq(userSecretDeclarations.targetType, context.consumerType),
+              eq(userSecretDeclarations.targetId, context.consumerId),
+              eq(userSecretDeclarations.configPath, context.configPath),
+            ))
+            .then((rows) => rows[0] ?? null);
+      if (!declaration) {
+        if (optionalBinding) return null;
+        throw unprocessable(
+          `User secret is not declared for ${context.consumerType}:${context.consumerId} at ${context.configPath}`,
+          { code: "binding_missing" },
+        );
+      }
+    }
+    if (
+      Array.isArray(context?.allowedBindingIds) &&
+      (!declaration || !context.allowedBindingIds.includes(declaration.id))
+    ) {
+      throw unprocessable(
+        "User secret declaration is outside the active low-trust boundary",
+        { code: "binding_not_allowed" },
+      );
+    }
+    const requestedVersion = input.version ?? "latest";
+    let secret: typeof companySecrets.$inferSelect | null;
+    let versionRow: typeof companySecretVersions.$inferSelect | null = null;
+    let versionLoaded = false;
+    if (preloaded?.secretLoaded) {
+      secret = preloaded.secret ?? null;
+      versionRow = preloaded.version ?? null;
+      versionLoaded = Boolean(preloaded.versionLoaded);
+    } else {
+      const loaded = await getUserSecretValueWithVersion({
+        companyId,
+        ownerUserId: responsibleUserId,
+        definitionId: definition.id,
+        version: requestedVersion,
+      });
+      secret = loaded?.secret ?? null;
+      versionRow = loaded?.version ?? null;
+      versionLoaded = true;
+    }
+    if (!secret) {
+      if (optionalBinding) return null;
+      throw unprocessable("User secret value is not configured", {
+        code: "user_secret_missing",
+        definitionId: definition.id,
+        responsibleUserId,
+      });
+    }
+    const resolution = await resolveSecretValueInternal(
+      companyId,
+      secret.id,
+      requestedVersion,
+      {
+        accessContext: context ? { ...context, responsibleUserId } : undefined,
+        allowUserSecretScope: true,
+      },
+      false,
+      {
+        secret,
+        secretLoaded: true,
+        version: versionRow,
+        versionLoaded,
+        accessEventBatch: preloaded?.accessEventBatch,
+      },
+    );
+    return {
+      ...resolution,
+      manifestEntry: {
+        ...resolution.manifestEntry,
+        bindingId: declaration?.id ?? resolution.manifestEntry.bindingId ?? null,
+        ...(resolution.manifestEntry.dispatchRevision ? { dispatchRevision: {
+          ...resolution.manifestEntry.dispatchRevision,
+          binding: declaration ? runtimeSecretBindingConfiguration(declaration) : null,
+        } } : {}),
+      },
+    };
+  }
+
+  async function preloadRuntimeSecretBatch(input: {
+    companyId: string;
+    secretRefs: ReadonlyArray<{ secretId: string; version: SecretVersionSelector; configPath: string }>;
+    userSecretRefs: ReadonlyArray<{ definitionKey: string; version: SecretVersionSelector; configPath: string }>;
+    context?: Omit<SecretBindingContext, "configPath">;
+    loadBindings: boolean;
+    loadDeclarations: boolean;
+  }) {
+    if (Array.isArray(input.context?.allowedBindingIds)) {
+      return null;
+    }
+    const validSecretIds = [...new Set(
+      input.secretRefs
+        .map((ref) => ref.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
+    const secretConfigPaths = [...new Set(input.secretRefs.map((ref) => ref.configPath))];
+    const uniqueDefKeys = [...new Set(input.userSecretRefs.map((ref) => ref.definitionKey))];
+    const userConfigPaths = [...new Set(input.userSecretRefs.map((ref) => ref.configPath))];
+
+    const [secretRows, bindingRows, definitionRows] = await Promise.all([
+      validSecretIds.length > 0
+        ? db.select().from(companySecrets).where(inArray(companySecrets.id, validSecretIds))
+        : Promise.resolve([]),
+      input.loadBindings && input.context && validSecretIds.length > 0 && secretConfigPaths.length > 0
+        ? db
+            .select()
+            .from(companySecretBindings)
+            .where(and(
+              eq(companySecretBindings.companyId, input.companyId),
+              eq(companySecretBindings.targetType, input.context.consumerType),
+              eq(companySecretBindings.targetId, input.context.consumerId),
+              inArray(companySecretBindings.secretId, validSecretIds),
+              inArray(companySecretBindings.configPath, secretConfigPaths),
+            ))
+        : Promise.resolve([]),
+      uniqueDefKeys.length > 0
+        ? db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(
+              eq(userSecretDefinitions.companyId, input.companyId),
+              inArray(userSecretDefinitions.key, uniqueDefKeys),
+              ne(userSecretDefinitions.status, "deleted"),
+            ))
+        : Promise.resolve([]),
+    ]);
+
+    const secretsById = new Map(secretRows.map((row) => [normalizeUuidKey(row.id), row]));
+    const bindingsByKey = new Map(bindingRows.map((row) => [`${normalizeUuidKey(row.secretId)}\0${row.configPath}`, row]));
+    const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
+
+    const activeDefIds = definitionRows
+      .filter((def) => !def.deletedAt && def.status === "active")
+      .map((def) => def.id);
+    const responsibleUserId = input.context?.responsibleUserId?.trim() || null;
+
+    const [declarationRows, userSecretRows] = activeDefIds.length > 0
+      ? await Promise.all([
+          input.loadDeclarations && input.context && userConfigPaths.length > 0
+            ? db
+                .select()
+                .from(userSecretDeclarations)
+                .where(and(
+                  eq(userSecretDeclarations.companyId, input.companyId),
+                  eq(userSecretDeclarations.targetType, input.context.consumerType),
+                  eq(userSecretDeclarations.targetId, input.context.consumerId),
+                  inArray(userSecretDeclarations.userSecretDefinitionId, activeDefIds),
+                  inArray(userSecretDeclarations.configPath, userConfigPaths),
+                ))
+            : Promise.resolve([]),
+          responsibleUserId
+            ? db
+                .select()
+                .from(companySecrets)
+                .where(and(
+                  eq(companySecrets.companyId, input.companyId),
+                  eq(companySecrets.scope, "user"),
+                  eq(companySecrets.ownerUserId, responsibleUserId),
+                  inArray(companySecrets.userSecretDefinitionId, activeDefIds),
+                  ne(companySecrets.status, "deleted"),
+                ))
+            : Promise.resolve([]),
+        ])
+      : [[], []];
+
+    const declarationsByKey = new Map(
+      declarationRows.map((row) => [`${normalizeUuidKey(row.userSecretDefinitionId)}\0${row.configPath}`, row]),
+    );
+    const userSecretsByDefId = new Map(
+      userSecretRows
+        .filter((row) => typeof row.userSecretDefinitionId === "string")
+        .map((row) => [normalizeUuidKey(row.userSecretDefinitionId!), row]),
+    );
+
+    const versionPairs: Array<{ secretId: string; version: number }> = [];
+    for (const ref of input.secretRefs) {
+      const secret = secretsById.get(normalizeUuidKey(ref.secretId));
+      if (!secret) continue;
+      const resolvedVersion = ref.version === "latest" ? secret.latestVersion : ref.version;
+      versionPairs.push({ secretId: secret.id, version: resolvedVersion });
+    }
+    for (const ref of input.userSecretRefs) {
+      const def = defsByKey.get(ref.definitionKey);
+      if (!def) continue;
+      const secret = userSecretsByDefId.get(normalizeUuidKey(def.id));
+      if (!secret) continue;
+      const resolvedVersion = ref.version === "latest" ? secret.latestVersion : ref.version;
+      versionPairs.push({ secretId: secret.id, version: resolvedVersion });
+    }
+
+    const versionSecretIds = [...new Set(versionPairs.map((pair) => pair.secretId))];
+    const versionNumbers = [...new Set(versionPairs.map((pair) => pair.version))];
+    const versionRows = versionSecretIds.length > 0 && versionNumbers.length > 0
+      ? await db
+          .select()
+          .from(companySecretVersions)
+          .where(and(
+            inArray(companySecretVersions.secretId, versionSecretIds),
+            inArray(companySecretVersions.version, versionNumbers),
+          ))
+      : [];
+    const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
+
+    const hasRemoteProvider = [...secretRows, ...userSecretRows].some(
+      (row) => row.provider !== "local_encrypted" || Boolean(row.providerConfigId),
+    );
+    if (hasRemoteProvider) {
+      return null;
+    }
+
+    return {
+      secretsById,
+      bindingsByKey,
+      defsByKey,
+      declarationsByKey,
+      userSecretsByDefId,
+      versionsByKey,
+    };
+  }
+
+  async function collectMissingBindingsForRefs(
+    companyId: string,
+    secretRefs: ReadonlyArray<{ key: string; configPath: string; secretId: string }>,
+    userSecretRefs: ReadonlyArray<{
+      key: string;
+      configPath: string;
+      binding: Extract<ReturnType<typeof canonicalizeBinding>, { type: "user_secret_ref" }>;
+    }>,
+    context: Omit<SecretBindingContext, "configPath">,
+  ): Promise<MissingRuntimeBinding[]> {
+    if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
+
+    const uniqueSecretIds = [...new Set(
+      secretRefs
+        .map((entry) => entry.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
+    const uniqueSecretPaths = [...new Set(secretRefs.map((entry) => entry.configPath))];
+    const uniqueDefKeys = [...new Set(userSecretRefs.map((entry) => entry.binding.key))];
+    const uniqueUserPaths = [...new Set(userSecretRefs.map((entry) => entry.configPath))];
+
+    const [bindingRows, definitionRows, referencedSecretRows] = await Promise.all([
+      uniqueSecretIds.length > 0 && uniqueSecretPaths.length > 0
+        ? db
+            .select()
+            .from(companySecretBindings)
+            .where(and(
+              eq(companySecretBindings.companyId, companyId),
+              eq(companySecretBindings.targetType, context.consumerType),
+              eq(companySecretBindings.targetId, context.consumerId),
+              inArray(companySecretBindings.secretId, uniqueSecretIds),
+              inArray(companySecretBindings.configPath, uniqueSecretPaths),
+            ))
+        : Promise.resolve([]),
+      uniqueDefKeys.length > 0
+        ? db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(
+              eq(userSecretDefinitions.companyId, companyId),
+              inArray(userSecretDefinitions.key, uniqueDefKeys),
+              ne(userSecretDefinitions.status, "deleted"),
+            ))
+        : Promise.resolve([]),
+      // One read of every referenced company secret serves both the disabled
+      // check on bound refs and the display name of unavailable ones.
+      uniqueSecretIds.length > 0
+        ? db
+            .select({
+              id: companySecrets.id,
+              companyId: companySecrets.companyId,
+              scope: companySecrets.scope,
+              status: companySecrets.status,
+              name: companySecrets.name,
+            })
+            .from(companySecrets)
+            .where(inArray(companySecrets.id, uniqueSecretIds))
+        : Promise.resolve([]),
+    ]);
+
+    const bindingsByKey = new Map(bindingRows.map((row) => [`${normalizeUuidKey(row.secretId)}\0${row.configPath}`, row]));
+    const secretsById = new Map(referencedSecretRows.map((row) => [normalizeUuidKey(row.id), row]));
+    // A bound company secret that is disabled is as unavailable as a missing binding; it is reported as secret_inactive.
+    const missingEntries = unavailableCompanyRefs(companyId, secretRefs.map((entry) => ({
+      entry,
+      found: bindingsByKey.get(`${normalizeUuidKey(entry.secretId)}\0${entry.configPath}`) ?? null,
+    })), secretsById);
+
+    const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
+    const activeDefIds = definitionRows
+      .filter((def) => !def.deletedAt && def.status === "active")
+      .map((def) => def.id);
+    const responsibleUserId = context.responsibleUserId?.trim() || null;
+
+    const [declarationRows, userSecretRows] = await Promise.all([
+      activeDefIds.length > 0 && uniqueUserPaths.length > 0
+        ? db
+            .select()
+            .from(userSecretDeclarations)
+            .where(and(
+              eq(userSecretDeclarations.companyId, companyId),
+              eq(userSecretDeclarations.targetType, context.consumerType),
+              eq(userSecretDeclarations.targetId, context.consumerId),
+              inArray(userSecretDeclarations.userSecretDefinitionId, activeDefIds),
+              inArray(userSecretDeclarations.configPath, uniqueUserPaths),
+            ))
+        : Promise.resolve([]),
+      activeDefIds.length > 0 && responsibleUserId
+        ? db
+            .select()
+            .from(companySecrets)
+            .where(and(
+              eq(companySecrets.companyId, companyId),
+              eq(companySecrets.scope, "user"),
+              eq(companySecrets.ownerUserId, responsibleUserId),
+              inArray(companySecrets.userSecretDefinitionId, activeDefIds),
+              ne(companySecrets.status, "deleted"),
+            ))
+        : Promise.resolve([]),
+    ]);
+
+    const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
+      ...(entry.disabled ? { errorCode: "secret_inactive" } : {}),
+      consumerType: context.consumerType,
+      consumerId: context.consumerId,
+      configPath: entry.configPath,
+      envKey: entry.key,
+      bindingType: "secret_ref",
+      secretId: entry.secretId,
+      secretName: secretsById.get(normalizeUuidKey(entry.secretId))?.name ?? null,
+    }));
+
+    const declarationsByKey = new Map(
+      declarationRows.map((row) => [`${normalizeUuidKey(row.userSecretDefinitionId)}\0${row.configPath}`, row]),
+    );
+    const userSecretsByDefId = new Map(
+      userSecretRows
+        .filter((row) => typeof row.userSecretDefinitionId === "string")
+        .map((row) => [normalizeUuidKey(row.userSecretDefinitionId!), row]),
+    );
+
+    const missingUserSecretBindings: MissingRuntimeBinding[] = [];
+    for (const entry of userSecretRefs) {
+      const definition = defsByKey.get(entry.binding.key) ?? null;
+      if (!definition || definition.deletedAt || definition.status === "deleted") {
+        missingUserSecretBindings.push(
+          missingUserSecretDefinitionRuntimeBinding(
+            entry,
+            context,
+            null,
+            "user_secret_definition_missing",
+          ),
+        );
+        continue;
+      }
+      if (definition.status !== "active") {
+        missingUserSecretBindings.push(
+          missingUserSecretDefinitionRuntimeBinding(
+            entry,
+            context,
+            definition,
+            "user_secret_definition_inactive",
+          ),
+        );
+        continue;
+      }
+
+      const declaration = declarationsByKey.get(`${normalizeUuidKey(definition.id)}\0${entry.configPath}`) ?? null;
+      if (!declaration) {
+        missingUserSecretBindings.push({
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: entry.configPath,
+          envKey: entry.key,
+          bindingType: "user_secret_ref",
+          secretId: null,
+          secretName: null,
+          userSecretDefinitionId: definition.id,
+          userSecretDefinitionKey: definition.key,
+          userSecretDefinitionName: definition.name,
+          responsibleUserId: context.responsibleUserId ?? null,
+          errorCode: "binding_missing",
+        });
+        continue;
+      }
+
+      if (!responsibleUserId) {
+        missingUserSecretBindings.push({
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: entry.configPath,
+          envKey: entry.key,
+          bindingType: "user_secret_ref",
+          secretId: null,
+          secretName: null,
+          userSecretDefinitionId: definition.id,
+          userSecretDefinitionKey: definition.key,
+          userSecretDefinitionName: definition.name,
+          responsibleUserId: null,
+          errorCode: "responsible_user_missing",
+        });
+        continue;
+      }
+
+      const secret = userSecretsByDefId.get(normalizeUuidKey(definition.id)) ?? null;
+      if (!secret || secret.status !== "active") {
+        missingUserSecretBindings.push({
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: entry.configPath,
+          envKey: entry.key,
+          bindingType: "user_secret_ref",
+          secretId: secret?.id ?? null,
+          secretName: null,
+          userSecretDefinitionId: definition.id,
+          userSecretDefinitionKey: definition.key,
+          userSecretDefinitionName: definition.name,
+          responsibleUserId: context.responsibleUserId ?? null,
+          errorCode: secret ? "secret_inactive" : "user_secret_missing",
+        });
+      }
+    }
+
+    return [...missingSecretBindings, ...missingUserSecretBindings];
+  }
+
   return {
     listProviders: () => listSecretProviders(),
 
     async hasInstanceAccountHomeClaim(companyId: string, accountHomeDir: string): Promise<boolean> {
       try {
-        const rows = await db.select().from(companySecrets).where(and(eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "instance"), ne(companySecrets.status, "deleted")));
-        for (const row of rows) {
-          if ((!row.ownerAgentId && !row.ownerProjectId) || !row.ownerPluginId) return true;
-          const resolved = await resolveSecretValueInternal(companyId, row.id, "latest", {
-            instanceOwner: row.ownerAgentId ? { agentId: row.ownerAgentId, pluginId: row.ownerPluginId } : { projectId: row.ownerProjectId!, pluginId: row.ownerPluginId },
-            accessContext: { consumerType: "system", consumerId: DEVICE_LOGIN_SECRET_CHECK_CONSUMER_ID,
-              actorType: "system", actorId: null },
-          });
-          if (resolved.value === accountHomeDir) return true;
+        const rows = await db
+          .select({ secret: companySecrets, version: companySecretVersions })
+          .from(companySecrets)
+          .leftJoin(
+            companySecretVersions,
+            and(eq(companySecretVersions.secretId, companySecrets.id), eq(companySecretVersions.version, companySecrets.latestVersion)),
+          )
+          .where(and(eq(companySecrets.companyId, companyId),
+            eq(companySecrets.scope, "instance"), ne(companySecrets.status, "deleted")));
+        const allLocal = rows.every((row) => row.secret.provider === "local_encrypted" && !row.secret.providerConfigId);
+        const accessEventBatch: SecretAccessEventInsert[] = [];
+        try {
+          for (const row of rows) {
+            if ((!row.secret.ownerAgentId && !row.secret.ownerProjectId) || !row.secret.ownerPluginId) return true;
+            const resolved = await resolveSecretValueInternal(companyId, row.secret.id, "latest", {
+              instanceOwner: row.secret.ownerAgentId
+                ? { agentId: row.secret.ownerAgentId, pluginId: row.secret.ownerPluginId }
+                : { projectId: row.secret.ownerProjectId!, pluginId: row.secret.ownerPluginId },
+              accessContext: { consumerType: "system", consumerId: DEVICE_LOGIN_SECRET_CHECK_CONSUMER_ID,
+                actorType: "system", actorId: null },
+            }, false, allLocal
+              ? {
+                  secret: row.secret,
+                  secretLoaded: true,
+                  version: row.version,
+                  versionLoaded: true,
+                  accessEventBatch,
+                }
+              : { accessEventBatch });
+            if (resolved.value === accountHomeDir) return true;
+          }
+          return false;
+        } finally {
+          await flushAccessEventBatch(accessEventBatch);
         }
-        return false;
       } catch { return true; }
     },
 
@@ -4044,6 +5504,7 @@ export function secretService(db: Db | DbTransaction) {
         throw unprocessable("Only ready or warning provider vaults can be default");
       }
       const normalizedConfig = validateProviderConfigPayload(input.provider, input.config ?? {});
+      if (input.provider === ONEPASSWORD_PROVIDER_ID) assertOnePasswordVaultMapped(companyId, normalizedConfig);
       return db.transaction(async (tx) => {
         if (input.isDefault) {
           await tx
@@ -4097,6 +5558,9 @@ export function secretService(db: Db | DbTransaction) {
         patch.config === undefined
           ? existing.config
           : validateProviderConfigPayload(provider, patch.config);
+      if (provider === ONEPASSWORD_PROVIDER_ID && patch.config !== undefined) {
+        assertOnePasswordVaultMapped(existing.companyId, normalizedConfig ?? {});
+      }
       return db.transaction(async (tx) => {
         if (patch.isDefault) {
           await tx
@@ -4194,7 +5658,9 @@ export function secretService(db: Db | DbTransaction) {
         config: existing.config ?? {},
       });
       const provider = getSecretProvider(existing.provider as SecretProvider);
-      const health = staticHealth ?? mapProviderModuleHealth({
+      const health = staticHealth ?? (existing.provider === ONEPASSWORD_PROVIDER_ID
+        ? await onePasswordProviderConfigHealth(existing)
+        : null) ?? mapProviderModuleHealth({
         configId: existing.id,
         provider: existing.provider as SecretProvider,
         providerStatus: existing.status as SecretProviderConfigStatus,
@@ -4216,9 +5682,17 @@ export function secretService(db: Db | DbTransaction) {
     },
 
     list: async (companyId: string) => {
-      const [secrets, referenceCounts] = await Promise.all([
+      const [secretRows, referenceCounts] = await Promise.all([
         db
-          .select()
+          .select({
+            secret: companySecrets,
+            lastSuccessfulResolutionAt: sql<Date | string | null>`(
+              select e.created_at from ${secretAccessEvents} e
+              where e.secret_id = ${companySecrets}."id" and e.outcome = 'success'
+              order by e.created_at desc
+              limit 1
+            )`,
+          })
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
@@ -4237,13 +5711,32 @@ export function secretService(db: Db | DbTransaction) {
           .groupBy(companySecretBindings.secretId),
       ]);
       const countsBySecretId = new Map(referenceCounts.map((row) => [row.secretId, row.count]));
-      const lastUsedBySecretId = await lastSuccessfulResolutions(secrets.map((secret) => secret.id));
-      return secrets.map((secret) => ({
+      return secretRows.map(({ secret, lastSuccessfulResolutionAt }) => ({
         ...secret,
-        lastResolvedAt: latestDate(secret.lastResolvedAt, lastUsedBySecretId.get(secret.id) ?? null),
+        lastResolvedAt: latestDate(
+          secret.lastResolvedAt,
+          lastSuccessfulResolutionAt ? new Date(lastSuccessfulResolutionAt) : null,
+        ),
         referenceCount: countsBySecretId.get(secret.id) ?? 0,
       }));
     },
+
+    listCatalog: async (companyId: string) =>
+      db
+        .select({
+          id: companySecrets.id,
+          name: companySecrets.name,
+          key: companySecrets.key,
+          status: companySecrets.status,
+        })
+        .from(companySecrets)
+        .where(and(
+          eq(companySecrets.companyId, companyId),
+          eq(companySecrets.scope, "company"),
+          isNull(companySecrets.systemPurpose),
+          ne(companySecrets.status, "deleted"),
+        ))
+        .orderBy(desc(companySecrets.createdAt)),
 
     listBindings: (companyId: string, secretId?: string) =>
       db
@@ -4278,12 +5771,14 @@ export function secretService(db: Db | DbTransaction) {
         .where(and(eq(secretAccessEvents.companyId, companyId), eq(secretAccessEvents.secretId, secretId)))
         .orderBy(desc(secretAccessEvents.createdAt)),
 
-    listUserSecretDefinitions: (companyId: string) =>
-      db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt)),
+    listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
+      options?.includeCoverage
+        ? listUserSecretDefinitionsWithCoverage(db, companyId)
+        : db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+            .orderBy(desc(userSecretDefinitions.createdAt)),
 
     getUserSecretDefinitionById: (companyId: string, definitionId: string) =>
       getUserSecretDefinitionById(companyId, definitionId),
@@ -4303,6 +5798,10 @@ export function secretService(db: Db | DbTransaction) {
       },
       actor?: { userId?: string | null; agentId?: string | null },
     ) => {
+      if (input.provider === ONEPASSWORD_PROVIDER_ID) {
+        // A user's own value is never a 1Password pointer in stage 1.
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "user_secret_definition.create", ONEPASSWORD_REFUSALS.companyScopeOnly));
+      }
       const key = input.key.trim();
       const duplicate = await getUserSecretDefinitionByKey(companyId, key);
       if (duplicate) throw conflict(`User secret definition already exists: ${key}`);
@@ -4406,55 +5905,26 @@ export function secretService(db: Db | DbTransaction) {
 
     getUserSecretDefinitionCoverage: async (companyId: string, definitionId: string) => {
       await resolveUserSecretDefinition(companyId, { definitionId });
-      const [members, values] = await Promise.all([
+      return getUserSecretDefinitionCoverageSummary(db, companyId, definitionId);
+    },
+
+    listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
+      const [definitions, values] = await Promise.all([
         db
-          .select({ principalId: companyMemberships.principalId })
-          .from(companyMemberships)
-          .where(and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.status, "active"),
-          )),
+          .select()
+          .from(userSecretDefinitions)
+          .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+          .orderBy(desc(userSecretDefinitions.createdAt)),
         db
-          .select({ status: companySecrets.status, ownerUserId: companySecrets.ownerUserId })
+          .select()
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
             eq(companySecrets.scope, "user"),
-            eq(companySecrets.userSecretDefinitionId, definitionId),
+            eq(companySecrets.ownerUserId, ownerUserId),
             ne(companySecrets.status, "deleted"),
           )),
       ]);
-      const memberIds = new Set(members.map((member) => member.principalId));
-      const configuredCount = values.filter((value) =>
-        value.status === "active" && value.ownerUserId && memberIds.has(value.ownerUserId)
-      ).length;
-      const inactiveCount = values.filter((value) =>
-        value.status !== "active" && value.ownerUserId && memberIds.has(value.ownerUserId)
-      ).length;
-      return {
-        definitionId,
-        configuredCount,
-        inactiveCount,
-        missingCount: Math.max(0, memberIds.size - configuredCount - inactiveCount),
-      };
-    },
-
-    listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
-      const definitions = await db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt));
-      const values = await db
-        .select()
-        .from(companySecrets)
-        .where(and(
-          eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "user"),
-          eq(companySecrets.ownerUserId, ownerUserId),
-          ne(companySecrets.status, "deleted"),
-        ));
       const valuesByDefinitionId = new Map(values.map((value) => [value.userSecretDefinitionId, value]));
       return definitions.map((definition) => ({
         definition,
@@ -4659,94 +6129,8 @@ export function secretService(db: Db | DbTransaction) {
         allowMissingOverride?: boolean;
       },
       context?: SecretConsumerContext,
-    ): Promise<RuntimeSecretResolution | null> => {
-      const responsibleUserId = input.responsibleUserId ?? context?.responsibleUserId ?? null;
-      const optionalBinding = input.allowMissingOverride || input.required === false;
-      let definition: typeof userSecretDefinitions.$inferSelect;
-      try {
-        definition = await resolveUserSecretDefinition(companyId, input, db, {
-          configPath: context?.configPath ?? null,
-          consumerType: context?.consumerType ?? null,
-          consumerId: context?.consumerId ?? null,
-        });
-      } catch (error) {
-        if (optionalBinding && error instanceof HttpError && error.status === 404) return null;
-        throw error;
-      }
-      if (definition.status !== "active") {
-        if (optionalBinding) return null;
-        throw unprocessable("User secret definition is not active");
-      }
-      if (!responsibleUserId?.trim()) {
-        if (optionalBinding) return null;
-        throw unprocessable("Responsible user is required for user secret resolution", {
-          code: "responsible_user_missing",
-        });
-      }
-      let declaration: typeof userSecretDeclarations.$inferSelect | null = null;
-      if (context?.configPath) {
-        declaration = await db
-          .select()
-          .from(userSecretDeclarations)
-          .where(and(
-            eq(userSecretDeclarations.companyId, companyId),
-            eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
-            eq(userSecretDeclarations.targetType, context.consumerType),
-            eq(userSecretDeclarations.targetId, context.consumerId),
-            eq(userSecretDeclarations.configPath, context.configPath),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!declaration) {
-          if (optionalBinding) return null;
-          throw unprocessable(
-            `User secret is not declared for ${context.consumerType}:${context.consumerId} at ${context.configPath}`,
-            { code: "binding_missing" },
-          );
-        }
-      }
-      if (
-        Array.isArray(context?.allowedBindingIds) &&
-        (!declaration || !context.allowedBindingIds.includes(declaration.id))
-      ) {
-        throw unprocessable(
-          "User secret declaration is outside the active low-trust boundary",
-          { code: "binding_not_allowed" },
-        );
-      }
-      const secret = await getUserSecretValue({
-        companyId,
-        ownerUserId: responsibleUserId,
-        definitionId: definition.id,
-      });
-      if (!secret) {
-        if (optionalBinding) return null;
-        throw unprocessable("User secret value is not configured", {
-          code: "user_secret_missing",
-          definitionId: definition.id,
-          responsibleUserId,
-        });
-      }
-      const resolution = await resolveSecretValueInternal(
-        companyId,
-        secret.id,
-        input.version ?? "latest",
-        {
-          accessContext: context ? { ...context, responsibleUserId } : undefined,
-          allowUserSecretScope: true,
-        },
-      );
-      return {
-        ...resolution,
-        manifestEntry: {
-          ...resolution.manifestEntry,
-          bindingId: declaration?.id ?? resolution.manifestEntry.bindingId ?? null,
-          ...(resolution.manifestEntry.dispatchRevision ? { dispatchRevision: {
-            ...resolution.manifestEntry.dispatchRevision,
-            binding: declaration ? runtimeSecretBindingConfiguration(declaration) : null,
-          } } : {}),
-        },
-      };
-    },
+    ): Promise<RuntimeSecretResolution | null> =>
+      resolveUserSecretValueInternal(companyId, input, context),
 
     previewRemoteImport: async (
       companyId: string,
@@ -4767,13 +6151,22 @@ export function secretService(db: Db | DbTransaction) {
       }
       let listed: RemoteSecretListResult;
       try {
-        listed = await provider.listRemoteSecrets({
-          providerConfig: runtimeConfig,
-          query: input.query,
-          nextToken: input.nextToken,
-          pageSize: input.pageSize,
-        });
+        listed = providerId === ONEPASSWORD_PROVIDER_ID
+          ? await listOnePasswordVaultItems({
+            companyId,
+            providerConfig: runtimeConfig,
+            query: input.query,
+            nextToken: input.nextToken,
+            pageSize: input.pageSize,
+          })
+          : await provider.listRemoteSecrets({
+            providerConfig: runtimeConfig,
+            query: input.query,
+            nextToken: input.nextToken,
+            pageSize: input.pageSize,
+          });
       } catch (error) {
+        if (providerId === ONEPASSWORD_PROVIDER_ID) throw onePasswordHttpError(error);
         throw remoteProviderHttpError(error, {
           companyId,
           provider: providerId,
@@ -4786,12 +6179,15 @@ export function secretService(db: Db | DbTransaction) {
       for (const remote of listed.secrets) {
         const externalRef = remote.externalRef.trim();
         const remoteName = remote.name.trim() || deriveSecretNameFromExternalRef(externalRef);
-        const name = remoteName || deriveSecretNameFromExternalRef(externalRef);
-        const key = normalizeSecretKey(name);
+        // A 1Password pointer's name and key are built from the field's ids; the title is shown to the board only.
+        const onePasswordIds = providerId === ONEPASSWORD_PROVIDER_ID ? parseOnePasswordReference(externalRef) : null;
+        const onePasswordIdentity = onePasswordIds ? onePasswordPointerIdentity(onePasswordIds) : null;
+        const name = onePasswordIdentity?.name ?? (remoteName || deriveSecretNameFromExternalRef(externalRef));
+        const key = onePasswordIdentity?.key ?? normalizeSecretKey(name);
         let canonicalExternalRef = externalRef;
         const conflicts: RemoteSecretImportConflict[] = [];
         try {
-          const prepared = await provider.linkExternalSecret({
+          const prepared = await linkExternalReference(provider, {
             externalRef,
             providerVersionRef: remote.providerVersionRef ?? null,
             providerConfig: runtimeConfig,
@@ -4869,12 +6265,72 @@ export function secretService(db: Db | DbTransaction) {
       const maps = await buildRemoteImportConflictMaps(companyId, providerId);
       const results: RemoteSecretImportRowResult[] = [];
 
+      if (providerId === ONEPASSWORD_PROVIDER_ID) {
+        // Each row is a link: verified with one read, built from the ids verification returned, one pointer per field.
+        for (const selection of input.secrets) {
+          const externalRef = selection.externalRef.trim();
+          const ids = parseOnePasswordReference(externalRef);
+          const identity = ids ? onePasswordPointerIdentity(ids) : { name: externalRef, key: "" };
+          try {
+            const linked = await linkOnePasswordPointer(companyId, {
+              providerConfigId: providerConfig.id,
+              externalRef,
+              providerVersionRef: selection.providerVersionRef ?? null,
+              description: selection.description ?? null,
+            }, actor, "remote_import.commit");
+            results.push(linked.created
+              ? { externalRef, name: linked.secret.name, key: linked.secret.key, status: "imported", reason: null, secretId: linked.secret.id, conflicts: [] }
+              : {
+                externalRef, name: linked.secret.name, key: linked.secret.key, status: "skipped", reason: "exact_reference_duplicate", secretId: null,
+                conflicts: [{ type: "exact_reference", existingSecretId: linked.secret.id, message: "An existing secret already links this exact provider reference." }],
+              });
+          } catch (error) {
+            results.push({
+              externalRef, name: identity.name, key: identity.key, status: "error",
+              reason: remoteImportRowFailureReason(error, "Import failed", {
+                companyId, provider: providerId, providerConfigId: providerConfig.id, operation: "remote_import.commit",
+              }),
+              secretId: null, conflicts: [],
+            });
+          }
+        }
+        return {
+          providerConfigId: providerConfig.id,
+          provider: providerId,
+          importedCount: results.filter((result) => result.status === "imported").length,
+          skippedCount: results.filter((result) => result.status === "skipped").length,
+          errorCount: results.filter((result) => result.status === "error").length,
+          results,
+        };
+      }
+
       for (const selection of input.secrets) {
         const externalRef = selection.externalRef.trim();
         const name = selection.name?.trim() || deriveSecretNameFromExternalRef(externalRef);
         const key = normalizeSecretKey(selection.key?.trim() || name);
         const description = selection.description?.trim() || null;
         let prepared: PreparedSecretVersion | undefined;
+        // A name or key collision must not hide the refusal of another provider's reference, so it is reported before
+        // the conflict result. `linkExternalReference` is still the one gate before any link.
+        try {
+          assertNoOnePasswordReferenceElsewhere(providerId, externalRef);
+        } catch (error) {
+          results.push({
+            externalRef,
+            name,
+            key,
+            status: "error",
+            reason: remoteImportRowFailureReason(error, "Provider rejected this external reference", {
+              companyId,
+              provider: providerId,
+              providerConfigId: providerConfig.id,
+              operation: "remote_import.prepare_external_reference",
+            }),
+            secretId: null,
+            conflicts: [],
+          });
+          continue;
+        }
         const conflicts = remoteImportConflictsFor({
           providerConfigId: providerConfig.id,
           externalRef,
@@ -4896,7 +6352,7 @@ export function secretService(db: Db | DbTransaction) {
         }
         if (conflicts.length === 0) {
           try {
-            prepared = await provider.linkExternalSecret({
+            prepared = await linkExternalReference(provider, {
               externalRef,
               providerVersionRef: selection.providerVersionRef ?? null,
               providerConfig: runtimeConfig,
@@ -4952,7 +6408,7 @@ export function secretService(db: Db | DbTransaction) {
 
         try {
           if (!prepared) {
-            prepared = await provider.linkExternalSecret({
+            prepared = await linkExternalReference(provider, {
               externalRef,
               providerVersionRef: selection.providerVersionRef ?? null,
               providerConfig: runtimeConfig,
@@ -5049,6 +6505,8 @@ export function secretService(db: Db | DbTransaction) {
     getByName,
     getByKey,
     resolveSecretValue,
+    /** Internal only, never routed: verifies a 1Password pointer's field and returns its SHA-256 among the facts. */
+    verifyPointerField,
     resolveSystemSecretValue: async (companyId: string, secretId: string, version: number | "latest", purpose: Exclude<SecretSystemPurpose, "connection_oauth">, consumerId: string) =>
       (await resolveSecretValueInternal(companyId, secretId, version, {
         accessContext: { consumerType: "system", consumerId, actorType: "system", actorId: null },
@@ -5061,6 +6519,7 @@ export function secretService(db: Db | DbTransaction) {
       }),
     resolveSecretVersion,
     resolveSecretVersionIdentity,
+    resolveSecretVersionIdentities,
     resolveSecretValueForAgentAccess,
     listAgentSecretAccess,
     resolveSecretValueForEphemeralAccess,
@@ -5076,6 +6535,30 @@ export function secretService(db: Db | DbTransaction) {
     // closes the account-home cleanup race for every provider: a create can no
     // longer commit a value between the cleanup's final claimant scan and its
     // delete just because it named a provider the old check treated as safe.
+    /**
+     * Links a 1Password field as a company secret, as `create` does, and says whether this call created the pointer. A
+     * second link of the same field returns the existing pointer with `created: false`, so no creation is recorded for it.
+     */
+    linkOnePassword: async (
+      companyId: string,
+      input: {
+        name: string;
+        providerConfigId?: string | null;
+        managedMode?: "paperclip_managed" | "external_reference";
+        value?: string | null;
+        description?: string | null;
+        externalRef?: string | null;
+        providerVersionRef?: string | null;
+      },
+      actor?: { userId?: string | null; agentId?: string | null },
+    ) => {
+      if ((input.managedMode ?? "paperclip_managed") !== "external_reference" || input.value?.trim()) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.create", ONEPASSWORD_REFUSALS.linkOnly));
+      }
+      return withAccountHomeSecretMutationLock(undefined, companyId, () =>
+        linkOnePasswordPointer(companyId, input, actor, "secret.create"));
+    },
+
     create: async (
       companyId: string,
       input: {
@@ -5184,7 +6667,7 @@ export function secretService(db: Db | DbTransaction) {
       projectionClass?: SecretProjectionClass;
       projectionAllowlistKey?: string | null;
     }) => {
-      await assertSecretInCompany(input.companyId, input.secretId);
+      await assertSecretInCompany(input.companyId, input.secretId, db, input.versionSelector ?? "latest");
       assertSecretBindingConfigPath(input);
       assertClass3StaticLeaseAllowed({
         targetType: input.targetType,
@@ -5366,8 +6849,18 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: string | null;
       }> = [];
       const readDb = options?.db ?? db;
+      const uniqueRefSecretIds = [...new Set(
+        refs
+          .map((ref) => ref.secretId)
+          .filter((id) => isUuidLike(id))
+          .map((id) => normalizeUuidKey(id)),
+      )];
+      const loadedSecrets = uniqueRefSecretIds.length > 0
+        ? await readDb.select().from(companySecrets).where(inArray(companySecrets.id, uniqueRefSecretIds))
+        : [];
+      const loadedSecretsById = new Map(loadedSecrets.map((row) => [normalizeUuidKey(row.id), row]));
       for (const ref of refs) {
-        const secret = await getById(ref.secretId, readDb);
+        const secret = loadedSecretsById.get(normalizeUuidKey(ref.secretId)) ?? null;
         if (!secret || secret.status === "deleted") {
           throw unprocessable(
             `Secret referenced at ${ref.configPath} was not found`,
@@ -5404,6 +6897,9 @@ export function secretService(db: Db | DbTransaction) {
       }
       for (const [companyId, secretIds] of secretIdsByCompany) {
         await assertNoConnectionOAuthTokens(companyId, secretIds, readDb);
+        const companyRows = secretIds.flatMap((id) => loadedSecretsById.get(normalizeUuidKey(id)) ?? []);
+        await assertOnePasswordPointersBindable(companyId, companyRows, readDb,
+          normalizedRefs.filter((ref) => ref.companyId === companyId));
       }
 
       const writeBindings = async (executor: SecretBindingDb) => {
@@ -5690,70 +7186,158 @@ export function secretService(db: Db | DbTransaction) {
       const secretKeys = new Set<string>();
       const manifest: RuntimeSecretManifestEntry[] = [];
 
-      for (const [key, rawBinding] of Object.entries(record)) {
-        if (looksLikeCredentialToken(key)) {
-          logger.warn(
-            { companyId },
-            "skipping legacy credential-shaped environment variable name during runtime env resolution",
-          );
-          continue;
-        }
-        if (!ENV_KEY_RE.test(key)) {
-          throw unprocessable(`Invalid environment variable name: ${key}`);
-        }
+      const entries = Object.entries(record);
+      const preloadSecretRefs: Array<{ secretId: string; version: SecretVersionSelector; configPath: string }> = [];
+      const preloadUserRefs: Array<{ definitionKey: string; version: SecretVersionSelector; configPath: string }> = [];
+      for (const [key, rawBinding] of entries) {
+        if (looksLikeCredentialToken(key) || !ENV_KEY_RE.test(key)) continue;
         const parsed = envBindingSchema.safeParse(rawBinding);
-        if (!parsed.success) {
-          throw unprocessable(`Invalid environment binding for key: ${key}`);
-        }
+        if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
-        if (binding.type === "plain") {
-          resolved[key] = binding.value;
-        } else if (binding.type === "secret_ref") {
-          const secretResolution = await resolveSecretValueInternal(
+        if (binding.type === "secret_ref") {
+          preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
+        } else if (binding.type === "user_secret_ref") {
+          preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
+        }
+      }
+
+      const preloaded = (preloadSecretRefs.length > 0 || preloadUserRefs.length > 0)
+        ? await preloadRuntimeSecretBatch({
             companyId,
-            binding.secretId,
-            binding.version,
-            context
-              ? {
-                  bindingContext: { ...context, configPath: `env.${key}` },
-                  accessContext: { ...context, configPath: `env.${key}` },
-                }
-              : undefined,
-          );
-          resolved[key] = secretResolution.value;
-          manifest.push(secretResolution.manifestEntry);
-          secretKeys.add(key);
-        } else {
-          const secretResolution = await secretService(db).resolveUserSecretValue(
-            companyId,
-            {
-              definitionKey: binding.key,
-              version: binding.version,
-              required: binding.required,
-              allowMissingOverride: binding.allowMissingOverride,
-            },
-            context
-              ? {
-                  ...context,
-                  configPath: `env.${key}`,
-                  responsibleUserId: context.responsibleUserId ?? null,
-                }
-              : undefined,
-          );
-          if (secretResolution) {
+            secretRefs: preloadSecretRefs,
+            userSecretRefs: preloadUserRefs,
+            context,
+            loadBindings: Boolean(context),
+            loadDeclarations: Boolean(context),
+          })
+        : null;
+
+      const accessEventBatch: SecretAccessEventInsert[] = [];
+      let remoteWaitOccurred = false;
+      try {
+        for (const [key, rawBinding] of entries) {
+          if (looksLikeCredentialToken(key)) {
+            logger.warn(
+              { companyId },
+              "skipping legacy credential-shaped environment variable name during runtime env resolution",
+            );
+            continue;
+          }
+          if (!ENV_KEY_RE.test(key)) {
+            throw unprocessable(`Invalid environment variable name: ${key}`);
+          }
+          const parsed = envBindingSchema.safeParse(rawBinding);
+          if (!parsed.success) {
+            throw unprocessable(`Invalid environment binding for key: ${key}`);
+          }
+          const binding = canonicalizeBinding(parsed.data as EnvBinding);
+          if (binding.type === "plain") {
+            resolved[key] = binding.value;
+          } else if (binding.type === "secret_ref") {
+            const configPath = `env.${key}`;
+            const normalizedSecretId = normalizeUuidKey(binding.secretId);
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
+            const resolvedVersion = preloadedSecret
+              ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
+              : null;
+            const preloadedVersion = preloadedSecret && resolvedVersion !== null
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+              : null;
+            const secretResolution = await resolveSecretValueInternal(
+              companyId,
+              binding.secretId,
+              binding.version,
+              context
+                ? {
+                    bindingContext: { ...context, configPath },
+                    accessContext: { ...context, configPath },
+                  }
+                : undefined,
+              false,
+              activePreloaded
+                ? {
+                    secret: preloadedSecret,
+                    secretLoaded: true,
+                    version: preloadedVersion,
+                    versionLoaded: Boolean(preloadedSecret),
+                    binding: context
+                      ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${configPath}`) ?? null)
+                      : null,
+                    bindingLoaded: Boolean(context),
+                    accessEventBatch,
+                  }
+                : { accessEventBatch },
+            );
+            if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+              remoteWaitOccurred = true;
+            }
             resolved[key] = secretResolution.value;
             manifest.push(secretResolution.manifestEntry);
             secretKeys.add(key);
+          } else {
+            const configPath = `env.${key}`;
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+            const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+            const preloadedDecl = preloadedDefKey && context
+              ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${configPath}`) ?? null)
+              : null;
+            const preloadedSecret = preloadedDefKey
+              ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
+              : null;
+            const requestedVersion = binding.version ?? "latest";
+            const resolvedVersion = preloadedSecret
+              ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
+              : null;
+            const preloadedVersion = preloadedSecret && resolvedVersion !== null
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+              : null;
+            const secretResolution = await resolveUserSecretValueInternal(
+              companyId,
+              {
+                definitionKey: binding.key,
+                version: binding.version,
+                required: binding.required,
+                allowMissingOverride: binding.allowMissingOverride,
+              },
+              context
+                ? {
+                    ...context,
+                    configPath,
+                    responsibleUserId: context.responsibleUserId ?? null,
+                  }
+                : undefined,
+              activePreloaded
+                ? {
+                    definition: preloadedDef,
+                    definitionLoaded: true,
+                    declaration: preloadedDecl,
+                    declarationLoaded: Boolean(context && preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active"),
+                    secret: preloadedSecret,
+                    secretLoaded: Boolean(preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active" && context?.responsibleUserId?.trim()),
+                    version: preloadedVersion,
+                    versionLoaded: Boolean(preloadedSecret),
+                    accessEventBatch,
+                  }
+                : { accessEventBatch },
+            );
+            if (secretResolution) {
+              if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                remoteWaitOccurred = true;
+              }
+              resolved[key] = secretResolution.value;
+              manifest.push(secretResolution.manifestEntry);
+              secretKeys.add(key);
+            }
           }
         }
+      } finally {
+        await flushAccessEventBatch(accessEventBatch);
       }
       return { env: resolved, secretKeys, manifest };
     },
 
-    // Pre-dispatch validation: list declared secret refs in an env-like config
-    // that have no binding for the given consumer, WITHOUT resolving any secret
-    // values. Callers use this to surface a configuration-incomplete blocker
-    // before a run is dispatched instead of letting resolution throw mid-setup.
     collectMissingRuntimeBindings: async (
       companyId: string,
       envValue: unknown,
@@ -5778,138 +7362,7 @@ export function secretService(db: Db | DbTransaction) {
         if (!binding.required || binding.allowMissingOverride) return [];
         return [{ key, configPath: `env.${key}`, binding }];
       });
-      if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
-
-      const bindingChecks = await Promise.all(secretRefs.map(async (entry) => ({
-        entry,
-        found: await getBinding({
-          companyId,
-          secretId: entry.secretId,
-          consumerType: context.consumerType,
-          consumerId: context.consumerId,
-          configPath: entry.configPath,
-        }),
-      })));
-      const missingEntries = await unavailableCompanyRefs(companyId, bindingChecks);
-
-      const secretRows = await Promise.all(
-        [...new Set(missingEntries.map((entry) => entry.secretId))].map(async (secretId) => [
-          secretId,
-          await getById(secretId).catch(() => null),
-        ] as const),
-      );
-      const secretsById = new Map(secretRows);
-
-      const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
-          ...(entry.disabled ? { errorCode: "secret_inactive" } : {}),
-          consumerType: context.consumerType,
-          consumerId: context.consumerId,
-          configPath: entry.configPath,
-          envKey: entry.key,
-          bindingType: "secret_ref",
-          secretId: entry.secretId,
-          secretName: secretsById.get(entry.secretId)?.name ?? null,
-        }));
-
-      const missingUserSecretBindings: MissingRuntimeBinding[] = [];
-      for (const entry of userSecretRefs) {
-        let definition: typeof userSecretDefinitions.$inferSelect | null = null;
-        try {
-          definition = await resolveUserSecretDefinition(companyId, { definitionKey: entry.binding.key });
-        } catch {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              null,
-              "user_secret_definition_missing",
-            ),
-          );
-          continue;
-        }
-        if (definition.status !== "active") {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              definition,
-              "user_secret_definition_inactive",
-            ),
-          );
-          continue;
-        }
-
-        const declaration = await db
-          .select()
-          .from(userSecretDeclarations)
-          .where(and(
-            eq(userSecretDeclarations.companyId, companyId),
-            eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
-            eq(userSecretDeclarations.targetType, context.consumerType),
-            eq(userSecretDeclarations.targetId, context.consumerId),
-            eq(userSecretDeclarations.configPath, entry.configPath),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!declaration) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId ?? null,
-            errorCode: "binding_missing",
-          });
-          continue;
-        }
-
-        if (!context.responsibleUserId?.trim()) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: null,
-            errorCode: "responsible_user_missing",
-          });
-          continue;
-        }
-
-        const secret = await getUserSecretValue({
-          companyId,
-          ownerUserId: context.responsibleUserId,
-          definitionId: definition.id,
-        });
-        if (!secret || secret.status !== "active") {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: secret?.id ?? null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId,
-            errorCode: secret ? "secret_inactive" : "user_secret_missing",
-          });
-        }
-      }
-
-      return [...missingSecretBindings, ...missingUserSecretBindings];
+      return collectMissingBindingsForRefs(companyId, secretRefs, userSecretRefs, context);
     },
 
     collectMissingAdapterConfigRuntimeBindings: async (
@@ -5934,138 +7387,7 @@ export function secretService(db: Db | DbTransaction) {
         if (!binding.required || binding.allowMissingOverride) return [];
         return [{ key, configPath: key, binding }];
       });
-      if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
-
-      const bindingChecks = await Promise.all(secretRefs.map(async (entry) => ({
-        entry,
-        found: await getBinding({
-          companyId,
-          secretId: entry.secretId,
-          consumerType: context.consumerType,
-          consumerId: context.consumerId,
-          configPath: entry.configPath,
-        }),
-      })));
-      const missingEntries = await unavailableCompanyRefs(companyId, bindingChecks);
-
-      const secretRows = await Promise.all(
-        [...new Set(missingEntries.map((entry) => entry.secretId))].map(async (secretId) => [
-          secretId,
-          await getById(secretId).catch(() => null),
-        ] as const),
-      );
-      const secretsById = new Map(secretRows);
-
-      const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
-        ...(entry.disabled ? { errorCode: "secret_inactive" } : {}),
-        consumerType: context.consumerType,
-        consumerId: context.consumerId,
-        configPath: entry.configPath,
-        envKey: entry.key,
-        bindingType: "secret_ref",
-        secretId: entry.secretId,
-        secretName: secretsById.get(entry.secretId)?.name ?? null,
-      }));
-
-      const missingUserSecretBindings: MissingRuntimeBinding[] = [];
-      for (const entry of userSecretRefs) {
-        let definition: typeof userSecretDefinitions.$inferSelect | null = null;
-        try {
-          definition = await resolveUserSecretDefinition(companyId, { definitionKey: entry.binding.key });
-        } catch {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              null,
-              "user_secret_definition_missing",
-            ),
-          );
-          continue;
-        }
-        if (definition.status !== "active") {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              definition,
-              "user_secret_definition_inactive",
-            ),
-          );
-          continue;
-        }
-
-        const declaration = await db
-          .select()
-          .from(userSecretDeclarations)
-          .where(and(
-            eq(userSecretDeclarations.companyId, companyId),
-            eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
-            eq(userSecretDeclarations.targetType, context.consumerType),
-            eq(userSecretDeclarations.targetId, context.consumerId),
-            eq(userSecretDeclarations.configPath, entry.configPath),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!declaration) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId ?? null,
-            errorCode: "binding_missing",
-          });
-          continue;
-        }
-
-        if (!context.responsibleUserId?.trim()) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: null,
-            errorCode: "responsible_user_missing",
-          });
-          continue;
-        }
-
-        const secret = await getUserSecretValue({
-          companyId,
-          ownerUserId: context.responsibleUserId,
-          definitionId: definition.id,
-        });
-        if (!secret || secret.status !== "active") {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: secret?.id ?? null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId,
-            errorCode: secret ? "secret_inactive" : "user_secret_missing",
-          });
-        }
-      }
-
-      return [...missingSecretBindings, ...missingUserSecretBindings];
+      return collectMissingBindingsForRefs(companyId, secretRefs, userSecretRefs, context);
     },
 
     resolveAdapterConfigForRuntime: async (
@@ -6075,14 +7397,6 @@ export function secretService(db: Db | DbTransaction) {
       opts?: ResolveAdapterConfigForRuntimeOptions,
     ): Promise<{ config: Record<string, unknown>; secretKeys: Set<string>; manifest: RuntimeSecretManifestEntry[] }> => {
       const ownerScoped = opts?.userSecretMediation === "owner_scoped";
-      // Fail closed: owner_scoped skips declaration mediation, so an
-      // allowedBindingIds allowlist has no declaration to enforce against.
-      // Rejecting (rather than silently stripping) prevents a future low-trust
-      // owner_scoped caller from bypassing an allowlist by choosing this mode.
-      // Any supplied array — including an empty one, which requests "allow
-      // nothing" — is rejected: owner_scoped cannot honor either intent, and
-      // letting `[]` slip through would resolve every owner secret, the exact
-      // opposite of what an empty allowlist asks for.
       if (ownerScoped && Array.isArray(context?.allowedBindingIds)) {
         throw unprocessable(
           "allowedBindingIds is not supported with owner_scoped user-secret mediation",
@@ -6092,151 +7406,301 @@ export function secretService(db: Db | DbTransaction) {
       const resolved = { ...adapterConfig };
       const secretKeys = new Set<string>();
       const manifest: RuntimeSecretManifestEntry[] = [];
-      if (Object.prototype.hasOwnProperty.call(adapterConfig, "env")) {
-        const record = asRecord(adapterConfig.env);
-        if (!record) {
-          resolved.env = {};
-        } else {
-          const env: Record<string, string> = {};
-          for (const [key, rawBinding] of Object.entries(record)) {
-            if (looksLikeCredentialToken(key)) {
-              logger.warn(
-                { companyId },
-                "skipping legacy credential-shaped environment variable name during runtime adapter resolution",
-              );
-              continue;
-            }
-            if (!ENV_KEY_RE.test(key)) {
-              throw unprocessable(`Invalid environment variable name: ${key}`);
-            }
-            const parsed = envBindingSchema.safeParse(rawBinding);
-            if (!parsed.success) {
-              throw unprocessable(`Invalid environment binding for key: ${key}`);
-            }
-            const binding = canonicalizeBinding(parsed.data as EnvBinding);
-            if (binding.type === "plain") {
-              env[key] = binding.value;
-            } else if (binding.type === "secret_ref") {
-              const secretResolution = await resolveSecretValueInternal(
-                companyId,
-                binding.secretId,
-                binding.version,
-                context
-                  ? ownerScoped
-                    ? {
-                        // owner_scoped: omit bindingContext so assertBindingContext
-                        // returns null (no binding enforcement) — preserves today's
-                        // undefined-context behavior for a prospective config —
-                        // while still carrying the actor via accessContext for audit.
-                        accessContext: { ...context, configPath: `env.${key}` },
-                      }
-                    : {
-                        bindingContext: { ...context, configPath: `env.${key}` },
-                        accessContext: { ...context, configPath: `env.${key}` },
-                      }
-                  : undefined,
-              );
-              env[key] = secretResolution.value;
-              manifest.push(secretResolution.manifestEntry);
-              secretKeys.add(key);
-            } else {
-              if (opts?.skipUserSecrets) continue;
-              const secretResolution = await secretService(db).resolveUserSecretValue(
-                companyId,
-                {
-                  definitionKey: binding.key,
-                  version: binding.version,
-                  required: binding.required,
-                  allowMissingOverride: binding.allowMissingOverride,
-                },
-                context
-                  ? ownerScoped
-                    ? {
-                        // owner_scoped: omit configPath so resolveUserSecretValue's
-                        // `if (context?.configPath)` declaration guard stays false —
-                        // resolution proceeds by definition + owner boundary, with no
-                        // declaration row required for a prospective config.
-                        ...context,
-                        responsibleUserId: context.responsibleUserId ?? null,
-                      }
-                    : {
-                        ...context,
-                        configPath: `env.${key}`,
-                        responsibleUserId: context.responsibleUserId ?? null,
-                      }
-                  : undefined,
-              );
-              if (secretResolution) {
-                env[key] = secretResolution.value;
-                manifest.push(secretResolution.manifestEntry);
-                secretKeys.add(key);
-              }
-            }
-          }
-          resolved.env = env;
+      const hasEnv = Object.prototype.hasOwnProperty.call(adapterConfig, "env");
+      const envRecord = hasEnv ? asRecord(adapterConfig.env) : null;
+      const envEntries = envRecord ? Object.entries(envRecord) : [];
+      const secretFieldKeys = await listAdapterSchemaSecretFieldKeys(opts?.adapterType);
+
+      const preloadSecretRefs: Array<{ secretId: string; version: SecretVersionSelector; configPath: string }> = [];
+      const preloadUserRefs: Array<{ definitionKey: string; version: SecretVersionSelector; configPath: string }> = [];
+      for (const [key, rawBinding] of envEntries) {
+        if (looksLikeCredentialToken(key) || !ENV_KEY_RE.test(key)) continue;
+        const parsed = envBindingSchema.safeParse(rawBinding);
+        if (!parsed.success) continue;
+        const binding = canonicalizeBinding(parsed.data as EnvBinding);
+        if (binding.type === "secret_ref") {
+          preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
+        } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
         }
       }
-      const secretFieldKeys = await listAdapterSchemaSecretFieldKeys(opts?.adapterType);
       for (const key of secretFieldKeys) {
         const parsed = envBindingSchema.safeParse(adapterConfig[key]);
         if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
-        if (binding.type === "plain") continue;
-        if (binding.type === "user_secret_ref") {
-          if (opts?.skipUserSecrets) {
-            delete resolved[key];
+        if (binding.type === "secret_ref") {
+          preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: key });
+        } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: key });
+        }
+      }
+
+      const preloaded = (preloadSecretRefs.length > 0 || preloadUserRefs.length > 0)
+        ? await preloadRuntimeSecretBatch({
+            companyId,
+            secretRefs: preloadSecretRefs,
+            userSecretRefs: preloadUserRefs,
+            context,
+            loadBindings: Boolean(context && !ownerScoped),
+            loadDeclarations: Boolean(context && !ownerScoped),
+          })
+        : null;
+
+      const accessEventBatch: SecretAccessEventInsert[] = [];
+      let remoteWaitOccurred = false;
+      try {
+        if (hasEnv) {
+          if (!envRecord) {
+            resolved.env = {};
+          } else {
+            const env: Record<string, string> = {};
+            for (const [key, rawBinding] of envEntries) {
+              if (looksLikeCredentialToken(key)) {
+                logger.warn(
+                  { companyId },
+                  "skipping legacy credential-shaped environment variable name during runtime adapter resolution",
+                );
+                continue;
+              }
+              if (!ENV_KEY_RE.test(key)) {
+                throw unprocessable(`Invalid environment variable name: ${key}`);
+              }
+              const parsed = envBindingSchema.safeParse(rawBinding);
+              if (!parsed.success) {
+                throw unprocessable(`Invalid environment binding for key: ${key}`);
+              }
+              const binding = canonicalizeBinding(parsed.data as EnvBinding);
+              if (binding.type === "plain") {
+                env[key] = binding.value;
+              } else if (binding.type === "secret_ref") {
+                const configPath = `env.${key}`;
+                const normalizedSecretId = normalizeUuidKey(binding.secretId);
+                const activePreloaded = remoteWaitOccurred ? null : preloaded;
+                const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
+                const resolvedVersion = preloadedSecret
+                  ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
+                  : null;
+                const preloadedVersion = preloadedSecret && resolvedVersion !== null
+                  ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+                  : null;
+                const secretResolution = await resolveSecretValueInternal(
+                  companyId,
+                  binding.secretId,
+                  binding.version,
+                  context
+                    ? ownerScoped
+                      ? {
+                          accessContext: { ...context, configPath },
+                        }
+                      : {
+                          bindingContext: { ...context, configPath },
+                          accessContext: { ...context, configPath },
+                        }
+                    : undefined,
+                  false,
+                  activePreloaded
+                    ? {
+                        secret: preloadedSecret,
+                        secretLoaded: true,
+                        version: preloadedVersion,
+                        versionLoaded: Boolean(preloadedSecret),
+                        binding: context && !ownerScoped
+                          ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${configPath}`) ?? null)
+                          : null,
+                        bindingLoaded: Boolean(context && !ownerScoped),
+                        accessEventBatch,
+                      }
+                    : { accessEventBatch },
+                );
+                if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                  remoteWaitOccurred = true;
+                }
+                env[key] = secretResolution.value;
+                manifest.push(secretResolution.manifestEntry);
+                secretKeys.add(key);
+              } else {
+                if (opts?.skipUserSecrets) continue;
+                const configPath = `env.${key}`;
+                const activePreloaded = remoteWaitOccurred ? null : preloaded;
+                const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+                const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+                const preloadedDecl = preloadedDefKey && context && !ownerScoped
+                  ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${configPath}`) ?? null)
+                  : null;
+                const preloadedSecret = preloadedDefKey
+                  ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
+                  : null;
+                const requestedVersion = binding.version ?? "latest";
+                const resolvedVersion = preloadedSecret
+                  ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
+                  : null;
+                const preloadedVersion = preloadedSecret && resolvedVersion !== null
+                  ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+                  : null;
+                const secretResolution = await resolveUserSecretValueInternal(
+                  companyId,
+                  {
+                    definitionKey: binding.key,
+                    version: binding.version,
+                    required: binding.required,
+                    allowMissingOverride: binding.allowMissingOverride,
+                  },
+                  context
+                    ? ownerScoped
+                      ? {
+                          ...context,
+                          responsibleUserId: context.responsibleUserId ?? null,
+                        }
+                      : {
+                          ...context,
+                          configPath,
+                          responsibleUserId: context.responsibleUserId ?? null,
+                        }
+                    : undefined,
+                  activePreloaded
+                    ? {
+                        definition: preloadedDef,
+                        definitionLoaded: true,
+                        declaration: preloadedDecl,
+                        declarationLoaded: Boolean(context && !ownerScoped && preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active"),
+                        secret: preloadedSecret,
+                        secretLoaded: Boolean(preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active" && context?.responsibleUserId?.trim()),
+                        version: preloadedVersion,
+                        versionLoaded: Boolean(preloadedSecret),
+                        accessEventBatch,
+                      }
+                    : { accessEventBatch },
+                );
+                if (secretResolution) {
+                  if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                    remoteWaitOccurred = true;
+                  }
+                  env[key] = secretResolution.value;
+                  manifest.push(secretResolution.manifestEntry);
+                  secretKeys.add(key);
+                }
+              }
+            }
+            resolved.env = env;
+          }
+        }
+        for (const key of secretFieldKeys) {
+          const parsed = envBindingSchema.safeParse(adapterConfig[key]);
+          if (!parsed.success) continue;
+          const binding = canonicalizeBinding(parsed.data as EnvBinding);
+          if (binding.type === "plain") continue;
+          if (binding.type === "user_secret_ref") {
+            if (opts?.skipUserSecrets) {
+              delete resolved[key];
+              continue;
+            }
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+            const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+            const preloadedDecl = preloadedDefKey && context && !ownerScoped
+              ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${key}`) ?? null)
+              : null;
+            const preloadedSecret = preloadedDefKey
+              ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
+              : null;
+            const requestedVersion = binding.version ?? "latest";
+            const resolvedVersion = preloadedSecret
+              ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
+              : null;
+            const preloadedVersion = preloadedSecret && resolvedVersion !== null
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+              : null;
+            const secretResolution = await resolveUserSecretValueInternal(
+              companyId,
+              {
+                definitionKey: binding.key,
+                version: binding.version,
+                required: binding.required,
+                allowMissingOverride: binding.allowMissingOverride,
+              },
+              context
+                ? ownerScoped
+                  ? {
+                      ...context,
+                      responsibleUserId: context.responsibleUserId ?? null,
+                    }
+                  : {
+                      ...context,
+                      configPath: key,
+                      responsibleUserId: context.responsibleUserId ?? null,
+                    }
+                : undefined,
+              activePreloaded
+                ? {
+                    definition: preloadedDef,
+                    definitionLoaded: true,
+                    declaration: preloadedDecl,
+                    declarationLoaded: Boolean(context && !ownerScoped && preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active"),
+                    secret: preloadedSecret,
+                    secretLoaded: Boolean(preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active" && context?.responsibleUserId?.trim()),
+                    version: preloadedVersion,
+                    versionLoaded: Boolean(preloadedSecret),
+                    accessEventBatch,
+                  }
+                : { accessEventBatch },
+            );
+            if (secretResolution) {
+              if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                remoteWaitOccurred = true;
+              }
+              resolved[key] = secretResolution.value;
+              manifest.push(secretResolution.manifestEntry);
+              secretKeys.add(key);
+            }
             continue;
           }
-          const secretResolution = await secretService(db).resolveUserSecretValue(
+          const normalizedSecretId = normalizeUuidKey(binding.secretId);
+          const activePreloaded = remoteWaitOccurred ? null : preloaded;
+          const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
+          const resolvedVersion = preloadedSecret
+            ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
+            : null;
+          const preloadedVersion = preloadedSecret && resolvedVersion !== null
+            ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+            : null;
+          const secretResolution = await resolveSecretValueInternal(
             companyId,
-            {
-              definitionKey: binding.key,
-              version: binding.version,
-              required: binding.required,
-              allowMissingOverride: binding.allowMissingOverride,
-            },
+            binding.secretId,
+            binding.version,
             context
               ? ownerScoped
                 ? {
-                    // owner_scoped: omit configPath so the declaration guard stays
-                    // false — resolve by definition + owner boundary.
-                    ...context,
-                    responsibleUserId: context.responsibleUserId ?? null,
+                    accessContext: { ...context, configPath: key },
                   }
                 : {
-                    ...context,
-                    configPath: key,
-                    responsibleUserId: context.responsibleUserId ?? null,
+                    bindingContext: { ...context, configPath: key },
+                    accessContext: { ...context, configPath: key },
                   }
               : undefined,
-          );
-          if (secretResolution) {
-            resolved[key] = secretResolution.value;
-            manifest.push(secretResolution.manifestEntry);
-            secretKeys.add(key);
-          }
-          continue;
-        }
-        const secretResolution = await resolveSecretValueInternal(
-          companyId,
-          binding.secretId,
-          binding.version,
-          context
-            ? ownerScoped
+            false,
+            activePreloaded
               ? {
-                  // owner_scoped: omit bindingContext (no binding enforcement),
-                  // carry the actor via accessContext for audit only.
-                  accessContext: { ...context, configPath: key },
+                  secret: preloadedSecret,
+                  secretLoaded: true,
+                  version: preloadedVersion,
+                  versionLoaded: Boolean(preloadedSecret),
+                  binding: context && !ownerScoped
+                    ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${key}`) ?? null)
+                    : null,
+                  bindingLoaded: Boolean(context && !ownerScoped),
+                  accessEventBatch,
                 }
-              : {
-                  bindingContext: { ...context, configPath: key },
-                  accessContext: { ...context, configPath: key },
-                }
-            : undefined,
-        );
-        resolved[key] = secretResolution.value;
-        manifest.push(secretResolution.manifestEntry);
-        secretKeys.add(key);
+              : { accessEventBatch },
+          );
+          if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+            remoteWaitOccurred = true;
+          }
+          resolved[key] = secretResolution.value;
+          manifest.push(secretResolution.manifestEntry);
+          secretKeys.add(key);
+        }
+      } finally {
+        await flushAccessEventBatch(accessEventBatch);
       }
       return { config: resolved, secretKeys, manifest };
     },

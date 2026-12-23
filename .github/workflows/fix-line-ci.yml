@@ -7,7 +7,9 @@ name: Fix-line CI
 # hosted-runner plan that always selects the full suite (no diff base, no test
 # selection), so each commit that lands on fix-line is judged by the same checks
 # a pull request sees. Re-sync the jobs from upstream when pr-trusted.yml
-# changes; keep the gate job below as the only fork-specific part.
+# changes; keep the gate job below and the two hosted fan-out limits of 12
+# (general tests and the Runner checks; upstream bounds each matrix at 4) as the
+# only fork-specific parts.
 on:
   push:
     branches: [fix-line, future-line]
@@ -361,6 +363,7 @@ jobs:
           node "$CI_NODE_TEST" "${tests[@]}"
 
       - name: Test e2e shard partition
+        # Upstream's test, unedited: the fork's own browser specs are *.fork.journey.ts, outside its *.spec.ts partition.
         run: node "$CI_NODE_TEST" ./scripts/__tests__/e2e-shard.test.mjs
 
       - name: Check CI test budget policy
@@ -693,10 +696,13 @@ jobs:
     needs: [gate, test_selection]
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' && ((needs.test_selection.outputs.plan || needs.gate.outputs.plan) == '' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    timeout-minutes: 20
+    # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
+    # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
+    # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
+      max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
       matrix: ${{ fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan) != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.hosted_matrix) || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"group":"general-server-without-chat","group_label":"server (1/8)","shard_index":0,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (2/8)","shard_index":1,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (3/8)","shard_index":2,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (4/8)","shard_index":3,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (5/8)","shard_index":4,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (6/8)","shard_index":5,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (7/8)","shard_index":6,"shard_count":8,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (8/8)","shard_index":7,"shard_count":8,"task":"ci:server"},{"group":"general-chat","group_label":"chat (1/1)","shard_index":0,"shard_count":1,"task":"ci:chat"},{"group":"general-workspaces-a","group_label":"workspaces-a (1/1)","shard_index":0,"shard_count":1,"task":"ci:workspaces-a"},{"group":"general-workspaces-b","group_label":"workspaces-b (1/1)","shard_index":0,"shard_count":1,"task":"ci:workspaces-b"},{"group":"general-workspaces-c","group_label":"workspaces-c","task":"ci:db"}]}' || '{"include":[{"group":"general-server-without-chat","group_label":"server (1/20)","shard_index":0,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (2/20)","shard_index":1,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (3/20)","shard_index":2,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (4/20)","shard_index":3,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (5/20)","shard_index":4,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (6/20)","shard_index":5,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (7/20)","shard_index":6,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (8/20)","shard_index":7,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (9/20)","shard_index":8,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (10/20)","shard_index":9,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (11/20)","shard_index":10,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (12/20)","shard_index":11,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (13/20)","shard_index":12,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (14/20)","shard_index":13,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (15/20)","shard_index":14,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (16/20)","shard_index":15,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (17/20)","shard_index":16,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (18/20)","shard_index":17,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (19/20)","shard_index":18,"shard_count":20,"task":"ci:server"},{"group":"general-server-without-chat","group_label":"server (20/20)","shard_index":19,"shard_count":20,"task":"ci:server"},{"group":"general-chat","group_label":"chat (1/3)","shard_index":0,"shard_count":3,"task":"ci:chat"},{"group":"general-chat","group_label":"chat (2/3)","shard_index":1,"shard_count":3,"task":"ci:chat"},{"group":"general-chat","group_label":"chat (3/3)","shard_index":2,"shard_count":3,"task":"ci:chat"},{"group":"general-workspaces-a","group_label":"workspaces-a (1/2)","shard_index":0,"shard_count":2,"task":"ci:workspaces-a"},{"group":"general-workspaces-a","group_label":"workspaces-a (2/2)","shard_index":1,"shard_count":2,"task":"ci:workspaces-a"},{"group":"general-workspaces-b","group_label":"workspaces-b (1/2)","shard_index":0,"shard_count":2,"task":"ci:workspaces-b"},{"group":"general-workspaces-b","group_label":"workspaces-b (2/2)","shard_index":1,"shard_count":2,"task":"ci:workspaces-b"},{"group":"general-workspaces-c","group_label":"workspaces-c","task":"ci:db"}]}')) }}
 
     env:
@@ -953,6 +959,44 @@ jobs:
           ulimit -c 0
           node scripts/test-sandbox-providers.mjs
 
+      # Seven S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
+      # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
+      # (https://rclone.org/commands/rclone_serve_s3/ and https://rclone.org/install/#docker, read 2026-12-18).
+      # All seven must pass; any failure fails the job.
+      - name: Run the S3-backed run-log and run-evidence suites
+        if: ${{ !cancelled() }}
+        env:
+          PAPERCLIP_RUN_EVIDENCE_MIGRATION_DATABASE_URL: postgres://postgres:ci@127.0.0.1:55432/paperclip_test
+          PAPERCLIP_LOG_TEST_S3_ENDPOINT: http://127.0.0.1:59000
+          AWS_ACCESS_KEY_ID: ci-s3-access
+          AWS_SECRET_ACCESS_KEY: ci-s3-test-only
+          AWS_REGION: us-east-1
+        run: |
+          docker run -d --rm --name ci-s3-postgres -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=paperclip_test -p 127.0.0.1:55432:5432 \
+            postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          docker run -d --rm --name ci-s3-server -p 127.0.0.1:59000:8080 \
+            rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 \
+            serve s3 --auth-key "$AWS_ACCESS_KEY_ID,$AWS_SECRET_ACCESS_KEY" --addr :8080 /data
+          deadline=$((SECONDS + 120))
+          until docker exec ci-s3-postgres pg_isready -U postgres -d paperclip_test >/dev/null 2>&1 && curl -s -o /dev/null http://127.0.0.1:59000/; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs ci-s3-postgres; docker logs ci-s3-server
+              echo "::error title=S3-backed suites::Postgres or the S3 server did not answer within 120 s"
+              exit 1
+            fi
+            sleep 1
+          done
+          cd server
+          pnpm exec vitest run \
+            src/services/provider-trace-cancellation.integration.test.ts \
+            src/services/provider-trace-object-store.test.ts \
+            src/services/provider-trace-retention.integration.test.ts \
+            src/services/run-evidence-migration-work.integration.test.ts \
+            src/services/run-evidence-storage.integration.test.ts
+          pnpm exec vitest run \
+            src/services/native-runtime/native-run-log-export.integration.test.ts \
+            src/services/run-evidence-migration.integration.test.ts
+
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
@@ -1085,11 +1129,16 @@ jobs:
     needs: [gate]
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    timeout-minutes: 20
+    # The native server suites run in four lanes here. In two, one lane had
+    # grown past 45 min and that limit cut it off without a result (Dec 22,
+    # run 51121043330); one file alone takes 33 min. Hosted lanes of that group
+    # get 60, the other hosted lanes 30, AWS 20. The limit still stops a hung
+    # lane.
+    timeout-minutes: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && (contains(matrix.command, '--native-server') && 60 || 30) || 20 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
-      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/3)","command":"test:typescript:vitest --package-lane=1/3","task":"ci:runner-package"},{"lane_label":"vitest package (2/3)","command":"test:typescript:vitest --package-lane=2/3","task":"ci:runner-package"},{"lane_label":"vitest package (3/3)","command":"test:typescript:vitest --package-lane=3/3","task":"ci:runner-package"},{"lane_label":"vitest native server","command":"test:typescript:vitest --native-server","release_crate":true,"task":"ci:runner-vitest"}]}' || '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/6)","command":"test:typescript:vitest --package-lane=1/6","task":"ci:runner-package"},{"lane_label":"vitest package (2/6)","command":"test:typescript:vitest --package-lane=2/6","task":"ci:runner-package"},{"lane_label":"vitest package (3/6)","command":"test:typescript:vitest --package-lane=3/6","task":"ci:runner-package"},{"lane_label":"vitest package (4/6)","command":"test:typescript:vitest --package-lane=4/6","task":"ci:runner-package"},{"lane_label":"vitest package (5/6)","command":"test:typescript:vitest --package-lane=5/6","task":"ci:runner-package"},{"lane_label":"vitest package (6/6)","command":"test:typescript:vitest --package-lane=6/6","task":"ci:runner-package"},{"lane_label":"vitest native server (1/2)","command":"test:typescript:vitest --native-server=1/2","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/2)","command":"test:typescript:vitest --native-server=2/2","release_crate":true,"task":"ci:runner-vitest"}]}')) }}
+      max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
+      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/3)","command":"test:typescript:vitest --package-lane=1/3","task":"ci:runner-package"},{"lane_label":"vitest package (2/3)","command":"test:typescript:vitest --package-lane=2/3","task":"ci:runner-package"},{"lane_label":"vitest package (3/3)","command":"test:typescript:vitest --package-lane=3/3","task":"ci:runner-package"},{"lane_label":"vitest native server (1/4)","command":"test:typescript:vitest --native-server=1/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/4)","command":"test:typescript:vitest --native-server=2/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (3/4)","command":"test:typescript:vitest --native-server=3/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (4/4)","command":"test:typescript:vitest --native-server=4/4","release_crate":true,"task":"ci:runner-vitest"}]}' || '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/6)","command":"test:typescript:vitest --package-lane=1/6","task":"ci:runner-package"},{"lane_label":"vitest package (2/6)","command":"test:typescript:vitest --package-lane=2/6","task":"ci:runner-package"},{"lane_label":"vitest package (3/6)","command":"test:typescript:vitest --package-lane=3/6","task":"ci:runner-package"},{"lane_label":"vitest package (4/6)","command":"test:typescript:vitest --package-lane=4/6","task":"ci:runner-package"},{"lane_label":"vitest package (5/6)","command":"test:typescript:vitest --package-lane=5/6","task":"ci:runner-package"},{"lane_label":"vitest package (6/6)","command":"test:typescript:vitest --package-lane=6/6","task":"ci:runner-package"},{"lane_label":"vitest native server (1/4)","command":"test:typescript:vitest --native-server=1/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/4)","command":"test:typescript:vitest --native-server=2/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (3/4)","command":"test:typescript:vitest --native-server=3/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (4/4)","command":"test:typescript:vitest --native-server=4/4","release_crate":true,"task":"ci:runner-vitest"}]}')) }}
 
     env:
       PAPERCLIP_CI_FULL: ${{ true && '1' || '' }}
@@ -1317,6 +1366,23 @@ jobs:
           args: '[]'
           partition: ${{ strategy.job-index || 0 }}
           force: ${{ needs.gate.outputs.profile_ci == 'true' || needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).mode != 'enabled' || fromJSON(needs.gate.outputs.plan).forceReason != null }}
+
+      # Fork: the native server group's beforeAll hooks each run their own release
+      # cargo build of the Runner: dot-runner.test.ts builds paperclip-runnerd under a
+      # 300 s timeout, plugin-runner-probe and native-codex-runner build
+      # paperclip-runnerd and fake-codex-app-server, and native-usage-delivery builds
+      # the recovery-fixture example under CI. On a cold release cache they start in
+      # parallel and queue on cargo's build-directory lock, so dot-runner's budget
+      # pays for the others' compiles and its beforeAll fails with spawnSync cargo
+      # ETIMEDOUT. Build those units once here, with the hooks' own arguments, so
+      # each hook finds them fresh. The upstream lane script and its plan guard stay
+      # unchanged.
+      - name: Prebuild the native group's release Runner units
+        if: contains(matrix.command, '--native-server')
+        working-directory: packages/paperclip-runner
+        run: |
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
+          cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --example recovery-fixture
 
       - name: Verify Paperclip Runner
         if: matrix.command != 'check:runner' || hashFiles('turbo.json') == ''
@@ -1933,7 +1999,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
-      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"shard_index":0,"shard_count":4,"shard_label":"1/4","task":"ci:e2e"},{"shard_index":1,"shard_count":4,"shard_label":"2/4","task":"ci:e2e"},{"shard_index":2,"shard_count":4,"shard_label":"3/4","task":"ci:e2e"},{"shard_index":3,"shard_count":4,"shard_label":"4/4","task":"ci:e2e"}]}' || '{"include":[{"shard_index":0,"shard_count":16,"shard_label":"1/16","task":"ci:e2e"},{"shard_index":1,"shard_count":16,"shard_label":"2/16","task":"ci:e2e"},{"shard_index":2,"shard_count":16,"shard_label":"3/16","task":"ci:e2e"},{"shard_index":3,"shard_count":16,"shard_label":"4/16","task":"ci:e2e"},{"shard_index":4,"shard_count":16,"shard_label":"5/16","task":"ci:e2e"},{"shard_index":5,"shard_count":16,"shard_label":"6/16","task":"ci:e2e"},{"shard_index":6,"shard_count":16,"shard_label":"7/16","task":"ci:e2e"},{"shard_index":7,"shard_count":16,"shard_label":"8/16","task":"ci:e2e"},{"shard_index":8,"shard_count":16,"shard_label":"9/16","task":"ci:e2e"},{"shard_index":9,"shard_count":16,"shard_label":"10/16","task":"ci:e2e"},{"shard_index":10,"shard_count":16,"shard_label":"11/16","task":"ci:e2e"},{"shard_index":11,"shard_count":16,"shard_label":"12/16","task":"ci:e2e"},{"shard_index":12,"shard_count":16,"shard_label":"13/16","task":"ci:e2e"},{"shard_index":13,"shard_count":16,"shard_label":"14/16","task":"ci:e2e"},{"shard_index":14,"shard_count":16,"shard_label":"15/16","task":"ci:e2e"},{"shard_index":15,"shard_count":16,"shard_label":"16/16","task":"ci:e2e"}]}')) }}
+      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"shard_index":0,"shard_count":5,"shard_label":"1/5","task":"ci:e2e"},{"shard_index":1,"shard_count":5,"shard_label":"2/5","task":"ci:e2e"},{"shard_index":2,"shard_count":5,"shard_label":"3/5","task":"ci:e2e"},{"shard_index":3,"shard_count":5,"shard_label":"4/5","task":"ci:e2e"},{"shard_index":4,"shard_count":5,"shard_label":"5/5","task":"ci:e2e"}]}' || '{"include":[{"shard_index":0,"shard_count":16,"shard_label":"1/16","task":"ci:e2e"},{"shard_index":1,"shard_count":16,"shard_label":"2/16","task":"ci:e2e"},{"shard_index":2,"shard_count":16,"shard_label":"3/16","task":"ci:e2e"},{"shard_index":3,"shard_count":16,"shard_label":"4/16","task":"ci:e2e"},{"shard_index":4,"shard_count":16,"shard_label":"5/16","task":"ci:e2e"},{"shard_index":5,"shard_count":16,"shard_label":"6/16","task":"ci:e2e"},{"shard_index":6,"shard_count":16,"shard_label":"7/16","task":"ci:e2e"},{"shard_index":7,"shard_count":16,"shard_label":"8/16","task":"ci:e2e"},{"shard_index":8,"shard_count":16,"shard_label":"9/16","task":"ci:e2e"},{"shard_index":9,"shard_count":16,"shard_label":"10/16","task":"ci:e2e"},{"shard_index":10,"shard_count":16,"shard_label":"11/16","task":"ci:e2e"},{"shard_index":11,"shard_count":16,"shard_label":"12/16","task":"ci:e2e"},{"shard_index":12,"shard_count":16,"shard_label":"13/16","task":"ci:e2e"},{"shard_index":13,"shard_count":16,"shard_label":"14/16","task":"ci:e2e"},{"shard_index":14,"shard_count":16,"shard_label":"15/16","task":"ci:e2e"},{"shard_index":15,"shard_count":16,"shard_label":"16/16","task":"ci:e2e"}]}')) }}
 
     env:
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
@@ -2059,7 +2125,16 @@ jobs:
           echo "shard ${{ matrix.shard_label }} specs: $specs"
           # specs is an intentional argument list.
           # shellcheck disable=SC2086
-          pnpm run test:e2e $specs
+          rc=0; pnpm run test:e2e $specs || rc=$?
+          # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
+          # and the last shard also runs the serial ones on one worker.
+          # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
+          journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
+          FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || rc=$?
+          if [[ "${{ matrix.shard_index }}" == "$(( ${{ matrix.shard_count }} - 1 ))" ]]; then
+            FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || rc=$?
+          fi
+          exit $rc
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -2069,6 +2144,8 @@ jobs:
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
+            tests/e2e/playwright-report-fork-*/
+            tests/e2e/test-results-fork-*/
           retention-days: 14
 
       - name: Upload CI profile timings

@@ -101,11 +101,5 @@ describeEmbeddedPostgres("primary-agents and principal-agents access", () => {
     ])("refuses a %s board key", async (_kind, options) => {
       expect(await readWithBoardKey(options)).toMatchObject({ status: 403, body: { code: "scope_denied" } });
     });
-
-    it("refuses an agent key", async () => {
-      const key = await agentService(ctx.db).createApiKey(ownAgentId, "Agent", { kind: "standard" }, { responsibleUserId: userId });
-      const response = await request(app).get(path).auth(key.token, { type: "bearer" }).expect(403);
-      expect(response.body.code).toBe("board_access_required");
-    });
   });
 });

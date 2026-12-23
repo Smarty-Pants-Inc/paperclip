@@ -1,7 +1,12 @@
+import type { ConnectionReplay } from "../connection-instructions.js";
+import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
+import { initialSaveDispatch } from "../remote-workspace-initial-save.js";
+import { legacyControllerLeaseHeldByThisController } from "../legacy-controller-lease.js";
 import { readNativePostResultFailureDiagnostic } from "../native-runtime/native-post-result-failure.js";
 import { acceptedNativeAdapterResult } from "../native-runtime/native-accepted-result-settlement.js";
 import { NativeStartupCleanupPendingError } from "../native-runtime/native-startup-cleanup.js";
@@ -9,17 +14,20 @@ import { NativeControllerRecoveryWaitingError } from "../native-runtime/native-c
 import { describeFailedAttachment } from "../native-runtime/remote-warm-session-recovery.js";
 
 import { usesNativeUsageDelivery } from "../native-runtime/native-usage-accounting.js";
+import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
-import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
+import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "../native-runtime/native-plugin-workspace-finalization.js";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { ConfigurationSupersededFailure } from "./execution-configuration-fence.js";
+import { boundRunIssueId } from "../run-task-binding.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -40,6 +48,7 @@ import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recover
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
+import { sharedAudienceForSaveOrNone } from "../managed-ai-session-personal-use.js";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { restoreNativeWorkspaceBestEffort } from "../native-runtime/native-workspace-best-effort.js";
@@ -94,7 +103,7 @@ import {
   settleLiveRunnerGoalBeforeInterrupt,
 } from "../runner-goals.js";
 import type { Db, agents, executionWorkspaces } from "@paperclipai/db";
-import type { AdapterExecutionContext, ServerAdapterModule } from "../../adapters/index.js";
+import type { AdapterExecutionContext, AdapterRuntimeEvent, ServerAdapterModule } from "../../adapters/index.js";
 import type { HeartbeatRuntimeSelectionInput, HeartbeatRuntimeSelectionResult } from "./runtime-selection.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
@@ -109,14 +118,17 @@ import type { workspaceOperationService } from "../workspace-operations.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
+import { earlierSecretValues } from "./earlier-secret-values.fork.js";
+import { otherConfiguredEnvironmentDigest } from "../native-runtime/other-configured-environment.fork.js";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import type { NativeExecutionInput, NativeSessionBackend } from "../../vendor/paperclip-runner/index.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
-import { providerPackPathForEnvironment } from "../native-runtime/provider-pack-path.js";
+import { providerPackPathForEnvironment, runnerBinaryPathForEnvironment } from "../native-runtime/provider-pack-path.js";
 import { runOutputWithheld, WITHHELD_RUN_OUTPUT } from "./run-output.js";
+import { readPluginRunnerCodexAuthFile } from "../native-runtime/plugin-runner-credentials.js";
 
 const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
 
@@ -154,7 +166,7 @@ export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
   options: {
-    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup" }) => NativeSessionBackend;
+    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> }) => NativeSessionBackend;
     pluginWorkerManager?: PluginWorkerManager;
   };
   task: Pick<Selection["task"], "issueContext" | "context" | "executionContinuation"> & {
@@ -162,7 +174,16 @@ export interface HeartbeatRuntimeExecutionInput {
     issueId: string | null;
     taskKey: string | null;
   };
-  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
+  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff" | "registeredTaskValues"> & {
+    /** Fork: this run's settings differ from those the kept conversation's last run had: no running process is taken over. */
+    settingsChanged?: boolean;
+    /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
+    allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
+    piLegacyMcpDigest?: string;
+    /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
+    allowPiInstructionChange?: boolean;
+    allowPiSkillVersionChange?: boolean;
+    allowPiSettingsChange?: boolean;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -219,11 +240,15 @@ export interface HeartbeatRuntimeExecutionInput {
     dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
+    /** Guarded admission for a replacement Runner that a reattach claim launches after the gate. */
+    admitReplacementRunnerLaunch?: () => Promise<void>;
+    /** The dispatch fence again, just before a fresh Runner is spawned with the consumed environment. */
+    admitFreshRunnerLaunch?: () => Promise<void>;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
-    onDeferredSpanEvents?: NativeSessionInput["onDeferredSpanEvents"];
+    onAdapterEventBatch?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
     onAdapterMeta: AdapterExecutionContext["onMeta"];
     identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
     appendIdentityRedactedLog: AdapterExecutionContext["onLog"];
@@ -304,6 +329,46 @@ function readClippedChatWakeComment(
   return { id, body };
 }
 
+export async function dispatchWithAdmissionTiming<T>(
+  runId: string,
+  admit: (
+    providerDispatch: (markDispatchStarted: () => void) => Promise<T>,
+  ) => Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }>,
+  dispatch: (markDispatchStarted: () => void) => Promise<T>,
+): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> {
+  const admissionStartedAtMs = Date.now();
+  const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
+    recordPreDispatchPhase(runId, {
+      name: "execution.dispatch_admission",
+      startedAtMs: admissionStartedAtMs,
+      endedAtMs: Date.now(),
+      outcome: "ok",
+    });
+    return dispatch(markDispatchStarted);
+  });
+  return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
+}
+
+export function createReassignmentStop(
+  db: Db, { getRun, cancelRunInternal }: Pick<HeartbeatRuntimeExecutionInput["services"], "getRun" | "cancelRunInternal">,
+): NonNullable<NativeSessionInput["stopTaskForReassignment"]> {
+  return async target => {
+    await settleLiveRunnerGoalBeforeInterrupt(db, target);
+    if (!target.runId) return;
+    const prior = await getRun(target.runId);
+    if (!prior || prior.companyId !== target.companyId || prior.agentId !== target.agentId) {
+      throw conflict("Reassignment run binding changed");
+    }
+    const stopped = await cancelRunInternal(target.runId, "Cancelled for task reassignment", {
+      errorCode: "issue_reassigned", suppressImmediateRecovery: true,
+      resultJson: { reassignmentStopConfirmed: true },
+    });
+    if (stopped && ["running", "queued", "scheduled_retry"].includes(stopped.status)) {
+      throw conflict("The previous run did not stop; reassignment was not applied");
+    }
+  };
+}
+
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
   const { run, agent, options } = input;
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
@@ -322,11 +387,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       return { dispatched: false };
     }
-    const providerDispatch = AsyncLocalStorage.bind(dispatch);
-    return measureRunPhase("execution.dispatch_admission", () => dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch));
+    return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
   };
-  const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterMeta } = input.output;
-  const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
+  const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
+  const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
   const localAgentJwtScope =
     issueRef?.workMode === "skill_test"
       ? { kind: "skill_test" as const, issueId: issueRef.id }
@@ -409,7 +473,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       : undefined;
     if (plan) pluginWorkspaceFinalizationRecord = workspaceRecord;
     const pluginWorkspaceTaskLease = plan?.kind === "finalize" ? plan.taskLease : undefined;
-    await workspaceOperationRecorder.recordOperation({
+    let pluginWorkspaceFailureError: unknown = null;
+    try {
+      await workspaceOperationRecorder.recordOperation({
       phase: "workspace_finalize", cwd: executionWorkspace.cwd,
       metadata: { adapterType: agent.adapterType, executionTargetKind: executionTarget?.kind ?? "local",
         ...(pluginWorkspaceTaskLease ? { pluginWorkspaceTaskLease } : {}),
@@ -420,7 +486,21 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         let finalizeBranchRepairMetadata: Record<string, unknown> | null =
           null;
         if (status === "succeeded") {
-          const branchInspection = await inspectFinalizeWorkspaceBranch(workspaceRecord, plan);
+          let branchInspection: Awaited<ReturnType<typeof inspectFinalizeWorkspaceBranch>>;
+          try {
+            branchInspection = await inspectFinalizeWorkspaceBranch(workspaceRecord, plan);
+          } catch (error) {
+            if (isPluginWorkspaceFinalizationError(error)) {
+              pluginWorkspaceFailureError = error;
+              return {
+                status: "failed",
+                exitCode: 1,
+                stderr: `${error.code}\n`,
+                metadata: { pluginWorkspaceFailure: { code: error.code, ...error.details } },
+              };
+            }
+            throw error;
+          }
           if (branchInspection) {
             let inspection = branchInspection.inspection;
             const initialManagedGitWorktreeBranch =
@@ -589,6 +669,17 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         } };
       },
     });
+    } catch (recordErr) {
+      // Preserve the original plugin workspace failure if recording its log
+      // or operation row fails, so callers still classify the mismatch instead
+      // of treating it as a generic sync-out error.
+      if (pluginWorkspaceFailureError) throw pluginWorkspaceFailureError;
+      throw recordErr;
+    }
+    if (pluginWorkspaceFailureError) {
+      adapterFinalizeOutcome = "failed";
+      throw pluginWorkspaceFailureError;
+    }
     // Only mark the outcome after the row landed, so a transient write
     // failure on the succeeded path can still be recovered by recording
     // finalize=failed from the catch path below.
@@ -599,9 +690,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     runnerd: nativeRuntimeResolution.kind === "native" && agent.adapterType === "paperclip_runner",
     remote: executionTarget?.kind === "remote", provider: nativeExecution?.provider,
   });
-  const usageRecorder = producerOwnsUsage ? undefined : await measureRunPhase("execution.usage_startup", () =>
-    createRunUsageRecorder(db, { companyId: run.companyId, runId: run.id, adapterType: agent.adapterType }));
-  input.effects.onUsageCaptureReady(usageRecorder?.persistFailure ?? (async () => {}));
+  const prepareUsageRecorder = async () => {
+    const recorder = producerOwnsUsage ? undefined : await measureRunPhase("execution.usage_startup", () =>
+      createRunUsageRecorder(db, { companyId: run.companyId, runId: run.id, adapterType: agent.adapterType }));
+    input.effects.onUsageCaptureReady(recorder?.persistFailure ?? (async () => {}));
+    return recorder;
+  };
+  const legacyUsageRecorder = nativeRuntimeResolution.kind === "native" ? undefined : await prepareUsageRecorder();
+  let usageRecorder = legacyUsageRecorder;
   let adapterResult: AdapterExecutionResult;
   const runGoalControlRequestId = readNonEmptyString(
     context.goalControlRequestId,
@@ -630,6 +726,21 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // in the forms a live registration gives: the run's log redactor takes them now, and every later redactor of the
     // run at attach, before anything is written or restored.
     await registerStoredRunProtectedText(db, run.companyId, run.id);
+    if (remoteWorkspaceAuthority && persistedExecutionWorkspace) {
+      const decision = await initialSaveDispatch(db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
+        const lease = remoteWorkspaceAuthority.location
+          ? await environmentService(db).getLeaseById(remoteWorkspaceAuthority.location.leaseId) : null;
+        if (!lease || lease.companyId !== run.companyId || lease.heartbeatRunId !== run.id) throw new Error("remote_workspace_lease_changed");
+        await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ db, workspace: persistedExecutionWorkspace,
+          runId: run.id, lease, target: executionTarget, boundary: "initial", assertOwned: async () => {
+            if (!await legacyControllerLeaseHeldByThisController(db, { companyId: run.companyId, runId: run.id })) {
+              throw new Error("remote_workspace_authority_changed");
+            }
+          } }));
+      });
+      if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
+        message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
+    }
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
         throw new Error("native_runtime_selection_not_persisted");
@@ -638,12 +749,62 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         nativeExecution.runtimeContext.mcp.bindingId
           ? nativeExecution.runtimeContext.mcp.digest
           : null;
-      const nativeMcpServers = "homeMode" in nativeExecution && nativeExecution.homeMode === "preconfigured" ? [] : await measureRunPhase("execution.mcp_handoff", () => buildPaperclipRuntimeMcpServers({
-        db,
-        agent,
-        runId: run.id,
-        expectedAssignmentDigest: expectedNativeMcpDigest,
-      }));
+      let sessionGoalControl = parseNativeSessionGoalControl(
+        context.runnerGoalControl,
+      );
+      if (runGoalControlRequestId && !sessionGoalControl) {
+        throw new Error("session_goal_control_payload_invalid");
+      }
+      const outputSecretStore = createRunOutputSecretStore(db);
+      // Fork: the conversation and its files can still hold the value a secret had before its new version. Register it for
+      // this run too, so its log, transcript and tool calls mask it as they mask the current one.
+      identityRedactor.addSecretValues(await earlierSecretValues(db, { companyId: run.companyId, issueId,
+        secretManifest: parseObject(context.paperclipSecrets).manifest, registered: input.runtime.registeredTaskValues ?? [],
+        known: identityRedactor.secretSources }));
+      const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
+      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+        prepareUsageRecorder(),
+        !needsLegacyGateway(nativeExecution)
+          ? Promise.resolve([])
+          : measureRunPhase("execution.mcp_handoff", () => buildPaperclipRuntimeMcpServers({
+              db,
+              agent,
+              runId: run.id,
+              expectedAssignmentDigest: expectedNativeMcpDigest,
+              runIdentity: {
+                issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
+                responsibleUserId: run.responsibleUserId ?? null,
+                activeIdentityContextId: run.activeIdentityContextId ?? null,
+              },
+            })),
+        sessionGoalControl !== null && taskKey !== null
+          ? isRunnerGoalActionCompleted(
+              db,
+              {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                issueId: taskKey,
+              },
+              sessionGoalControl.requestId,
+            )
+          : Promise.resolve(false),
+        measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
+          run.companyId,
+          run.id,
+          outputSecretSources,
+        )),
+        runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
+          ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
+          : Promise.resolve(false),
+      ]);
+      if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;
+      const nativeUsageRecorder = usageRecorderResult.value;
+      usageRecorder = nativeUsageRecorder;
+      if (mcpServersResult.status === "rejected") throw mcpServersResult.reason;
+      if (completedGoalControlResult.status === "rejected") throw completedGoalControlResult.reason;
+      if (secretValuesResult.status === "rejected") throw secretValuesResult.reason;
+      if (stopCleanupResult.status === "rejected") throw stopCleanupResult.reason;
+      const nativeMcpServers = mcpServersResult.value;
       if ("runtimeContext" in nativeExecution) {
         if (nativeMcpServers.length > 1)
           throw new Error(
@@ -658,28 +819,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
       }
       const nativeMcpServer = nativeMcpServers[0] ?? null;
-      let sessionGoalControl = parseNativeSessionGoalControl(
-        context.runnerGoalControl,
-      );
-      if (runGoalControlRequestId && !sessionGoalControl) {
-        throw new Error("session_goal_control_payload_invalid");
-      }
-      // A hard restart replays the heartbeat context, not a new user
-      // action. Do not repeat a completed create/replace/edit (which
-      // could reactivate or clear a goal that finished while detached).
-      const completedGoalControl =
-        sessionGoalControl !== null &&
-        taskKey !== null &&
-        (await isRunnerGoalActionCompleted(
-          db,
-          {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            issueId: taskKey,
-          },
-          sessionGoalControl.requestId,
-        ));
+      const completedGoalControl = completedGoalControlResult.value;
       if (completedGoalControl) sessionGoalControl = null;
+      identityRedactor.addSecretValues(secretValuesResult.value);
+      const stopCleanup = stopCleanupResult.value;
       // Goal checkpoints already publish their task session. Goal-less turns
       // need the same durable pointer before cleanup can delay host completion.
       const taskSessionPublication = taskKey && !sessionGoalControl &&
@@ -692,10 +835,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               configuredModel,
               sessionConfigMetadata,
             ),
+            // The publication computes this run's audience record when it writes the row (native-task-session-publication.ts).
+            ...(sessionConfigMetadata.sharedAudience ? { sharedAudience: sessionConfigMetadata.sharedAudience } : {}),
           }
         : undefined;
       input.effects.onTaskSessionPublicationReady(taskSessionPublication);
-      const nativeDispatchAtMs = Date.now();
       const runCreatedAtMs = run.createdAt.getTime();
       const runStartedAtMs = (run.startedAt ?? run.createdAt).getTime();
       const wakeComments = Array.isArray(
@@ -710,55 +854,73 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       if (wakeIngressSpan)
         nativeRunnerPreparationSpans.unshift(wakeIngressSpan);
-      // Named preparation phases (workspace, configuration, runner staging)
-      // that ran before dispatch, as run-log spans under task.prepare.
-      nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
-        name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
-        ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
-      })));
-      nativeRunnerPreparationSpans.push(
-        ...buildNativeHeartbeatPreparationSpans({
-          runCreatedAtMs,
-          runStartedAtMs,
-          attemptStartedAtMs,
-          environmentAcquireStartedAtMs,
-          environmentRealizeEndedAtMs,
-          nativeDispatchAtMs,
-        }),
-      );
-      const outputSecretStore = createRunOutputSecretStore(db);
-      await outputSecretStore.registerAll(run.companyId, run.id,
-        identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
-      identityRedactor.addSecretValues(await outputSecretStore.valuesForRun(run.companyId, run.id));
-      const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
-        && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
+      const managedAiCredentialHome = resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider);
+      // Validate plugin-task Codex credentials before entering the native
+      // executor so a missing auth.json fails immediately with typed
+      // codex_auth_required instead of being saved as retryable
+      // native_session_interrupted inside the executor.
+      if (
+        executionTarget?.kind === "remote" &&
+        executionTarget.transport === "sandbox" &&
+        executionTarget.runnerTask &&
+        nativeExecution.provider.kind === "codex" &&
+        managedAiRuntime?.identity
+      ) {
+        await readPluginRunnerCodexAuthFile(managedAiCredentialHome);
+      }
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
             const clippedChatWakeComment = readClippedChatWakeComment(input, nativeExecution.provider);
+            const nativeDispatchAtMs = Date.now();
+            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+              name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
+              ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
+              ...(phase.attributes ? { attributes: phase.attributes } : {}),
+            })));
+            nativeRunnerPreparationSpans.push(
+              ...buildNativeHeartbeatPreparationSpans({
+                runCreatedAtMs,
+                runStartedAtMs,
+                attemptStartedAtMs,
+                environmentAcquireStartedAtMs,
+                environmentRealizeEndedAtMs,
+                nativeDispatchAtMs,
+              }),
+            );
+            let nativeRunnerEnvironment: Record<string, string> = {};
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
-              casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              codeModeEnabled: context.paperclipCodeModeEnabled === true,
               db,
               execution: nativeExecution,
               observability,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
-              refreshTools: context.refreshTools === true,
+              refreshTools: context.refreshTools === true || input.runtime.settingsChanged === true,
+              otherConfiguredEnvironmentDigest: otherConfiguredEnvironmentDigest(configuredTaskEnvironment),
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
+              allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
+              piLegacyMcpDigest: input.runtime.piLegacyMcpDigest,
+              allowPiInstructionChange: input.runtime.allowPiInstructionChange,
+              allowPiSkillVersionChange: input.runtime.allowPiSkillVersionChange,
+              allowPiSettingsChange: input.runtime.allowPiSettingsChange,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
               runnerInstanceId: nativeRunnerInstanceId,
               pluginTaskDescription: input.runtime.pluginTaskDescription,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
+              admitReplacementRunnerLaunch: input.control.admitReplacementRunnerLaunch,
+              admitFreshRunnerLaunch: input.control.admitFreshRunnerLaunch,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:
                 stopCleanup
                   ? options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "stop_cleanup" })
-                  : options.nativeSessionBackendFactory?.(nativeExecution),
+                  // A test backend stands in for the Runner: it sees the environment the Runner is launched with.
+                  : options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "execution", runnerEnvironment: () => nativeRunnerEnvironment }),
               useRunnerd: agent.adapterType === "paperclip_runner",
               adapterType: agent.adapterType,
               sessionGoalControl,
@@ -778,6 +940,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                     },
                     configuredModel,
                     sessionConfigMetadata,
+                    sessionConfigMetadata.sharedAudience ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId,
+                      runId: run.id, carry: sessionConfigMetadata.sharedAudience }) : null,
                   )!;
                 const displayId =
                   snapshot.providerSessionId ?? snapshot.sessionId;
@@ -796,25 +960,29 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
-              onDeferredSpanEvents: input.output.onDeferredSpanEvents,
+              onEventBatch: onAdapterEventBatch,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
-              onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
+              onUsage: nativeUsageRecorder ? async receipt => { await nativeUsageRecorder.capture(receipt); } : undefined,
               preparationSpans: nativeRunnerPreparationSpans,
               // Bootstrap with executable/home discovery while keeping
               // configured provider values and the server-selected
               // workspace boundary authoritative.
               managedGitHub: !useHostGitHub && githubSelection.configured,
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
+              ...(agent.runtimeConfig?.quotaFallbackAgentId != null ? { quotaFallbackEnabled: true } : {}),
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
+              agySignIn: managedAiRuntime?.agySignIn,
+              managedAiCredentialHome: managedAiRuntime?.agySignIn ? undefined : managedAiCredentialHome,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
-              dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
-              runnerEnvironment: {
+              dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true
+                && !readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync)?.controllerOnly
+                ? executionWorkspace.cwd : undefined,
+              runnerEnvironment: nativeRunnerEnvironment = {
                 ...configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys ?? []),
                 ...buildNativeProviderEnvironment(
                   adapterEnv,
@@ -851,8 +1019,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 runtimeEnv.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() ||
                 null,
               runnerRemoteBinaryPath:
-                runtimeEnv.PAPERCLIP_RUNNER_REMOTE_BINARY_PATH?.trim() ||
-                null,
+                runnerBinaryPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
               runnerRemoteCodexPath:
                 runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH?.trim() ||
                 null,
@@ -861,21 +1028,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 null,
               runnerRemoteProviderPackPath:
                 providerPackPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
-              stopTaskForReassignment: async (target) => {
-                await settleLiveRunnerGoalBeforeInterrupt(db, target);
-                if (!target.runId) return;
-                const prior = await getRun(target.runId);
-                if (!prior || prior.companyId !== target.companyId || prior.agentId !== target.agentId) {
-                  throw conflict("Reassignment run binding changed");
-                }
-                const stopped = await cancelRunInternal(target.runId, "Cancelled for task reassignment", {
-                  errorCode: "issue_reassigned", suppressImmediateRecovery: true,
-                  resultJson: { reassignmentStopConfirmed: true },
-                });
-                if (stopped && ["running", "queued", "scheduled_retry"].includes(stopped.status)) {
-                  throw conflict("The previous run did not stop; reassignment was not applied");
-                }
-              },
+              stopTaskForReassignment: createReassignmentStop(db, input.services),
               enqueueWakeup,
               syncIssueExternalObjects: externalObjectService(db, {
                 pluginWorkerManager: options.pluginWorkerManager,
@@ -943,6 +1096,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         db,
         agent,
         runId: run.id,
+        runIdentity: {
+          issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
+          responsibleUserId: run.responsibleUserId ?? null,
+          activeIdentityContextId: run.activeIdentityContextId ?? null,
+        },
       });
       const runtimeToolDelivery =
         adapter.runtimeToolDelivery ?? "invocation_context";
@@ -981,7 +1139,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             // markdown. Keep the dispatch-only supplement out of retry context.
             const full = adapterContext.paperclipTaskMarkdownAssignment ?? adapterContext.paperclipTaskMarkdown ?? "";
             const compact = adapterContext.paperclipTaskMarkdownAssignmentCompact ?? adapterContext.paperclipTaskMarkdownCompact ?? full;
-            return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
+            return withRemoteCommandAdapter(agent.adapterType, () => withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
               agentIdentity,
               observability,
@@ -1010,7 +1168,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onMeta: onAdapterMeta,
               onEvent: onAdapterEvent,
-              onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
+              onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
               startupTraceContext: getStartupTraceContext(),
               onRuntimeProgress: async (progress) => {
@@ -1065,7 +1223,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 });
               },
               authToken: authToken ?? undefined,
-            }));
+            })));
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
@@ -1093,8 +1251,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     if (instructionSave) adapterResult.resultJson = { ...adapterResult.resultJson, instructionSave };
 
     if (parseObject(adapterResult.executionRecovery).providerWorkStarted !== false) {
-      if (usageRecorder) {
-        const captured = await measureRunPhase("execution.usage", () => usageRecorder.complete(adapterResult));
+      const recorder = usageRecorder;
+      if (recorder) {
+        const captured = await measureRunPhase("execution.usage", () => recorder.complete(adapterResult));
         adapterResult = { ...adapterResult, ...captured, usageComplete: captured.complete };
       } else {
         const accepted = await measureRunPhase("execution.usage", () => readAcceptedRunUsageCheckpoint(db, { companyId: run.companyId, runId: run.id }));
@@ -1197,6 +1356,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
+    if (thrown instanceof ConfigurationSupersededFailure && thrown.beforeRunnerLaunch) {
+      // Refused before any Runner was spawned: no provider work, no output. Ownership is decided only by the
+      // heartbeat's owner-checked park, and another controller may already hold the run. Until then nothing
+      // run-wide is written or revoked here; the heartbeat revokes the run's tokens once the park proves it owned them.
+      preserveRunGatewayTokens = true;
+      throw thrown;
+    }
     // Control-only signals hand the run to another owner and publish nothing; keep them as they are.
     // Any other error's text can hold the run's output: without the masks keep only the fixed one.
     const controlOnly = [NativeCancellationPendingRecoveryError, NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError,
@@ -1454,6 +1620,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     throw adapterErr;
   } finally {
     closeRunProtectedText();
+    drainRunPreparationPhases(run.id);
     // Never throws, so a failed cleanup below cannot keep the workers waiting.
     await releaseLiveNativeFinalization?.();
     try {

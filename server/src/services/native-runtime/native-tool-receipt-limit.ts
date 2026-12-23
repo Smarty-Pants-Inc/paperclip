@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, type heartbeatRuns, type Db } from "@paperclipai/db";
 import { validatePrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
@@ -36,19 +36,29 @@ export async function cancelStoppedRunContinuation(
   return cancelled.length;
 }
 
-export async function readPersistedNativeToolReceiptLimitStop(
-  db: Pick<Db, "select">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "runnerInstanceId" | "nativeSessionId">,
-  turnId: string | null,
-): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || !turnId) return false;
+type NativeRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "runnerInstanceId" | "nativeSessionId">;
+
+export async function readPersistedNativeToolReceiptLimitStop(db: Pick<Db, "select">, run: NativeRun, turnId: string | null) {
+  return await verifiedTurnSignalSequence(db, run, turnId,
+    { eventType: "harness.diagnostic", field: "code", value: NATIVE_TOOL_RECEIPT_LIMIT_CODE }) !== null;
+}
+
+/** Source order, not timestamps or message text, establishes whether a refused finish followed the cap. */
+export async function verifiedTurnSignalSequence(
+  db: Pick<Db, "select">, run: NativeRun, turnId: string | null,
+  match: { eventType: "harness.diagnostic" | "provider.notice.recorded"; field: "code" | "category"; value: string },
+  afterCap?: number,
+): Promise<number | null> {
+  if (run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || !turnId) return null;
   const rows = await db.select().from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, "harness.diagnostic"),
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'code' = ${NATIVE_TOOL_RECEIPT_LIMIT_CODE}`,
+    eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, match.eventType),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>${match.field} = ${match.value}`,
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`,
-  )).limit(4);
-  return rows.some(row => {
+    afterCap === undefined ? undefined : and(gt(heartbeatRunEvents.sourceSeq, afterCap),
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'tool' = 'paperclip_finish'`),
+  )).orderBy(asc(heartbeatRunEvents.sourceSeq)).limit(4);
+  return rows.find(row => {
     const prpEvent = (row.payload as Record<string, unknown> | null)?.prpEvent;
     const parsed = validatePrpEvent(prpEvent);
     return parsed.ok && parsed.event.runId === run.id && parsed.event.sourceKind === "runner"
@@ -56,5 +66,5 @@ export async function readPersistedNativeToolReceiptLimitStop(
       && parsed.event.sourceInstanceId === run.runnerInstanceId && parsed.event.eventType === row.eventType
       && parsed.event.sourceEventId === row.sourceEventId && parsed.event.sourceSeq === row.sourceSeq
       && row.sourcePayloadSha256 === nativeSha256(parsed.event);
-  });
+  })?.sourceSeq ?? null;
 }

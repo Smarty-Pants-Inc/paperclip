@@ -21,14 +21,17 @@ type EncodedItem = ReturnType<typeof encode>;
 export type EncodedLiveEvent = { parts: EncodedItem[]; bytes: number };
 export const liveEventGap = encodeLiveEvent(["g"])!;
 
-export function encodeLiveEvent(entry: LiveEventEntry): EncodedLiveEvent | undefined {
+export function encodeLiveEvent(entry: LiveEventEntry, onTooLarge?: (bytes: number) => void): EncodedLiveEvent | undefined {
   const one = encode(entry);
   if (one.bytes + itemBaseBytes <= MAX_ITEM_BYTES) return { parts: [one], bytes: one.bytes };
 
   const parts: EncodedItem[] = [];
   let bytes = 0;
   for (let offset = 0; offset < one.json.length;) {
-    if (parts.length === MAX_ITEMS) return undefined;
+    if (parts.length === MAX_ITEMS) {
+      onTooLarge?.(one.bytes);
+      return undefined;
+    }
     let left = offset + 1;
     let right = Math.min(one.json.length, offset + MAX_ITEM_BYTES);
     let end = offset;

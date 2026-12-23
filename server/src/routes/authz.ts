@@ -2,8 +2,10 @@ import type { Request, Response } from "express";
 import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
-import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
+import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
+import { PRIVATE_THREAD_RESPONSE_HEADER } from "../services/native-runtime/runner-api-sensitive-response.js";
+import { dashboardConversationReadable, ownerRuleCoversTask, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -321,6 +323,46 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
   return (req.actor.companyIds ?? []).includes(companyId);
 }
 
+/** Active members, including viewers, may change their own navigation, not company data. */
+export function assertPersonalCompanyAccess(req: Request, companyId: string) {
+  // API keys keep the full company rules, including scoped-key restrictions.
+  if (req.actor.type === "board" && req.actor.source === "board_key") {
+    assertCompanyAccess(req, companyId);
+    return;
+  }
+  if (!hasCompanyAccess(req, companyId)) throw forbidden("User does not have access to this company");
+  if (req.actor.type === "board" && req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin
+    && Array.isArray(req.actor.memberships)
+    && !req.actor.memberships.some((member) => member.companyId === companyId && member.status === "active")) {
+    throw forbidden("User does not have active company access");
+  }
+}
+
+/**
+ * The companies in which a read passes `assertPersonalCompanyAccess`, for personal
+ * data that names a company's records. The local implicit board passes in every
+ * company; a board key restricted by channels or actions passes in none.
+ */
+export function personalCompanyReadScope(req: Request): readonly string[] | "local_implicit" {
+  if (req.actor.type === "board" && req.actor.source === "local_implicit") return "local_implicit";
+  // Judge a read whatever the request's own method, so a write's answer shows what a read shows.
+  const read = Object.create(req, { method: { value: "GET" } }) as Request;
+  return (req.actor.companyIds ?? []).filter((companyId) => {
+    try {
+      assertPersonalCompanyAccess(read, companyId);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) return false;
+      throw error;
+    }
+  });
+}
+
+/** Fork: the answer that follows holds a person's private link thread. An agent's client reads the mark and keeps no file of it. */
+export function markPrivateThreadAnswer(req: Request, res: Response, task: { originKind?: string | null } | null | undefined) {
+  if (req.actor.type === "agent" && !ownerRuleCoversTask(task) && !res.headersSent) res.setHeader(PRIVATE_THREAD_RESPONSE_HEADER, "true");
+}
+
 /**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
@@ -347,11 +389,15 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
-  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
+  // Say why, rather than that the task is missing. Lists leave it out by the same rule.
+  if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
+  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || (!dashboardConversationReadable(req.actor, resolved)
+      && !(ownerRuleCoversTask(resolved) && req.app?.locals.paperclipDb && await ownerPrimaryAccess(req.app.locals.paperclipDb, req.actor, resolved.companyId)))) {
     res.status(404).json(notFoundBody);
     return null;
   }
   assertCompanyAccess(req, resolved.companyId);
+  markPrivateThreadAnswer(req, res, resolved);
   return resolved;
 }
 

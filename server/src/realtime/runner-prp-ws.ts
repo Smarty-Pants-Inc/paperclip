@@ -13,8 +13,10 @@ import {
 
 import { logger } from "../middleware/logger.js";
 import { registerLocalRuntimeApiServer, resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../runtime-api.js";
+import { isDrainingListener, runOwnedForDrain } from "../http/live-run-call-admission.js";
 
-const CONNECT_PATH_PREFIX = "/api/runner/v1/connect/";
+export const RUNNER_PRP_CONNECT_PATH_PREFIX = "/api/runner/v1/connect/";
+const CONNECT_PATH_PREFIX = RUNNER_PRP_CONNECT_PATH_PREFIX;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -52,7 +54,7 @@ function liveAuthorityKey(input: {
 
 function rejectUpgrade(
   socket: Duplex,
-  status: "400 Bad Request" | "404 Not Found",
+  status: "400 Bad Request" | "404 Not Found" | "503 Service Unavailable",
 ): void {
   if (socket.destroyed) return;
   try {
@@ -94,6 +96,16 @@ export function setupRunnerPrpWebSocketServer(server: Server): void {
       const registration = registrations.get(runId);
       if (!registration) {
         rejectUpgrade(socket, "404 Not Found");
+        return;
+      }
+      // While the listener drains, a Runner reconnects only to a run this controller still owns, proven before any
+      // handshake answer. The Runner sends nothing before that answer.
+      if (isDrainingListener(server)) {
+        void runOwnedForDrain({ companyId: registration.companyId, runId }).then(owned => {
+          if (!owned) return rejectUpgrade(socket, "503 Service Unavailable");
+          if (registrations.get(runId) !== registration || socket.destroyed) return rejectUpgrade(socket, "404 Not Found");
+          registration.authority.handleUpgrade(request, socket, url.pathname, head);
+        }, () => rejectUpgrade(socket, "503 Service Unavailable"));
         return;
       }
       registration.authority.handleUpgrade(request, socket, url.pathname, head);

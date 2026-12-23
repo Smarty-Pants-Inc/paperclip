@@ -16,6 +16,8 @@ import { createToolGatewayService } from "../services/tool-gateway.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
+// Fork design difference (Ruling C, signed): fixture companies take unique issue prefixes (two six-character id slices collided).
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
 
@@ -57,7 +59,7 @@ describeDatabase("connection assignment synchronization", () => {
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
     companyId = randomUUID(); agentId = randomUUID(); peerId = randomUUID(); pluginId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Connector runtime fixture", issuePrefix: `C${companyId.slice(0, 6)}` });
+    await db.insert(companies).values({ id: companyId, name: "Connector runtime fixture", issuePrefix: uniqueIssuePrefix("C") });
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "runtime-fixture", version: "1.0.0", status: "ready", manifestJson: { resourceLifecycle: ["agent_runtime"], capabilities: ["events.subscribe", "agents.lifecycle.manage"] } as never });
     await db.insert(agents).values([agentId, peerId].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", lifecycleRequiredPluginIds: [pluginId] })));
     const [application] = await db.insert(toolApplications).values({ companyId, name: "Fixture MCP", type: "mcp_http" }).returning(); applicationId = application.id;
@@ -72,7 +74,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -158,7 +160,7 @@ describeDatabase("connection assignment synchronization", () => {
     finally { await db.execute(sql`ALTER TABLE resource_lifecycle_events DROP CONSTRAINT connector_fixture_failure`); }
     expect((await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId)))[0].enabled).toBe(true);
     const other = randomUUID();
-    await db.insert(companies).values({ id: other, name: "Other company", issuePrefix: `X${other.slice(0, 6)}` });
+    await db.insert(companies).values({ id: other, name: "Other company", issuePrefix: uniqueIssuePrefix("X") });
     await db.insert(toolApplications).values({ companyId: other, name: "Other MCP", type: "mcp_http" });
     expect(await events()).toEqual(before);
   });
@@ -267,7 +269,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, [agentId, peerId].sort()[0])).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + [agentId, peerId].sort()[0]}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -325,7 +327,7 @@ describeDatabase("connection assignment synchronization", () => {
       const held = new Promise<void>(resolve => { locked = resolve; });
       const resume = new Promise<void>(resolve => { release = resolve; });
       const blocker = db.transaction(async tx => {
-        await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
         locked(); await resume;
       });
       await held;
@@ -374,7 +376,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;

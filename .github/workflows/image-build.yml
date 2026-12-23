@@ -58,6 +58,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
         with:
+          # The BuildKit image itself is pulled by the Docker daemon, outside the
+          # registry mirror below; pull it from the same mirror so Docker Hub's
+          # anonymous rate limit (429 on auth.docker.io) cannot stop the build.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]

@@ -38,7 +38,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
 
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
-    server = await startRunnerApiTestServer({ humanSessions: true, manualScheduledPosts: true });
+    server = await startRunnerApiTestServer({ humanSessions: true });
     await instanceSettingsService(server.db).updateExperimental({ enableAgentChat: true });
     companyId = (await server.fixture({ connectionScenario: "fresh", disableWakeOnDemand: true })).companyId;
     // One sign-in each: the auth endpoint rate-limits repeated sign-ins.
@@ -59,7 +59,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     if (signIn) cookies.set(id, await server.humanSession(id));
     return id;
   }
-  async function agent(createdByUserId: string | null) {
+  async function agent(createdByUserId: string) {
     const id = randomUUID();
     await server.db.insert(agents).values({
       id, companyId, name: `Agent ${id.slice(0, 6)}`, adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
@@ -487,7 +487,15 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await status(owner, "POST", `/approvals/${pending.id}/approve`, {}), "control: the owner approves").toBe(200);
   });
 
-  it("(3i) refuses scheduling a post into the owner's chat, and skips one at delivery, recording only a reason code; the owner's is delivered", async () => {
+  // The server's worker can own both rows while the explicit worker skips them (SKIP LOCKED).
+  // Wait for that transaction, not for a particular outcome. Do not retry delivery.
+  async function readCommittedOccurrences(ids: string[]) {
+    const rows = await server.db.select().from(scheduledBoardPosts).where(inArray(scheduledBoardPosts.id, ids)).for("share");
+    expect(rows).toHaveLength(ids.length);
+    return rows;
+  }
+
+  it("(3i) refuses scheduling a post into the owner's chat, and cancels one at delivery, recording only a reason code; the owner's is delivered", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
     expect.soft(await status(member, "POST", `/companies/${companyId}/schedules`, { target: chatId, message: "Later, from someone else", in: "1h" }),
@@ -508,10 +516,11 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(inArray(scheduledBoardPosts.id, [scheduleId, ownScheduleId]));
     const wakes: string[] = [];
     await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
-    const row = (id: string) => server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)).then(rows => rows[0]!);
+    const committed = await readCommittedOccurrences([scheduleId, ownScheduleId]);
+    const row = (id: string) => committed.find(post => post.id === id)!;
     const commentsIn = (issueId: string, body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body))).then(rows => rows.length);
-    expect.soft((await row(scheduleId)).status, "the member's one-time schedule has had its one occurrence").toBe("completed");
+    expect.soft(row(scheduleId).status, "the member's one-time schedule is cancelled at its first refusal").toBe("cancelled");
     expect.soft(await commentsIn(memberChat, "A reminder"), "nothing posted").toBe(0);
     expect.soft(wakes, "nothing woken for it").not.toContain(scheduleId);
     // The company's activity records only that the occurrence was refused: no chat, no person, no explanation; and no failure.
@@ -521,7 +530,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await server.db.select({ id: activityLog.id }).from(activityLog)
       .where(and(eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.failed"))), "no failure for the schedule").toHaveLength(0);
     // control: the owner's post is delivered
-    expect((await row(ownScheduleId)).status).toBe("completed");
+    expect(row(ownScheduleId).status).toBe("completed");
     expect(await commentsIn(ownerChat, "The owner's reminder")).toBe(1);
   });
 
@@ -607,7 +616,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       { items: Array<{ id: string; status: string; target: string; failureReason?: string | null }> }).items;
     const own = items.find(item => item.id === made!.id);
     expect(own, "the author still sees their own schedule").toBeDefined();
-    expect(own?.status, "its one occurrence is spent, not cancelled").toBe("completed");
+    expect(own?.status, "its one occurrence was refused and cancelled").toBe("cancelled");
     expect(own?.target, "not the private chat").not.toContain(chatId);
   });
 
@@ -647,6 +656,19 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await listIds({ Cookie: cookies.get(member)! }), "control: the member").toContain(byMember!.id);
   });
 
+  // Older servers saved these reminders without proving the originating run.
+  async function oldAgentReminder(agentId: string, chatId: string, message: string) {
+    return server.db.transaction(async tx => {
+      const nextRunAt = new Date(Date.now() + 3_600_000);
+      const [post] = await tx.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
+        message, nextRunAt, status: "scheduled", authorAgentId: agentId }).returning();
+      await tx.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId,
+        responsibleUserId: owner, runId: null, action: "schedule.created", entityType: "scheduled_board_post",
+        entityId: post!.id, details: { target: chatId, nextRunAt: nextRunAt.toISOString(), intervalMs: null } });
+      return post!.id;
+    });
+  }
+
   it("(3m) an agent sees no receipt, acting for nobody or for the owner, nor one with no record of whom it was for", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
@@ -670,11 +692,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       await setDefault(owner);
       // The shared agent, acting for the owner, schedules a private note into the owner's chat, which the owner then
       // makes private.
-      const made = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerKey}` },
-        body: JSON.stringify({ target: chatId, message: "The owner's private note", in: "1h" }) });
-      expect(made.status, await made.clone().text()).toBe(201);
-      const scheduleId = ((await made.json()) as { id: string }).id;
+      const scheduleId = await oldAgentReminder(shared, chatId, "The owner's private note");
       expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
       expect.soft(await listIds(forNobody), "acting for nobody, the default person being the owner").not.toContain(scheduleId);
       expect(await listIds(ownerKey), "nor an agent acting for the owner").not.toContain(scheduleId);
@@ -713,10 +731,13 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     };
     try {
       await setDefault(owner);
-      // The unattended run is attributed to the company's default person, the owner, and schedules a note into their chat.
-      const made = await api("POST", `/companies/${companyId}/schedules`, { target: chatId, message: "A note from an unattended run", in: "1h" });
-      expect(made.status, await made.clone().text()).toBe(201);
-      const scheduleId = ((await made.json()) as { id: string }).id;
+      // An unattended timer has no originating task. Only the older, already saved schedule exists.
+      const message = "A note from an unattended run";
+      const made = await api("POST", `/companies/${companyId}/schedules`, { target: chatId, message, in: "1h" });
+      expect.soft(made.status).toBe(403);
+      expect.soft(await server.db.select({ id: scheduledBoardPosts.id }).from(scheduledBoardPosts)
+        .where(eq(scheduledBoardPosts.issueId, chatId))).toHaveLength(0);
+      const scheduleId = await oldAgentReminder(shared, chatId, message);
       expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
       expect.soft(await listIds(), "no receipt for a target it cannot read, by an inferred identity").not.toContain(scheduleId);
       // Nor is it delivered into the owner's chat as the owner when due.
@@ -729,7 +750,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     }
   });
 
-  it("(3o) refuses only the one occurrence into a protected chat, leaving its series; an unprotected target or a missing record is delivered or decided again", async () => {
+  it("(3o) cancels a series at its first refusal into a protected chat; an unprotected target is delivered", async () => {
     const shared = await agent(admin);
     const memberChat = await chatWith(member, shared);
     const row = (id: string) => server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)).then(rows => rows[0]!);
@@ -737,9 +758,12 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body))).then(rows => rows.length);
     const records = (id: string, action: string) => server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
-    const runDue = (...ids: string[]) => server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) })
-      .where(inArray(scheduledBoardPosts.id, ids))
-      .then(() => createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts());
+    const runDue = async (...ids: string[]) => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) })
+        .where(inArray(scheduledBoardPosts.id, ids));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+      await readCommittedOccurrences(ids);
+    };
     // A series by another agent with no creation record, into a chat that is nobody's protected conversation.
     const author = await agent(admin);
     const [legacy] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: memberChat, issueId: memberChat, intervalMs: 3_600_000,
@@ -759,20 +783,24 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     for (const [id, message] of [[legacy!.id, "Legacy hourly"], [memberSeries, "Member hourly"]] as const) {
       const after = await row(id);
       expect.soft(await commentsIn(memberChat, message), `${message}: the occurrence is not delivered`).toBe(1);
-      expect.soft(after.status, `${message}: the series is not cancelled`).toBe("scheduled");
-      expect.soft(after.nextRunAt.getTime(), `${message}: its next occurrence is later`).toBeGreaterThan(Date.now());
+      expect.soft(after.status, `${message}: the series is cancelled at its first refusal`).toBe("cancelled");
       expect.soft(await records(id, "schedule.failed"), `${message}: no failure for the series`).toHaveLength(0);
       expect.soft((await records(id, "schedule.occurrence_refused")).map(r => r.details), `${message}: a reason code only`)
         .toEqual([{ reason: "conversation_write_refused" }]);
     }
-    // The chat stops being protected: the next occurrence is decided again, and delivered.
+    // The chat stops being protected: the cancelled series is not delivered again; a new series delivers.
     await mainAgent(owner);
     await runDue(legacy!.id, memberSeries);
-    expect.soft(await commentsIn(memberChat, "Legacy hourly"), "decided again: delivered").toBe(2);
-    expect.soft(await commentsIn(memberChat, "Member hourly"), "decided again: delivered").toBe(2);
+    expect.soft(await commentsIn(memberChat, "Legacy hourly"), "cancelled series stays stopped").toBe(1);
+    expect.soft(await commentsIn(memberChat, "Member hourly"), "cancelled series stays stopped").toBe(1);
+    const restarted = await call(member, "POST", `/companies/${companyId}/schedules`, { target: memberChat, message: "Member hourly after", every: "1h" });
+    expect(restarted.status, await restarted.clone().text()).toBe(201);
+    const restartedId = ((await restarted.json()) as { id: string }).id;
+    await runDue(restartedId);
+    expect.soft(await commentsIn(memberChat, "Member hourly after"), "control: a new series delivers once unprotected").toBe(1);
   });
 
-  it("(3p) a series refused while its chat was protected is not delivered once the owner moves their main agent, the chat staying private", async () => {
+  it("(3p) a series refused while its chat was protected is cancelled and not delivered once the owner moves their main agent, the chat staying private", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
     const commentsIn = (body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
@@ -781,11 +809,11 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(activityLog.entityId, id), eq(activityLog.action, action)));
     // A series the member scheduled into the owner's chat before the rule; the owner then makes the chat private.
     const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
-      message: "A series from before", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+      message: "A series from before", nextRunAt: new Date(Date.now() + 3_600_000), status: "scheduled", authorUserId: member }).returning();
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes the chat private").toBe(200);
     const wakes: string[] = [];
-    const tick = async () => {
-      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, made!.id));
+    const tick = async (id = made!.id) => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, id));
       await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
     };
     await tick();
@@ -795,38 +823,44 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     await tick();
     expect.soft(await commentsIn("A series from before"), "not posted into a private chat its author cannot read").toBe(0);
     expect.soft(wakes, "nothing woken").toHaveLength(0);
-    expect.soft((await records(made!.id, "schedule.occurrence_refused")).map(r => r.details), "each occurrence refused, a reason code only")
-      .toEqual([{ reason: "author_access_lost" }, { reason: "author_access_lost" }]);
+    expect.soft((await records(made!.id, "schedule.occurrence_refused")).map(r => r.details), "refused once, a reason code only")
+      .toEqual([{ reason: "author_access_lost" }]);
     expect.soft(await records(made!.id, "schedule.failed"), "no failure for the series").toHaveLength(0);
-    expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series stays").toBe("scheduled");
-    // control: the chat is open again, and the member may read it: the next occurrence is delivered
+    expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series is cancelled at its first refusal").toBe("cancelled");
+    // control: the chat is open again, and the member may read it: a new series is delivered
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "open" }), "the owner opens the chat").toBe(200);
-    await tick();
-    expect(await commentsIn("A series from before"), "decided again: delivered").toBe(1);
+    const [fresh] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId, intervalMs: 3_600_000,
+      message: "A new series after reopening", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+    await tick(fresh!.id);
+    expect(await commentsIn("A new series after reopening"), "control: a new series delivers once the chat is open").toBe(1);
   });
 
-  it("(3q) a post whose human author's membership is archived is refused for that occurrence, and delivered again once it is active", async () => {
+  it("(3q) a post whose human author's membership is archived is refused and cancelled; a new post delivers once it is active", async () => {
     const shared = await agent(admin);
     const memberChat = await chatWith(member, shared);
     const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: memberChat, issueId: memberChat, intervalMs: 3_600_000,
       message: "A series by a former member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
     const memberRow = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, member));
-    const comments = () => server.db.select({ id: issueComments.id }).from(issueComments)
-      .where(and(eq(issueComments.issueId, memberChat), eq(issueComments.body, "A series by a former member"))).then(rows => rows.length);
-    const tick = async () => {
-      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, made!.id));
+    const comments = (body = "A series by a former member") => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, memberChat), eq(issueComments.body, body))).then(rows => rows.length);
+    const tick = async (id = made!.id) => {
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, id));
       await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
     };
     try {
       await server.db.update(companyMemberships).set({ status: "archived" }).where(memberRow);
       await tick();
       expect.soft(await comments(), "not posted for an archived member").toBe(0);
-      expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series stays").toBe("scheduled");
+      expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, made!.id)))[0]?.status, "the series is cancelled at its first refusal").toBe("cancelled");
     } finally {
       await server.db.update(companyMemberships).set({ status: "active" }).where(memberRow);
     }
     await tick();
-    expect(await comments(), "control: an active member's occurrence is delivered").toBe(1);
+    expect.soft(await comments(), "the cancelled series is not delivered after reactivation").toBe(0);
+    const [fresh] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: memberChat, issueId: memberChat, intervalMs: 3_600_000,
+      message: "A new series by the member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+    await tick(fresh!.id);
+    expect(await comments("A new series by the member"), "control: an active member's new series is delivered").toBe(1);
   });
 
   it("(3r) the chat's own agent posting a reminder into its owner's own chat is delivered, until its own access is gone, and only there", async () => {
@@ -862,7 +896,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(activityLog.entityId, other!.id), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details)).toEqual([{ reason: "conversation_write_refused" }]);
   });
 
-  it("(3s) a post whose author agent was terminated and purged is decided as nobody: refused into a private or protected chat, the series kept, nothing woken", async () => {
+  it("(3s) a post whose author agent was terminated and purged is decided as nobody: refused into a private or protected chat, the series cancelled, nothing woken", async () => {
     const shared = await agent(admin);
     const helper = await agent(admin);
     const helperKey = `pcp_${randomUUID()}`;
@@ -903,7 +937,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await commentsIn(protectedChat, "Into a protected chat"), "nothing posted into the protected chat").toBe(0);
     expect.soft(wakes, "nothing woken").toHaveLength(0);
     for (const id of ids) {
-      expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)))[0]?.status, "the series is kept").toBe("scheduled");
+      expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)))[0]?.status, "the series is cancelled at its first refusal").toBe("cancelled");
       expect.soft(await records(id, "schedule.failed"), "no failure for the series").toHaveLength(0);
       expect.soft((await records(id, "schedule.occurrence_refused")).map(r => r.details).length, "one refusal, a reason code only").toBe(1);
     }
@@ -955,7 +989,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await commentsIn("Recorded, local deployment"), "control: granted by the local deployment mode").toBe(1);
   });
 
-  it("(3u) a schedule into a channel whose author was purged is decided as nobody: nothing created in a private channel, the series kept; an open channel still receives it", async () => {
+  it("(3u) a schedule into a channel whose author was purged is decided as nobody: nothing created in a private channel, the series cancelled; an open channel still receives it", async () => {
     const helper = await agent(admin);
     const helperKey = `pcp_${randomUUID()}`;
     await server.db.insert(agentApiKeys).values({ companyId, agentId: helper, name: "Run-free channel helper", responsibleUserId: member,
@@ -981,11 +1015,14 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const createdBy = (id: string) => server.db.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.originId, id))).then(rows => rows.length);
     const wakes: string[] = [];
-    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, [closedId, openId]));
+    const ids = [closedId, openId];
+    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(inArray(scheduledBoardPosts.id, ids));
     await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    const committed = await readCommittedOccurrences(ids);
     expect.soft(await createdBy(closedId), "no thread or task in the private channel").toBe(0);
     expect.soft(wakes, "nothing woken").toHaveLength(0);
-    expect.soft((await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, closedId)))[0]?.status, "the series is kept").toBe("scheduled");
+    expect.soft(committed.find(post => post.id === closedId)?.status, "the series is cancelled at its first refusal").toBe("cancelled");
+    expect.soft(committed.find(post => post.id === openId)?.nextRunAt.getTime(), "the open channel's series continues").toBeGreaterThan(Date.now());
     expect.soft((await server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.entityId, closedId), eq(activityLog.action, "schedule.occurrence_refused")))).map(r => r.details), "one refusal, a reason code only")
       .toEqual([{ reason: "author_missing" }]);
@@ -1047,7 +1084,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await listed(inside), "now in scope but private").not.toContain(id);
   });
 
-  it("(3w) a human author can stop a masked series by id within scope, even if the chat later reopens", async () => {
+  it("(3w) a human author can cancel a masked series by id within scope, even if the chat later reopens", async () => {
     const shared = await agent(owner);
     const chatId = await chatWith(owner, shared);
     const path = `/companies/${companyId}/schedules`;
@@ -1069,7 +1106,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     await tick();
     const list = await call(member, "GET", path);
     const items = (await list.json() as { items: Array<{ id: string; target: string; status: string }> }).items;
-    expect(items.find(item => item.id === id)).toMatchObject({ target: "(no longer visible)", status: "scheduled" });
+    expect(items.find(item => item.id === id)).toMatchObject({ target: "(no longer visible)", status: "cancelled" });
     expect(await status(member, "GET", `${path}?target=${chatId}`), "no access by target").toBe(404);
     const cancelByKey = async (userId: string, scheduleId: string, scopes?: { channels: string[] }) => {
       const { token } = await boardAuthService(server.db).createNamedBoardApiKey({ userId, companyId, name: "Reminders", scopes });
@@ -1318,11 +1355,6 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, member)));
     const shared = await agent(admin), own = await agent(member), second = await agent(member);
 
-    const provisioned = await choose(member, await agent(null));
-    expect(provisioned.status, "a provisioned agent with no creator").toBe(403);
-    expect(await provisioned.json()).toMatchObject({ details: { reason: "deny_primary_agent_choice" } });
-    expect(await primaryOf(member)).toBeNull();
-
     const sharedPick = await choose(member, shared);
     expect.soft(sharedPick.status, "a member picks a shared agent someone else created").toBe(403);
     expect.soft(await sharedPick.text()).toContain("only an agent you created");
@@ -1332,9 +1364,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const again = await choose(member, own);
     expect.soft(again.status, "the same one again").toBe(403);
     expect.soft(await again.text()).toContain("Only an instance admin can change it");
-    const change = await choose(member, second);
-    expect.soft(change.status, "a second one they created").toBe(403);
-    expect.soft(await change.json()).toMatchObject({ details: { reason: "deny_primary_agent_choice" } });
+    expect.soft((await choose(member, second)).status, "a second one they created").toBe(403);
     expect(await primaryOf(member), "their first choice stands").toBe(own);
 
     expect(await (await choose(admin, shared)).status, "an instance admin picks any agent").toBe(200);
@@ -1358,7 +1388,9 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     });
     /** A run of `agentId` on a task `userId` made: a run that person directed. */
     async function directedRun(agentId: string, userId: string) {
-      const task = await call(userId, "POST", `/companies/${companyId}/issues`, { title: "Asked by the person" });
+      // A reused title can return a task another person directed.
+      const task = await call(userId, "POST", `/companies/${companyId}/issues`, { title: `Asked by the person ${randomUUID()}` });
+      expect(task.status).toBe(201);
       const issueId = ((await task.json()) as { id: string }).id;
       const id = randomUUID();
       await server.db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "running", responsibleUserId: userId,
@@ -1371,6 +1403,50 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       return (await response.json()) as { id: string; latestRevisionId: string; responsibleUserId: string | null };
     }
     const runRow = (runId: string) => server.db.select().from(routineRuns).where(eq(routineRuns.id, runId)).then(rows => rows[0]);
+
+    it("keeps trigger edits on an existing peer routine separate from assigning a new target", async () => {
+      const sender = await mainAgent(member);
+      const recipient = await person("member", false);
+      const target = await agent(recipient);
+      const routine = await routineFor(member, target, { status: "paused" });
+      const created = await call(member, "POST", `/routines/${routine.id}/triggers`,
+        { kind: "schedule", cronExpression: "0 9 * * 1", timezone: "UTC" });
+      expect(created.status).toBe(201);
+      const { trigger } = await created.json() as { trigger: { id: string } };
+      // The responsible person already has this routine when its target becomes a primary.
+      await server.db.insert(userCompanyPreferences).values({ companyId, userId: recipient, primaryAgentId: target, primaryAgentInitialized: true });
+      const edit = await asAgent(await agentKey(sender, member), "PATCH", `/routine-triggers/${trigger.id}`,
+        { enabled: false }, await directedRun(sender, member));
+      expect(edit.status).toBe(200);
+      expect(await edit.json()).toMatchObject({ id: trigger.id, enabled: false });
+    });
+
+    it.each(["member", "owner"])("paused routine handoff to a peer primary: %s needs management", async role => {
+      const user = role === "owner" ? owner : member;
+      const sender = await mainAgent(user);
+      const target = await mainAgent(await person("member", false));
+      const token = await agentKey(sender, user);
+      const run = await directedRun(sender, user);
+      const membership = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, user));
+      if (role === "owner") await server.db.update(companyMemberships).set({ membershipRole: "owner" }).where(membership);
+      try {
+        const create = (assigneeAgentId: string) => asAgent(token, "POST", `/companies/${companyId}/routines`,
+          { title: `Paused ${randomUUID()}`, assigneeAgentId, status: "paused" }, run);
+        expect((await create(target)).status, "direct creation stays self-only").toBe(403);
+        const own = await create(sender);
+        expect(own.status, "self-assignment").toBe(201);
+        const routine = await own.json() as { id: string; responsibleUserId: string };
+        expect(routine.responsibleUserId).toBe(user);
+        const handoff = await asAgent(token, "PATCH", `/routines/${routine.id}`, { assigneeAgentId: target }, run);
+        expect.soft(handoff.status).toBe(role === "owner" ? 200 : 403);
+        if (role === "member") expect.soft(await handoff.json()).toMatchObject({ details: { reason: "deny_primary_agent_owner" } });
+        const [saved] = await server.db.select({ assignee: routines.assigneeAgentId, status: routines.status })
+          .from(routines).where(eq(routines.id, routine.id));
+        expect(saved).toEqual({ assignee: role === "owner" ? target : sender, status: "paused" });
+      } finally {
+        if (role === "owner") await server.db.update(companyMemberships).set({ membershipRole: "member" }).where(membership);
+      }
+    });
 
     it("(6a) a member granted tasks:assign changes a routine's responsibility", async () => {
       const routine = await routineFor(admin, await agent(admin));

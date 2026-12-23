@@ -91,6 +91,8 @@ export type DeferredWakeCandidate = {
   wakeReason: string | null;
   /** Exact failed-chat retry authority revalidated by the transaction-bound adapter. */
   authorizedFailedChatRetry?: boolean;
+  /** A deferred run-detail click: undefined if absent, null if no longer authorized. */
+  authorizedRunRetryId?: string | null;
 };
 
 export type PromoteDeferredWakeInput = {
@@ -107,8 +109,9 @@ export type PromoteDeferredWakeInput = {
   answerContinuation?: import("./fresh-issue-run.js").AnswerContinuation;
   responsibleUserId: string;
   sessionBefore: string | null;
-  /** Only a proven failed-chat retry may retain its original retry lineage. */
+  /** Only the transaction's verified chat or run-detail source carries retry lineage. */
   authorizedFailedChatRetry?: boolean;
+  authorizedRunRetryId?: string | null;
   now: Date;
 };
 
@@ -153,6 +156,21 @@ export interface WakeQueueTransaction {
   }): Promise<DeferredWakeCandidate | null>;
   /** Sets `status = 'failed'` guarded by the current `deferred_issue_execution` status. */
   failDeferredWake(input: { companyId: string; wakeId: string; agentId: string; now: Date }): Promise<boolean>;
+  /**
+   * Input a run handed back unsent (not a new person's act): why it is no longer current, or null to admit it. Null
+   * for any other wake. Read under the task lock; a refusal keeps the wake saved, neither promoted nor cancelled.
+   */
+  handedBackInputRefusal?(input: {
+    companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
+  }): Promise<string | null>;
+  /**
+   * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
+   * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
+   * when the row is no longer saved. The candidate itself for any other wake.
+   */
+  recheckSavedStoppedInput?(input: {
+    companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
+  }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;
@@ -176,9 +194,11 @@ export interface WakeQueueTransaction {
   /**
    * Whether the wake carries a person's saved answer to an interaction on this task that no run has received yet and
    * that was saved before the task was completed. Such an answer is owed input, like the person's own queued message.
-   * "deliver" when the task can run now; "blocked" when unresolved blockers keep it from in_progress; null otherwise.
+   * "deliver" when the task can run now; "blocked" when unresolved blockers keep it from in_progress.
+   * A verified annotation question behind a quota retry reopens like a person's comment, not an answer continuation.
    */
-  owedInteractionAnswer(input: { companyId: string; issueId: string; payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | null>;
+  owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;
+    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "question" | null>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;
@@ -426,6 +446,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
+      onePersonAuthorId?: string;
     },
   ): Promise<ExistingDeferredWake | null>;
 }

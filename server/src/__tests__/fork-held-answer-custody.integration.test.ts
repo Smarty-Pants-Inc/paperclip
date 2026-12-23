@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import {
   agents, agentWakeupRequests as wakes, authUsers, budgetReservations, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
@@ -27,7 +27,7 @@ import { buildNativeSessionHandoff } from "../services/native-runtime/native-ses
 import { returnQueuedStopInput, returnWakeComments, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { answerCustody, questionResponseDeliveryService, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 import type { deliverNativeQuestionResponse } from "../services/native-runtime/native-question-bridge.js";
-import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
+import { recordInteractionResponseRead, resultRevisionSql } from "../services/queued-interaction-response.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -220,12 +220,12 @@ describe("Stop-held question answers", () => {
     await db.update(runs).set({ status: "failed", runtimeMode: "native", nativeIssueId: f.issueId }).where(eq(runs.id, first.id));
     const retry = await db.transaction(tx => materializeNativeProviderCapacityRetry({ ...f, tx: tx as unknown as Db, runId: first.id }));
     if (stop) {
-      const result = await heartbeatService(db).cancelRun(retry, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+      const result = await heartbeatService(db).cancelRun(retry!, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
       expect(result?.status).toBe("cancelled");
       expect((await f.delivery()).status).toBe("held");
       expect((await f.start((await f.send()).id))?.match(/SPARK/g)).toHaveLength(1);
     } else {
-      expect((await f.start(retry))?.match(/EMBER/g)).toHaveLength(1);
+      expect((await f.start(retry!))?.match(/EMBER/g)).toHaveLength(1);
       expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: retry });
     }
   });
@@ -531,7 +531,7 @@ describe("Stop-held question answers", () => {
     expect((await f.delivery()).status).toBe("held");
     await db.update(runs).set({ status: "failed" }).where(eq(runs.id, first.id));
     const retry = await db.transaction(tx => materializeNativeProviderCapacityRetry({ ...f, tx: tx as unknown as Db, runId: first.id }));
-    expect(await f.start(retry)).toBeNull();
+    expect(await f.start(retry!)).toBeNull();
     expect((await f.start((await f.send()).id))?.match(/HAZEL/g)).toHaveLength(1);
   });
 
@@ -848,7 +848,8 @@ describe("Stop-held question answers", () => {
     const readerId = id();
     await db.insert(runs).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, id: readerId, status: "running",
       startedAt: new Date(Date.now() - 1_000), contextSnapshot: { issueId: f.issueId } });
-    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    const [card] = await db.select({ ...getTableColumns(issueThreadInteractions), resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`) })
+      .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
     await recordInteractionResponseRead(db, { companyId: f.companyId, agentId: f.agentId, runId: readerId,
       issue: { id: f.issueId, companyId: f.companyId, assigneeAgentId: f.agentId }, interactions: [card] });
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId,

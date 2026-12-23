@@ -9,6 +9,14 @@ async function failureMessage(response: APIResponse, method: string) {
   return `${method} ${response.url()} returned ${response.status()}${text ? `: ${text}` : ""}`;
 }
 
+/** A company that has saved run history is never deleted: the server refuses with exactly this code, and a teardown
+ * reads that as the company being kept. Only the company's own delete route and only this code count; any other
+ * failure, including another conflict, still throws. */
+function companyKeptForRunHistory(path: string, status: number, body: string): boolean {
+  if (status !== 409 || !/^\/api\/companies\/[^/?#]+$/.test(path)) return false;
+  try { return (JSON.parse(body) as { code?: unknown } | null)?.code === "company_run_history_retained"; } catch { return false; }
+}
+
 /** Preserve HTTP status independently of diagnostic response text. */
 export class RunnerApiHttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); this.name = "RunnerApiHttpError"; }
@@ -235,14 +243,18 @@ export class RunnerApi {
     options?: { allowNotFound?: boolean; timeout?: number },
   ): Promise<void> {
     if (this.browserCookie) {
-      const response = await this.authenticatedResponse("DELETE", path, undefined, options?.timeout === undefined ? undefined : { timeout: options.timeout }); await response.body?.cancel();
-      if (response.ok || options?.allowNotFound && response.status === 404) return;
+      const response = await this.authenticatedResponse("DELETE", path, undefined, options?.timeout === undefined ? undefined : { timeout: options.timeout });
+      // The body is read only for a company delete that was refused (409); every other body is dropped unread.
+      const refusal = response.status === 409 && /^\/api\/companies\/[^/?#]+$/.test(path) ? await response.text().catch(() => "") : (await response.body?.cancel(), "");
+      if (response.ok || options?.allowNotFound && response.status === 404 || companyKeptForRunHistory(path, response.status, refusal)) return;
       throw new RunnerApiHttpError(response.status, `DELETE ${new URL(path, this.baseURL).pathname} returned ${response.status}; body withheld`);
     }
     const response = await this.request.delete(path, { ...this.sessionOptions(), timeout: options?.timeout });
     if (response.ok() || (options?.allowNotFound && response.status() === 404))
       return;
-    throw new Error(await failureMessage(response, "DELETE"));
+    const failure = await failureMessage(response, "DELETE");
+    if (companyKeptForRunHistory(path, response.status(), failure.slice(failure.indexOf(": ") + 2))) return;
+    throw new Error(failure);
   }
 
   /** Explicit session cookies never become Playwright API-step parameters.

@@ -11,6 +11,7 @@ import { config as loadDotenv } from "dotenv";
 import { resolvePaperclipEnvPath } from "./paths.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
+import { takeOnePasswordProviderTokenFromEnvFile } from "./secrets/onepassword-token.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
 import {
   AUTH_BASE_URL_MODES,
@@ -38,6 +39,7 @@ if (!isCloudManagedInstance()) {
   const PAPERCLIP_ENV_FILE_PATH = resolvePaperclipEnvPath();
   if (existsSync(PAPERCLIP_ENV_FILE_PATH)) {
     loadDotenv({ path: PAPERCLIP_ENV_FILE_PATH, override: false, quiet: true });
+    takeOnePasswordProviderTokenFromEnvFile();
   }
 
   const CWD_ENV_PATH = resolve(process.cwd(), ".env");
@@ -50,6 +52,7 @@ if (!isCloudManagedInstance()) {
     isPaperclipEnvFile: isSameFile,
   })) {
     loadDotenv({ path: CWD_ENV_PATH, override: false, quiet: true });
+    takeOnePasswordProviderTokenFromEnvFile();
   }
 
   if (basename(dirname(PAPERCLIP_ENV_FILE_PATH)) === ".paperclip") {
@@ -125,6 +128,8 @@ export interface Config extends StorageConfig {
   /** Queued listings before HTTP listing requests receive 503 `tool_discovery_busy`. */
   toolDiscoveryQueueLimit: number;
   companyDeletionEnabled: boolean;
+  /** Deletion is explicitly turned off. Unlike an unset toggle, this makes the server refuse it. */
+  companyDeletionDisabled: boolean;
   telemetryEnabled: boolean;
   announcementsEnabled: boolean;
   announcementsFeedUrl: string;
@@ -176,7 +181,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       ? (providerFromEnvRaw as SecretProvider)
       : null;
   const providerFromFile = fileSecrets?.provider;
-  const secretsProvider: SecretProvider = providerFromEnv ?? providerFromFile ?? "local_encrypted";
+  const requestedSecretsProvider: SecretProvider = providerFromEnv ?? providerFromFile ?? "local_encrypted";
+  // `onepassword` links existing items only; it is never the default store for new values.
+  const secretsProvider: SecretProvider = requestedSecretsProvider === "onepassword" ? "local_encrypted" : requestedSecretsProvider;
 
   const storage = loadStorageConfig(fileConfig);
   validateManagedCloudPrerequisites({ ...storage,
@@ -280,6 +287,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     companyDeletionEnvRaw !== undefined
       ? companyDeletionEnvRaw === "true"
       : deploymentMode === "local_trusted";
+  const companyDeletionDisabled = companyDeletionEnvRaw !== undefined && !companyDeletionEnabled;
   const databaseBackupEnabled =
     process.env.PAPERCLIP_DB_BACKUP_ENABLED !== undefined
       ? process.env.PAPERCLIP_DB_BACKUP_ENABLED === "true"
@@ -463,6 +471,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     toolDiscoveryConcurrency,
     toolDiscoveryQueueLimit,
     companyDeletionEnabled,
+    companyDeletionDisabled,
     telemetryEnabled: fileConfig?.telemetry?.enabled ?? true,
     announcementsEnabled: process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED !== "false",
     announcementsFeedUrl: process.env.PAPERCLIP_ANNOUNCEMENTS_FEED_URL?.trim() || "https://pages.paperclip.ing/announcements/v1/current.json",

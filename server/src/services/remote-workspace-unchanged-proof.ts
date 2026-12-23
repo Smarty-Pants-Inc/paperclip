@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
-  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunnerCheckpoints,
-  nativeRunResults, workspaceOperations, type Db,
+  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+  nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
@@ -37,6 +37,24 @@ export type UnchangedProofRefusal =
   | "runner_commanded" | "workspace_operation_recorded" | "repository_unsaved" | "predecessor_save_unsettled";
 
 /**
+ * The executor's own durable record that this run's controller never acquired
+ * its runner's connection endpoint, and that the run has no provider session,
+ * provider event or checkpoint. The runner was launched but received no
+ * command, which is narrower than the runner ledger's no-provider-turn proof.
+ * A deploy that then ended the run must not hold the task for files nothing
+ * could have written. Any other startup failure keeps today's save.
+ */
+async function runnerEndpointNeverAcquired(tx: Pick<Db, "select">, run: { id: string; companyId: string }) {
+  const [coordinator] = await tx.select({ failureDetail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  const detail = object(coordinator?.failureDetail);
+  return detail.originalFailureCode === "runner_ingress_acquisition_failed"
+    && Object.keys(object(detail.runnerIngressFailure)).length > 0 && detail.recoveryMode === "bootstrap_retry"
+    && detail.providerSessionEstablished === false && detail.providerEventsExist === false
+    && detail.checkpointExists === false;
+}
+
+/**
  * Whether the ended writer of `authority` provably left its files exactly as
  * the saved version it started from. The caller holds the workspace row lock.
  * Any missing, ambiguous or older-release evidence refuses; a refusal keeps
@@ -48,6 +66,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
   allowWithRequiredWorkspaceRecovery?: boolean;
+  // Fork: settlement must prove an undelivered attach on this exact stopped lease.
+  retiredAttachmentOnly?: boolean;
   isSavedRepository: (repository: Repository) => boolean;
 }): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
@@ -79,7 +99,15 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // A follow-up stopped before its first turn has the same proof in its own journal.
   const stoppedFollower = failedBeforeTurn === null
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  const beforeProviderTurn = failedBeforeTurn !== null || stoppedFollower;
+  if (input.retiredAttachmentOnly) {
+    const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+    const proof = await preTurnFailure(tx, { companyId: workspace.companyId, runId });
+    const location = authority.location;
+    if (!proof || !("retiredLeases" in proof) || !proof.retiredLeases.some(lease =>
+      lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
+  }
+  const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
+    || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
   // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).
@@ -118,6 +146,9 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
+    // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
+    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
+      and ${workspaceOperations.status} = 'succeeded')`] : []),
     // A writer whose provider refused its session before any turn changed no file after its own first save,
     // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
     ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'

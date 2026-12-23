@@ -1,11 +1,17 @@
+import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
+import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
+import { obsoleteBoxHoldsWarmSession, ownBoxStillNew } from "./native-runtime/obsolete-box-owner.fork.js";
+import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { finishedSecretWriteCount } from "./secrets.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
+import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
@@ -21,6 +27,8 @@ import {
   reusableSandboxLeaseIsIdle,
   reusableSandboxNotKeptAfterReplacementSql,
   reusableSandboxReplacementPlan,
+  reusableSandboxBackupState,
+  warmSaveDeadline,
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
@@ -29,13 +37,20 @@ import {
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import {
+  isRetryablePluginTaskCleanupReason,
+  PluginRunnerTaskCleanupPendingError,
+} from "./plugin-runner-task-cleanup-pending-error.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
+import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
@@ -51,11 +66,28 @@ import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, companySecretVersions, environmentLeases, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import {
+  agentTaskSessions,
+  companySecrets,
+  companySecretVersions,
+  environmentCustomImageTemplates,
+  environmentLeases,
+  environments,
+  executionWorkspaces,
+  heartbeatRuns,
+  issues,
+  plugins,
+} from "@paperclipai/db";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "./cache-invalidation-bus.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -84,7 +116,8 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, readSshWorkspacePathRefusal } from "@paperclipai/adapter-utils/ssh";
+import { SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -294,6 +327,8 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
+import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -517,6 +552,11 @@ export interface EnvironmentDriverAcquireInput {
    * configured default adapter.
    */
   adapterType: string | null;
+  /**
+   * The harness of a new Runner run. A plugin Runner-task driver may have to run
+   * it one turn at a time. Unset for a run that recovers its admitted lifecycle.
+   */
+  newRunHarness?: string;
   /** Resolve an immutable provider snapshot identity for an explicit platform probe. */
   resolveSnapshotIdentity?: boolean;
   /**
@@ -684,6 +724,8 @@ export interface EnvironmentDriverRunnerIngressInput
   extends EnvironmentDriverLeaseInput {
   port: number;
   path: string;
+  /** The run whose ingress credential the provider must mint. Falls back to the lease's run and connect path. */
+  runId?: string | null;
 }
 
 export interface EnvironmentRuntimeDriver {
@@ -843,6 +885,32 @@ function getLeaseDriverKey(
   return leaseDriver ?? environment?.driver ?? "sandbox";
 }
 
+// Fork: only this exact receiver can put aside the pin after acquisition
+// marked the unsaved writer's old box kept for this replacement.
+export async function replacedUnsavedWriter(db: Db, lease: EnvironmentLease, agentId: string, pin: Record<string, unknown>) {
+  const { companyId, heartbeatRunId: runId, issueId } = lease;
+  const acquisition = lease.metadata?.sandboxLeaseAcquisition as { outcome?: string; reason?: string; cause?: string } | undefined;
+  if (!runId || !issueId || !lease.provider || !lease.providerLeaseId || !lease.environmentId ||
+    acquisition?.outcome !== "replacement" || acquisition.cause !== NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+    acquisition.reason !== "resume_failed" || pin.receivingRunId !== runId || pin.driverKind !== "pi_rpc" ||
+    typeof pin.lastRunId !== "string" || typeof pin.sessionId !== "string" || typeof pin.id !== "string") return false;
+  const [source, other] = await db.select({ lease: environmentLeases }).from(environmentLeases)
+    .innerJoin(agentTaskSessions, and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
+      eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.id, pin.id), eq(agentTaskSessions.lastRunId, pin.lastRunId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${pin.sessionId}`))
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId),
+      eq(environmentLeases.environmentId, lease.environmentId), eq(environmentLeases.provider, lease.provider),
+      ne(environmentLeases.providerLeaseId, lease.providerLeaseId), inArray(environmentLeases.status, ["released", "retained"]),
+      sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
+      sql`${environmentLeases.metadata}#>>'{replaceBeforeReuse,predecessorRunId}' = ${pin.lastRunId}`,
+      sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' = ${lease.id}`)).limit(2);
+  if (!source || other) return false;
+  const old = toEnvironmentLeaseSnapshot(source.lease);
+  const kept = old.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { runId?: string; replacementLeaseId?: string } | undefined;
+  return kept?.runId === runId && kept.replacementLeaseId === lease.id && old.executionWorkspaceId === lease.executionWorkspaceId &&
+    warmSaveDeadline(old) !== null && await reusableSandboxBackupState(db, old, pin.lastRunId) === "unsaved_owner";
+}
+
 function toEnvironmentLeaseSnapshot(row: typeof environmentLeases.$inferSelect): EnvironmentLease {
   return {
     id: row.id,
@@ -919,42 +987,65 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
   if (refs.length === 0) return [];
 
   const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
-  const secretRows = await input.db
-    .select()
+  const joinedRows = await input.db
+    .select({
+      secret: companySecrets,
+      latestVersionRow: companySecretVersions,
+    })
     .from(companySecrets)
-    .where(inArray(companySecrets.id, secretIds));
-  const secretsById = new Map(
-    secretRows
-      .filter((secret) => secret.companyId === input.companyId)
-      .map((secret) => [secret.id, secret]),
-  );
+    .leftJoin(
+      companySecretVersions,
+      and(
+        eq(companySecretVersions.secretId, companySecrets.id),
+        eq(companySecretVersions.version, companySecrets.latestVersion),
+      ),
+    )
+    .where(
+      and(
+        eq(companySecrets.companyId, input.companyId),
+        inArray(companySecrets.id, secretIds),
+      ),
+    );
+  const secretsById = new Map<string, typeof companySecrets.$inferSelect>();
+  const versionsBySecretAndNumber = new Map<string, typeof companySecretVersions.$inferSelect>();
+  for (const row of joinedRows) {
+    secretsById.set(row.secret.id, row.secret);
+    if (row.latestVersionRow) {
+      versionsBySecretAndNumber.set(
+        `${row.latestVersionRow.secretId}:${row.latestVersionRow.version}`,
+        row.latestVersionRow,
+      );
+    }
+  }
 
-  const versionRequests = refs.flatMap((ref) => {
+  const pinnedVersionRequests = refs.flatMap((ref) => {
     const secret = secretsById.get(ref.secretId);
     if (!secret) return [];
     const resolvedVersion = ref.versionSelector === "latest" || ref.versionSelector === undefined
       ? secret.latestVersion
       : ref.versionSelector;
     return typeof resolvedVersion === "number"
+      && !versionsBySecretAndNumber.has(`${secret.id}:${resolvedVersion}`)
+      && resolvedVersion !== secret.latestVersion
       ? [{ secretId: secret.id, version: resolvedVersion }]
       : [];
   });
-  const versionSecretIds = [...new Set(versionRequests.map((request) => request.secretId))];
-  const versions = [...new Set(versionRequests.map((request) => request.version))];
-  const versionRows = versionSecretIds.length > 0 && versions.length > 0
-    ? await input.db
-        .select()
-        .from(companySecretVersions)
-        .where(
-          and(
-            inArray(companySecretVersions.secretId, versionSecretIds),
-            inArray(companySecretVersions.version, versions),
-          ),
-        )
-    : [];
-  const versionsBySecretAndNumber = new Map(
-    versionRows.map((row) => [`${row.secretId}:${row.version}`, row]),
-  );
+  if (pinnedVersionRequests.length > 0) {
+    const versionSecretIds = [...new Set(pinnedVersionRequests.map((request) => request.secretId))];
+    const versions = [...new Set(pinnedVersionRequests.map((request) => request.version))];
+    const pinnedRows = await input.db
+      .select()
+      .from(companySecretVersions)
+      .where(
+        and(
+          inArray(companySecretVersions.secretId, versionSecretIds),
+          inArray(companySecretVersions.version, versions),
+        ),
+      );
+    for (const row of pinnedRows) {
+      versionsBySecretAndNumber.set(`${row.secretId}:${row.version}`, row);
+    }
+  }
 
   const metadata: EffectiveRunConfigSecretVersionMetadata[] = [];
   for (const ref of refs) {
@@ -1020,14 +1111,23 @@ async function buildReusableSandboxLeaseFingerprint(input: {
     packageName: string;
     version: string;
   } | null;
+  preResolvedSecretMetadata?: Awaited<ReturnType<typeof buildEnvironmentSecretMetadataForLeaseFingerprint>>;
+  preResolvedWorkspaceMigration?: Awaited<ReturnType<typeof readNativeWorkspaceMigration>> | null;
 }): Promise<ReusableSandboxLeaseFingerprint> {
-  const secretMetadata = await buildEnvironmentSecretMetadataForLeaseFingerprint({
-    db: input.db,
-    companyId: input.companyId,
-    environment: input.environment,
-  });
-  const workspaceMigration = input.executionWorkspaceId
-    ? await readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId }) : null;
+  const [secretMetadata, workspaceMigration] = await Promise.all([
+    input.preResolvedSecretMetadata !== undefined
+      ? Promise.resolve(input.preResolvedSecretMetadata)
+      : buildEnvironmentSecretMetadataForLeaseFingerprint({
+          db: input.db,
+          companyId: input.companyId,
+          environment: input.environment,
+        }),
+    input.preResolvedWorkspaceMigration !== undefined
+      ? Promise.resolve(input.preResolvedWorkspaceMigration)
+      : input.executionWorkspaceId
+        ? readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId })
+        : Promise.resolve(null),
+  ]);
   const lifecycleFree = { ...input.providerConfig };
   for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
   const fingerprint = (providerConfig: Record<string, unknown>) => createEffectiveRunConfigFingerprints({
@@ -1174,13 +1274,23 @@ async function predecessorStopPassOver(db: Db, input: {
   return newest?.id === input.arbitration.leaseId ? null : input.arbitration.leaseId;
 }
 
-async function waitForSettlingReusableLease(db: Db, input: {
+/** Named in the run's startup steps: it polls the database in 250 ms steps, which no provider call or query span shows. */
+export function waitForSettlingReusableLease(db: Db, input: {
   companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
   agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
 }) {
+  return measureRunPhase("environment.acquire.settle_wait", () => settleWait(db, input));
+}
+
+async function settleWait(db: Db, input: {
+  companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
+  agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
+}): Promise<{ waited: boolean }> {
   const deadline = Date.now() + Math.min(SETTLING_REUSABLE_LEASE_WAIT_MS,
     input.arbitration ? Math.max(0, input.arbitration.deadlineAt - performance.now()) : Infinity);
+  let waited = false;
   for (;;) {
+    const nowMs = Date.now();
     const [settling] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
         eq(heartbeatRuns.companyId, environmentLeases.companyId)))
@@ -1198,9 +1308,18 @@ async function waitForSettlingReusableLease(db: Db, input: {
           : and(sql`${environmentLeases.executionWorkspaceId} is null`, eq(environmentLeases.issueId, input.issueId!)),
         sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
         inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
-        sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
+        or(
+          sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
+          and(
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`,
+            sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+            sql`${pendingCleanupDeadlineSql(nowMs)} > ${nowMs}`,
+          ),
+        ),
       )).limit(1);
-    if (!settling || Date.now() >= deadline) return;
+    if (!settling || Date.now() >= deadline) return { waited };
+    waited = true;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
 }
@@ -1210,6 +1329,48 @@ async function resumeLeaseLastRun(db: Db, lease: Pick<EnvironmentLease, "company
   const [run] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId))).limit(1);
   return run ? { id: run.id, status: run.status, finishedAt: run.finishedAt?.toISOString() ?? null } : null;
+}
+
+export async function listReusableSandboxLeaseCandidates(db: Db, input: {
+  companyId: string;
+  environmentId: string;
+  executionWorkspaceId: string | null;
+  issueId: string | null;
+  agentId: string;
+  heartbeatRunId: string;
+  environmentsSvc?: ReturnType<typeof environmentService>;
+}): Promise<EnvironmentLease[]> {
+  const svc = input.environmentsSvc ?? environmentService(db);
+  const leases = await svc.listLeases(input.environmentId, {
+    companyId: input.companyId,
+    leasePolicy: "reuse_by_environment",
+    reusableForRunId: input.heartbeatRunId,
+    executionWorkspaceId: input.executionWorkspaceId,
+    issueId: input.issueId,
+    agentId: input.agentId,
+    excludeKeptAfterReplacement: true,
+  });
+  const eligible = leases.filter(
+    (lease) =>
+      lease.leasePolicy === "reuse_by_environment" &&
+      !reusableSandboxKeptAfterReplacement(lease) &&
+      reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
+      lease.executionWorkspaceId === input.executionWorkspaceId &&
+      (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
+      lease.metadata?.agentId === input.agentId,
+  );
+  // Fork: cleanup on older servers can make a retired box look newest. Rank
+  // the run's own active lease first, then the workspace's location, retaining
+  // recency order for ties. This grants no exemption from the reuse checks.
+  if (eligible.length < 2) return eligible;
+  const [workspace] = input.executionWorkspaceId ? await db.select({
+    box: sql<string | null>`${executionWorkspaces.metadata}#>>'{remoteWorkspace,location,providerLeaseId}'`,
+  }).from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
+    eq(executionWorkspaces.id, input.executionWorkspaceId),
+    sql`${executionWorkspaces.metadata}#>>'{remoteWorkspace,location,environmentId}' = ${input.environmentId}`)) : [];
+  const rank = (lease: EnvironmentLease) => lease.status === "active" ? 0
+    : workspace?.box && lease.providerLeaseId === workspace.box ? 1 : 2;
+  return eligible.sort((a, b) => rank(a) - rank(b));
 }
 
 function reusableLeaseCanBeResumed(input: {
@@ -1224,36 +1385,6 @@ function reusableLeaseCanBeResumed(input: {
 function reusableLeaseCanBeCleanedUp(lease: Pick<EnvironmentLease, "status" | "metadata">): boolean {
   if (abandonedWorkspaceFilesParked(lease)) return false;
   return lease.status === "released" || lease.status === "retained";
-}
-
-// The resolved sandbox provider config of one lease, kept in this process only.
-// It holds secret material: it is never logged and never written anywhere.
-//
-// Every sandbox command of a lease resolved this config again: the stored
-// rows, the provider call and one access event for each secret in it. One
-// lease now resolves it once. It is resolved again when the environment config
-// or the lease's own config changes, when this process finishes a secret
-// rotation, update or delete, and after 10 minutes, which bounds a write made
-// by another server process. It is dropped when the lease is released or
-// destroyed. A failed resolution is never kept.
-const LEASE_RUNTIME_CONFIG_MAX_AGE_MS = 10 * 60_000;
-const LEASE_RUNTIME_CONFIG_MAX_ENTRIES = 2_000;
-type LeaseRuntimeConfig = { source: string; secretWrites: number; resolvedAt: number; config: Record<string, unknown> };
-const leaseRuntimeConfigs = new Map<string, LeaseRuntimeConfig>();
-
-function keepLeaseRuntimeConfig(leaseId: string, entry: LeaseRuntimeConfig) {
-  leaseRuntimeConfigs.delete(leaseId);
-  // Entries sit in the order they were added, so the first is the oldest.
-  while (leaseRuntimeConfigs.size >= LEASE_RUNTIME_CONFIG_MAX_ENTRIES) {
-    const oldest = leaseRuntimeConfigs.keys().next();
-    if (oldest.done) break;
-    leaseRuntimeConfigs.delete(oldest.value);
-  }
-  leaseRuntimeConfigs.set(leaseId, entry);
-  // The material leaves the store at the age limit, also on an idle server.
-  setTimeout(() => {
-    if (leaseRuntimeConfigs.get(leaseId) === entry) leaseRuntimeConfigs.delete(leaseId);
-  }, LEASE_RUNTIME_CONFIG_MAX_AGE_MS).unref();
 }
 
 export function findReusableSandboxLeaseId(input: {
@@ -1353,7 +1484,24 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         throw new Error(`Expected SSH environment config for driver "${input.environment.driver}".`);
       }
 
-      const { remoteCwd } = await ensureSshWorkspaceReady(parsed.config);
+      let remoteCwd: string;
+      try {
+        ({ remoteCwd } = await ensureSshWorkspaceReady(parsed.config));
+      } catch (err) {
+        // The workspace probe cannot exit 255 itself, so a transport failure
+        // here means the host was unreachable or dropped the session before
+        // any agent work. The closed errno lets lease acquisition retry it
+        // like any other environment provider outage.
+        // A path that the SSH user cannot create or enter is the owner's
+        // configuration, and every retry repeats the same refusal.
+        const pathRefusal = readSshWorkspacePathRefusal(err);
+        if (pathRefusal !== null) throw new SshWorkspacePathUnavailableError(parsed.config.remoteWorkspacePath, pathRefusal, err);
+        if (!isSshTransportFailure(err)) throw err;
+        throw Object.assign(
+          new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
+          { code: "CONNECTION_FAILED" },
+        );
+      }
       return await environmentsSvc.acquireLease({
         companyId: input.companyId,
         environmentId: input.environment.id,
@@ -1494,7 +1642,8 @@ function createSandboxEnvironmentDriver(
     orphanCleanupSpoolDir?: string;
   } = {},
 ): EnvironmentRuntimeDriver {
-  const pluginWorkerManager = options.pluginWorkerManager;
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  const configCache = options.readOnlyInspection ? null : getPluginSandboxRuntimeConfigCache(db);
   const pluginWorkerReadyTimeoutMs = options.pluginWorkerReadyTimeoutMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_READY_TIMEOUT_MS;
   const pluginWorkerReadyPollMs = options.pluginWorkerReadyPollMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_READY_POLL_MS;
   const pluginWorkerResumeWaitMs = options.pluginWorkerResumeWaitMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_RESUME_WAIT_MS;
@@ -1733,34 +1882,79 @@ function createSandboxEnvironmentDriver(
     leaseEnding?: boolean;
     confirmReadable?: boolean;
   }): Promise<Record<string, unknown>> {
-    const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
-    // An inspection never reads or fills the kept configs.
-    const keep = !options.readOnlyInspection && !input.leaseEnding;
-    if (input.leaseEnding) leaseRuntimeConfigs.delete(input.lease.id);
-    const source = keep
-      ? JSON.stringify([input.provider, input.environment.id, input.environment.driver, input.environment.config, metadataConfig])
-      : "";
-    const now = Date.now();
-    const secretWrites = finishedSecretWriteCount();
-    const kept = keep && !input.confirmReadable ? leaseRuntimeConfigs.get(input.lease.id) : undefined;
-    if (kept && kept.source === source && kept.secretWrites === secretWrites &&
-      now - kept.resolvedAt < LEASE_RUNTIME_CONFIG_MAX_AGE_MS) {
-      return structuredClone(kept.config);
+    const active = () => !input.leaseEnding && input.lease.status === "active" && !input.lease.releasedAt;
+    if (configCache && !active()) {
+      // An older in-flight resolution must not resurrect this lease after eviction.
+      configCache.version += 1;
+      for (const [key, entry] of configCache.entries) {
+        if (entry.leaseId === input.lease.id) configCache.entries.delete(key);
+      }
     }
-    // Only a config that resolved is kept. The lease metadata fallback at the
-    // end follows a failed resolution, so it is never kept.
-    const resolved = (config: Record<string, unknown>) => {
-      if (keep) keepLeaseRuntimeConfig(input.lease.id, { source, secretWrites, resolvedAt: now, config: structuredClone(config) });
-      return config;
+    const runtimeConfigCache = active() ? configCache : null;
+    const secretWrites = finishedSecretWriteCount();
+    let secretBacked = false;
+    const resolution = {
+      readOnlyInspection: options.readOnlyInspection,
+      onSandboxSecretInput: () => { secretBacked = true; },
     };
+    const cacheKey = runtimeConfigCache
+      ? buildPluginSandboxRuntimeConfigCacheKey({
+          companyId: input.lease.companyId,
+          environment: input.environment,
+          lease: input.lease,
+          provider: input.provider,
+        })
+      : "";
+    if (runtimeConfigCache && !input.confirmReadable) {
+      const cached = runtimeConfigCache.entries.get(cacheKey);
+      if (cached) {
+        if (
+          cached.expiresAtMs > Date.now() && cached.secretWrites === secretWrites &&
+          cached.peerEpoch === globalPluginSandboxRuntimeConfigPeerEpoch
+        ) {
+          runtimeConfigCache.entries.delete(cacheKey);
+          runtimeConfigCache.entries.set(cacheKey, cached);
+          return structuredClone(cached.config);
+        }
+        runtimeConfigCache.entries.delete(cacheKey);
+      }
+    }
+    const cacheVersion = runtimeConfigCache ? runtimeConfigCache.version : 0;
+    const peerEpoch = runtimeConfigCache ? globalPluginSandboxRuntimeConfigPeerEpoch : 0;
+
+    const storeCached = (resolved: Record<string, unknown>): Record<string, unknown> => {
+      if (
+        runtimeConfigCache && active() && !secretBacked && finishedSecretWriteCount() === secretWrites &&
+        runtimeConfigCache.version === cacheVersion &&
+        globalPluginSandboxRuntimeConfigPeerEpoch === peerEpoch
+      ) {
+        if (runtimeConfigCache.entries.has(cacheKey)) {
+          runtimeConfigCache.entries.delete(cacheKey);
+        } else if (runtimeConfigCache.entries.size >= MAX_PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_ENTRIES) {
+          const oldestKey = runtimeConfigCache.entries.keys().next().value;
+          if (oldestKey !== undefined) runtimeConfigCache.entries.delete(oldestKey);
+        }
+        runtimeConfigCache.entries.set(cacheKey, {
+          companyId: input.lease.companyId,
+          leaseId: input.lease.id,
+          secretWrites,
+          config: structuredClone(resolved),
+          expiresAtMs: Date.now() + PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS,
+          peerEpoch,
+        });
+      }
+      return resolved;
+    };
+
+    const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
     if (metadataConfig && metadataConfig.provider === input.provider) {
       const parsed = await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, {
         id: input.environment.id,
         driver: "sandbox",
         config: sandboxConfigForLeaseMetadata(metadataConfig),
-      }, { readOnlyInspection: options.readOnlyInspection });
+      }, resolution);
       if (parsed.driver === "sandbox") {
-        return resolved(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
+        return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
       }
     }
 
@@ -1770,19 +1964,19 @@ function createSandboxEnvironmentDriver(
           db,
           input.lease.companyId,
           input.environment,
-          { readOnlyInspection: options.readOnlyInspection },
+          resolution,
         );
         if (parsed.driver === "sandbox" && parsed.config.provider === input.provider) {
-          return resolved(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
+          return storeCached(dropInternalPluginSandboxConfigKeys(parsed.config as unknown as Record<string, unknown>));
         }
       } catch (error) {
-        if (options.readOnlyInspection) throw error;
+        if (options.readOnlyInspection || input.confirmReadable || (secretBacked && !input.leaseEnding)) throw error;
         // Lease metadata below is intentionally kept sufficient for cleanup
         // after the environment config changes or becomes invalid.
       }
     }
 
-    if (options.readOnlyInspection) throw new Error("Inspection requires a validated sandbox configuration.");
+    if (options.readOnlyInspection || input.confirmReadable) throw new Error("Inspection requires a validated sandbox configuration.");
     return {
       provider: input.provider,
       ...dropInternalPluginSandboxConfigKeys(input.lease.metadata),
@@ -1798,6 +1992,8 @@ function createSandboxEnvironmentDriver(
     for (const lease of input.leases) {
       if (reusableIds.has(lease.id)) continue;
       if (!reusableLeaseCanBeCleanedUp(lease)) continue;
+      // Fork: a warm session is saved from this box first, by whichever server holds it.
+      if (await obsoleteBoxHoldsWarmSession(db, lease)) continue;
       await destroyReusableSandboxLease({
         environment: input.environment,
         lease,
@@ -1909,44 +2105,236 @@ function createSandboxEnvironmentDriver(
       }
       const storedParsed = parseEnvironmentDriverConfig(input.environment);
       const selectedTemplate: { value: SandboxTemplateIdentity } = { value: null };
-      const parsed = await resolveEnvironmentDriverConfigForRuntime(db, input.companyId, configuredEnvironment, {
-        issueId: input.issueId,
-        heartbeatRunId: input.heartbeatRunId,
-        applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
-        onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
+      const preResolvedProviderName =
+        storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
+          ? storedParsed.config.provider
+          : null;
+      const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
+        if (candidates.length === 0) return [];
+        const checked = await measureRunPhase("environment.acquire.guards", () => Promise.all(
+          candidates.map(async (lease) => {
+            const [exportPending, shutdownProtected, neverLaunched] = await Promise.all([
+              measureRunPhase("environment.acquire.guard_export_pending", () => nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId)),
+              measureRunPhase("environment.acquire.guard_legacy_shutdown", () => legacyShutdownWorkspaceResourceProtected(db, lease)),
+              input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
+                ? measureRunPhase("environment.acquire.guard_never_launched", () => nativeSandboxNeverLaunched(db, {
+                    companyId: input.companyId, issueId: input.issueId!, currentRunId: input.heartbeatRunId!, lease,
+                  }))
+                : false,
+            ]);
+            return exportPending || shutdownProtected || neverLaunched ? null : lease;
+          }),
+        ));
+        return checked.filter((lease): lease is EnvironmentLease => lease !== null);
+      };
+      const prefetchReusableLeaseInputs =
+        storedParsed.driver === "sandbox" &&
+        storedParsed.config.reuseLease &&
+        input.heartbeatRunId !== null &&
+        (input.executionWorkspaceId !== null || input.issueId !== null) &&
+        input.agentId !== null;
+      const {
+        parsed,
+        preResolvedPlugin,
+        preResolvedSecretMetadataResult,
+        preResolvedWorkspaceMigrationResult,
+        preResolvedSettlingResult,
+        preResolvedCandidatesResult,
+      } = await measureRunPhase("environment.acquire.config", async () => {
+        const [
+          parsedResult,
+          preResolvedPluginResult,
+          secretMetadataResult,
+          workspaceMigrationResult,
+          settlingResult,
+          candidatesResult,
+        ] = await Promise.allSettled([
+          resolveEnvironmentDriverConfigForRuntime(db, input.companyId, configuredEnvironment, {
+            issueId: input.issueId,
+            heartbeatRunId: input.heartbeatRunId,
+            applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
+            onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
+          }),
+          preResolvedProviderName
+            ? resolveSandboxProviderPlugin({ provider: preResolvedProviderName })
+            : Promise.resolve(null),
+          prefetchReusableLeaseInputs
+            ? buildEnvironmentSecretMetadataForLeaseFingerprint({
+                db,
+                companyId: input.companyId,
+                environment: input.environment,
+              })
+            : Promise.resolve(undefined),
+          prefetchReusableLeaseInputs
+            ? (input.executionWorkspaceId
+                ? readNativeWorkspaceMigration(db, { companyId: input.companyId, id: input.executionWorkspaceId })
+                : Promise.resolve(null))
+            : Promise.resolve(undefined),
+          prefetchReusableLeaseInputs
+            ? waitForSettlingReusableLease(db, {
+                companyId: input.companyId,
+                environmentId: input.environment.id,
+                executionWorkspaceId: input.executionWorkspaceId,
+                issueId: input.issueId,
+                agentId: input.agentId!,
+                heartbeatRunId: input.heartbeatRunId!,
+                arbitration: input.predecessorStopArbitration,
+              })
+            : Promise.resolve(null),
+          prefetchReusableLeaseInputs
+            ? measureRunPhase("environment.acquire.candidates", () => listReusableSandboxLeaseCandidates(db, {
+                companyId: input.companyId,
+                environmentId: input.environment.id,
+                executionWorkspaceId: input.executionWorkspaceId,
+                issueId: input.issueId,
+                agentId: input.agentId!,
+                heartbeatRunId: input.heartbeatRunId!,
+                environmentsSvc,
+              }))
+            : Promise.resolve(null),
+        ]);
+        if (parsedResult.status === "rejected") throw parsedResult.reason;
+        const resolvedParsed = parsedResult.value;
+        if (
+          resolvedParsed.driver === "sandbox" &&
+          storedParsed.driver === "sandbox" &&
+          preResolvedProviderName === resolvedParsed.config.provider &&
+          preResolvedPluginResult.status === "rejected"
+        ) {
+          throw preResolvedPluginResult.reason;
+        }
+        return {
+          parsed: resolvedParsed,
+          preResolvedPlugin: preResolvedPluginResult.status === "fulfilled" ? preResolvedPluginResult.value : null,
+          preResolvedSecretMetadataResult: secretMetadataResult,
+          preResolvedWorkspaceMigrationResult: workspaceMigrationResult,
+          preResolvedSettlingResult: settlingResult,
+          preResolvedCandidatesResult: candidatesResult,
+        };
       });
       if (parsed.driver !== "sandbox" || storedParsed.driver !== "sandbox") {
         throw new Error(`Expected sandbox environment config for driver "${input.environment.driver}".`);
       }
-      let pinnedSnapshotId: string | null = null;
-      if (input.adapterType === "paperclip_runner" && !usesManagedCloudSandboxImage(configuredEnvironment, selectedTemplate.value)) {
-        pinnedSnapshotId = qualifiedSandboxSnapshotId(configuredEnvironment, input.companyId, parsed.config, selectedTemplate.value);
-        if (!pinnedSnapshotId && hasSandboxSnapshotQualification(configuredEnvironment, input.companyId)) {
-          // A saved proof goes stale whenever its snapshot, config or captured
-          // image changes, or a probe is interrupted. Re-run the same check the
-          // agent's Run test performs instead of waiting for a person to click it.
-          // Another run may have just re-qualified it; read the saved proof first.
-          const saved = await environmentService(db).getById(configuredEnvironment.id);
-          pinnedSnapshotId = saved ? qualifiedSandboxSnapshotId(saved, input.companyId, parsed.config, selectedTemplate.value) : null;
-          if (!pinnedSnapshotId) {
-            const requalified = await requalifyStaleSandboxSnapshot(saved ?? configuredEnvironment, input.companyId);
-            if (requalified.environment) {
-              pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
-            }
+      const resolveReusableCandidatesAndFingerprint = async (params: {
+        provider: string;
+        providerConfig: Record<string, unknown>;
+        providerPlugin?: {
+          id: string;
+          pluginKey: string;
+          packageName: string;
+          version: string;
+        } | null;
+      }): Promise<{
+        leaseFingerprint: ReusableSandboxLeaseFingerprint;
+        reusableCandidateLeases: EnvironmentLease[];
+      }> => {
+        const reusableScope = {
+          companyId: input.companyId,
+          environmentId: input.environment.id,
+          executionWorkspaceId: input.executionWorkspaceId,
+          issueId: input.issueId,
+          agentId: input.agentId!,
+          heartbeatRunId: input.heartbeatRunId!,
+        };
+        if (prefetchReusableLeaseInputs) {
+          if (preResolvedSecretMetadataResult.status === "rejected") throw preResolvedSecretMetadataResult.reason;
+          if (preResolvedWorkspaceMigrationResult.status === "rejected") throw preResolvedWorkspaceMigrationResult.reason;
+          if (preResolvedSettlingResult.status === "rejected") throw preResolvedSettlingResult.reason;
+          if (preResolvedCandidatesResult.status === "rejected") throw preResolvedCandidatesResult.reason;
+        }
+        const preResolvedSecretMetadata =
+          prefetchReusableLeaseInputs && preResolvedSecretMetadataResult.status === "fulfilled"
+            ? preResolvedSecretMetadataResult.value
+            : undefined;
+        const preResolvedWorkspaceMigration =
+          prefetchReusableLeaseInputs && preResolvedWorkspaceMigrationResult.status === "fulfilled"
+            ? preResolvedWorkspaceMigrationResult.value
+            : undefined;
+        const preResolvedSettling =
+          prefetchReusableLeaseInputs && preResolvedSettlingResult.status === "fulfilled"
+            ? preResolvedSettlingResult.value
+            : null;
+        const preResolvedCandidates =
+          prefetchReusableLeaseInputs && preResolvedCandidatesResult.status === "fulfilled"
+            ? preResolvedCandidatesResult.value
+            : null;
+        const [fingerprintResult, candidatesResult] = await Promise.allSettled([
+          measureRunPhase("environment.acquire.fingerprint", () => buildReusableSandboxLeaseFingerprint({
+            db,
+            companyId: input.companyId,
+            environment: input.environment,
+            executionWorkspaceId: input.executionWorkspaceId,
+            issueId: input.issueId,
+            agentId: input.agentId,
+            adapterType: input.adapterType,
+            provider: params.provider,
+            providerConfig: params.providerConfig,
+            providerPlugin: params.providerPlugin,
+            preResolvedSecretMetadata,
+            preResolvedWorkspaceMigration,
+          })),
+          (async () => {
+            // Fork (a56986a0): an arbitrated predecessor stop is passed over, and its wait shares the
+            // arbitration's deadline. Upstream: settling and candidates come from the parallel prefetch.
+            const [passOverLeaseId, candidates] = await Promise.all([
+              measureRunPhase("environment.acquire.pass_over", () => predecessorStopPassOver(db, {
+                ...reusableScope, arbitration: input.predecessorStopArbitration,
+              })),
+              preResolvedSettling !== null &&
+              !preResolvedSettling.waited &&
+              preResolvedCandidates !== null &&
+              preResolvedCandidates.length > 0
+                ? Promise.resolve(preResolvedCandidates)
+                : (preResolvedSettling !== null
+                    ? Promise.resolve(preResolvedSettling)
+                    : waitForSettlingReusableLease(db, { ...reusableScope, arbitration: input.predecessorStopArbitration })
+                  ).then(() => measureRunPhase("environment.acquire.candidates", () =>
+                    listReusableSandboxLeaseCandidates(db, { ...reusableScope, environmentsSvc }))),
+            ]);
+            return filterUnprotectedReusableCandidates(passOverLeaseId === null ? candidates : candidates.filter(lease => lease.id !== passOverLeaseId));
+          })(),
+        ]);
+        if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
+        if (candidatesResult.status === "rejected") throw candidatesResult.reason;
+        return {
+          leaseFingerprint: fingerprintResult.value,
+          reusableCandidateLeases: candidatesResult.value,
+        };
+      };
+      let pinnedSnapshotId = null as string | null; // assigned inside the step below
+      await measureRunPhase("environment.acquire.snapshot_qualification", async () => {
+        if (input.adapterType === "paperclip_runner" && !usesManagedCloudSandboxImage(configuredEnvironment, selectedTemplate.value)) {
+          pinnedSnapshotId = qualifiedSandboxSnapshotId(configuredEnvironment, input.companyId, parsed.config, selectedTemplate.value);
+          if (!pinnedSnapshotId && hasSandboxSnapshotQualification(configuredEnvironment, input.companyId)) {
+            // A saved proof goes stale whenever its snapshot, config or captured
+            // image changes, or a probe is interrupted. Re-run the same check the
+            // agent's Run test performs instead of waiting for a person to click it.
+            // Another run may have just re-qualified it; read the saved proof first.
+            const saved = await environmentService(db).getById(configuredEnvironment.id);
+            pinnedSnapshotId = saved ? qualifiedSandboxSnapshotId(saved, input.companyId, parsed.config, selectedTemplate.value) : null;
             if (!pinnedSnapshotId) {
-              throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+              const requalified = await requalifyStaleSandboxSnapshot(saved ?? configuredEnvironment, input.companyId);
+              if (requalified.environment) {
+                pinnedSnapshotId = qualifiedSandboxSnapshotId(requalified.environment, input.companyId, parsed.config, selectedTemplate.value);
+              }
+              if (!pinnedSnapshotId) {
+                throw new Error(`sandbox_snapshot_qualification_required: Paperclip could not re-check this sandbox image before starting Paperclip Runner.${requalified.reason ? ` ${requalified.reason}` : ""}`);
+              }
             }
           }
         }
-      }
+      });
       if (input.configuredEnvironment) parsed.config = { ...parsed.config, reuseLease: storedParsed.config.reuseLease, archiveOnRelease: storedParsed.config.archiveOnRelease };
       if (pinnedSnapshotId) parsed.config = { ...parsed.config, snapshot: pinnedSnapshotId };
 
       // Check if this provider should be handled by a plugin.
       if (!isBuiltinSandboxProvider(parsed.config.provider)) {
-        const pluginProvider = await resolveSandboxProviderPlugin({
-          provider: parsed.config.provider,
-        });
+        const pluginProvider =
+          preResolvedProviderName === parsed.config.provider && preResolvedPlugin !== null
+            ? preResolvedPlugin
+            : await measureRunPhase("environment.acquire.config", () =>
+                resolveSandboxProviderPlugin({ provider: parsed.config.provider }),
+              );
         if (pluginProvider.state === "missing") {
           throw new Error(
             `Sandbox provider "${parsed.config.provider}" is not registered as a built-in provider and no matching plugin is available.`,
@@ -1999,20 +2387,21 @@ function createSandboxEnvironmentDriver(
         );
         const supportsReusableLeases =
           declaredReusableLeases && capabilityIsVerified("reusableLeases", pluginVerifiedMethods);
-        const leaseFingerprint =
+        const canReuseSandboxLease =
           supportsReusableLeases &&
           parsed.config.reuseLease &&
           input.heartbeatRunId !== null &&
           (input.executionWorkspaceId !== null || input.issueId !== null) &&
-          input.agentId !== null
-            ? await buildReusableSandboxLeaseFingerprint({
-                db,
-                companyId: input.companyId,
-                environment: input.environment,
-                executionWorkspaceId: input.executionWorkspaceId,
-                issueId: input.issueId,
-                agentId: input.agentId,
-                adapterType: input.adapterType,
+          input.agentId !== null;
+        // Ad-hoc tests (heartbeatRunId === null) must never resume an existing
+        // provider lease. If they did, releasing the test lease at the end of
+        // the probe would tear down the live heartbeat run that owns it.
+        // We also filter out leases whose policy is not reuse_by_environment
+        // and whose status is not reusable so non-reusable, cleanup-pending,
+        // or terminal rows cannot be matched.
+        const { leaseFingerprint, reusableCandidateLeases } = canReuseSandboxLease
+          ? await measureRunPhase("environment.acquire.config", () =>
+              resolveReusableCandidatesAndFingerprint({
                 provider: parsed.config.provider,
                 providerConfig: providerConfigForLease,
                 providerPlugin: {
@@ -2021,56 +2410,9 @@ function createSandboxEnvironmentDriver(
                   packageName: pluginProvider.resolved.plugin.packageName,
                   version: pluginProvider.resolved.plugin.version,
                 },
-              })
-            : null;
-        // Ad-hoc tests (heartbeatRunId === null) must never resume an existing
-        // provider lease. If they did, releasing the test lease at the end of
-        // the probe would tear down the live heartbeat run that owns it.
-        // We also filter out leases whose policy is not reuse_by_environment
-        // and whose status is not reusable so non-reusable, cleanup-pending,
-        // or terminal rows cannot be matched.
-        let passOverLeaseId: string | null = null;
-        if (supportsReusableLeases && parsed.config.reuseLease && input.heartbeatRunId !== null
-          && (input.executionWorkspaceId !== null || input.issueId !== null) && input.agentId !== null) {
-          const scope = { companyId: input.companyId, environmentId: input.environment.id,
-            executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
-            heartbeatRunId: input.heartbeatRunId };
-          passOverLeaseId = await predecessorStopPassOver(db, { ...scope, arbitration: input.predecessorStopArbitration });
-          await waitForSettlingReusableLease(db, { ...scope, arbitration: input.predecessorStopArbitration });
-        }
-        const reusableCandidateLeases =
-          supportsReusableLeases &&
-          parsed.config.reuseLease &&
-          input.heartbeatRunId !== null &&
-          (input.executionWorkspaceId !== null || input.issueId !== null) &&
-          input.agentId !== null
-          ? (await environmentsSvc.listLeases(input.environment.id, {
-              reusableScope: {
-                executionWorkspaceId: input.executionWorkspaceId,
-                issueId: input.issueId,
-                agentId: input.agentId,
-                heartbeatRunId: input.heartbeatRunId,
-              },
-            }))
-              .filter((lease) =>
-                lease.leasePolicy === "reuse_by_environment" &&
-                lease.id !== passOverLeaseId &&
-                !reusableSandboxKeptAfterReplacement(lease) &&
-                reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
-                lease.executionWorkspaceId === input.executionWorkspaceId &&
-                (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
-                lease.metadata?.agentId === input.agentId,
-              )
-          : [];
-        for (let index = reusableCandidateLeases.length - 1; index >= 0; index--) {
-          // Protected allocations must stay out of both selection and obsolete cleanup.
-          if (await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId)
-            || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!)
-            || (input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
-              && await nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId,
-                currentRunId: input.heartbeatRunId, lease: reusableCandidateLeases[index]! })))
-            reusableCandidateLeases.splice(index, 1);
-        }
+              }),
+            )
+          : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[] };
         const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
           reusableSandboxLeaseScopeMatches({
             lease,
@@ -2140,14 +2482,17 @@ function createSandboxEnvironmentDriver(
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
           const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
-          const unretiredOwnerPlan = unretiredOwner ? await reusableSandboxReplacementPlan({
+          const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
+            providerConfirmedAbsent,
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
             executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
             cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
           }) : null;
+          const unretiredOwnerPlan = await planForOwner();
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
+          let confirmedAbsent = false;
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
             replacementPlan = unretiredOwnerPlan;
@@ -2168,65 +2513,68 @@ function createSandboxEnvironmentDriver(
             let retryDelayMs = RESUME_RETRY_FIRST_DELAY_MS;
             let idleStartWaitExtended = false;
             let everyResumeTimedOut = true;
-            const lastRun = await resumeLeaseLastRun(db, reusableLease);
+            const lastRun = await measureRunPhase("environment.acquire.last_run", () => resumeLeaseLastRun(db, reusableLease));
+            const reusableLeaseProviderId = reusableLease.providerLeaseId;
             let resumed: PluginEnvironmentResumeLeaseResult;
-            while (true) {
-              try {
-                resumed = await pluginWorkerManager.call(
-                  pluginProvider.resolved.plugin.id,
-                  "environmentResumeLease",
-                  {
-                    driverKey: parsed.config.provider,
-                    companyId: input.companyId,
-                    environmentId: input.environment.id,
-                    issueId: input.issueId,
-                    runId: input.heartbeatRunId ?? undefined,
-                    config: workerConfig,
-                    providerLeaseId: reusableLease.providerLeaseId,
-                    leaseMetadata: reusableLease.metadata ?? undefined,
-                    leaseStatus: reusableLease.status,
-                    lastRun,
-                  },
-                  Math.min(
-                    configuredResumeTimeoutMs,
-                    Math.max(1, resumeDeadline - Date.now()),
-                  ),
-                );
-                break;
-              } catch (error) {
-                // The provider named when it starts sandboxes again. Repeating
-                // the resume before then cannot pass, so stop at once and let
-                // the provider wait lane continue this run at that time.
-                const unavailable = readProviderUnavailableWindow(error);
-                if (unavailable) {
-                  throw new EnvironmentProviderUnavailableError({ environmentId: input.environment.id,
-                    environmentName: input.environment.name, driver: input.environment.driver, evidence: unavailable, cause: error });
-                }
-                if (!transientSandboxResumeFailure(error)) throw error;
-                if (!resumeFailureTimedOut(error)) everyResumeTimedOut = false;
-                const retryAt = Date.now() + retryDelayMs * 1.25;
-                if (retryAt >= resumeDeadline) {
-                  const waitForIdleStart = resumeDeadline < idleResumeDeadline && retryAt < idleResumeDeadline
-                    && resumeFailureTimedOut(error)
-                    && await reusableSandboxLeaseIsIdle({
-                      db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-                    });
-                  if (!waitForIdleStart) {
-                    idleStartWaitSpent = idleStartWaitExtended && everyResumeTimedOut;
-                    throw error;
+            resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
+              while (true) {
+                try {
+                  return await pluginWorkerManager.call(
+                    pluginProvider.resolved.plugin.id,
+                    "environmentResumeLease",
+                    {
+                      driverKey: parsed.config.provider,
+                      companyId: input.companyId,
+                      environmentId: input.environment.id,
+                      issueId: input.issueId,
+                      runId: input.heartbeatRunId ?? undefined,
+                      config: workerConfig,
+                      providerLeaseId: reusableLeaseProviderId,
+                      leaseMetadata: reusableLease.metadata ?? undefined,
+                      leaseStatus: reusableLease.status,
+                      lastRun,
+                    },
+                    Math.min(
+                      configuredResumeTimeoutMs,
+                      Math.max(1, resumeDeadline - Date.now()),
+                    ),
+                  );
+                } catch (error) {
+                  // The provider named when it starts sandboxes again. Repeating
+                  // the resume before then cannot pass, so stop at once and let
+                  // the provider wait lane continue this run at that time.
+                  const unavailable = readProviderUnavailableWindow(error);
+                  if (unavailable) {
+                    throw new EnvironmentProviderUnavailableError({ environmentId: input.environment.id,
+                      environmentName: input.environment.name, driver: input.environment.driver, evidence: unavailable, cause: error });
                   }
-                  resumeDeadline = idleResumeDeadline;
-                  idleStartWaitExtended = true;
+                  if (!transientSandboxResumeFailure(error)) throw error;
+                  if (!resumeFailureTimedOut(error)) everyResumeTimedOut = false;
+                  const retryAt = Date.now() + retryDelayMs * 1.25;
+                  if (retryAt >= resumeDeadline) {
+                    const waitForIdleStart = resumeDeadline < idleResumeDeadline && retryAt < idleResumeDeadline
+                      && resumeFailureTimedOut(error)
+                      && await reusableSandboxLeaseIsIdle({
+                        db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
+                      });
+                    if (!waitForIdleStart) {
+                      idleStartWaitSpent = idleStartWaitExtended && everyResumeTimedOut;
+                      throw error;
+                    }
+                    resumeDeadline = idleResumeDeadline;
+                    idleStartWaitExtended = true;
+                  }
+                  await delay(jitteredResumeRetryDelayMs(retryDelayMs));
+                  retryDelayMs = nextResumeRetryBaseDelayMs(retryDelayMs);
                 }
-                await delay(jitteredResumeRetryDelayMs(retryDelayMs));
-                retryDelayMs = nextResumeRetryBaseDelayMs(retryDelayMs);
               }
-            }
+            });
             providerLease =
               typeof resumed.providerLeaseId === "string" && resumed.providerLeaseId.length > 0
                 ? await recordSnapshotRestoredResume(reusableLease, resumed)
                 : null;
             if (!providerLease) {
+              confirmedAbsent = resumeReplyConfirmsAbsence(resumed);
               const sentinel = isRecord(resumed.metadata?.workspaceSentinel)
                 ? resumed.metadata.workspaceSentinel
                 : null;
@@ -2246,27 +2594,43 @@ function createSandboxEnvironmentDriver(
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
               executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause: error,
               providerCannotStart: idleStartWaitSpent,
+              // Fork: a failed resume cannot waive the outstanding writer's save.
+              unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
             if (!replacementPlan) {
               throw new ReusableSandboxResumeError({
                 provider: parsed.config.provider,
                 providerLeaseId: reusableLease.providerLeaseId,
+                retryNotBefore: unretiredOwner && await reusableSandboxBackupState(db, reusableLease, unretiredOwner.predecessorRunId) === "unsaved_owner"
+                  ? warmSaveDeadline(reusableLease) : null,
                 cause: error,
               });
             }
+            replacingUnretiredOwner = !!unretiredOwner;
             replacementReason = "resume_failed";
           }
           if (!providerLease && replacementReason !== "resume_failed") {
-            if (
-              input.adapterType === "paperclip_runner" &&
-              !await verifyRecoverableNativeHarnessBackup({ db, companyId: reusableLease.companyId,
-                stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId }) &&
+            // Fork: an expired reply is not authority to destroy the only
+            // copy of a newer turn, even when an older save verifies.
+            const backup = input.adapterType === "paperclip_runner"
+              ? await reusableSandboxBackupState(db, reusableLease, unretiredOwner?.predecessorRunId) : "current";
+            // The deadline can pass during the resume call. Revalidate the
+            // workspace before replacing and never destroy the unsaved disk.
+            if (backup === "unsaved_owner" && await planForOwner(confirmedAbsent) === "keep") {
+              replacementPlan = "keep";
+              replacementReason = "resume_failed";
+              replacingUnretiredOwner = true;
+            } else if (backup === "unsaved_owner" && !confirmedAbsent && replacementReason === "expired" && warmSaveDeadline(reusableLease)) {
+              // An empty answer without the provider's expiry bit proves nothing.
+              throw new ReusableSandboxResumeError({ provider: parsed.config.provider,
+                providerLeaseId: reusableLease.providerLeaseId, retryNotBefore: warmSaveDeadline(reusableLease) });
+            } else if (backup === "unsaved_owner" || (backup === "unavailable" &&
               !(process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true" && (input.warmRunnerIdleTimeoutMs ?? 0) > 0 &&
                 await import("./native-runtime/native-session-executor.js").then(({ verifyRecoverableWarmNativeCheckpoint }) =>
                   verifyRecoverableWarmNativeCheckpoint({ db, companyId: input.companyId, environmentId: input.environment.id,
                     agentId: input.agentId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
                     currentRunId: input.heartbeatRunId, leaseId: reusableLease.id, providerLeaseId: reusableLease.providerLeaseId! }))
-                  .catch(() => false))
+                  .catch(() => false)))
             ) {
               throw new RunnerHarnessBackupUnavailableError(
                 reusableLease.providerLeaseId,
@@ -2274,9 +2638,7 @@ function createSandboxEnvironmentDriver(
             }
             // A verified lease-bound backup or exact private warm source
             // authorizes replacement, not lease-end proof or promotion.
-            // Keep the existing sandbox intact when validation
-            // fails so the only recoverable provider state is not lost.
-            await destroyReusableSandboxLease({
+            if (replacementPlan !== "keep") await destroyReusableSandboxLease({
               environment: input.environment,
               lease: reusableLease,
               failureReason: replacementReason ?? "resume_failed",
@@ -2295,38 +2657,40 @@ function createSandboxEnvironmentDriver(
           timeoutMs: resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs),
         }, async identity => {
           try {
-            return await pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentAcquireLease",
-              {
-                driverKey: parsed.config.provider,
-                companyId: input.companyId,
-                environmentId: input.environment.id,
-                issueId: input.issueId,
-                config: workerConfig,
-                // Plugin SDK requires a string; ad-hoc test leases use a fresh
-                // UUID so providers that validate or persist the runId still see
-                // a well-formed identifier.
-                runId: identity.runId,
-                creationOperationId: identity.id,
-                workspaceMode: input.executionWorkspaceMode ?? undefined,
-                agentId: input.agentId ?? undefined,
-                executionWorkspaceId: input.executionWorkspaceId ?? undefined,
-                ...(input.executionWorkspaceSettings?.sandboxSize && { executionWorkspaceSettings: { sandboxSize: input.executionWorkspaceSettings.sandboxSize } }),
-                // The agent's harness for THIS run, so the plugin picks the matching
-                // runtime image (per-run adapter, mixed-harness environments).
-                // NOTE: environment-runtime.ts has TWO drivers calling
-                // environmentAcquireLease; this plugin-sandbox one is the HEARTBEAT
-                // path. Omitting adapterType here silently falls back to the
-                // environment's default adapter image (a pi agent then runs in the
-                // opencode image and the harness binary is missing at exec time).
-                adapterType: input.adapterType ?? undefined,
-                ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
-                // Forward a caller deadline so the provider configures a provider-side
-                // expiry at or before it and returns the real provider expiry.
-                ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
-                  ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
-                  : {}),
-              },
-          resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs));
+            return await measureRunPhase("environment.acquire.create_rpc", () =>
+              pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentAcquireLease",
+                {
+                  driverKey: parsed.config.provider,
+                  companyId: input.companyId,
+                  environmentId: input.environment.id,
+                  issueId: input.issueId,
+                  config: workerConfig,
+                  // Plugin SDK requires a string; ad-hoc test leases use a fresh
+                  // UUID so providers that validate or persist the runId still see
+                  // a well-formed identifier.
+                  runId: identity.runId,
+                  creationOperationId: identity.id,
+                  workspaceMode: input.executionWorkspaceMode ?? undefined,
+                  agentId: input.agentId ?? undefined,
+                  executionWorkspaceId: input.executionWorkspaceId ?? undefined,
+                  ...(input.executionWorkspaceSettings?.sandboxSize && { executionWorkspaceSettings: { sandboxSize: input.executionWorkspaceSettings.sandboxSize } }),
+                  // The agent's harness for THIS run, so the plugin picks the matching
+                  // runtime image (per-run adapter, mixed-harness environments).
+                  // NOTE: environment-runtime.ts has TWO drivers calling
+                  // environmentAcquireLease; this plugin-sandbox one is the HEARTBEAT
+                  // path. Omitting adapterType here silently falls back to the
+                  // environment's default adapter image (a pi agent then runs in the
+                  // opencode image and the harness binary is missing at exec time).
+                  adapterType: input.adapterType ?? undefined,
+                  ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
+                  // Forward a caller deadline so the provider configures a provider-side
+                  // expiry at or before it and returns the real provider expiry.
+                  ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
+                    ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
+                    : {}),
+                },
+                resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs)),
+            );
           } catch (error) {
             const cleanup = readEnvironmentCreationCleanupError(error);
             const ownsReceipt = cleanup === null || (cleanup.companyId === input.companyId &&
@@ -2378,7 +2742,11 @@ function createSandboxEnvironmentDriver(
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
             ? { handledProcessRestartKey: reusableLease.metadata.handledProcessRestartKey } : {}),
-          sandboxLeaseAcquisition: providerLease
+          // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
+          sandboxLeaseAcquisition: providerLease && reusableLease?.heartbeatRunId === input.heartbeatRunId
+              && await ownBoxStillNew(db, { companyId: input.companyId, runId: input.heartbeatRunId, leaseId: reusableLease.id })
+            ? { outcome: "created" }
+            : providerLease
             ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
             : reusableLease?.providerLeaseId
               ? {
@@ -2401,7 +2769,7 @@ function createSandboxEnvironmentDriver(
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
         };
-        const recordedLease = await environmentsSvc.acquireLease({
+        const recordedLease = await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
           creationOperationId: providerLease ? undefined : acquiredLease.metadata?.creationOperationId as string | undefined,
           companyId: input.companyId,
           environmentId: input.environment.id,
@@ -2417,6 +2785,11 @@ function createSandboxEnvironmentDriver(
             acquiredLease.expiresAt ? new Date(acquiredLease.expiresAt) : undefined,
           ),
           metadata: pluginLeaseMetadata,
+          markReplacedSandbox: replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId
+            ? (tx, replacementLeaseId) => (replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
+                db: tx, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
+              })
+            : undefined,
           reusesReusableLeaseId:
             providerLease &&
             reusableLease?.heartbeatRunId === input.heartbeatRunId
@@ -2427,26 +2800,11 @@ function createSandboxEnvironmentDriver(
             reusableLease?.heartbeatRunId !== input.heartbeatRunId
               ? reusableLease?.id
               : null,
-        });
+        }));
         // The successor took the sandbox under a new lease id and the old row was
         // expired with no release RPC, so nothing else drops the old entry.
         if (providerLease && reusableLease && recordedLease.id !== reusableLease.id) {
           runExecParentByLeaseId.delete(reusableLease.id);
-        }
-        // Retire the unresumable sandbox only once its replacement, which
-        // carries the harness backup, is recorded. A failed creation or a
-        // restart before this point leaves it eligible for the next attempt.
-        if (replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId) {
-          if (replacementPlan === "keep") {
-            await keepReplacedReusableSandboxLease({
-              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-              replacementLeaseId: recordedLease.id,
-            });
-          } else {
-            await retireReplacedReusableSandboxLease({
-              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-            });
-          }
         }
         return recordedLease;
       }
@@ -2464,66 +2822,20 @@ function createSandboxEnvironmentDriver(
           supportsReusableLeases: builtinSandboxProvider?.supportsReusableLeases,
         }).reusableLeases === true;
       const providerConfigForLease = sandboxConfigForLeaseMetadata(parsed.config);
-      const leaseFingerprint =
+      const canReuseBuiltinSandboxLease =
         supportsReusableLeases &&
         parsed.config.reuseLease &&
         input.heartbeatRunId !== null &&
         (input.executionWorkspaceId !== null || input.issueId !== null) &&
-        input.agentId !== null
-          ? await buildReusableSandboxLeaseFingerprint({
-              db,
-              companyId: input.companyId,
-              environment: input.environment,
-              executionWorkspaceId: input.executionWorkspaceId,
-              issueId: input.issueId,
-              agentId: input.agentId,
-              adapterType: input.adapterType,
+        input.agentId !== null;
+      const { leaseFingerprint, reusableCandidateLeases } = canReuseBuiltinSandboxLease
+        ? await measureRunPhase("environment.acquire.config", () =>
+            resolveReusableCandidatesAndFingerprint({
               provider: parsed.config.provider,
               providerConfig: providerConfigForLease,
-            })
-          : null;
-      let passOverLeaseId: string | null = null;
-      if (supportsReusableLeases && parsed.config.reuseLease && input.heartbeatRunId !== null
-        && (input.executionWorkspaceId !== null || input.issueId !== null) && input.agentId !== null) {
-        const scope = { companyId: input.companyId, environmentId: input.environment.id,
-          executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
-          heartbeatRunId: input.heartbeatRunId };
-        passOverLeaseId = await predecessorStopPassOver(db, { ...scope, arbitration: input.predecessorStopArbitration });
-        await waitForSettlingReusableLease(db, { ...scope, arbitration: input.predecessorStopArbitration });
-      }
-      const reusableCandidateLeases =
-        supportsReusableLeases &&
-        parsed.config.reuseLease &&
-        input.heartbeatRunId !== null &&
-        (input.executionWorkspaceId !== null || input.issueId !== null) &&
-        input.agentId !== null
-          ? (await environmentsSvc.listLeases(input.environment.id, {
-              reusableScope: {
-                executionWorkspaceId: input.executionWorkspaceId,
-                issueId: input.issueId,
-                agentId: input.agentId,
-                heartbeatRunId: input.heartbeatRunId,
-              },
-            }))
-              .filter((lease) =>
-                lease.leasePolicy === "reuse_by_environment" &&
-                lease.id !== passOverLeaseId &&
-                !reusableSandboxKeptAfterReplacement(lease) &&
-                reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
-                lease.executionWorkspaceId === input.executionWorkspaceId &&
-                (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
-                lease.metadata?.agentId === input.agentId,
-              )
-          : [];
-      for (let index = reusableCandidateLeases.length - 1; index >= 0; index--) {
-        // Protected allocations must stay out of both selection and obsolete cleanup.
-        if (await nativeWorkspaceExportPendingForResource(db, reusableCandidateLeases[index]!, input.heartbeatRunId)
-          || await legacyShutdownWorkspaceResourceProtected(db, reusableCandidateLeases[index]!)
-          || (input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
-            && await nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId,
-              currentRunId: input.heartbeatRunId, lease: reusableCandidateLeases[index]! })))
-          reusableCandidateLeases.splice(index, 1);
-      }
+            }),
+          )
+        : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[] };
       const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
         reusableSandboxLeaseScopeMatches({
           lease,
@@ -3306,6 +3618,11 @@ function createSandboxEnvironmentDriver(
       const sanitizedConfig = stripSandboxProviderEnvelope(
         config as SandboxEnvironmentConfig,
       );
+      const currentRunId =
+        readString(input.runId) ??
+        readString(input.lease.heartbeatRunId) ??
+        runnerIngressRunIdFromPath(input.path);
+      const leaseMetadata = runnerIngressLeaseMetadata(input.lease.metadata, currentRunId);
       const acquire = async (): Promise<RunnerIngressEndpoint> => {
         const result = await pluginWorkerManager.call(
           pluginId,
@@ -3318,11 +3635,12 @@ function createSandboxEnvironmentDriver(
             config: sanitizedConfig,
             lease: {
               providerLeaseId: input.lease.providerLeaseId,
-              metadata: input.lease.metadata ?? undefined,
+              metadata: leaseMetadata,
               expiresAt: input.lease.expiresAt?.toISOString() ?? null,
             },
             port: input.port,
             path: input.path,
+            ...(currentRunId ? { runId: currentRunId } : {}),
           },
           resolvePluginSandboxRpcTimeoutMs(sanitizedConfig),
         );
@@ -3379,6 +3697,7 @@ function createSandboxEnvironmentDriver(
         environment: input.environment,
         lease: input.lease,
         failureReason: input.failureReason ?? "lease_destroyed",
+        ownedCleanupAttemptId: input.ownedCleanupAttemptId,
       });
     },
   };
@@ -3579,8 +3898,34 @@ function createSandboxEnvironmentDriver(
     environment: Environment;
     lease: EnvironmentLease;
     failureReason: string;
+    ownedCleanupAttemptId?: string;
+    /** Fork: this call is made by whileReplacedSandboxUnused. */
+    unused?: true;
   }): Promise<EnvironmentLease | null> {
-    if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
+    // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
+    const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id)));
+    if (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored))) {
+      // Fork: only a retired predecessor's own outstanding cleanup may finish.
+      // A kept box, a completed stop or a stale claim never authorizes a destroy.
+      const attempt = input.ownedCleanupAttemptId;
+      if (!attempt || input.lease.status !== "pending_cleanup" || input.lease.metadata?.pendingCleanupAttemptId !== attempt) return null;
+      const [owned] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id),
+        eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.environmentId, input.environment.id),
+        sql`${environmentLeases.provider} = ${input.lease.provider} and ${environmentLeases.providerLeaseId} = ${input.lease.providerLeaseId}`,
+        sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire'`,
+        sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+          then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > extract(epoch from clock_timestamp()) * 1000
+          else false end`,
+        sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`,
+        sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+        sql`not (${environmentLeases.metadata} ? 'sandboxStopAndRetain')`,
+        sql`not ${replacedSandboxInUseSql()}`));
+      if (!owned) return null;
+      // Fork: another lease or the box's own run can begin to use it even now. Ask under the lock that a new lease takes.
+      if (!input.unused) return (await whileReplacedSandboxUnused(db, input.lease, () => destroyReusableSandboxLease({ ...input, unused: true })))?.result ?? null;
+    }
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
@@ -3721,6 +4066,34 @@ function readString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function runnerIngressRunIdFromPath(path: string): string | null {
+  const match = /^\/api\/runner\/v1\/connect\/([^/?#]+)$/.exec(path);
+  if (!match?.[1]) return null;
+  try {
+    const decoded = decodeURIComponent(match[1]);
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function runnerIngressLeaseMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+  runId: string | null,
+): Record<string, unknown> | undefined {
+  if (!metadata) return undefined;
+  if (!Object.hasOwn(metadata, "runLeaseRenewal")) return metadata;
+  const renewal = metadata.runLeaseRenewal;
+  const renewalRunId = renewal && typeof renewal === "object" && !Array.isArray(renewal)
+    ? readString((renewal as { runId?: unknown }).runId)
+    : null;
+  // A provider minting an ingress credential must never key it on a predecessor
+  // run's renewal record. Keep a renewal that names this run; drop a stale one.
+  if (runId !== null && renewalRunId === runId) return metadata;
+  const { runLeaseRenewal: _staleRenewal, ...rest } = metadata;
+  return rest;
+}
+
 /**
  * A failed sandbox creation belongs to the plugin that started it. Two plugins
  * can declare the same provider key, so the cleanup readiness probe and the
@@ -3767,6 +4140,119 @@ function dropInternalPluginSandboxConfigKeys(
     sanitized[key] = value;
   }
   return sanitized;
+}
+
+const PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS = 15_000;
+const MAX_PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_ENTRIES = 256;
+const PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES = new Set<unknown>([
+  environments,
+  environmentCustomImageTemplates,
+  plugins,
+]);
+
+type CachedPluginSandboxRuntimeConfigEntry = {
+  companyId: string;
+  leaseId: string;
+  secretWrites: number;
+  config: Record<string, unknown>;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type PluginSandboxRuntimeConfigCacheState = {
+  version: number;
+  entries: Map<string, CachedPluginSandboxRuntimeConfigEntry>;
+};
+
+let globalPluginSandboxRuntimeConfigPeerEpoch = 0;
+const pluginSandboxRuntimeConfigCaches = new WeakMap<object, PluginSandboxRuntimeConfigCacheState>();
+const hookedPluginSandboxRuntimeConfigDbs = new WeakSet<object>();
+
+cacheInvalidationBus.subscribe(
+  "company_secrets",
+  () => {
+    globalPluginSandboxRuntimeConfigPeerEpoch += 1;
+  },
+  { includeLocal: true },
+);
+
+function invalidatePluginSandboxRuntimeConfigCacheState(
+  cache: PluginSandboxRuntimeConfigCacheState,
+  companyId?: string,
+): void {
+  cache.version += 1;
+  if (!companyId) {
+    cache.entries.clear();
+    return;
+  }
+  for (const [key, entry] of cache.entries) {
+    if (entry.companyId === companyId) cache.entries.delete(key);
+  }
+}
+
+function getPluginSandboxRuntimeConfigCache(db: Db): PluginSandboxRuntimeConfigCacheState | null {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
+  try {
+    if (!Object.isExtensible(db)) return null;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return null;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return null;
+    const candidate = db as unknown as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return null;
+    }
+  } catch {
+    return null;
+  }
+  let cache = pluginSandboxRuntimeConfigCaches.get(db);
+  if (!cache) {
+    cache = { version: 0, entries: new Map() };
+    pluginSandboxRuntimeConfigCaches.set(db, cache);
+    const cacheRef = cache;
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES,
+      hookedDbs: hookedPluginSandboxRuntimeConfigDbs,
+      onSettled: (hint) => {
+        invalidatePluginSandboxRuntimeConfigCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
+  }
+  return cache;
+}
+
+function stableJsonForCacheKey(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJsonForCacheKey).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys
+    .filter((k) => record[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${stableJsonForCacheKey(record[k])}`)
+    .join(",")}}`;
+}
+
+function buildPluginSandboxRuntimeConfigCacheKey(input: {
+  companyId: string;
+  environment: Pick<Environment, "id" | "driver" | "config">;
+  lease: EnvironmentLease;
+  provider: string;
+}): string {
+  const metadata = input.lease.metadata;
+  const metadataProvider = typeof metadata?.provider === "string" ? metadata.provider : null;
+  if (metadata && metadataProvider === input.provider) {
+    const relevant: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(metadata)) {
+      if (value === undefined || INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS.has(key)) continue;
+      relevant[key] = value;
+    }
+    return `meta\0${input.companyId}\0${input.lease.id}\0${input.environment.id}\0${input.provider}\0${stableJsonForCacheKey(relevant)}`;
+  }
+  return `env\0${input.companyId}\0${input.lease.id}\0${input.environment.id}\0${input.provider}\0${input.environment.driver}\0${stableJsonForCacheKey(input.environment.config)}`;
 }
 
 function sandboxConfigForLeaseMetadata(config: SandboxEnvironmentConfig): Record<string, unknown> {
@@ -3904,6 +4390,18 @@ function createPluginEnvironmentDriver(
       }).where(and(scope, inArray(environmentLeases.status, ["active", "retained"]), selectedLeaseStateSql(selected),
         eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId!))),
       { companyId: input.lease.companyId, runId: input.lease.heartbeatRunId ?? undefined });
+      const diagnostic = (error as { cleanupDiagnostic?: Record<string, unknown> } | null)?.cleanupDiagnostic;
+      const diagnosticReason = typeof diagnostic?.reason === "string" ? diagnostic.reason : null;
+      if (
+        !(error instanceof PluginRunnerTaskCleanupPendingError) &&
+        input.lease.metadata?.runnerTaskLease === true &&
+        (!diagnosticReason || isRetryablePluginTaskCleanupReason(diagnosticReason))
+      ) {
+        throw new PluginRunnerTaskCleanupPendingError({
+          message: error instanceof Error ? error.message : String(error),
+          cleanupDiagnostic: diagnostic ?? { reason: "release_cleanup_failed" },
+        });
+      }
       throw error;
     }
     return await environmentsSvc.releaseLease(input.lease.id, input.status, {
@@ -3921,45 +4419,101 @@ function createPluginEnvironmentDriver(
       if (parsed.driver !== "plugin") {
         throw new Error(`Expected plugin environment config for driver "${input.environment.driver}".`);
       }
-      const { plugin, driver } = await resolvePluginDriver(parsed.config);
+      const mayCheckActiveReplay =
+        input.adapterType === "paperclip_runner" && Boolean(input.heartbeatRunId) && input.purpose !== "login";
+      const mayWarmResume =
+        input.adapterType === "paperclip_runner" &&
+        parsed.config.runnerLifecycleMode === "warm" &&
+        Boolean(input.issueId) &&
+        Boolean(input.agentId) &&
+        Boolean(input.heartbeatRunId);
+      const mayHoldRetainedTask = mayWarmResume || Boolean(input.newRunHarness && input.issueId && input.agentId);
+      const mayHavePriorIssueTask = mayHoldRetainedTask ||
+        Boolean(input.adapterType === "paperclip_runner" && input.issueId && input.agentId && input.purpose !== "login");
+      const { plugin, driver, rawActive, rawCandidates } = await measureRunPhase("environment.acquire.config", async () => {
+        const [driverResult, activeResult, candidatesResult] = await Promise.allSettled([
+          resolvePluginDriver(parsed.config),
+          mayCheckActiveReplay
+            ? db.select().from(environmentLeases).where(and(
+                eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
+                eq(environmentLeases.heartbeatRunId, input.heartbeatRunId!), eq(environmentLeases.status, "active"),
+              )).limit(2)
+            : Promise.resolve([]),
+          mayHavePriorIssueTask
+            ? db.select().from(environmentLeases).where(and(
+                eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
+                inArray(environmentLeases.status, ["retained", "pending_cleanup"]), eq(environmentLeases.issueId, input.issueId!),
+                sql`${environmentLeases.executionWorkspaceId} IS NOT DISTINCT FROM ${input.executionWorkspaceId ?? null}::uuid`,
+                sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId!}`,
+                sql`${environmentLeases.metadata}->>'driverKey' = ${parsed.config.driverKey}`,
+                sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
+              ))
+            : Promise.resolve([]),
+        ]);
+        if (driverResult.status === "rejected") throw driverResult.reason;
+        if (activeResult.status === "rejected") throw activeResult.reason;
+        if (candidatesResult.status === "rejected") throw candidatesResult.reason;
+        return {
+          ...driverResult.value,
+          rawActive: activeResult.value,
+          rawCandidates: candidatesResult.value,
+        };
+      });
       const rpcTimeoutMs = resolvePluginSandboxRpcTimeoutMs(
         parsed.config.driverConfig,
         driver.defaultAcquireTimeoutMs,
       );
       const timeoutOverride: [number?] = rpcTimeoutMs === undefined ? [] : [rpcTimeoutMs];
-      const warm = input.adapterType === "paperclip_runner" && parsed.config.runnerLifecycleMode === "warm" &&
-        driver.warmTaskVersion === 1 && !!input.issueId && !!input.agentId && !!input.heartbeatRunId &&
+      const perTurnHarness = Boolean(input.newRunHarness) && !warmHarnessesForTaskDriver(driver).includes(input.newRunHarness!);
+      const warm = mayWarmResume && !perTurnHarness &&
+        driver.warmTaskVersion === 1 &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
-      const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
+      const lifecyclePolicy = warm
+        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
+        : { mode: "per_turn", idleTimeoutMs: null };
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
-      if (driver.sessionHandoffVersion === 1 && input.adapterType === "paperclip_runner" && input.heartbeatRunId && input.purpose !== "login") {
-        // The run lease already records the placement to replay after a lost preparation reply.
-        const active = await db.select().from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
-          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId), eq(environmentLeases.status, "active"),
-        )).limit(2);
-        if (active.length > 0) {
-          const lease = active[0]!;
-          if (active.length !== 1 || !lease.providerLeaseId || lease.releasedAt || lease.cleanupStatus ||
-              lease.expiresAt && lease.expiresAt.getTime() <= Date.now() ||
-              lease.issueId !== input.issueId || lease.executionWorkspaceId !== (input.executionWorkspaceId ?? null) ||
-              lease.metadata?.runnerTaskLease !== true || lease.metadata?.runnerTaskRetiring === true ||
-              lease.metadata?.pluginId !== plugin.id || lease.metadata?.driverKey !== parsed.config.driverKey ||
-              lease.metadata?.runnerTaskFingerprint !== fingerprint) throw new Error("Active plugin task placement changed");
-          return toEnvironmentLeaseSnapshot(lease);
+      const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
+      const active = checkActiveReplay ? rawActive : [];
+      const pendingCleanup = rawCandidates.filter(
+        (lease) => lease.status === "pending_cleanup" && lease.metadata?.pluginId === plugin.id,
+      );
+      if (pendingCleanup.length > 0) {
+        // Never allocate a replacement plugin Runner task while a prior lease
+        // for the same task scope is still in pending_cleanup.
+        const diagnostic = (pendingCleanup[0]!.metadata?.runnerTaskCleanupDiagnostic ?? {
+          reason: pendingCleanup[0]!.failureReason ?? "pending_cleanup",
+        }) as Record<string, unknown>;
+        const reason = typeof diagnostic.reason === "string" ? diagnostic.reason : "pending_cleanup";
+        const message = "Plugin Runner termination is unconfirmed; the saved lease requires cleanup";
+        if (isRetryablePluginTaskCleanupReason(reason)) {
+          throw new PluginRunnerTaskCleanupPendingError({
+            message,
+            cleanupDiagnostic: diagnostic,
+          });
         }
+        throw Object.assign(new Error(message), { cleanupDiagnostic: diagnostic });
       }
-      const candidates = warm ? await db.select().from(environmentLeases).where(and(
-        eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, input.environment.id),
-        eq(environmentLeases.status, "retained"), eq(environmentLeases.issueId, input.issueId!),
-        sql`${environmentLeases.executionWorkspaceId} IS NOT DISTINCT FROM ${input.executionWorkspaceId ?? null}::uuid`,
-        sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId!}`,
-        sql`${environmentLeases.metadata}->>'pluginId' = ${plugin.id}`,
-        sql`${environmentLeases.metadata}->>'driverKey' = ${parsed.config.driverKey}`,
-        sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
-      )) : [];
-      if (candidates.length > 1) throw new Error("Ambiguous retained plugin task ownership");
-      const previous = candidates[0];
+      const candidates = warm || perTurnHarness
+        ? rawCandidates.filter((lease) => lease.status === "retained" && lease.metadata?.pluginId === plugin.id)
+        : [];
+      if (checkActiveReplay && active.length > 0) {
+        const lease = active[0]!;
+        if (active.length !== 1 || !lease.providerLeaseId || lease.releasedAt || lease.cleanupStatus ||
+            lease.expiresAt && lease.expiresAt.getTime() <= Date.now() ||
+            lease.issueId !== input.issueId || lease.executionWorkspaceId !== (input.executionWorkspaceId ?? null) ||
+            lease.metadata?.runnerTaskLease !== true || lease.metadata?.runnerTaskRetiring === true ||
+            lease.metadata?.pluginId !== plugin.id || lease.metadata?.driverKey !== parsed.config.driverKey ||
+            lease.metadata?.runnerTaskFingerprint !== fingerprint) throw new Error("Active plugin task placement changed");
+        return toEnvironmentLeaseSnapshot(lease);
+      }
+      if (perTurnHarness) {
+        // A task kept warm before its harness became per-turn here must stop first;
+        // the next run resumes its saved session or hands the conversation over.
+        for (const retained of candidates) {
+          await this.releaseRunLease({ environment: input.environment, lease: toEnvironmentLeaseSnapshot(retained), status: "released" });
+        }
+      } else if (candidates.length > 1) throw new Error("Ambiguous retained plugin task ownership");
+      const previous = perTurnHarness ? undefined : candidates[0];
       const previousSessionId = (previous?.metadata?.runnerTaskIdentity as { sessionId?: unknown } | undefined)?.sessionId;
       const previousAccountIdentity = previous?.metadata?.runnerTaskAccountIdentity;
       const freshPortableSession = driver.sessionHandoffVersion === 1 && input.runnerTaskResumeSessionId !== undefined &&
@@ -3976,11 +4530,14 @@ function createPluginEnvironmentDriver(
         await this.releaseRunLease({environment:input.environment,lease:toEnvironmentLeaseSnapshot(previous),status:"released"});
       } else if (!handoffPrevious && previous?.providerLeaseId) {
         // Resume only inspects the exact computer; an unavailable reply must not create a replacement.
-        resumed = await workerManager.call(plugin.id, "environmentResumeLease", {
-          driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
-          issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
-          providerLeaseId: previous.providerLeaseId, leaseMetadata: previous.metadata ?? undefined,
-        });
+        const previousProviderLeaseId = previous.providerLeaseId;
+        resumed = await measureRunPhase("environment.acquire.resume_rpc", () =>
+          workerManager.call(plugin.id, "environmentResumeLease", {
+            driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
+            issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
+            providerLeaseId: previousProviderLeaseId, leaseMetadata: previous.metadata ?? undefined,
+          }),
+        );
         if (!resumed?.providerLeaseId) {
           await releasePluginRunLease({ environment: input.environment, lease: toEnvironmentLeaseSnapshot(previous), status: "released" }, true);
           resumed = undefined;
@@ -3995,7 +4552,7 @@ function createPluginEnvironmentDriver(
           ? `${fingerprint}:${input.executionWorkspaceId}` : fingerprint,
         metadata: { driver: "plugin", pluginId: plugin.id, pluginKey: parsed.config.pluginKey, driverKey: parsed.config.driverKey,
           ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}) },
-      }, identity => workerManager.call(plugin.id, "environmentAcquireLease", {
+      }, identity => measureRunPhase("environment.acquire.create_rpc", () => workerManager.call(plugin.id, "environmentAcquireLease", {
         driverKey: parsed.config.driverKey,
         companyId: input.companyId,
         environmentId: input.environment.id,
@@ -4015,9 +4572,9 @@ function createPluginEnvironmentDriver(
         ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
           ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
           : {}),
-      } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride));
+      } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride)));
 
-      return await environmentsSvc.acquireLease({
+      return await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
         creationOperationId: resumed ? undefined : providerLease.metadata?.creationOperationId as string | undefined,
         companyId: input.companyId,
         environmentId: input.environment.id,
@@ -4030,7 +4587,9 @@ function createPluginEnvironmentDriver(
         providerLeaseId: providerLease.providerLeaseId,
         expiresAt: providerAttestedLeaseExpiry(input.requestedExpiresAt, parseExpiresAt(providerLease.expiresAt)),
         metadata: {
-          ...(resumed && previous ? { ...previous.metadata, runnerTaskReused: true, runnerTaskPreviousLeaseId: previous.id } : {}),
+          ...(resumed && previous
+            ? { ...withoutPortableTaskHandoff(previous.metadata), runnerTaskReused: true, runnerTaskPreviousLeaseId: previous.id }
+            : {}),
           runnerTaskLifecyclePolicy: lifecyclePolicy, runnerTaskFingerprint: fingerprint,
           runnerTaskRequestedExpiresAt:requestedExpiresAtParam(input.requestedExpiresAt) ?? null,
           ...(warm ? {runnerTaskProjectIds:[...input.runnerTaskProjectIds ?? []]} : {}),remoteCwd:".",
@@ -4046,7 +4605,7 @@ function createPluginEnvironmentDriver(
           pluginKey: parsed.config.pluginKey,
           driverKey: parsed.config.driverKey,
         },
-      });
+      }));
     },
 
     releaseRunLease(input) {
@@ -4270,20 +4829,30 @@ async function runStopRequested(db: Db, runId: string): Promise<boolean> {
  * a check for sessions without a newer backup still finds it.
  */
 export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
-  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">): Promise<boolean> {
+  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">,
+  // Fork: also ask about the runs that held the sandbox before this lease. Only for a destroy: the expiry waits for a save.
+  options: { earlierRuns?: boolean } = {}): Promise<boolean> {
   const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
   const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
-  if (!run?.startedAt || run.runtimeMode !== "native") return false;
+  // Fork: the row says 'legacy' until the run's preparation has chosen its runtime. Before a destroy, such a run counts as
+  // one that did nothing in the sandbox, and the runs before it are asked.
+  const ownStart = run?.runtimeMode === "native" ? run.startedAt : null;
+  if (!ownStart && !options.earlierRuns) return false;
   // The provider confirmed the sandbox is gone: there is nothing left to keep.
   const termination = lease.metadata?.remoteExecutionTermination;
   if (isRecord(termination) && termination.state === "destroyed") return false;
-  if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) return false;
+  let startedAt = ownStart;
+  if (!startedAt || await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) {
+    // Fork: this run did nothing in the sandbox. The last one before it that did can have left its last turn there.
+    startedAt = options.earlierRuns ? await lastRunnerStartInSandbox(db, lease) : null;
+    if (!startedAt) return false;
+  }
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-  return !(Number.isFinite(completedAt) && completedAt >= run.startedAt.getTime());
+  return !(Number.isFinite(completedAt) && completedAt >= startedAt.getTime());
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
@@ -4292,7 +4861,8 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   // Decide on the current row: a warm close just before this destroy may have stamped a backup.
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
-  if (!row || !(await warmSessionBackupOwed(db, row))) return false;
+  // Fork: a replaced sandbox is kept, stopped, also when its last save is older than its last turn.
+  if (!row || !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
@@ -4318,6 +4888,7 @@ export function environmentRuntimeService(
     orphanCleanupSpoolDir?: string;
   } = {},
 ) {
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
   const environmentsSvc = environmentService(db);
   let orphanRecoveryFlush: Promise<{ recovered: number; pending: number }> | null = null;
   const drivers = new Map<string, EnvironmentRuntimeDriver>();
@@ -4326,7 +4897,7 @@ export function environmentRuntimeService(
     createLocalEnvironmentDriver(db),
     createSshEnvironmentDriver(db),
     createSandboxEnvironmentDriver(db, {
-      pluginWorkerManager: options.pluginWorkerManager,
+      pluginWorkerManager,
       readOnlyInspection: options.readOnlyInspection,
       pluginWorkerReadyTimeoutMs: options.pluginWorkerReadyTimeoutMs,
       pluginWorkerReadyPollMs: options.pluginWorkerReadyPollMs,
@@ -4335,8 +4906,8 @@ export function environmentRuntimeService(
       orphanCleanupSpool: options.orphanCleanupSpool,
       orphanCleanupSpoolDir: options.orphanCleanupSpoolDir,
     }),
-    ...(options.pluginWorkerManager
-      ? [createPluginEnvironmentDriver(db, options.pluginWorkerManager)]
+    ...(pluginWorkerManager
+      ? [createPluginEnvironmentDriver(db, pluginWorkerManager)]
       : []),
   ];
 
@@ -4506,6 +5077,7 @@ export function environmentRuntimeService(
         environment: input.environment,
         lease,
         failureReason: input.failureReason,
+        ownedCleanupAttemptId: attemptId,
       });
       return released ?? (input.runId ? null : lease);
     } catch (error) {
@@ -4558,14 +5130,14 @@ export function environmentRuntimeService(
     },
 
     async supportsTasks(input: { lease: EnvironmentLease }) {
-      return options.pluginWorkerManager
-        ? pluginEnvironmentSupportsTasks(db, options.pluginWorkerManager, input.lease) : false;
+      return pluginWorkerManager
+        ? pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease) : false;
     },
 
     /** Dispatch plugin-provided Runner execution, including resource preparation and task lifecycle. */
     async task(input: Parameters<typeof executeEnvironmentTask>[2]) {
-      if (!options.pluginWorkerManager) throw new Error("Plugin-provided Runner execution worker manager unavailable");
-      return executeEnvironmentTask(db, options.pluginWorkerManager, input);
+      if (!pluginWorkerManager) throw new Error("Plugin-provided Runner execution worker manager unavailable");
+      return executeEnvironmentTask(db, pluginWorkerManager, input);
     },
 
     async acquireRunLease(input: {
@@ -4586,6 +5158,8 @@ export function environmentRuntimeService(
       replacementWorkspaceCreation?: string;
       /** The agent's adapter type for this run (mixed-harness environments). */
       adapterType?: string | null;
+      /** See {@link EnvironmentDriverAcquireInput.newRunHarness}. */
+      newRunHarness?: string;
       resolveSnapshotIdentity?: boolean;
       /**
        * Force applying the active custom-image template even for ad-hoc (no
@@ -4636,6 +5210,7 @@ export function environmentRuntimeService(
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
+        newRunHarness: input.newRunHarness,
         resolveSnapshotIdentity: input.resolveSnapshotIdentity,
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         requestedExpiresAt: input.requestedExpiresAt ?? null,
@@ -4782,13 +5357,20 @@ export function environmentRuntimeService(
                 && nativeSessionCleanupBlock({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }) === "pending"
                 && nativeSessionCleanupRemoteScopes({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }).includes(leaseScope!);
               let owed = readWarmCloseOwed(leaseRow);
+              // A peer has no local session to inspect. Its empty registry is not proof the owner finished.
+              if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId()
+                && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) continue;
+              const borrowedClose = borrowed && executor.warmNativeSessionHeldOnSandbox({
+                environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
+              });
               if (!owed && (runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId }))) {
                 // Before the close starts, record on this exact lease, as read, that its close
                 // is owed: the next run of this task waits for this sandbox (and resumes it)
                 // while the close runs, is busy or is retried. Its row is the stop's snapshot.
-                owed = { leaseId: leaseRow.id, since: new Date().toISOString(), failedCloses: 0 };
-                const [marked] = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+                owed = { leaseId: leaseRow.id, since: new Date().toISOString(), failedCloses: 0,
+                  ...(borrowedClose ? { borrowedCloseBootId: currentControllerBootId() } : {}) };
+                const mark = (tx: Db) => tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                   || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: owed })}::jsonb`, updatedAt: new Date() })
                   .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId),
                     eq(environmentLeases.status, "active"),
@@ -4796,6 +5378,8 @@ export function environmentRuntimeService(
                     sql`${environmentLeases.providerLeaseId} is not distinct from ${leaseRow.providerLeaseId}`,
                     sql`${environmentLeases.metadata} is not distinct from ${leaseRow.metadata === null ? null : JSON.stringify(leaseRow.metadata)}::jsonb`))
                   .returning();
+                const [marked] = await (borrowedClose ? writeEnvironmentCleanup(db, mark,
+                  { companyId: leaseRow.companyId, runId: heartbeatRunId, leaseId: leaseRow.id }) : mark(db));
                 if (!marked) {
                   logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId },
                     "lease changed before its warm close was marked owed; a later release pass retries it");
@@ -4815,13 +5399,13 @@ export function environmentRuntimeService(
               // A busy or failed close keeps the lease for the deferred release retry, for at
               // most WARM_CLOSE_HOLD_MS from the mark (never renewed); then the sandbox is
               // stopped and kept, never destroyed: the session stays on its disk and its close
-              // failures stay on the run. A person's Stop is never held: a busy session there is
-              // work the Stop contains, and a failed or pending close is what the stop contains,
-              // so the sandbox is stopped and kept at once.
+              // failures stay on the run. Stop contains the cancelled run's own session immediately.
+              // A cancelled borrower (including a stopped preparation) cannot cut short another
+              // owner's save on the same sandbox. That close keeps the original, bounded hold.
               const closeFailed = warmSessions.failed > 0 || runnerCleanupPending();
               const failedCloses = (owed?.failedCloses ?? 0) + (closeFailed ? 1 : 0);
               const holdLeft = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS - Date.now() : 0;
-              const stopRequested = (warmSessions.busy > 0 || closeFailed) && await runStopRequested(db, heartbeatRunId);
+              const stopRequested = (warmSessions.busy > 0 || closeFailed) && !borrowedClose && await runStopRequested(db, heartbeatRunId);
               // Counts only: a close failure's text can carry paths or provider output.
               const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
                 runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
@@ -4875,7 +5459,7 @@ export function environmentRuntimeService(
             continue;
           }
           if (!environment) {
-            if (leaseSnapshot.metadata?.driver === "plugin" && options.pluginWorkerManager) {
+            if (leaseSnapshot.metadata?.driver === "plugin" && pluginWorkerManager) {
               const receipt = await requireDriverKey("plugin").retryPendingSandboxTeardown!({ environment: null, lease: leaseSnapshot });
               await environmentsSvc.releaseLease(leaseSnapshot.id, status, { cleanupStatus: "success",
                 remoteExecutionTermination: remoteTerminationReceipt(leaseSnapshot, receipt),
@@ -5025,6 +5609,13 @@ export function environmentRuntimeService(
           `Environment driver "${driver.driver}" does not support orphan sandbox teardown.`,
         );
       }
+      // Fork: a replaced sandbox is not stopped under its own run, when that goes on in it, nor under a new lease.
+      const stop = input.lease.metadata?.sandboxStopAndRetain as { priorStop?: unknown } | undefined;
+      if (stop && !stop.priorStop && !hasNativeWorkspaceExportResume(input.lease) && reusableSandboxRetired(input.lease)) {
+        const stopped = await whileReplacedSandboxUnused(db, input.lease, () => driver.retryPendingSandboxTeardown!(input));
+        if (!stopped) throw new Error("Replaced sandbox is in use again; it is not stopped now.");
+        return stopped.result;
+      }
       return await driver.retryPendingSandboxTeardown(input);
     },
 
@@ -5137,15 +5728,15 @@ export function environmentRuntimeService(
         await recoverSandboxCreations(db, async operation => {
           const allocationCreation = recoverablePluginCreation(operation);
           if (!operation.pluginId || (operation.metadata.sandboxProviderPlugin !== true && !allocationCreation)) return null;
-          if (!options.pluginWorkerManager) throw new Error("Sandbox creation recovery worker is unavailable");
+          if (!pluginWorkerManager) throw new Error("Sandbox creation recovery worker is unavailable");
           const plugin = await pluginRegistryService(db).getById(operation.pluginId);
           const driver = plugin?.manifestJson.environmentDrivers?.find(value => value.driverKey === operation.driverKey);
           if (driver?.creationOperationVersion !== 1) return null;
-          if (!options.pluginWorkerManager.isRunning(operation.pluginId) ||
-            !options.pluginWorkerManager.getWorker(operation.pluginId)?.supportedMethods.includes("environmentInspectLease")) {
+          if (!pluginWorkerManager.isRunning(operation.pluginId) ||
+            !pluginWorkerManager.getWorker(operation.pluginId)?.supportedMethods.includes("environmentInspectLease")) {
             throw new Error("Sandbox creation recovery worker is unavailable");
           }
-          if (allocationCreation) return options.pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
+          if (allocationCreation) return pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
             driverKey: operation.driverKey, companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
             config: operation.config, providerLeaseId: operation.id, creationOperation: { id: operation.id, runId: operation.runId },
             leaseMetadata: { ...operation.metadata, runId: operation.runId },
@@ -5172,14 +5763,14 @@ export function environmentRuntimeService(
             const actual = readConfigValueAtPath({ ...resolved }, path);
             if (typeof actual !== "string" || createHash("sha256").update(actual).digest("hex") !== expected) return null;
           }
-          return options.pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
+          return pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
             driverKey: operation.driverKey, companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
             config: stripSandboxProviderEnvelope(resolved), providerLeaseId: operation.id,
             creationOperation: { id: operation.id, runId: operation.runId },
           });
         }, operation => {
           const contextId = operation.metadata.runnerTaskCreationContextId;
-          if (typeof contextId === "string") options.pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
+          if (typeof contextId === "string") pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
         });
         return flushLocalOrphanCleanups();
       })().finally(() => { orphanRecoveryFlush = null; });
@@ -5469,7 +6060,7 @@ export function environmentRuntimeService(
     },
 
     async readLoginCredential(input: { environment: Environment; lease: EnvironmentLease }): Promise<Buffer> {
-      return readPluginLoginCredential({ db, workerManager: options.pluginWorkerManager, ...input });
+      return readPluginLoginCredential({ db, workerManager: pluginWorkerManager, ...input });
     },
 
     async execute(input: EnvironmentDriverExecuteInput): Promise<PluginEnvironmentExecuteResult> {
@@ -5477,7 +6068,7 @@ export function environmentRuntimeService(
       if (!driver.execute) {
         throw new Error(`Environment driver "${driver.driver}" does not support command execution.`);
       }
-      return await driver.execute(input);
+      return await driver.execute({ ...input, env: ownRemoteCommandEnvironment(input.env, "sandbox command") });
     },
 
     supportsSync(input: EnvironmentDriverLeaseInput): boolean {

@@ -17,12 +17,12 @@ export type ClassifySilenceLevelInput = {
 };
 
 /**
- * Picks the timestamp the silence clock started counting from. The order is
- * the last output time, then the process start time, then the run start
- * time, then the run creation time.
+ * Picks the timestamp the silence clock started counting from: the latest one set, since a resumed
+ * run carries its predecessor's older runner process start until its own process starts.
  */
 export function silenceStartedAt(run: RunSilenceTimestamps): Date | null {
-  return run.lastOutputAt ?? run.processStartedAt ?? run.startedAt ?? run.createdAt ?? null;
+  const times = [run.lastOutputAt, run.processStartedAt, run.startedAt, run.createdAt].filter((at): at is Date => at != null);
+  return times.length ? new Date(Math.max(...times.map((at) => at.getTime()))) : null;
 }
 
 export function silenceAgeMs(run: RunSilenceTimestamps, now: Date): number | null {

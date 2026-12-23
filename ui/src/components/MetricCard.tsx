@@ -1,3 +1,5 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { cn } from "@/lib/utils";
 import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/lib/router";
@@ -12,9 +14,11 @@ interface MetricCardProps {
   onClick?: () => void;
   /** Use the shared bordered Card surface instead of an unframed metric. */
   appearance?: "plain" | "card";
+  // Fork: show the description on a phone too.
+  descriptionOnPhone?: boolean;
 }
 
-export function MetricCard({ icon: Icon, value, label, description, to, onClick, appearance = "plain" }: MetricCardProps) {
+export function MetricCard({ icon: Icon, value, label, description, to, onClick, appearance = "plain", descriptionOnPhone = false }: MetricCardProps) {
   const isClickable = !!(to || onClick);
 
   const content = (
@@ -27,7 +31,8 @@ export function MetricCard({ icon: Icon, value, label, description, to, onClick,
           {label}
         </p>
         {description && (
-          <div className="text-xs text-muted-foreground/70 mt-1.5 hidden sm:block">{description}</div>
+          // Fork: a card may keep its description on a phone.
+          <div className={cn(uiStyle("text-xs text-muted-foreground/70 mt-1.5 hidden sm:block", "text-xs text-muted-foreground mt-1.5 hidden sm:block"), descriptionOnPhone && "block")}>{description}</div>
         )}
       </div>
       <Icon className="h-4 w-4 text-muted-foreground/50 shrink-0 mt-1.5" />

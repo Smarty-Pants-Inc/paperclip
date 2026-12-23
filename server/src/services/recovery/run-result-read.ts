@@ -1,10 +1,12 @@
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
+import { runStopPresentationJson } from "../run-cancellation.js";
 
 const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
-  "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
+  "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure", "providerAccountRefusal",
+  "workspaceProviderFailure", "connectionFailure",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
   "personStop", // Seam 0260: the turn-only Stop's mark (0233), read by isOperatorCancelledRun.
 ] as const;
@@ -28,6 +30,8 @@ export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`
       from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
         then ${heartbeatRuns.resultJson} else '{}'::jsonb end) as field(key, value)
       where field.key in (${sql.join(recoveryResultKeys.map(key => sql`${key}`), sql`, `)})
-    ) || ${pauseStopEvidence}
+    ) || ${pauseStopEvidence} || case when ${heartbeatRuns.status} in ('failed', 'cancelled')
+      and ${heartbeatRuns.resultJson} ? 'cancellation' then ${runStopPresentationJson(heartbeatRuns.resultJson)}
+      else '{}'::jsonb end
   end
 `;
