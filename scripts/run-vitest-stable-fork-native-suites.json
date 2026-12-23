@@ -20,6 +20,7 @@
   "server/src/services/native-runtime/pre-turn-retry-keeps-session.archive-and-writer.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ssh-checkpoint.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts",
+  "server/src/__tests__/steered-person-server-path.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged-retry.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-rejected-upload.fork.integration.test.ts",
@@ -87,5 +88,6 @@
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
+  "server/src/__tests__/native-terminal-hold-saved-work-owner.fork.integration.test.ts"
 ]
