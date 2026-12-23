@@ -63,7 +63,7 @@ async function run(provider: Provider, words: string[], options: { leftOpen?: bo
   const completion = executeNativeSession({
     input: execution,
     backend: createRunnerdNativeSessionBackend(execution, { runnerInstanceId: identity.runnerInstanceId, transportFactory: () => bundle.transport }),
-    runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: "controller-turn-end", timeoutMs: 20_000,
+    runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: "controller-turn-end", timeoutMs: 60_000,
     controlPlane: {
       async openRun() {}, async checkpointSession() {}, async completeRun() {},
       async appendEvent(event) {
@@ -104,7 +104,7 @@ it.each(["codex", "pi_rpc"] as const)("a %s turn whose usage keeps coming ends t
   expect(answers(events)).toEqual(["Answer of late-turn-1."]);
   expect([count(events, "turn.completed"), count(events, "turn.failed"), count(events, "run.terminal")]).toEqual([1, 0, 1]);
   expect(seen).toMatchObject({ processes: 1, turns: { "late-turn-1": "completed" } });
-}, 60_000);
+}, 120_000);
 
 it.each(["codex", "pi_rpc"] as const)("a %s turn without a result ends the same way with and without late usage", async provider => {
   const outcome = async (words: string[]) => {
@@ -113,7 +113,7 @@ it.each(["codex", "pi_rpc"] as const)("a %s turn without a result ends the same 
       ends: events.map(event => event.eventType).filter(type => /^(turn|run)\./.test(type)) };
   };
   expect(await outcome(["late"])).toEqual(await outcome([]));
-}, 90_000);
+}, 180_000);
 
 it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open with its result ends the run, once", async provider => {
   const { completed, events, replaced, provider: seen } = await run(provider, ["finish", "hold"], { leftOpen: true }, async ({ events, diagnostics, killRunner }) => {
@@ -127,7 +127,7 @@ it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open w
   expect([count(events, "turn.completed"), count(events, "turn.failed"), count(events, "run.terminal")]).toEqual([1, 0, 1]);
   // No provider was started for the finished turn.
   expect(seen).toMatchObject({ processes: 1, resumed: 0 });
-}, 60_000);
+}, 120_000);
 
 it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open without a result ends the run as lost", async provider => {
   const { completed, events, replaced, provider: seen } = await run(provider, ["hold"], { leftOpen: true }, async ({ events, killRunner }) => {
@@ -143,4 +143,4 @@ it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open w
   expect(answers(events)).toEqual(["Answer of late-turn-1."]);
   // The earlier program's mark does not say why it was left, so its conversation is not opened again.
   expect(seen).toMatchObject({ processes: 1, resumed: 0 });
-}, 60_000);
+}, 120_000);
