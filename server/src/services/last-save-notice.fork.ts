@@ -30,8 +30,8 @@ export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { comp
   const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
   if (!snapshotId) return null;
   const { saveNextRetryLeaves } = await import("./remote-workspace-snapshot-storage.js");
-  const savedAt = await saveNextRetryLeaves(db as Db, { companyId: input.companyId, issueId: input.issueId, workspaceId: bound.id, snapshotId });
-  return savedAt && remoteWorkspaceLeavesSaveNextAction(savedAt);
+  const left = await saveNextRetryLeaves(db as Db, { companyId: input.companyId, issueId: input.issueId, workspaceId: bound.id, snapshotId });
+  return left && remoteWorkspaceLeavesSaveNextAction(left.savedAt, left.canOpen);
 }
 
 type Unrecoverable = Parameters<typeof unrecoverableSavedFilesNotice>[0];

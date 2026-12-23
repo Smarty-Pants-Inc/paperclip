@@ -723,7 +723,7 @@ export async function prepareRemoteWorkspace(input: {
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
-        if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"), initial.snapshotId);
         // Server /tmp exhaustion during snapshot download is not a storage provider outage
         // and retrying into the same full /tmp will fail again.
         if (step === "snapshot_download" && isLocalDiskFullError(error)) {
@@ -731,6 +731,7 @@ export async function prepareRemoteWorkspace(input: {
             step,
             false,
             Object.assign(new Error("remote_workspace_host_disk_full"), { cause: error, code: "ENOSPC" }),
+            initial.snapshotId,
           );
         }
         // A missing saved version cannot be fixed by retrying. Otherwise a retry
@@ -751,7 +752,7 @@ export async function prepareRemoteWorkspace(input: {
           retryable = Boolean(current && current.epoch === initial.epoch && current.writerRunId === input.runId
             && !current.dirty && current.snapshotId === initial.snapshotId);
         }
-        throw new RemoteWorkspaceRestoreError(step, retryable, error);
+        throw new RemoteWorkspaceRestoreError(step, retryable, error, initial.snapshotId);
       }
     } else {
       try {
