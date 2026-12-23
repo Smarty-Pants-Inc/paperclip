@@ -298,6 +298,27 @@ suite("a held native task waits for an open dependency blocker", () => {
     expect(await inboxItemsAbout(companyId, task.issueId)).toEqual([]);
   }, 60_000);
 
+  it.each([["was stopped", "native_session_interrupted"], ["crashed", "native_provider_process_crashed"]])(
+    "asks a person after the half hour when the awaited task is cancelled, for that wait can't end: the run %s", async (_, code) => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000), statusVersion: 5 });
+    const blocker = await openBlocker(companyId, issue.id);
+    await openBlocker(companyId, issue.id); // Another one is still worked on.
+    await cutOffRunOn(companyId, workerId, issue.id, code);
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await holdOf(issue.id)).toMatchObject({ ownerType: "system", evidence: { freshContinuationCheck: { kind: "dependency_wait" } } });
+
+    const personApp = issueRouteApp(companyId, boardActor(companyId, PERSON));
+    expect((await request(personApp).patch(`/api/issues/${blocker.id}`).send({ status: "cancelled" })).status).toBe(200);
+    await settleUnrecoverableExecutions(db, new Date(Date.now() + 29 * 60_000));
+    expect(await holdOf(issue.id)).toMatchObject({ ownerType: "system" });
+    expect(await inboxItemsAbout(companyId, issue.id)).toEqual([]);
+    await settleUnrecoverableExecutions(db, new Date(Date.now() + 31 * 60_000));
+    expect(await inboxItemsAbout(companyId, issue.id), "a person is asked").not.toEqual([]);
+    expect(await holdOf(issue.id)).toMatchObject({ ownerType: "board" });
+  }, 60_000);
+
   it("leaves the task of a crashed run to the system while the task it waits for is open, then continues once", async () => {
     const { companyId, workerId, leadId } = await company();
     const parent = await waitingParent(companyId, leadId);

@@ -184,10 +184,14 @@ export function systemHeldNativeTerminalHoldCondition() {
   )!;
 }
 
-/** Fork: a hold whose task only waits for another task has nothing to hand off. That can take longer than the bound. */
+/** Fork: a hold whose task only waits for another task has nothing to hand off. That can take longer than the bound.
+ * A wait for a cancelled task never ends by itself: a person must say what comes in its place. */
 export function nativeTerminalHoldHandOffCondition() {
   return and(systemHeldNativeTerminalHoldCondition(),
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait'`)!;
+    sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait' or exists (
+      select 1 from issue_relations awaits inner join issues awaited on awaited.company_id = awaits.company_id and awaited.id = awaits.issue_id
+      where awaits.company_id = ${issueRecoveryActions.companyId} and awaits.related_issue_id = ${issueRecoveryActions.sourceIssueId}
+        and awaits.type = 'blocks' and awaited.status = 'cancelled'))`)!;
 }
 
 /** Fork: when the bound of a hold begins: with the hold, or, if its task waited for another task after that, with the end of that wait. */

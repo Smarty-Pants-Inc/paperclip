@@ -165,6 +165,16 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
     expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
 
+  boxIt("a person is asked when one of the awaited tasks is cancelled", async () => {
+    const { failed, others } = await crash("opening", 2);
+    await recordAs(failed.id, CRASHED);
+    await kept();
+    await issueService(t.db).update(others[0]!, { status: "cancelled" });
+    await pass(31);
+    expect((await open()).map(hold => hold.ownerType)).toEqual(["board"]);
+    await noRun();
+  }, 300_000);
+
   boxIt.each([
     ["Pi crashed in the opening", "opening", false], ["Pi crashed in the turn", "turn", false],
     ["Pi crashed in the turn, and after half an hour the server left it to a person", "turn", true],
