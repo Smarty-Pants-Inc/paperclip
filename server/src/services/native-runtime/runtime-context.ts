@@ -32,6 +32,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-instructions.js";
+import { instructionEntryMissingFailure } from "../missing-instruction-entry.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import { toolAccessService } from "../tool-access.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
@@ -167,7 +168,7 @@ export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntim
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
   if (agentFiles) {
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
-    if (!current) throw new Error("Configured instruction entry is missing");
+    if (!current) throw instructionEntryMissingFailure(agent);
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     return { entryPath, bundle: await materializeAsset([{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }]) };
   }
@@ -183,7 +184,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     }
   }
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
-  if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
+  if (!(entryPath in exported.files)) throw instructionEntryMissingFailure(agent);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
   return { entryPath, bundle: await materializeAsset(files) };
 }

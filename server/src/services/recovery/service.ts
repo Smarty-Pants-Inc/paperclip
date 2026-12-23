@@ -210,6 +210,7 @@ import {
   noticeMetadataReferencesRecoveryAction,
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
+import { INSTRUCTION_ENTRY_MISSING_REASON } from "../configuration-incomplete.js";
 import {
   DOT_CONFIGURATION_INCOMPLETE_REASONS,
   SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
@@ -2987,7 +2988,8 @@ export function recoveryService(
                               ?.pluginStatus,
                           ) ?? "error",
                         )}, then press Retry.`
-                      : DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
+                      : readConfigurationIncompletePayload(input.latestRun)?.reason === INSTRUCTION_ENTRY_MISSING_REASON ||
+                        DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
                           readNonEmptyString(
                             readConfigurationIncompletePayload(input.latestRun)?.reason,
                           ) ?? "",
