@@ -187,6 +187,23 @@ describe("cleanup of an agent-file copy whose sandbox may sleep", () => {
     expect((await row(moved)).receipt).toMatchObject({ sandboxCopyLeft: true });
   });
 
+  it("leaves a copy alone when the environment of its lease was deleted", async () => {
+    const old = await warmRun();
+    refuseRemoval = true;
+    await setLease(old, { status: "retained" });
+    await old.close();
+    refuseRemoval = false;
+    await db.delete(environments).where(eq(environments.id, environmentId));
+    environmentId = randomUUID();
+    await db.insert(environments).values({ id: environmentId, name: `Box ${environmentId}`, driver: "sandbox" });
+    const later = await warmRun();
+    await setLease(later, { status: "retained" });
+    await later.close();
+    expect(await exists(later.folder)).toBe(false);
+    expect(await exists(old.folder)).toBe(true);
+    expect((await row(old)).receipt).toMatchObject({ sandboxCopyLeft: true });
+  });
+
   it("sends no removal when the closing session is not in the sandbox that the copy recorded", async () => {
     const run = await warmRun();
     const [replacement] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: run.runId, provider: "daytona",

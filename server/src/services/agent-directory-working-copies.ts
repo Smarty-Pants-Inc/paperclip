@@ -759,15 +759,18 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
   async function removeFromSandbox(row: Copy, target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
     lease: typeof environmentLeases.$inferSelect | null, directoryLocked: boolean): Promise<boolean> {
     if (row.executionRoot !== sandboxCopyRoot(row, target.remoteCwd)) throw new Error("Agent directory cleanup path changed");
-    const left = !directoryLocked || target.transport !== "sandbox" || target.leaseId !== lease?.id || !lease?.provider || !lease.providerLeaseId ? []
+    const left = !directoryLocked || target.transport !== "sandbox" || !lease || target.leaseId !== lease.id
+      || !lease.environmentId || !lease.provider || !lease.providerLeaseId ? []
       : (await db.select().from(copies).where(and(
         eq(copies.companyId, row.companyId), eq(copies.agentId, row.agentId), ne(copies.runId, row.runId),
+        eq(copies.location, `remote:${lease.environmentId}`),
         inArray(copies.state, [...completed]), sql`${copies.receipt}->>'sandboxCopyLeft' = 'true'`,
-        // A run can have held more than one sandbox: the lease that the copy itself recorded must be of this one.
+        // A run can have held more than one sandbox: the lease that the copy itself recorded must be of this one, in this
+        // environment. A lease whose environment was deleted proves nothing any more, so its copy stays.
         exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.provider, lease.provider),
-          eq(environmentLeases.providerLeaseId, lease.providerLeaseId), eq(environmentLeases.heartbeatRunId, copies.runId),
-          sql`${environmentLeases.id}::text = ${copies.receipt}->'cleanup'->>'leaseId'`))),
+          eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.environmentId, lease.environmentId),
+          eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+          eq(environmentLeases.heartbeatRunId, copies.runId), sql`${environmentLeases.id}::text = ${copies.receipt}->'cleanup'->>'leaseId'`))),
       )).limit(MAX_LEFT_COPIES)).filter(copy => copy.executionRoot === sandboxCopyRoot(copy, target.remoteCwd));
     const paths = [row, ...left].flatMap(copy => target.transport === "sandbox"
       ? [copy.executionRoot, sandboxTransferRoot(copy, target.remoteCwd)] : [copy.executionRoot]);
