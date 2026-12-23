@@ -14427,7 +14427,9 @@ export function issueService(db: Db) {
             || run.responsibleUserId !== current.conversationUserId) {
             throw forbidden("Invalid background chat message authority");
           }
-        } else if (runTaskId !== issueId || run?.contextSnapshot?.conversationSessionGeneration !== current.conversationSessionGeneration) {
+        } else if (runTaskId !== issueId) {
+          throw conflict("A run on a task cannot reply in this chat with a comment. Use send_chat_message to leave a note for the person this run works for. This is not about an earlier session.");
+        } else if (run?.contextSnapshot?.conversationSessionGeneration !== current.conversationSessionGeneration) {
           throw conflict("Conversation session changed; this reply belongs to an earlier session");
         }
       }
