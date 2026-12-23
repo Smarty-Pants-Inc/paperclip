@@ -7,9 +7,10 @@
 // A connected app's question (A27) is made by the tool gateway's own routes from a real app: a small MCP server on this
 // box, connected by P through the connection routes.
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, request as rawRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
@@ -2562,7 +2563,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect([await answersNow(w, sp.http, asked[1]), await answersNow(w, sp.http, asked[2])]).toEqual([BOTH_AGAIN, BOTH_AGAIN]);
     const refusal = await acceptCard(sp.http, asked[1]!.card);
     expect(refusal.body.error).toContain("has written again");
-    expect(refusal.body.error).toContain("finish the turn");
+    expect(refusal.body.error).toContain("If it has, ask them to write again");
     // The answer that was saved before it stays.
     expect([await status(asked[0]!.card.id), await status(asked[1]!.card.id), await approvalStatus(asked[1]!.approval.id)]).toEqual(["accepted", "pending", "pending"]);
     await over(sp.runId);
@@ -2765,7 +2766,40 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       expect((await request(http)[method](path)).status, path).toBe(200);
       expect([path, await marksIn(w.pChat)]).toEqual([path, ["session:changed"]]);
     }
+    // The same callback as a client can also write it in the request line: with the full address, or with a fragment.
+    const server = createServer(http);
+    await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", resolve); });
+    try {
+      for (const path of ["http://paperclip.example/api/tools/oauth/callback?code=x", "/api/tools/oauth/callback#x"]) {
+        await ctx.db.update(issueComments).set({ senderCredential: "session" }).where(eq(issueComments.issueId, w.pChat));
+        const status = await new Promise((resolve, reject) => {
+          rawRequest({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, path }, res => { res.resume(); res.on("end", () => resolve(res.statusCode)); })
+            .on("error", reject).end();
+        });
+        expect([path, status, await marksIn(w.pChat)]).toEqual([path, 200, ["session:changed"]]);
+      }
+    } finally {
+      await new Promise(resolve => { server.close(resolve); });
+    }
     expect([await marksIn(w.kChat), await marksIn(elsewhere!.id)]).toEqual([["session"], ["session"]]);
+  }, 60_000);
+
+  it("A39d: a connected assistant that names another company's run changes nothing there and reads no row of it; a run of P's chat in its own company ends the marks", async () => {
+    const [w, other] = [await world(), await world()];
+    const [here, there] = [await nextTurn(w), await nextTurn(other)];
+    const statements: string[] = [];
+    const watched = drizzle((ctx.db as unknown as { $client: never }).$client, { schema: ctx.db._.fullSchema, logger: { logQuery: query => { statements.push(query); } } }) as unknown as typeof ctx.db;
+    const http = express();
+    http.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = { ...w.asP, source: "mcp_oauth" }; next(); });
+    http.use(primaryConversationWriteGate(watched));
+    http.use((_req, res) => { res.json({}); });
+    const marks = async () => [await marksIn(other.pChat), await marksIn(w.pChat)];
+    expect((await request(http).post(`/heartbeat-runs/${there.runId}/cancel`)).status).toBe(200);
+    expect(await marks()).toEqual([["session"], ["session"]]);
+    expect((await request(http).post(`/heartbeat-runs/${here.runId}/cancel`)).status).toBe(200);
+    expect(await marks()).toEqual([["session"], ["session:changed"]]);
+    const lookups = statements.filter(query => query.includes('from "heartbeat_runs"'));
+    expect([lookups.length, lookups.filter(query => !query.includes('"heartbeat_runs"."company_id" in ('))]).toEqual([2, []]);
   }, 60_000);
 
   it("A36a: what a helper raises while the turn runs waits for P's next message, also one about something else; what was there before is answered", async () => {

@@ -1,5 +1,5 @@
 import { Router, type Request } from "express";
-import { eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
@@ -222,7 +222,8 @@ export function primaryConversationWriteGate(db: Db) {
     if (["GET", "HEAD", "OPTIONS"].includes(req.method) || req.actor.type !== "board"
       || credentialMayAnswer(messageCredentialOf(req.actor)) || !isUuidLike(runId)) return next();
     const [run] = await db.select({ companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
-      contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'` }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId.toLowerCase()));
+      contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId.toLowerCase()), inArray(heartbeatRuns.companyId, req.actor.companyIds ?? [])));
     const chat = run && hasCompanyAccess(req, run.companyId)
       ? await gatedIssueById(db, run.nativeIssueId ?? run.issueId ?? run.contextIssueId ?? "") : null;
     if (chat?.conversationUserId && chat.companyId === run!.companyId) await beforeChatChange(db, req.actor, chat);

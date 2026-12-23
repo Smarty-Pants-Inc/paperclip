@@ -25,7 +25,7 @@ export function supportSessionChanges(db: Db): RequestHandler {
   return (req, _res, next) => {
     const { actor } = req;
     if (!isCloudSupportSession(actor) || !actor.userId) return next();
-    const path = req.originalUrl.split("?")[0]!;
+    const { path } = req;
     const onlyLooks = ["GET", "HEAD", "OPTIONS"].includes(req.method) ? !FINISHES_A_SIGN_IN.test(path) : LOOKS.some((look) => look.test(path));
     if (onlyLooks) return next();
     beforeChangeUnderTheirName(db, actor.userId, actor.companyIds ?? []).then(() => next(), next);

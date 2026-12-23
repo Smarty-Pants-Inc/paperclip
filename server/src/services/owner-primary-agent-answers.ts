@@ -188,7 +188,8 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
     + "chat, or to answer it themselves.",
   person_wrote_again:
     "The person has written again in this chat since the message that this turn answers, so this turn cannot answer for them any more. "
-    + "Their new message comes next: finish the turn, and go by that message in its own turn.",
+    + "Finish the turn. Their newer message comes next, if it has not had its own turn yet: go by it there. If it has, ask them to "
+    + "write again.",
   own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",
