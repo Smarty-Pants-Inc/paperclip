@@ -4,7 +4,7 @@
 // stand-ins.
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, expect } from "vitest";
-import { environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { environments, heartbeatRunEvents, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { warmRetirementSaveWait } from "./native-session-executor.js";
@@ -21,8 +21,9 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
   afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; });
 
   /** Turn 1 is saved, turn 2 was answered and its save refused. */
-  const twoTurns = async (settings: Record<string, unknown> = {}) => {
+  const twoTurns = async (settings: Record<string, unknown> = {}, { chat = false }: { chat?: boolean } = {}) => {
     const t = await refusingSandboxTask(fixture);
+    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
     await t.db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify(settings)}::jsonb` }).where(eq(environments.name, `Box ${t.issueId}`));
     const saves = async () => {
       const runs = (await t.runs()).map(run => run.id);
@@ -79,6 +80,26 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       expect((await t.model()).at(-1)!.text).not.toContain(FORGOTTEN);
       expect(await events(next.id)).toEqual([]);
       expect(await told()).toHaveLength(1);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  // The task's own text leaves a chat's history out, and a conversation that goes on gets no hand-over. Then the agent would answer
+  // "make it shorter" without a word of what was said.
+  boxIt.each(["task", "chat"])("reads what was said in the turn that it does not remember in a %s", async where => {
+    const { t, turn, second, loseBox } = await twoTurns({}, { chat: where === "chat" });
+    try {
+      const [answer] = await t.db.update(issueComments).set({ body: "April is 4,711 euros." }).where(eq(issueComments.createdByRunId, second.id)).returning();
+      expect(answer, "the answer is a message of its own").toBeDefined();
+      await loseBox();
+      t.provider.refuse = () => false;
+      const last = await turn("Please go on."), said = (await t.model()).at(-1)!;
+      expect(last.runnerProfileJson?.nativeExecutionInput).toMatchObject({ provider: where === "chat" ? { conversationMode: true } : {} });
+      expect(said).toMatchObject({ event: "turn", before: 1 });
+      expect.soft(said.text, "the person's message").toContain("Check April too.");
+      expect.soft(said.text, "the agent's answer").toContain("April is 4,711 euros.");
+      // Only once: the next turn has it in the conversation.
+      await turn("And May?");
+      expect.soft((await t.model()).at(-1)!.text).not.toContain("April is 4,711 euros.");
     } finally { await t.close(); }
   }, 240_000);
 

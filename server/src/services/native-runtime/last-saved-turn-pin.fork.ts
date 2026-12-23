@@ -21,7 +21,7 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
     : `${one ? "it was" : "they were"} not saved, and the sandbox with ${one ? "it" : "them"} can't be reached right now`;
   return `You don't remember ${turns} in this conversation: ${why}. `
-    + "What was written since then is in the messages above, your own answers included. Look at the files of your task before you do any of that work again.";
+    + `What was said in ${one ? "it" : "them"} and since then is in the messages of this turn, your own answers included. Look at the files of your task before you do any of that work again.`;
 }
 
 /**
