@@ -4353,8 +4353,10 @@ export class DurablePrpControlPlane {
       this.queueCommand("semantic_tool.result", { ...metadata, isError: true, result: { error: {
         code: "semantic_tool_result_too_large",
         retryable: false,
+        // Fork: name the size too, so the agent can tell how much less to ask for.
         message: `${String(metadata.operationId)} completed, but its result is larger than one tool result can carry `
-          + `(${maxCommandBytes} bytes with its envelope). Do not repeat it; ask for less, such as a filter or a smaller limit.`,
+          + `(${Buffer.byteLength(JSON.stringify(result) ?? "")} bytes; the limit is ${maxCommandBytes} bytes with its envelope). `
+          + "Do not repeat it; ask for less, such as a filter or a smaller limit.",
       } } }, commandId, true);
     }
   }
