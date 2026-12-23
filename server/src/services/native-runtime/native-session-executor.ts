@@ -109,6 +109,7 @@ import { museRunnerBroker } from "../muse-runner-broker.js";
 import { nativeCaseHandoffResult } from "./native-case-handoff.js";
 import { assertExternalNativeRunAuthority } from "./external-native-authority.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
+import { stageRemoteLaunchBatch } from "./remote-launch-batch.js";
 import {
   createRemoteRunnerDiskReserve,
   isSandboxDiskFullError,
@@ -21755,6 +21756,9 @@ async function createRunnerdBackendWithinSessionClaim(
             stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
             stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true }),
             stageRuntimeBundles: assets => stageRemoteRuntimeBundles({ target: remoteTarget, runner: remoteCommandRunner, assets }),
+            stageLaunchBatch: remoteTarget.transport === "sandbox"
+              ? batch => stageRemoteLaunchBatch({ runner: remoteCommandRunner, ...batch })
+              : undefined,
             isolatedCodexSkills: input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
               ? { workspaceRoot: remoteTarget.remoteCwd } : undefined,

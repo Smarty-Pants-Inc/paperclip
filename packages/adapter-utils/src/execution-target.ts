@@ -2183,6 +2183,86 @@ async function tryInstallGitHubLauncherTemplates(input: {
   catch { throw new Error("Prepared GitHub operation launcher install returned invalid status"); }
 }
 
+// The box writes each file as the hash-skip text sync does (same bytes, modes and final
+// tree), and renders the profile files with the PATH it reads in the same command.
+const MANAGED_PATH_SENTINEL = "\u0000PAPERCLIP_MANAGED_PATH\u0000";
+const githubLauncherBatchProgram = String.raw`
+const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
+const input=JSON.parse(fs.readFileSync(0,"utf8"));
+const base=process.env.PAPERCLIP_LAUNCHER_BASE_PATH||"";
+if(!base||base.includes("\0")){process.stdout.write(JSON.stringify({path:null}));process.exit(0)}
+// The sentinel sits inside the template's own quotes: the escaped PATH text goes there.
+const managed=(input.directory+":"+base).replace(/'/g,"'\"'\"'");
+const sha=b=>crypto.createHash("sha256").update(b,"utf8").digest("hex");
+const files=[];
+for(const file of input.files){
+ const body=file.body.split(input.sentinel).join(managed),target=path.join(input.directory,file.name),expected=sha(body);
+ fs.mkdirSync(input.directory,{recursive:true});
+ let current=null;try{const s=fs.lstatSync(target);if(s.isFile())current=sha(fs.readFileSync(target))}catch(e){if(e.code!=="ENOENT")throw e}
+ if(current===expected){if(file.executable)fs.chmodSync(target,0o700);else if(file.private)fs.chmodSync(target,0o600);files.push({uploaded:false,sha256:expected});continue}
+ const partial=path.join(input.directory,"."+file.name+"."+crypto.randomUUID()+".partial");
+ try{fs.writeFileSync(partial,body,{flag:"wx",mode:file.private?0o600:0o666});
+  if(file.executable)fs.chmodSync(partial,0o700);else if(file.private)fs.chmodSync(partial,0o600);
+  fs.renameSync(partial,target)}finally{fs.rmSync(partial,{force:true})}
+ files.push({uploaded:true,sha256:expected});
+}
+for(const directory of input.ensureDirectories)fs.mkdirSync(directory,{recursive:true});
+// The agent-file step's own runtime Git exclusion, unchanged; on failure that step runs it again itself.
+let excluded=false;if(input.excludeRuntimeCwd)try{
+ const cwd=fs.realpathSync(input.excludeRuntimeCwd);
+ const root=path.join(cwd,'.paperclip-runtime'),filename=path.join(root,'.gitignore');
+ const stat=(name)=>{try{return fs.lstatSync(name)}catch(e){if(e.code==='ENOENT')return null;throw e}};
+ const directory=stat(root);
+ if(directory && (directory.isSymbolicLink() || !directory.isDirectory()))throw Error('Unsafe runtime exclusion directory');
+ if(!directory)fs.mkdirSync(root,{mode:0o700});
+ const existing=stat(filename);
+ if(existing && (existing.isSymbolicLink() || !existing.isFile()))throw Error('Unsafe runtime exclusion file');
+ const temporary=path.join(root,'.ignore-'+crypto.randomUUID()+'.tmp');
+ try{fs.writeFileSync(temporary,'*\n',{flag:'wx',mode:0o600});fs.renameSync(temporary,filename)}finally{fs.rmSync(temporary,{force:true})}
+ excluded=true;
+}catch{}
+process.stdout.write(JSON.stringify({path:base,files,excluded}));
+`;
+
+/** One command: read the box PATH and stage the launcher files rendered with it. */
+async function stageGitHubLaunchersWithRemotePath(input: {
+  remote: AdapterCommandCapableExecutionTarget & { kind: "remote" };
+  directory: string; configDirectory: string;
+  files: (managedPath: string) => Record<string, string>;
+  executable: (name: string) => boolean; isPrivate: (name: string) => boolean;
+  onRuntimeGitExcluded?: () => void;
+}): Promise<string | null> {
+  const templates = input.files(MANAGED_PATH_SENTINEL);
+  const payload = JSON.stringify({
+    directory: input.directory, ensureDirectories: [input.configDirectory], sentinel: MANAGED_PATH_SENTINEL,
+    ...(input.onRuntimeGitExcluded ? { excludeRuntimeCwd: input.remote.remoteCwd } : {}),
+    files: Object.entries(templates).map(([name, body]) => ({ name, body, executable: input.executable(name), private: input.isPrivate(name) })),
+  });
+  // paperclip-launch-batch: the same shell reads and frames the box PATH as the separate probe did, before
+  // anything is written, so login banners cannot become search paths and a failed read is reported as before.
+  const result = await runSandboxBridgeControlCommand(adapterExecutionTargetCommandRunner(input.remote), {
+    command: "sh", args: ["-c", `printf '\\000%s\\000' "$PATH"; PAPERCLIP_LAUNCHER_BASE_PATH="$PATH" exec node -e ${shellQuote(githubLauncherBatchProgram)}`],
+    cwd: input.remote.remoteCwd, env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" }, stdin: payload, timeoutMs: 15_000, bypassSession: true,
+  });
+  const frame = /\0([^\0]+)\0/.exec(result.stdout);
+  if (result.timedOut || !frame) throw new Error("Could not resolve remote PATH for managed GitHub launchers");
+  // No node on the box: nothing was written; the caller keeps the separate probe and shell sync.
+  if (result.exitCode === 127) return null;
+  if (result.exitCode !== 0) throw new Error("Could not stage GitHub operation launchers");
+  let parsed: { path?: unknown; files?: { sha256?: unknown }[]; excluded?: unknown };
+  try { parsed = JSON.parse(result.stdout.slice(frame.index + frame[0].length).trim()); }
+  catch { throw new Error("GitHub operation launcher staging returned invalid status"); }
+  if (parsed.path !== frame[1]) throw new Error("Could not resolve remote PATH for managed GitHub launchers");
+  // The controller renders the same files from the returned PATH; the box must have written exactly those bytes.
+  const expected = Object.values(input.files(`${input.directory}:${parsed.path}`));
+  if (!Array.isArray(parsed.files) || parsed.files.length !== expected.length || parsed.files.some((file, index) =>
+    file?.sha256 !== createHash("sha256").update(expected[index]!, "utf8").digest("hex"))) {
+    throw new Error("GitHub operation launcher staging returned a different file set");
+  }
+  if (parsed.excluded === true) input.onRuntimeGitExcluded?.();
+  return parsed.path;
+}
+
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
@@ -2190,6 +2270,11 @@ export async function prepareGitHubOperationLaunchers(input: {
   anonymous?: boolean;
   /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
   warmProcess?: { check: string };
+  /**
+   * Also write the agent-file step's runtime Git exclusion in the same command, when the
+   * launchers are staged in one command; called only after that exclusion was written.
+   */
+  onRuntimeGitExcluded?: () => void;
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
@@ -2203,32 +2288,52 @@ export async function prepareGitHubOperationLaunchers(input: {
       cwd: remote.remoteCwd, timeoutMs: 15_000 }).catch(() => null);
     if (hit?.exitCode === 0 && !hit.timedOut && hit.stdout === "verified") return { ...input.env, ...prior.env };
   }
-  const basePath = await githubOperationLauncherBasePath(remote, input.env);
+  // A sandbox that must be asked for its PATH, with no prepared template, reads it in the
+  // same command that stages the launchers (one round trip instead of two).
+  const batchWithPath = remote?.transport === "sandbox" && remote.githubLauncherTemplatesQualified !== true &&
+    sanitizeRemoteExecutionEnv(input.env).PATH === undefined;
+  let basePath = batchWithPath ? "" : await githubOperationLauncherBasePath(remote, input.env);
+  const launcherFiles = (managedPath: string): Record<string, string> => {
+    // Login shells may reorder PATH through /etc/profile or path_helper. Restore
+    // the managed launchers after startup without loading a host user's profile.
+    // Empty merge overrides clear host identity before launch, but Git treats
+    // them as an explicit empty author. Remove them once the shell has inherited
+    // its final environment; preserve nonempty per-operation identity values.
+    const clearEmptyGitIdentity = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]
+      .map((key) => `if [ -z "\${${key}-}" ]; then unset ${key}; fi\n`)
+      .join("");
+    const profile = `export PATH=${shellQuote(managedPath)}\n${clearEmptyGitIdentity}`;
+    // Bash, and only bash, also loads the guard against whole-environment prints (env, printenv, set,
+    // export -p, declare -p). BASH_ENV is this .bashrc, so every non-interactive bash of the run reads it; the other
+    // start-up files keep the profile unchanged. A missing or unreadable guard file leaves the shell as before.
+    const envGuard = `${directory}/${NO_ENV_DUMP_GUARD_FILE}`;
+    const bashProfile = `${profile}if [ -n "\${BASH_VERSION-}" ] && [ -r ${shellQuote(envGuard)} ]; then . ${shellQuote(envGuard)}; fi\n`;
+    const files: Record<string, string> = Object.fromEntries([
+      // Remote launchers live beneath the checkout. Pin their own package scope
+      // so an enclosing project's "type": "module" cannot reinterpret require().
+      ["package.json", '{"type":"commonjs"}\n'],
+      ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, anonymous: input.anonymous })] as const),
+      ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, name === ".bashrc" ? bashProfile : profile] as const),
+      [NO_ENV_DUMP_GUARD_FILE, NO_ENV_DUMP_GUARD],
+      ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
+    ]);
+    return files;
+  };
+  let stagedWithPath = false;
+  if (batchWithPath) {
+    const remotePath = await stageGitHubLaunchersWithRemotePath({
+      remote: remote!, directory, configDirectory, files: launcherFiles,
+      executable: name => name === "git" || name === "gh", isPrivate: name => name === "broker.json",
+      onRuntimeGitExcluded: input.onRuntimeGitExcluded,
+    });
+    if (remotePath === null) basePath = await githubOperationLauncherBasePath(remote, input.env);
+    else { basePath = remotePath; stagedWithPath = true; }
+  }
   const managedPath = basePath ? `${directory}:${basePath}` : directory;
-  // Login shells may reorder PATH through /etc/profile or path_helper. Restore
-  // the managed launchers after startup without loading a host user's profile.
-  // Empty merge overrides clear host identity before launch, but Git treats
-  // them as an explicit empty author. Remove them once the shell has inherited
-  // its final environment; preserve nonempty per-operation identity values.
-  const clearEmptyGitIdentity = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]
-    .map((key) => `if [ -z "\${${key}-}" ]; then unset ${key}; fi\n`)
-    .join("");
-  const profile = `export PATH=${shellQuote(managedPath)}\n${clearEmptyGitIdentity}`;
-  // Bash, and only bash, also loads the guard against whole-environment prints (env, printenv, set,
-  // export -p, declare -p). BASH_ENV is this .bashrc, so every non-interactive bash of the run reads it; the other
-  // start-up files keep the profile unchanged. A missing or unreadable guard file leaves the shell as before.
-  const envGuard = `${directory}/${NO_ENV_DUMP_GUARD_FILE}`;
-  const bashProfile = `${profile}if [ -n "\${BASH_VERSION-}" ] && [ -r ${shellQuote(envGuard)} ]; then . ${shellQuote(envGuard)}; fi\n`;
-  const files: Record<string, string> = Object.fromEntries([
-    // Remote launchers live beneath the checkout. Pin their own package scope
-    // so an enclosing project's "type": "module" cannot reinterpret require().
-    ["package.json", '{"type":"commonjs"}\n'],
-    ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, anonymous: input.anonymous })] as const),
-    ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, name === ".bashrc" ? bashProfile : profile] as const),
-    [NO_ENV_DUMP_GUARD_FILE, NO_ENV_DUMP_GUARD],
-    ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
-  ]);
-  if (remote) {
+  const files = launcherFiles(managedPath);
+  if (stagedWithPath) {
+    // Staged above, in the same command that read the box PATH.
+  } else if (remote) {
     const runner = adapterExecutionTargetCommandRunner(remote);
     let installedFromTemplate = false;
     // Unqualified images keep today's staging path without a template-existence probe.

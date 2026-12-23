@@ -613,7 +613,20 @@ async function syncInDirectoryMapping(input: {
       `exec 9<"$_pc_real" || { echo "open failed" >&2; exit 46; };`,
       `_pc_fd_real=$(_pc_resolve /proc/self/fd/9) || { echo "ESCAPE" >&2; exit 42; };`,
       `case "$_pc_fd_real/" in "$_pc_root"/*) : ;; *) echo "ESCAPE" >&2; exit 42 ;; esac;`,
+      // The mapping's mode is part of the contract (SDK protocol: "The target MUST carry this mode"):
+      // every regular file in the tree gets it, then the target directory itself, last. An earlier
+      // sync may have left the directory read-only, so reopen it for the extract first. Both go
+      // through the pinned inode, like the extract.
+      ...(typeof mapping.mode === "number"
+        ? [`chmod u+w /proc/self/fd/9 || { echo "chmod failed" >&2; exit 48; };`]
+        : []),
       `head -c ${archiveBytes} | tar -xf - -C /proc/self/fd/9 || { echo "extract failed" >&2; exit 43; };`,
+      ...(typeof mapping.mode === "number"
+        ? [
+            `find /proc/self/fd/9/ -type f -exec chmod ${(mapping.mode & 0o7777).toString(8).padStart(4, "0")} {} + || { echo "chmod failed" >&2; exit 48; };`,
+            `chmod ${(mapping.mode & 0o7777).toString(8).padStart(4, "0")} /proc/self/fd/9 || { echo "chmod failed" >&2; exit 48; };`,
+          ]
+        : []),
       `exec 9>&-;`,
     ].join("\n");
 

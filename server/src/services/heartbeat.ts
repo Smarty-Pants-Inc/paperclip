@@ -61,6 +61,7 @@ import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing
 import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
 import { describeReattachPreparationFailure, type ReattachPreparationFailure } from "./heartbeat/reattach-preparation-failure.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
+import { agentInstructionsBundleMode } from "./agent-instructions.js";
 import { AgentDirectoryPreparationDeferral, agentDirectoryBusyRetryDelayMs, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
@@ -3608,6 +3609,7 @@ export function heartbeatService(
           target: launcherTarget,
           cwd: executionWorkspace.cwd,
           env: gitExecutionEnv,
+          excludeRuntimeFromGit: agentInstructionsBundleMode(agent) === "managed",
           brokerUrl: configuredPaperclipApiBaseUrl() ?? "",
           createBrokerToken: () => createRuntimeToolsToken({
             agentId: agent.id,
