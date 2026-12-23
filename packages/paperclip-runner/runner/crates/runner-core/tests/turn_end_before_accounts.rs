@@ -142,10 +142,20 @@ impl Conversation {
         serde_json::from_slice(&fs::read(self.directory.join("provider.json")).unwrap()).unwrap()
     }
 
-    /// No process and no turn, as after a stop, and never opened again.
+    /// No turn, and never opened again: neither by this program nor by the earlier one, which goes by the lifecycle.
     fn is_marked_closed(&self) {
         let saved = self.saved();
-        assert_eq!(saved["lifecycle"], "prepared", "{}", self.provider);
+        assert_eq!(
+            saved["lifecycle"], "reconciliation_required",
+            "{}",
+            self.provider
+        );
+        assert_eq!(
+            saved["activeProviderTurnId"],
+            Value::Null,
+            "{}",
+            self.provider
+        );
         assert_eq!(saved["freshSessionRequired"], true, "{}", self.provider);
     }
 
@@ -427,6 +437,7 @@ fn a_turn_left_open_with_its_result_is_settled_as_completed_once() {
         assert_eq!(snapshot.result["activeProviderTurnId"], Value::Null);
         let stop = send(&mut runner, 6, "turn.stop", json!({})).unwrap();
         assert_eq!(stop.result["status"], "already_settled", "{provider}");
+        conversation.is_marked_closed();
         runner.shutdown().unwrap();
         drop(runner);
 

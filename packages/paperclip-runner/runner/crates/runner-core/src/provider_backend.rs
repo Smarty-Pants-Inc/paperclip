@@ -1635,7 +1635,9 @@ struct CodexProviderState {
     active_provider_result_disposition: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting_run_attach: bool,
-    /// Fork: this conversation is not opened again, see `settle_turn_left_open`. Unlike the lifecycle, a stop does not take it away.
+    /// Fork: the end of the turn an earlier program left open is told, and this conversation is not opened again, see
+    /// `settle_turn_left_open`. The lifecycle stays `reconciliation_required`, also after a stop, because a Runner that does not
+    /// know this field refuses the conversation by that alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fresh_session_required: bool,
     #[serde(default)]
@@ -2967,8 +2969,8 @@ impl CodexCommandExecutor {
     /// is reported, so the controller waited without end. The process that loads this state tells that turn's end once: with an
     /// accepted result as completed, without one as lost. It does not open the conversation again: that program left the same
     /// mark when only the accounts kept coming, and when the provider had started a turn of its own, asked for something, broken
-    /// its protocol or ended. The mark names no cause, so `fresh_session_required` keeps it, and the next run gets a new
-    /// conversation. This program writes no such mark for late accounts (`retain_completed_accounting_tail`). The rest is the
+    /// its protocol or ended. The mark names no cause, so it stays, and the next run gets a new conversation: `fresh_session_required`
+    /// says that the end is told. This program writes no such mark for late accounts (`retain_completed_accounting_tail`). The rest is the
     /// state `turn.stop` leaves: no process, no turn.
     /// A new run's Runner has no stream for the old run's end, and a remote provider's end is not ours to state.
     fn settle_turn_left_open(&mut self) -> Result<(), DurableRunnerError> {
@@ -3053,7 +3055,6 @@ impl CodexCommandExecutor {
         next.active_provider_result_disposition = None;
         next.clear_terminal_tool_rejection();
         next.last_agent_message = None;
-        next.lifecycle = "prepared".to_owned();
         next.fresh_session_required = true;
         // The end and the settled state are one write: a further restart finds no open turn and says nothing again.
         self.persist_state(&next)?;
@@ -5352,7 +5353,10 @@ impl CodexCommandExecutor {
         // Do not let the runner.drain command that follows turn.stop restore a
         // fresh provider process. `prepared` retains the durable thread while
         // deferring the only authorized restart to the successor run.attach.
-        state.lifecycle = "prepared".to_owned();
+        // Fork: a conversation that is not opened again keeps its mark, see `fresh_session_required`.
+        if !state.fresh_session_required {
+            state.lifecycle = "prepared".to_owned();
+        }
         let provider_termination_receipt = state.provider_termination_receipt.clone();
         self.save_state()?;
         let mut result = json!({
@@ -7541,7 +7545,10 @@ impl CommandExecutor for CodexCommandExecutor {
         })?;
         state.validate()?;
         Ok(
-            if state.lifecycle == "prepared" && state.active_provider_turn_id.is_none() {
+            // Fork: a turn whose end was told after a restart has no process either, see `settle_turn_left_open`.
+            if (state.lifecycle == "prepared" || state.fresh_session_required)
+                && state.active_provider_turn_id.is_none()
+            {
                 TerminalDeliveryReconciliation::CleanupCompleted
             } else {
                 TerminalDeliveryReconciliation::ProviderCleanupPending
