@@ -855,6 +855,8 @@ type PaperclipWakePayload = {
   documentReviewContext: PaperclipWakeDocumentReviewContext | null;
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
+  /** Fork: the server's own sentence about a Runner lost in the middle of the turn this wake continues. */
+  runnerLost: string | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
   interactionId: string | null;
   sourceRunId: string | null;
@@ -1834,6 +1836,7 @@ export function normalizePaperclipWakePayload(
   const livenessContinuation = normalizePaperclipWakeLivenessContinuation(
     payload.livenessContinuation,
   );
+  const runnerLost = asString(payload.runnerLost, "").replace(/\s+/g, " ").trim().slice(0, 1_500) || null;
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
@@ -1911,6 +1914,7 @@ export function normalizePaperclipWakePayload(
     !documentReviewContext &&
     !dispositionRepair &&
     !livenessContinuation &&
+    !runnerLost &&
     !taskWatchdog &&
     !checkboxSelection &&
     !questionResponse &&
@@ -1964,6 +1968,7 @@ export function normalizePaperclipWakePayload(
     annotationDeltas,
     dispositionRepair,
     livenessContinuation,
+    runnerLost,
     taskWatchdog,
     interactionId: asString(payload.interactionId, "").trim() || null,
     sourceRunId: asString(payload.sourceRunId, "").trim() || null,
@@ -2367,6 +2372,8 @@ export function renderPaperclipWakePrompt(
 ): string {
   const instructions = asString(parseObject(value).connectorSkillInstructions, "").trim();
   return joinPromptSections([
+    // Fork: server-rendered once, when a kept conversation's settings changed.
+    asString(parseObject(value).settingsChangeNotice, "").trim(),
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.
@@ -2644,6 +2651,7 @@ function renderPaperclipWakePromptBody(
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),
+    ...(normalized.runnerLost ? [`- previous turn failed: ${normalized.runnerLost}`] : []),
     `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${normalized.issue.title}` : ""}`,
     ...(hasWakeCommentBatch
       ? [
@@ -2827,6 +2835,9 @@ function renderPaperclipWakePromptBody(
       ? normalized.comments.filter((comment) => comment.id && comment.body.trim() && continuation.messages.some((message) =>
         message.id === comment.id && !message.deleted && message.body.trim() === comment.body.trim()))
       : [];
+    // Fork: put only previously read requests first. A stable sort keeps
+    // the person's chosen queue order within each group.
+    wakeCommentsInHistory.sort((a, b) => Number(b.readByEarlierTurn) - Number(a.readByEarlierTurn));
     const shownAbove = new Set<string>();
     for (const [index, comment] of wakeCommentsInHistory.entries()) {
       if (!comment.id) continue;

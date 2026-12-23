@@ -8,9 +8,11 @@ export interface WorkspacePreference {
   coordinatorWorkspaceEnabled: boolean;
   /** IANA time zone reported by the person's browser, or null when unknown. */
   timeZone: string | null;
-  /** Show reasoning in each agent's chat, by agent id. An agent left out shows it Inline.
+  /** Show reasoning in each agent's chat, by agent id. An agent left out follows `reasoningDisplayDefault`.
    * Optional: a read saved by an earlier build has none. */
   reasoningDisplay?: Record<string, ReasoningDisplay>;
+  /** Fork: this server's default for an agent left out (instance setting of the same name). Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
   updatedAt: string | null;
 }
 

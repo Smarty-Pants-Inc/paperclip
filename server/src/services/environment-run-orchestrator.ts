@@ -625,7 +625,9 @@ export function environmentRunOrchestrator(
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
     reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string;
       /** A retired Runner's exit is owed: on an absence reply, ask the provider whether this allocation terminated. */
-      observeTermination?: true }
+      observeTermination?: true;
+      /** Fork: the run took this allocation, then waited before it brought anything in or started anything there. */
+      stillNew?: true }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
@@ -774,7 +776,8 @@ export function environmentRunOrchestrator(
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
-        sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
+        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };

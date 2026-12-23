@@ -376,6 +376,15 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
    */
   expectRequest?(): () => void;
   /**
+   * Fork, file bridge only: stop and take up again the host's asking for
+   * requests, with nothing torn down (see the worker's handle). The HTTP/2 path
+   * does not ask, so the methods are absent there.
+   */
+  pause?(): void;
+  resume?(options?: { refuseQueued?: boolean }): Promise<void>;
+  /** Fork: the sandbox is another controller's now. Ends the bridge on this side only, without a command in the sandbox. */
+  abandon?(): Promise<void>;
+  /**
    * Present when the sandbox target opted into run-log streaming
    * (`streamRunLogs`). Create one handle per CLI attempt and pass it to
    * `runAdapterExecutionTargetProcess` via `options.runLogTail`.
@@ -5501,11 +5510,17 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     }
   }
 
+  // Fork: see `abandon` on the handle.
+  let abandoned = false, paused = false;
   let server: Awaited<ReturnType<typeof startSandboxCallbackBridgeServer>> | null = null;
   let worker: Awaited<ReturnType<typeof startSandboxCallbackBridgeWorker>> | null = null;
   try {
     const client = createCommandManagedSandboxCallbackBridgeQueueClient({
-      runner,
+      runner: {
+        ...runner,
+        execute: (command) => abandoned
+          ? Promise.reject(new Error("The sandbox belongs to another controller now.")) : runner.execute(command),
+      },
       remoteCwd: target.remoteCwd,
       timeoutMs: bridgeTimeoutMs,
       shellCommand,
@@ -5574,12 +5589,23 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     },
     runLogTail,
     expectRequest: () => worker?.expectRequest?.() ?? (() => undefined),
+    pause: () => { paused = true; worker?.pause?.(); },
+    resume: async (options) => { paused = false; await worker?.resume?.(options); },
+    abandon: async () => {
+      abandoned = true;
+      await Promise.allSettled([worker?.stop({ drain: false }), bridgeAsset.cleanup()]);
+    },
     stop: async () => {
+      if (abandoned) return;
+      // Fork: do not go on asking while the server's own stop waits for the sandbox. The worker's stop still drains,
+      // unless the bridge was paused: nobody waits for an answer then, and each look would wake a stopping sandbox.
+      const drain = !paused;
+      worker?.pause?.();
       await Promise.allSettled([
         server?.stop(),
       ]);
       await Promise.allSettled([
-        worker?.stop(),
+        worker?.stop({ drain }),
         bridgeAsset.cleanup(),
       ]);
     },

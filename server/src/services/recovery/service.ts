@@ -24,6 +24,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -57,7 +58,7 @@ import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance, SETTLING_MAX_MS } from "./assigned-work-invariant.js";
+import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -105,6 +106,7 @@ import { authorizeChatConversationForBoundRun, resolveExternalChatResponseWaitAu
 import { EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST } from "../native-runtime/status-arbiter.js";
 import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   requiresExecutionReconciliation,
@@ -206,6 +208,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
+  owedDependencyWakeCondition,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -461,9 +464,39 @@ const staleLockCandidatesStatements = preparedStatements((db: Db, shape: StaleLo
     .prepare(`recovery_stale_lock_candidates_${shape.replace(":", "_")}`);
 });
 
+// What the stale-lock sweep reads of a run its tasks still name: the columns its
+// decisions read, and of the wake context only their keys. A run row is large
+// (the context and the result copy the task and its thread), and the sweep runs
+// after each change to a task that holds a lock.
+const staleLockRunColumns = {
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  status: heartbeatRuns.status,
+  runtimeMode: heartbeatRuns.runtimeMode,
+  error: heartbeatRuns.error,
+  errorCode: heartbeatRuns.errorCode,
+  nativePhase: heartbeatRuns.nativePhase,
+  nativePhaseUpdatedAt: heartbeatRuns.nativePhaseUpdatedAt,
+  controllerBootId: heartbeatRuns.controllerBootId,
+  controllerProcess: heartbeatRuns.controllerProcess,
+  processPid: heartbeatRuns.processPid,
+  processGroupId: heartbeatRuns.processGroupId,
+  processStartedAt: heartbeatRuns.processStartedAt,
+  processHostHash: heartbeatRuns.processHostHash,
+  createdAt: heartbeatRuns.createdAt,
+  startedAt: heartbeatRuns.startedAt,
+  finishedAt: heartbeatRuns.finishedAt,
+  updatedAt: heartbeatRuns.updatedAt,
+  contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, [
+    "issueId", "taskId", "resumeIntent", "goalControlRequestId", "wakeReason", "completedChildIssueId",
+    "explicitUserContinuation",
+  ]),
+};
+
 const staleLockRunsStatements = preparedStatements((db: Db, hasCompany: "0" | "1") =>
   db
-    .select()
+    .select(staleLockRunColumns)
     .from(heartbeatRuns)
     .where(
       and(
@@ -555,6 +588,8 @@ export const STRANDED_RECENT_PROGRESS_EXEMPTION_MS = Math.max(
   60_000,
   Number(process.env.STRANDED_RECENT_PROGRESS_EXEMPTION_MS) || 30 * 60 * 1000,
 );
+
+type StaleLockRun = Awaited<ReturnType<ReturnType<typeof staleLockRunsStatements>["execute"]>>[number];
 
 type RecoveryWakeupOptions = {
   source?: "timer" | "assignment" | "on_demand" | "automation";
@@ -918,6 +953,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "configuration_incomplete",
   "pi_model_provider_required",
   "native_provider_model_rejected",
+  // Fork: every automatic attempt would meet the same refusal.
+  "native_turn_start_refused",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
@@ -1371,7 +1408,7 @@ export function recoveryService(
       workspaceWait?: StrandedWorkspaceRetry,
     ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
     /** Settle retained explicit retry claims through the queue-first release policy. */
-    settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
+    settleExplicitContinuationRetry?: (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) => Promise<void>;
     /**
      * Whether a failed or interrupted run has consumed every bounded
      * transient retry, so `scheduleRecoveryRetry` can no longer produce a
@@ -2798,7 +2835,8 @@ export function recoveryService(
   ) {
     if (
       issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
-      issue.originKind !== "chat_channel"
+      issue.originKind !== "chat_channel" &&
+      issue.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND
     ) {
       return false;
     }
@@ -5580,6 +5618,9 @@ export function recoveryService(
         }
       }
       if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      // The thread of a primary agent link, whatever ran in it before: a run queued after a stop of the link, or after its
+      // answer, would only be held again or answer twice.
+      if (issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && await isAwaitingFirstUserInput(issue)) { result.skipped += 1; continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;
@@ -7000,6 +7041,13 @@ export function recoveryService(
           result.skipped += 1;
           continue;
         }
+        // The dependency gate cancelled a queued wake: the task waits for its dependencies, it is not stranded.
+        // When none of them can wake it any more, the escalation below still applies.
+        if (classification.errorCode === "issue_dependencies_blocked" &&
+          await dependencyWakeStillDue(issue, opts?.onDeferredDeadline)) {
+          result.skipped += 1;
+          continue;
+        }
         if (classification.kind === "non_retryable" && !preparationRetry) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
@@ -7133,6 +7181,36 @@ export function recoveryService(
     return result;
   }
 
+  /** Whether every dependency of a task can still end in a wake. An open one can. A done one can while its workspace is
+   * saved, up to a limit, because the gate counts it as open until then. A cancelled one never can, so the board gets the
+   * task even when another dependency is still open. Without these ends, a failed save or a lost wake would leave the
+   * task silent. */
+  async function dependencyWakeStillDue(issue: RecoveryIssue, onDeferredDeadline?: (at: number) => void) {
+    // Read the statuses first: a dependency that ends before the second read only makes the task wait for its next check.
+    const blockers = await db.select({ id: issues.id, status: issues.status, completedAt: issues.completedAt })
+      .from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
+        eq(issueRelations.type, "blocks")));
+    const readiness = (await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id])).get(issue.id);
+    const saving = new Set(readiness?.pendingFinalizeBlockerIssueIds);
+    const open = blockers.filter(blocker => blocker.status !== "done" && blocker.status !== "cancelled");
+    if (!readiness?.blockerIssueIds.length || readiness.unresolvedBlockerCount > open.length + saving.size) return false;
+    const limits = await Promise.all(blockers.map(async blocker => {
+      if (blocker.status !== "done" || (!saving.has(blocker.id) && open.length + saving.size > 0)) return Infinity;
+      const run = await getLatestIssueRun(issue.companyId, blocker.id);
+      // Its live run still has to save the workspace, and wakes the waiting tasks when it ends.
+      const ended = run && !isTerminalIssueRun(run) ? Date.now()
+        : Math.max(blocker.completedAt?.getTime() ?? 0, run?.finishedAt?.getTime() ?? 0);
+      return ended + (saving.has(blocker.id) ? SYSTEM_RECOVERY_WORKING_BOUND_MS : SETTLING_GRACE_MS);
+    }));
+    // The first save to run out ends the wait. With everything saved, the last end is the one whose wake is due.
+    const until = saving.size > 0 ? Math.min(...limits) : Math.max(...limits);
+    if (Date.now() >= until) return false;
+    if (Number.isFinite(until)) onDeferredDeadline?.(until);
+    return true;
+  }
+
   async function reconcileResolvedDependencyWakeBackstop(
     opts?: ResolvedDependencyWakeBackstopOptions,
   ) {
@@ -7166,7 +7244,8 @@ export function recoveryService(
 
     const queryCandidates = (afterIssueId: string | null) => {
       const filters = [
-        eq(issues.status, "blocked"),
+        // The dependency's own end also wakes a task in progress, but only one whose queued wake the gate cancelled.
+        opts?.blockerIssueId ? or(eq(issues.status, "blocked"), owedDependencyWakeCondition) : eq(issues.status, "blocked"),
         isNull(issues.conversationAgentId),
         visibleIssueCondition(),
         sql`${issues.assigneeAgentId} is not null`,
@@ -7501,7 +7580,7 @@ export function recoveryService(
   //   child. A native run keeps this backstop's interrupted outcome; native
   //   recovery owns its retries.
   async function terminalizeOrphanedRunningRun(
-    run: typeof heartbeatRuns.$inferSelect,
+    run: StaleLockRun,
     options?: {
       // The terminal run status implied by a referencing issue. The caller
       // passes it when it already knows the issue that holds the run in a lock
@@ -7547,7 +7626,8 @@ export function recoveryService(
     // when an active issue still references the run. The run is live for that
     // active issue, so a terminal issue named in the context snapshot must not
     // terminalize it.
-    const runContext = parseObject(run.contextSnapshot);
+    // Typed by the keys the sweep selects, so reading any other key does not compile.
+    const runContext: NonNullable<StaleLockRun["contextSnapshot"]> = run.contextSnapshot ?? {};
     const isTerminalSessionGoalControl =
       runContext.resumeIntent === true &&
       readNonEmptyString(runContext.goalControlRequestId) !== null;
@@ -7858,7 +7938,7 @@ export function recoveryService(
                 ...(opts?.companyId ? { companyId: opts.companyId } : {}),
               })
             : await db
-                .select()
+                .select(staleLockRunColumns)
                 .from(heartbeatRuns)
                 .where(and(inArray(heartbeatRuns.id, referencedRunIds),
                   opts?.companyId ? eq(heartbeatRuns.companyId, opts.companyId) : undefined)))

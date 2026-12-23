@@ -580,6 +580,7 @@ import {
   shouldRestoreNativeHarnessBackupIntoSandbox,
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
+  providerStateSaveMayPassLater,
   restoreRemoteSuspendedRunnerCheckpoint,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -869,7 +870,10 @@ describe("remote provider pack manifest", () => {
         providerStateUnsaved.mark.mockClear();
         providerStateUnsaved.clear.mockClear();
         if (provider === "opencode-new-durable-store-failed" || provider === "opencode-new-durable-publish-failed") {
-          await expect(driver.mock.calls.at(-1)![0].checkpoint!("settled")).rejects.toThrow();
+          const failure = await (async () => { await driver.mock.calls.at(-1)![0].checkpoint!("settled"); })().then(() => null, (error: unknown) => error);
+          expect(failure).toBeInstanceOf(Error);
+          // Only a save that never stored anything is repeated before the next turn starts.
+          expect(providerStateSaveMayPassLater(failure)).toBe(provider === "opencode-new-durable-store-failed");
           // Only a backup that was never stored makes the next run start fresh.
           if (provider === "opencode-new-durable-store-failed") {
             expect(providerStateUnsaved.mark).toHaveBeenCalledWith(preparedDb, remoteExecution.binding);

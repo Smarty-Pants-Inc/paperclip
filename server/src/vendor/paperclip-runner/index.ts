@@ -252,6 +252,7 @@ export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
 export const NativeProviderProcessCrashedError = runner.NativeProviderProcessCrashedError;
+export const NativeTurnStartRefusedError = runner.NativeTurnStartRefusedError;
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;
 export const nativeRestartInterruptedTurnId = runner.nativeRestartInterruptedTurnId;
 export const nativeRestartContinuationInFlight = runner.nativeRestartContinuationInFlight;

@@ -218,6 +218,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
 
   // Waiting for person
   native_turn_prompt_exceeds_command_bound: "waiting_for_person",
+  native_turn_start_refused: "waiting_for_person",
   issue_waiting_for_response: "waiting_for_person",
   claude_cli_version_incompatible: "waiting_for_person",
   issue_continuation_waiting_on_review: "waiting_for_person",

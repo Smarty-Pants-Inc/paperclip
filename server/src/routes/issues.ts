@@ -232,6 +232,7 @@ import {
   isMarkdownArtifactWorkProduct,
   isMarkdownAttachmentContent,
   isUuidLike,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   type IssueCreationSource,
   type IssueParentAdjustment,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
@@ -404,6 +405,7 @@ import {
   getActorInfo,
   hasCompanyAccess,
   issueNotFoundBody,
+  markPrivateThreadAnswer,
 } from "./authz.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -489,6 +491,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -539,7 +542,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { assertAgentChatAddressee, resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
@@ -2265,6 +2268,8 @@ const UNCOUNTED_OWN_WORK_COMMENT_FIELDS: ReadonlySet<string> = new Set([
   "literalBody", "bodyFormat",
 ]);
 
+const PRIVATE_MARK_MAY_JOIN = new Set(["visibility", "title", "description", "projectId", "parentId"]);
+
 function sendsOnlyFields(body: Record<string, unknown>, allowed: ReadonlySet<string>) {
   return Object.keys(body).every((key) => body[key] === undefined || allowed.has(key));
 }
@@ -3549,9 +3554,12 @@ function subscribeIssueListInvalidation() {
   if (issueListInvalidationSubscribed) return;
   issueListInvalidationSubscribed = true;
   subscribeAllCompanyLiveEvents((event) => {
-    if (event.type === "activity.logged" && event.payload.entityType === "issue") {
-      invalidateCompanyIssueListResponses(event.companyId);
-    }
+    if (event.type !== "activity.logged") return;
+    // Fork: a person's former main agent reads their link thread no more, so its old list goes at once, also one that is
+    // still being computed. The change is announced after its commit; leaving an agent also ends it as the main agent.
+    const action = String(event.payload.action ?? "");
+    const changesMainAgent = (event.payload.entityType === "user_preference" && action.startsWith("primary_agent.")) || action === "resource_membership.left";
+    if (event.payload.entityType === "issue" || changesMainAgent) invalidateCompanyIssueListResponses(event.companyId);
   });
 }
 
@@ -3608,6 +3616,8 @@ function issueListActorIdentity(req: Request, companyId: string) {
       req.actor.onBehalfOfUserId ?? "no-responsible-user",
       onBehalfMembership?.status ?? "no-responsible-user-status",
       onBehalfMembership?.membershipRole ?? "no-responsible-user-role",
+      // Fork: a run on a link thread sees that thread; the same agent's other runs do not, so they never share a read.
+      ...(req.actor.linkThreadId ? [`link-thread:${req.actor.linkThreadId}`] : []),
       ...origin,
     ].join(":");
     return { actorType: "agent", key, hash: shortHash(key) };
@@ -5953,7 +5963,10 @@ export function issueRoutes(
     options: { allowBreakGlass?: boolean; finalForAgents?: boolean } = {},
   ) {
     const decision = await decideIssueAccess(req, issue, "issue:read");
-    if (decision.allowed) return true;
+    if (decision.allowed) {
+      markPrivateThreadAnswer(req, res, issue);
+      return true;
+    }
     if (
       options.allowBreakGlass === true
       && req.query.breakGlass === "true"
@@ -9071,6 +9084,13 @@ export function issueRoutes(
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
       projectReadCondition: await projectReadSqlCondition(db, req.actor),
     });
+    // Fork: a found link thread is quoted here, so an agent's client keeps no file of this answer.
+    const foundTasks = req.actor.type === "agent" ? result.results.filter((row) => row.type === "issue" && isUuidLike(row.id)).map((row) => row.id) : [];
+    if (foundTasks.length > 0) {
+      const [thread] = await db.select({ originKind: issueRows.originKind }).from(issueRows)
+        .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, foundTasks), eq(issueRows.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND))).limit(1);
+      markPrivateThreadAnswer(req, res, thread);
+    }
     res.json(result);
   });
 
@@ -9694,6 +9714,18 @@ export function issueRoutes(
     };
   }
 
+  /**
+   * Fork: a list reads its rows first and what it says about them after. When a person's main agent changed in between, the former
+   * one gets neither the row of their link thread nor a word of what the next agent did in it. Asked last, and only for such a row.
+   */
+  async function withoutLinkThreadsLostMeanwhile<T extends { id: string; originKind?: string | null }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
+    const threads = rows.filter((row) => row.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND).map((row) => row.id);
+    if (threads.length === 0) return rows;
+    const readable = new Set((await db.select({ id: issueRows.id }).from(issueRows)
+      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, threads), await issueReadSqlCondition(db, req.actor)))).map((row) => row.id));
+    return rows.filter((row) => row.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND || readable.has(row.id));
+  }
+
   async function prepareIssueListForActor(
     req: Request,
     companyId: string,
@@ -9858,7 +9890,7 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) =>
+      const body = (await withoutLinkThreadsLostMeanwhile(req, companyId, result)).map((issue) =>
         toCompactIssue(issue, { listProjection: "index" }),
       );
       return {
@@ -9897,10 +9929,11 @@ export function issueRoutes(
         ),
       );
     }
+    const answered = await withoutLinkThreadsLostMeanwhile(req, companyId, result);
     if (compactView) {
       // A compact row omits the task's run settings (assigneeAdapterOverrides): label every row so a client
       // never mistakes it for the task detail (smarty-dev#22761).
-      const compactResult = result.map((issue) =>
+      const compactResult = answered.map((issue) =>
         toCompactIssue(issue, {
           activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
           interruption: interruptions.get(issue.id) ?? null,
@@ -9920,7 +9953,7 @@ export function issueRoutes(
     const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
     return {
       kind: "full",
-      body: result.map((issue) => ({
+      body: answered.map((issue) => ({
         ...stripIssueClaimTokenHash(issue),
         channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
@@ -10110,7 +10143,8 @@ export function issueRoutes(
     };
     await handleInboxMineSnapshot(req, res, companyId, {
       userId: targetUserId,
-      actor: viewer,
+      // The grant opens the person's inbox, not their private link thread: that stays with its own readers.
+      actor: Object.assign(viewer, { inboxDelegate: req.actor }),
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
       onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length),
     });
@@ -15125,6 +15159,8 @@ export function issueRoutes(
         null;
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
+        visibility: createBody.visibility, parentId: createBody.parentId, projectId: createAssignmentScope.projectId,
+        runId: createBody.originRunId ?? actor.runId,
         rawChannel,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
@@ -15599,6 +15635,7 @@ export function issueRoutes(
         patch: structuredChildPatch,
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
+        visibility: createBody.visibility, parentId: parent.id, projectId: childAssignmentScope.projectId,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -15806,6 +15843,13 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        if (newPrivateRootsDisabled() && childBody.channel) {
+          // Do not silently drop a private channel when a plan is resubmitted without its marks.
+          const { existingChannel, hasPrivateAncestor } =
+            await prepareCanonicalChannelForWrite(db, req, sourceIssue.companyId, childBody.channel);
+          if (existingChannel?.visibility === "private") childBody.channelId = existingChannel.id;
+          else if (hasPrivateAncestor) throw unprocessable("A plan cannot make a private channel. Make the channel, then send the plan again.");
+        }
         assertActorMayWriteIssueScope(req, childBody.scope);
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
@@ -15838,9 +15882,10 @@ export function issueRoutes(
 
       const actor = getActorInfo(req);
       const normalizedChildren = [];
+      const generatedReviewIds = new Set<string>();
       for (const child of requestedChildren) {
         const executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(child.executionPolicy),
+          normalizeIssueExecutionPolicy(child.executionPolicy, generatedReviewIds),
           actor.actorType,
         );
         await assertCanManageIssueMonitor(
@@ -15904,6 +15949,8 @@ export function issueRoutes(
       const result = await svc.decomposeAcceptedPlan(sourceIssue.id, {
         acceptedPlanRevisionId: req.body.acceptedPlanRevisionId,
         children: normalizedChildren,
+        askedChildren: requestedChildren,
+        generatedReviewIds,
         ...(piLevelRefusalForNewClaim ? { assertNewClaimAllowed: async () => { throw piLevelRefusalForNewClaim; } } : {}),
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -16645,6 +16692,13 @@ export function issueRoutes(
           if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
           return;
         }
+      }
+      // With tasks.privacy set, a private mark may come only with what the one locked write below saves, and that write
+      // decides again. Anything else stops a run, saves a comment or makes a channel before it. An open task also needs a move.
+      if (req.body.visibility === "private" && newPrivateRootsDisabled() && (
+        !sendsOnlyFields(req.body, PRIVATE_MARK_MAY_JOIN) ||
+        (existing.visibility !== "private" && !req.body.projectId && !req.body.parentId))) {
+        assertNewPrivateRootAllowed("task");
       }
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
@@ -17672,7 +17726,7 @@ export function issueRoutes(
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
       // Fork: a personal conversation is private and stays unfiled, as when it was made.
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined
+      if (req.body.visibility === "private" && !newPrivateRootsDisabled() && !existing.projectId && updateFields.projectId === undefined
         && !isPersonalDashboardConversation(existing.originKind ?? null)) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
@@ -20925,6 +20979,8 @@ export function issueRoutes(
           "payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction",
         );
       }
+
+      if (req.actor.type === "agent") assertAgentChatAddressee(issue, req.body.addresseeUserId); // Fork: the same chat rule as the runner tool.
 
       // Plan-document confirmation targets are validated authoritatively inside
       // issueThreadInteractionService.create, which re-reads the plan document's

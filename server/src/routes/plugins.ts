@@ -1141,6 +1141,7 @@ export function pluginRoutes(
         });
         res.json(result);
       } catch (err) {
+        if (respondToHostCallRefusal(req, res, err, true)) return;
         if (err instanceof ToolGatewayHttpError) {
           res.status(err.status).json({ error: err.message, reasonCode: err.reasonCode, ...err.details });
           return;
@@ -1170,6 +1171,7 @@ export function pluginRoutes(
       );
       res.json(result);
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err, true)) return;
       const message = err instanceof Error ? err.message : String(err);
 
       // Distinguish between "worker not running" (502) and other errors (500)
@@ -1421,23 +1423,23 @@ export function pluginRoutes(
   }
 
   /**
-   * A worker action or data call that failed because Core refused one of its host calls for this person (the
-   * primary-agent rule): answer 403, not a worker fault, and log the failure content-free (status, route and a type
+   * A worker action or data call that failed because Core refused one of its host calls for this person by
+   * policy: answer 403, not a worker fault, and log the failure content-free (status, route and a type
    * marker; no request body, parameters text or refusal wording). Returns whether it answered.
    */
-  function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
-    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
+  function respondToHostCallRefusal(req: Request, res: Response, err: unknown, operatorOnly = false): boolean {
+    const refusal = readHostCallPolicyRefusal(err);
+    if (!refusal || (operatorOnly && refusal !== "settings_operator_managed")) return false;
     (res as any).__errorContext = {
-      error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
+      error: { name: "PluginHostCallRefused", message: refusal },
       method: req.method,
       url: req.originalUrl,
       reqBody: "[REDACTED]",
       reqParams: req.params,
     };
-    const body: PluginBridgeErrorResponse = {
-      code: "ACCESS_DENIED",
-      message: "Only the owner of that primary agent or an instance admin can do this.",
-    };
+    const body: PluginBridgeErrorResponse = refusal === "settings_operator_managed"
+      ? { code: refusal, message: "This action is disabled by the hosting operator." }
+      : { code: "ACCESS_DENIED", message: "Only the owner of that primary agent or an instance admin can do this." };
     res.status(403).json(body);
     return true;
   }
@@ -2055,6 +2057,7 @@ export function pluginRoutes(
         res.status(status).json(result.body ?? null);
       }
     } catch (err) {
+      if (respondToHostCallRefusal(req, res, err, true)) return;
       const status = typeof (err as { status?: unknown }).status === "number"
         ? (err as { status: number }).status
         : err instanceof JsonRpcCallError && (

@@ -39,6 +39,7 @@ import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
 import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
+import { startKeptPageOwnerGuard } from "./lib/kept-page-owner";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
 import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
@@ -122,6 +123,8 @@ startPersistedQueryCache(queryClient, {
 // Drafts, staged files and saved pages are cleared when the server reports
 // another account, or none, than the one that saved them.
 startBrowserDataOwnerGuard(queryClient);
+// Back never shows a page the browser kept in memory to somebody who has not signed in.
+startKeptPageOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
 // Begin resolving the hard-loaded route chunk immediately while access checks run.

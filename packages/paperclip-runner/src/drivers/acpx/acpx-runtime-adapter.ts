@@ -50,7 +50,7 @@ import {
 } from "./installation-integrity.js";
 import { createAcpxPromptReceiptCollector } from "./prompt-receipts.js";
 import { createAcpxEffectiveModelGate, type AcpxEffectiveModelGate, type AcpxModelStatus } from "./model-verification.js";
-import { AcpxApprovalRequiredError, decideAcpxPermission } from "./permission-policy.js";
+import { AcpxApprovalRequiredError, claudeReadOnlyPermissionAllowed, decideAcpxPermission } from "./permission-policy.js";
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
 import { createCursorInstructionAdmission } from "./cursor-instructions.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
@@ -672,6 +672,9 @@ export async function openQualifiedAcpxRuntime(
       }
       if (options.profile.agent === "kimi" && options.readOnly === true
         && !kimiReadOnlyPermissionAllowed(request, runnerOwnedMcpServerNames)) return { outcome: "reject_once" };
+      // Fork: `approve-all` does not approve a change in Plan mode.
+      if (options.profile.agent === "claude" && options.readOnly === true
+        && !claudeReadOnlyPermissionAllowed(request, runnerOwnedMcpServerNames)) return { outcome: "reject_once" };
       const disposition = decideAcpxPermission(
         options.profile.agent,
         options.permissionMode,

@@ -1,3 +1,6 @@
+import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
+import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
+import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
@@ -1519,25 +1522,27 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             )
           : parseObject(run.resultJson);
 
-      const interruptedStatus = await setRunStatusIfRunning(
-        run.id,
-        "interrupted",
-        {
-          finishedAt: now,
-          error: message,
-          errorCode: "server_shutdown_interrupted",
-          signal,
-          resultJson: mergeRunStopMetadataForAgent(agent, "interrupted", {
-            conversationContinuationEligible: await runUsedConversationAdapter(db, run),
-            resultJson: persistedCancellationResult,
+      // Fork: keep the decision visible through the asynchronous shutdown drain.
+      const settlement = withGitHubRetryDecision(db, run, async () => {
+        const interruptedStatus = await setRunStatusIfRunning(
+          run.id,
+          "interrupted",
+          {
+            finishedAt: now,
+            error: message,
             errorCode: "server_shutdown_interrupted",
-            errorMessage: message,
-          }),
-        },
-      );
-      if (interruptedStatus.updated && interruptedStatus.run) interruptedRunIds.push(run.id);
-      const finishInterruptedRun = async () => {
+            signal,
+            resultJson: mergeRunStopMetadataForAgent(agent, "interrupted", {
+              conversationContinuationEligible: await runUsedConversationAdapter(db, run),
+              resultJson: persistedCancellationResult,
+              errorCode: "server_shutdown_interrupted",
+              errorMessage: message,
+            }),
+          },
+        );
+        if (interruptedStatus.updated && interruptedStatus.run) interruptedRunIds.push(run.id);
         if (control) {
+          control.controller.abort(new Error(message));
           await control.settled;
           await finishLegacyShutdownWorkspaceSettlement(db, run);
         }
@@ -1594,21 +1599,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await finalizeAgentStatus(run.agentId, "interrupted", message, {
           wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         });
-      };
-      if (!control) {
-        await finishInterruptedRun();
-        return;
-      }
+      });
+      if (!control) return settlement;
       const stopRenewing = maintainLegacyShutdownWorkspaceSettlement(db, run);
-      control.controller.abort(new Error(message));
-      const settlement = finishInterruptedRun().finally(stopRenewing);
-      const tracked = settlement.catch(() => {
+      const settled = settlement.finally(stopRenewing);
+      const tracked = settled.catch(() => {
         logger.warn({ runId: run.id, errorKind: "shutdown_settlement_failed" }, "Shutdown workspace settlement failed; durable cleanup protection remains in place");
       });
       activeRunExecutionPromises.add(tracked);
       void tracked.finally(() => activeRunExecutionPromises.delete(tracked));
       try {
-        await waitForAdapterStop(settlement, Math.max(1, settlementDeadline.getTime() - Date.now()), {
+        await waitForAdapterStop(settled, Math.max(1, settlementDeadline.getTime() - Date.now()), {
           runId: run.id, adapterType: agent.adapterType, runtimeMode: run.runtimeMode, abortRequested: true,
         }, control);
       } catch {
@@ -1659,7 +1660,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   // count, but Postgres serializes the two updates on the row and only the first
   // matches the guard. The loser gets zero rows and skips the lease. The persisted in-flight deadline also prevents a later tick
   // from starting another attempt while this one is still running.
-  // Returns the attempt identity only for the sweep that won the claim.
+  // Returns the attempt identity only for the sweep that won the claim, with
+  // the metadata of the row it claimed.
   //
   // The update patches cleanup ownership fields without writing a copied
   // metadata object, so a concurrent write to an unrelated metadata key
@@ -1669,7 +1671,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     leaseId: string,
     expectedAttempts: number,
     manualAttempt?: { previousId: unknown },
-  ): Promise<string | null> {
+  ): Promise<{ attemptId: string; metadata: Record<string, unknown> } | null> {
     const now = new Date();
     const attemptId = randomUUID();
     const controller = await currentControllerProcess();
@@ -1682,7 +1684,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
             pendingCleanupController: { ...controller, attemptId, countedAttempt: true },
           })}::jsonb`,
-        lastUsedAt: now,
+        lastUsedAt: cleanupLastUsedAt(now),
         updatedAt: now,
       })
       .where(
@@ -1694,8 +1696,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           pendingCleanupRetryDueSql(Boolean(manualAttempt)),
         ),
       )
-      .returning({ id: environmentLeases.id });
-    return claimed.length > 0 ? attemptId : null;
+      .returning({ metadata: environmentLeases.metadata });
+    return claimed[0] ? { attemptId, metadata: claimed[0].metadata ?? {} } : null;
   }
 
   // Atomically claim the one-time cap warning for a lease. The update only
@@ -1825,7 +1827,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
-    if (after?.status !== "active") return true;
+    if (after?.status !== "active") {
+      // Fork: a message that came after a Stop and before this release waits for it. Its own pass would take it up to half a
+      // minute later; the sweep of pending cleanups below resumes messages at the same point.
+      if (run.status === "cancelled") await getRun(run.id).then(stopped => stopped && resumeRemoteStopComments(stopped))
+        .catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after a stopped run gave its sandbox back"));
+      return true;
+    }
     const next = readLeaseReleaseDeferral(after.metadata);
     if (next) onDeferredDeadline?.(Date.parse(next.retryAt));
     const owed = readWarmCloseOwed({ id: lease.id, metadata: after.metadata });
@@ -2032,6 +2040,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "warm_sandbox_expiry_failed" }, "warm sandbox expiry failed; a later sweep retries");
     });
 
+    // Fork: a replaced sandbox that its own run or its held files outlived joins the rows read below.
+    if (!manualRetry) await cleanUpReplacedSandboxes(db).catch(() => {
+      logger.warn({ errorKind: "replaced_sandbox_cleanup_failed" }, "replaced sandbox cleanup failed; a later sweep retries");
+    });
+
     const selectPage = () => db
       .select()
       .from(environmentLeases)
@@ -2086,8 +2099,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // path uses the provider and configuration recorded on the lease first;
       // the environment is lifecycle context and only a legacy fallback.
       const isOrphanEphemeralLease = lease.leasePolicy === "ephemeral";
-      const useRecordedTeardown = isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
-        (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release");
 
       // Do not consume a finite cleanup attempt while the provider plugin is
       // briefly unavailable. A plugin worker restart, a plugin reload, or a
@@ -2122,11 +2133,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // cannot start another attempt while this one holds the cleanup lease.
       // The deadline survives a server restart; the counter saturates at the
       // escalation threshold while attempt identities remain unique.
-      const claimed = await claimPendingCleanupRetryAttempt(row.id, attempts,
+      const claim = await claimPendingCleanupRetryAttempt(row.id, attempts,
         manualRetry ? { previousId: metadata.pendingCleanupManualAttemptId } : undefined);
-      if (!claimed) return;
+      if (!claim) return;
+      const claimed = claim.attemptId;
+      // Fork: judge the row as claimed. Another server can have marked it since it was read above.
+      lease.metadata = claim.metadata;
+      // Fork: a replaced box can be in use again since it was handed to this cleanup.
+      if (!opts?.environmentRetry && reusableSandboxRetired(lease) && await handBackReplacedSandboxInUse(db, lease, claimed)) return;
+      if (environment && !opts?.environmentRetry && !hasStopOnlyCleanup(lease)
+        && reusableSandboxKeptAfterReplacement(lease) && !reusableSandboxRetired(lease)) {
+        await environmentsSvc.releaseLease(row.id, "retained", { expectedPendingCleanupAttemptId: claimed, cleanupStatus: "success" });
+        return;
+      }
+      const useRecordedTeardown = isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
+        (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release");
       pendingCleanupAttemptsInFlight.add(row.id);
-      lease.metadata = { ...lease.metadata, pendingCleanupAttemptId: claimed };
       let activeRenewal: Promise<void> | null = null;
       let providerStopFailure: PluginEnvironmentStopFailure | null = null;
       const renewal = setInterval(() => {
@@ -3147,86 +3169,92 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         controllerReplaced,
       });
 
-      const failureWrite = await setRunStatusFromLive(
-        run.id,
-        "failed",
-        ["running"],
-        {
-          error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
-          errorCode: "process_lost",
-          finishedAt: now,
-          ...(restartInterruptedBeforeDispatch && legacyControllerGone ? { controllerLeaseExpiresAt: now } : {}),
-          resultJson: (() => {
-            const result = mergeRunStopMetadataForAgent(
-              { adapterType, adapterConfig: settlement.adapterConfig },
-              "failed",
-              {
-                conversationContinuationEligible,
-                resultJson: {
-                  ...parseObject(run.resultJson),
-                  processLossDiagnostic,
-                  ...(restartInterruptedBeforeDispatch
-                    ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
-                    : {}),
+      // Fork: the failure write wakes chat observers before the retry exists.
+      const decision = await withGitHubRetryDecision(db, settledRun, async () => {
+        const failureWrite = await setRunStatusFromLive(
+          run.id,
+          "failed",
+          ["running"],
+          {
+            error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
+            errorCode: "process_lost",
+            finishedAt: now,
+            ...(restartInterruptedBeforeDispatch && legacyControllerGone ? { controllerLeaseExpiresAt: now } : {}),
+            resultJson: (() => {
+              const result = mergeRunStopMetadataForAgent(
+                { adapterType, adapterConfig: settlement.adapterConfig },
+                "failed",
+                {
+                  conversationContinuationEligible,
+                  resultJson: {
+                    ...parseObject(run.resultJson),
+                    processLossDiagnostic,
+                    ...(restartInterruptedBeforeDispatch
+                      ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
+                      : {}),
+                  },
+                  errorCode: "process_lost",
+                  errorMessage: shouldRetry
+                    ? `${baseMessage}; retrying once`
+                    : baseMessage,
                 },
-                errorCode: "process_lost",
-                errorMessage: shouldRetry
-                  ? `${baseMessage}; retrying once`
-                  : baseMessage,
-              },
-            );
-            return result;
-          })(),
-        },
-      );
-      if (!failureWrite.updated || !failureWrite.run) continue;
-      // Counted by the release that removes the pre-#19871 fallback. It never
-      // holds the settle back.
-      if (legacyProcessProof?.legacyHostFallback) {
-        await persistActivity(db, { companyId: run.companyId, actorType: "system", actorId: "orphan-reaper",
-          action: LEGACY_HOST_FALLBACK_EVENT, entityType: "heartbeat_run", entityId: run.id, runId: run.id,
-          agentId: run.agentId, details: { reason: "process_lost", source: "active_execution_recovery" } })
-          .catch(error => logger.error({ err: error, runId: run.id }, "failed to record the legacy host fallback event"));
-      }
-      let finalizedRun: typeof heartbeatRuns.$inferSelect | null =
-        failureWrite.run;
-      await setWakeupStatus(run.wakeupRequestId, "failed", {
-        finishedAt: now,
-        error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
-      });
-      if (!finalizedRun) finalizedRun = await getRun(run.id);
-      if (!finalizedRun) continue;
-      finalizedRun =
-        (await classifyAndPersistRunLiveness(
-          finalizedRun,
-          parseObject(finalizedRun.resultJson),
-        )) ?? finalizedRun;
-      await releaseEnvironmentLeasesForRun({
-        runId: finalizedRun.id,
-        companyId: finalizedRun.companyId,
-        agentId: finalizedRun.agentId,
-        status: finalizedRun.status,
-        failureReason: finalizedRun.error ?? undefined,
-      });
-
-      let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
-      const retryAgent = await getAgent(run.agentId);
-      if (shouldRetry) {
-        if (retryAgent) {
-          retriedRun = await enqueueProcessLossRetry(
-            finalizedRun,
-            retryAgent,
-            now,
-          );
+              );
+              return result;
+            })(),
+          },
+        );
+        if (!failureWrite.updated || !failureWrite.run) return null;
+        // Counted by the release that removes the pre-#19871 fallback. It never
+        // holds the settle back.
+        if (legacyProcessProof?.legacyHostFallback) {
+          await persistActivity(db, { companyId: run.companyId, actorType: "system", actorId: "orphan-reaper",
+            action: LEGACY_HOST_FALLBACK_EVENT, entityType: "heartbeat_run", entityId: run.id, runId: run.id,
+            agentId: run.agentId, details: { reason: "process_lost", source: "active_execution_recovery" } })
+            .catch(error => logger.error({ err: error, runId: run.id }, "failed to record the legacy host fallback event"));
         }
-      } else if (retryAgent) {
-        const scheduled =
-          await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+        let finalizedRun: typeof heartbeatRuns.$inferSelect | null =
+          failureWrite.run;
+        await setWakeupStatus(run.wakeupRequestId, "failed", {
+          finishedAt: now,
+          error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
+        });
+        if (!finalizedRun) finalizedRun = await getRun(run.id);
+        if (!finalizedRun) return null;
+        finalizedRun =
+          (await classifyAndPersistRunLiveness(
             finalizedRun,
-            retryAgent,
-          );
-        retriedRun = scheduled?.outcome === "scheduled" ? scheduled.run : null;
-      }
+            parseObject(finalizedRun.resultJson),
+          )) ?? finalizedRun;
+        await releaseEnvironmentLeasesForRun({
+          runId: finalizedRun.id,
+          companyId: finalizedRun.companyId,
+          agentId: finalizedRun.agentId,
+          status: finalizedRun.status,
+          failureReason: finalizedRun.error ?? undefined,
+        });
+
+        let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
+        const retryAgent = await getAgent(run.agentId);
+        if (shouldRetry) {
+          if (retryAgent) {
+            retriedRun = await enqueueProcessLossRetry(
+              finalizedRun,
+              retryAgent,
+              now,
+            );
+          }
+        } else if (retryAgent) {
+          const scheduled =
+            await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+              finalizedRun,
+              retryAgent,
+            );
+          retriedRun = scheduled?.outcome === "scheduled" ? scheduled.run : null;
+        }
+        return { finalizedRun, retriedRun };
+      });
+      if (!decision) continue;
+      const { finalizedRun, retriedRun } = decision;
 
       if (!retriedRun) {
         await releaseIssueExecutionAndPromote(finalizedRun);
