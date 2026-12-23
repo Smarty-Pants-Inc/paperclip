@@ -2,8 +2,11 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { selectPaperclipPromptSections } from "@paperclipai/adapter-utils/server-utils";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueQuestionResponseDeliveries, issues,
+  nativeRunFinalizations } from "@paperclipai/db";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -14,25 +17,42 @@ import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
+import { savedAnswerWait } from "../services/question-response-delivery.js";
 import { setupDeferredReceiptSuite, waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 
 const orders = ["answer first", "comment first", "dependency"] as const;
 const stages = ["before promotion", "queued", "before checkout", "before dispatch"] as const;
 const changes = ["Stop", "board block", "blocked resolution"] as const;
+const ANSWER = "Juniper ledger";
+const MODEL = "receipt_model";
 const descriptor = { owner: "board", action: "Wait for sign-off" };
 
 describe("authority for a saved recovery request", () => {
   const ctx = setupDeferredReceiptSuite();
-  beforeAll(() => closeProcessRunAdmission());
-  afterAll(() => resetProcessRunAdmissionForTests());
+  // Stands for an agent program outside the Runner: it keeps what its model reads, and reports its token use.
+  const told: Array<{ runId: string; prompt: string }> = [];
+  beforeAll(() => {
+    closeProcessRunAdmission();
+    registerServerAdapter({ type: MODEL, supportsLocalAgentJwt: false, execute: async ({ runId, context, onMeta }) => {
+      const { wakePrompt, taskContextNote } = selectPaperclipPromptSections(context, { resumedSession: false });
+      const prompt = `${wakePrompt}\n\n${taskContextNote}`;
+      told.push({ runId, prompt });
+      await onMeta?.({ adapterType: MODEL, command: MODEL, prompt });
+      return { exitCode: 0, signal: null, timedOut: false, provider: "test", model: "test", usageBasis: "per_run",
+        usage: { inputTokens: 20, outputTokens: 2 } };
+    }, testEnvironment: async () => ({ adapterType: MODEL, status: "pass", checks: [], testedAt: new Date().toISOString() }) });
+  });
+  beforeEach(() => { told.length = 0; });
+  afterAll(() => { resetProcessRunAdmissionForTests(); unregisterServerAdapter(MODEL); });
 
   async function fixture(order: typeof orders[number]) {
     const { db, heartbeat } = ctx;
     const { companyId, issue, agent, source, actorId } = await ctx.fixture();
     const issueId = issue.id, agentId = agent.id, runId = source.id;
     const app = express();
+    let speaker = actorId;
     app.use(express.json());
-    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: actorId }; next(); });
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: speaker }; next(); });
     app.use("/api", agentRoutes(db));
     app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
     app.use(errorHandler);
@@ -44,7 +64,7 @@ describe("authority for a saved recovery request", () => {
     const card = order === "dependency" ? null : await issueThreadInteractionService(db).create({ id: issueId, companyId }, {
       kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId: runId, addresseeUserId: actorId,
       payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?", selectionMode: "single", required: true,
-        options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
+        options: [{ id: "current", label: ANSWER }, { id: "all", label: "All" }] }] },
     }, { agentId, runId });
     const [blocker] = await db.insert(issues).values({ companyId, title: "Source data", status: "todo" }).returning();
     await api.patch(path).send({ status: "blocked", blockedByIssueIds: [blocker.id] }).expect(200);
@@ -98,7 +118,73 @@ describe("authority for a saved recovery request", () => {
         resolutionNote: "Wait for board sign-off." }).expect(200);
       expect(result.body.recoveryAction.outcome).toBe("blocked");
     };
-    return { api, path, agentId, actorId, issueId, companyId, card, saved, hold, open, pass, receipts, runs, restore, stop, resolveBlocked, blocker };
+    const delivery = async () => (await db.select().from(issueQuestionResponseDeliveries)
+      .where(eq(issueQuestionResponseDeliveries.interactionId, card!.id)))[0];
+    /** Runs whose model read the answer's own words. */
+    const readBy = () => told.filter(turn => turn.prompt.includes(ANSWER)).map(turn => turn.runId);
+    const work = async () => {
+      await db.update(agents).set({ adapterType: MODEL }).where(eq(agents.id, agentId));
+      resetProcessRunAdmissionForTests();
+      try {
+        for (let i = 0; i < 3; i++) {
+          await pass();
+          await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+          await heartbeat.drainActiveRunExecutions();
+        }
+      } finally { closeProcessRunAdmission(); }
+    };
+    /** Sends a message, lets the agent work, and returns the run that read the message. */
+    const say = async (body: string, by = actorId, to = path) => {
+      speaker = by;
+      try { await api.post(`${to}/comments`).send({ body }).expect(201); } finally { speaker = actorId; }
+      const before = told.length;
+      await work();
+      const turn = told.slice(before).find(item => item.prompt.includes(body));
+      expect(turn, `no turn read "${body}"`).toBeDefined();
+      return turn!.runId;
+    };
+    return { api, path, agentId, actorId, issueId, companyId, card, saved, hold, open, pass, receipts, runs, restore, stop, resolveBlocked, blocker,
+      delivery, readBy, work, say };
+  }
+
+  /** A Stop holds the answer. It waits, unread, until its own author goes on with this task, and then it is read once. */
+  async function heldUntilItsAuthorGoesOn(f: Awaited<ReturnType<typeof fixture>>) {
+    const answer = f.saved.find(row => row.payload?.interactionId)!;
+    const waits = async () => {
+      expect(f.readBy()).toEqual([]);
+      expect((await f.delivery()).status).toBe("held");
+      expect((await f.receipts()).find(row => row.id === answer.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        idempotencyKey: answer.idempotencyKey, payload: { ...answer.payload, executionWait: savedAnswerWait } });
+      expect((await f.runs()).filter(run => run.wakeupRequestId === answer.id && run.status !== "cancelled")).toEqual([]);
+    };
+    await waits();
+    const other = randomUUID(), at = new Date();
+    await ctx.db.insert(authUsers).values({ id: other, name: "Second operator", email: `${other}@example.test`, createdAt: at, updatedAt: at });
+    await ctx.db.insert(companyMemberships).values({ companyId: f.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    await f.say("A colleague asks for the totals.", other);
+    await waits();
+    const [neighbour] = await ctx.db.insert(issues).values({ companyId: f.companyId, title: "Another task", status: "todo",
+      assigneeAgentId: f.agentId, responsibleUserId: f.actorId }).returning();
+    await f.say("Start with the other task.", f.actorId, `/api/issues/${neighbour.id}`);
+    await waits();
+    const next = await f.say("Please go on.");
+    expect(f.readBy()).toEqual([next]);
+    expect((await f.runs()).find(run => run.id === next)).toMatchObject({ agentId: f.agentId, contextSnapshot: { issueId: f.issueId } });
+    await readOnce(f, next);
+  }
+
+  /** The run read the answer, and nothing brings it a second time. */
+  async function readOnce(f: Awaited<ReturnType<typeof fixture>>, runId: string) {
+    const answer = f.saved.find(row => row.payload?.interactionId)!;
+    expect(await f.delivery()).toMatchObject({ status: "delivered", targetRunId: runId });
+    expect((await f.receipts()).find(row => row.id === answer.id)).toMatchObject({ status: "coalesced", runId });
+    expect((await f.runs()).filter(run => run.wakeupRequestId === answer.id && run.status !== "cancelled")).toEqual([]);
+    expect(await materializeNativeInteractionResponses({ db: ctx.db, companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId, interactionIds: [f.card!.id] })).toMatchObject([{ response: {
+        status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
+    await f.say("One more thing.");
+    await f.work();
+    expect(f.readBy()).toEqual([runId]);
   }
 
   it.each(orders.slice(0, 2))("Stop on the first queued input keeps the second saved: %s", async order => {
@@ -157,9 +243,13 @@ describe("authority for a saved recovery request", () => {
     await f.pass();
     const rows = await f.receipts();
     expect((await f.runs()).filter(run => run.status !== "cancelled").map(r => [r.contextSnapshot?.wakeReason, r.status])).toEqual([]);
+    // The Stop holds an answer that had no run of its own yet. An answer whose own run was waiting keeps its wait.
+    const held = change === "Stop" && (stage === "before promotion" || order === "comment first");
     for (const original of f.saved) expect(rows.find(row => row.id === original.id)).toMatchObject({
-      status: "deferred_issue_execution", runId: null, idempotencyKey: original.idempotencyKey, payload: original.payload,
+      status: "deferred_issue_execution", runId: null, idempotencyKey: original.idempotencyKey,
+      payload: held && original.payload?.interactionId ? { ...original.payload, executionWait: savedAnswerWait } : original.payload,
     });
+    if (held && f.card) await heldUntilItsAuthorGoesOn(f);
     if (change === "board block") expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
       .toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
   });
@@ -243,6 +333,7 @@ describe("authority for a saved recovery request", () => {
     await f.stop(first.id);
     await f.pass();
     expect(await f.runs()).toHaveLength(1);
+    expect(await f.delivery()).toMatchObject({ status: "held", targetRunId: null });
     if (holdOnStoppedRun) {
       // The stopped run's cleanup adopted the outstanding answer.
       const actions = issueRecoveryActionService(ctx.db);
@@ -265,25 +356,15 @@ describe("authority for a saved recovery request", () => {
 
   it.each(["continue", "source Stop", "later Stop", "board block", "detached Retry"])("returns the saved answer with its Retry after a review change: %s", async change => {
     const f = await retryAfterStop(change === "source Stop");
-    // Only the requested Retry gets a slot. Its completion queues the answer.
-    const worker = heartbeatService(ctx.db, { beforeRunAttempt: async () => closeProcessRunAdmission() });
-    resetProcessRunAdmissionForTests();
-    try {
-      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
-      await worker.drainActiveRunExecutions();
-    } finally { closeProcessRunAdmission(); }
+    // The click took the answer into the Retry's own run, which has not started.
     const answer = f.saved[1];
-    const attempts = async () => (await f.runs()).filter(r => r.wakeupRequestId === answer.id);
-    const queued = await attempts();
-    expect(queued).toMatchObject([{ status: "queued", contextSnapshot: { savedPersonDecision: {
-      status: "in_review", explicitRetryAt: expect.any(String) } } }]);
+    const [retried] = (await f.runs()).filter(run => run.contextSnapshot?.wakeReason === "task_retry");
+    expect(retried).toMatchObject({ status: "queued" });
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: retried.id });
     await f.api.patch(f.path).send({ status: "in_progress" }).expect(200);
-    // Stop at the transaction boundary, before the worker can drain the returned answer.
+    // The review change does not take the answer from its Retry.
     expect(await createPostgresRunDispatchAdapter(ctx.db).cancelStaleQueuedRun({ companyId: f.companyId,
-      runId: queued[0].id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
-    expect(await attempts()).toMatchObject([{ status: "cancelled", resultJson: { savedReceiptReturned: true } }]);
-    const receipt = async () => (await f.receipts()).find(w => w.id === answer.id);
-    expect.soft(await receipt()).toMatchObject({ reason: answer.reason, status: "deferred_issue_execution", runId: null });
+      runId: retried.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "not_stale" });
     if (change === "later Stop") {
       const [other] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
         status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
@@ -296,40 +377,26 @@ describe("authority for a saved recovery request", () => {
     }
     await Promise.all([f.pass(), f.pass()]);
     await f.pass();
+    expect(f.readBy()).toEqual([]);
+    await f.work();
     if (change !== "continue" && change !== "source Stop") {
-      expect(await attempts()).toHaveLength(1);
-      expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // The click no longer covers the answer: it stays saved until the person goes on again.
+      expect(f.readBy()).toEqual([]);
+      expect((await f.receipts()).find(w => w.id === answer.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await heldUntilItsAuthorGoesOn(f);
       return;
     }
-    expect((await attempts()).map(r => r.status)).toEqual(["cancelled", "queued"]);
-    resetProcessRunAdmissionForTests();
-    try {
-      await ctx.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
-      await ctx.heartbeat.drainActiveRunExecutions();
-      await f.pass();
-    } finally { closeProcessRunAdmission(); }
-    const delivered = await attempts();
-    expect(delivered.map(r => r.status)).toEqual(["cancelled", "succeeded"]);
-    expect(await materializeNativeInteractionResponses({ db: ctx.db, companyId: f.companyId, issueId: f.issueId,
-      agentId: f.agentId, runId: delivered[1].id, interactionIds: [f.card!.id] })).toMatchObject([{ response: {
-        status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
+    expect(f.readBy()).toEqual([retried.id]);
+    await readOnce(f, retried.id);
   });
 
   it("an explicit Retry after Stop releases the exact saved answer once", async () => {
     const f = await retryAfterStop();
-    resetProcessRunAdmissionForTests();
-    try {
-      for (let i = 0; i < 3; i++) {
-        await ctx.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
-        await ctx.heartbeat.drainActiveRunExecutions();
-        await f.pass();
-      }
-    } finally { closeProcessRunAdmission(); }
-    const answers = (await f.runs()).filter(r => r.contextSnapshot?.interactionId === f.card!.id);
-    expect(answers.map(r => r.status)).toEqual(["succeeded"]);
-    expect(answers[0].wakeupRequestId).toBe(f.saved[1].id);
-    expect(await materializeNativeInteractionResponses({ db: ctx.db, companyId: f.companyId, issueId: f.issueId,
-      agentId: f.agentId, runId: answers[0].id, interactionIds: [f.card!.id] })).toMatchObject([{ response: {
-        status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
+    const [retried] = (await f.runs()).filter(run => run.contextSnapshot?.wakeReason === "task_retry");
+    await f.work();
+    await f.work();
+    expect(f.readBy()).toEqual([retried.id]);
+    expect((await f.runs()).find(run => run.id === retried.id)?.status).toBe("succeeded");
+    await readOnce(f, retried.id);
   });
 });
