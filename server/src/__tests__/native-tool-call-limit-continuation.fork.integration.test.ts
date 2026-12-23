@@ -1358,6 +1358,80 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }
   });
 
+  it.each(["a retry queued before the cap", "a retry queued after the cap", "a timer's wake queued before the cap",
+    "a retry queued before the cap, timer cleared"])(
+    "a waiting run that takes the task over after the cap keeps its timer: %s", async order => {
+      const { issueId, worker, runId, cap, due, runs, routes } = await pendingCap(`took over ${order}`);
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3 } } }).where(eq(agents.id, worker));
+      const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      const context = { issueId, taskId: issueId, taskKey: issueId }, retry = order.startsWith("a retry");
+      const at = (ms: number) => new Date(cap.createdAt.getTime() + ms);
+      // The run waited in the queue while the capped run worked: the automatic retry of an earlier failed start, or a due timer's wake.
+      const [failed] = retry ? await db.insert(heartbeatRuns).values({ companyId, agentId: worker, issueId, status: "failed", errorCode: "setup_failed",
+        createdAt: at(-7_200_000), startedAt: at(-7_200_000), finishedAt: at(-7_100_000), contextSnapshot: context }).returning() : [];
+      const reason = failed ? "transient_failure_retry" : "issue_monitor_due";
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: worker, source: "automation", triggerDetail: "system",
+        reason, status: "queued", requestedByActorType: "system", payload: { issueId } }).returning();
+      const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, issueId, status: "queued", invocationSource: "automation",
+        triggerDetail: "system", responsibleUserId: userId, wakeupRequestId: wake!.id, createdAt: at(order.includes("after") ? 1 : -540_000),
+        ...(failed ? { retryOfRunId: failed.id, scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 1 } : {}),
+        contextSnapshot: { ...context, wakeReason: reason, ...(failed ? { retryReason: "transient_failure", retryOfRunId: failed.id } : { source: "issue.monitor" }) } }).returning();
+      await db.update(agentWakeupRequests).set({ runId: other!.id }).where(eq(agentWakeupRequests.id, wake!.id));
+      await release(runId);
+      // The continuation stands down without a start, from the queue or already when it falls due.
+      if (retry) expect(await due()).toMatchObject({ outcome: "promoted" });
+      await finishWithTimer(issueId, worker, other!.id, async () => {
+        if (retry) await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+        else expect(await due()).toMatchObject({ outcome: "gate_suppressed" });
+        expect((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
+        expect(await task()).toMatchObject({ status: "in_progress", executionRunId: other!.id });
+      });
+      if (order.endsWith("timer cleared")) await db.update(issues).set({ monitorNextCheckAt: null, executionPolicy: null }).where(eq(issues.id, issueId));
+      await routes.heartbeat.reconcileStrandedAssignedIssues();
+      const feed = await attentionService(db).list(companyId, { userId, view: "all" });
+      const cards = feed.items.filter(item => item.subject.id === issueId && item.dedupKey.startsWith("blocked-owner:"));
+      if (order.endsWith("timer cleared")) {
+        // Nothing would wake the task any more, so the capped run's own block still reaches the board.
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+        expect(cards).toHaveLength(1);
+      } else {
+        expect.soft(cards).toHaveLength(0);
+        expect(await task()).toMatchObject({ status: "in_progress", unblockDescriptor: null, monitorNextCheckAt: expect.any(Date) });
+      }
+    }, 180_000);
+
+  /** A native run that takes the task, sets the task's timer and ends waiting for it. */
+  async function finishWithTimer(issueId: string, worker: string, runId: string, duringTurn: () => Promise<void>) {
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const sessionId = randomUUID(), runnerInstanceId = randomUUID();
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", driverKind: "pi_rpc",
+      nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId, completionContractId: contract!.id,
+      completionContractSha256: contract!.canonicalSha256 }).where(eq(heartbeatRuns.id, runId));
+    await issueService(db).checkout(issueId, worker, ["todo", "blocked", "in_progress"], runId);
+    const identity = { companyId, issueId, agentId: worker, runId, sessionId };
+    const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
+      completionContractSha256: contract!.canonicalSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "cap-timer" });
+    await port.openRun({ identity, backendKind: "mock", sourceInstanceId: runnerInstanceId });
+    await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, runId));
+    await duringTurn();
+    const nextCheckAt = new Date(Date.now() + 60_000_000);
+    await issueService(db).update(issueId, { monitorNextCheckAt: nextCheckAt, monitorScheduledBy: "assignee",
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [],
+        monitor: { nextCheckAt: nextCheckAt.toISOString(), notes: "Read the answer.", scheduledBy: "assignee" } } });
+    const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded", summary: "Asked; the next look is tomorrow.",
+      completionClaim: { contractRevision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision, objectiveSatisfied: false,
+        criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
+        remainingWork: [{ description: "Read the answer", blocksCompletion: true }] }, evidence: [], verification: [], attentionRequests: [],
+      continuation: { kind: "monitor", idempotencyKey: `${runId}:monitor`, summary: "Wait for the scheduled check." } } as PrpStructuredRunResult;
+    await port.completeRun({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" },
+      turnId: `turn-${runId}`, callerResultId: `${runId}:result` });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))
+      .toMatchObject([{ fromStatus: "in_progress", toStatus: "in_progress", reasonCode: "scheduled_monitor_waiting" }]);
+    await release(runId);
+  }
+
   it("masks the original action on the restored task and board card", async () => {
     const sentinel = `synthetic-${randomUUID()}`;
     const { issueId, retries } = await capRun({ blocker: { ...externalBlocker,

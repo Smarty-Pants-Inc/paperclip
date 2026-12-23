@@ -1,4 +1,4 @@
-import { and, eq, exists, sql } from "drizzle-orm";
+import { and, eq, exists, gt, isNotNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
@@ -25,6 +25,17 @@ function capSource(run: Run): string | null {
   return link === run.retryOfRunId ? source : null;
 }
 export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
+
+/** A run queued before the cap can start after it, do the work and leave a timer. Its decision keeps the task in
+ * progress, so neither the status version nor the last decision names it. The task then waits for that timer. */
+async function laterRunLeftTimer(tx: Db, companyId: string, issueId: string, source: string, cappedAt: Date | null) {
+  if (!cappedAt) return false;
+  const [later] = await tx.select({ id: statusDecisions.id }).from(statusDecisions).innerJoin(issues, eq(issues.id, statusDecisions.issueId))
+    .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId), ne(statusDecisions.runId, source),
+      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_waiting"),
+      gt(statusDecisions.appliedAt, cappedAt), isNotNull(issues.monitorNextCheckAt))).limit(1);
+  return Boolean(later);
+}
 
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
@@ -88,7 +99,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       cancellation: requestedRunCancellation({}, CAP_START_MESSAGE), errorCode: CAP_START_REFUSED, preserveCancellation: true,
     }) }).where(eq(heartbeatRuns.id, run.id));
   }
-  if (!ownsTask) return "superseded";
+  if (!ownsTask || await laterRunLeftTimer(tx, run.companyId, issueId, source, prior.appliedAt)) return "superseded";
   const action = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
   // Restore the reporting run's block, not a new wait by the cancelled attempt.
   // Dependency recovery needs both the author and the original boundary: only a
