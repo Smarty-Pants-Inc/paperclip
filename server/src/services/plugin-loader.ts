@@ -2721,8 +2721,7 @@ export function pluginLoader(
             pluginId,
             pluginKey,
             companyId: row.companyId,
-            code,
-            err: configErr instanceof Error ? configErr.message : String(configErr),
+            code, // Fork: without the worker's words, which can repeat the settings it refused.
           };
           if (code === PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG) {
             log.warn(
