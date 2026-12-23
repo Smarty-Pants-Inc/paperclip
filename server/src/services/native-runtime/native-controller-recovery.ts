@@ -15,6 +15,7 @@ import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
@@ -590,7 +591,10 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     return { kind: "waiting_for_owner", deadline: owner.leaseExpiresAt };
   }
   if (source.runtimeMode !== "native" || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(source.status)
-    || source.createdAt > current.createdAt) return { kind: "missing_evidence", reason: "newer_progress_barrier" };
+    // Fork: the source must not have worked after a turn of this run. A run that has delivered none starts now.
+    || await workedAfter(db, { companyId: input.companyId, runId: input.currentRunId, otherRunId: source.id, ownTurn: true })) {
+    return { kind: "missing_evidence", reason: "newer_progress_barrier" };
+  }
   const profile = record(source.runnerProfileJson), snapshot = record(profile.sessionCheckpoint);
   const identity = record(snapshot.identity);
   if (identity.companyId !== input.companyId || identity.agentId !== input.agentId
