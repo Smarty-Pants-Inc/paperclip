@@ -1,11 +1,11 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { approvals, issueApprovals, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { approvals, issueApprovals, issues, issueThreadInteractions, ownerAnswerRecords, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { AttentionAudience, IssueThreadInteractionKind } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 
 /**
- * Whose card or approval it is, recorded when it is made (`recorded_for_user_id`), with the state its task and links
- * had then (`recorded_task_state`). A person's own primary agent may answer it for them only while the record names
+ * Whose card or approval it is, recorded when it is made, in a table of its own (`owner_answer_records`): the person, and the
+ * state its task and links had then. A person's own primary agent may answer it for them only while the record names
  * them and the state is unchanged (owner-primary-agent-answers.ts), so no later change of the task, by anyone, can
  * bring another person's card to the agent.
  *
@@ -122,16 +122,16 @@ function approvalState(links: Awaited<ReturnType<typeof approvalLinks>>, payload
   return links.map((link) => `${link.state}@${link.linkedAt}`).join(",");
 }
 
-/** What ends a record: set in the same update as the change to the approval that ends it. */
-export const NO_OWNER_RECORD = { recordedForUserId: null, recordedTaskState: null } as const;
+/** End an approval's record for good, in the transaction and under the row lock of the change to the approval that ends it. */
+export async function endApprovalRecord(tx: Db, companyId: string, approvalId: string) {
+  await tx.delete(ownerAnswerRecords).where(and(eq(ownerAnswerRecords.companyId, companyId), eq(ownerAnswerRecords.approvalId, approvalId)));
+}
 
-/** A card's or an approval's row without its record, which is for the server's own check, for every answer that carries it. */
-export function withoutOwnerRecord<T extends object>(row: T): T {
-  if (!("recordedForUserId" in row) && !("recordedTaskState" in row)) return row;
-  const visible = { ...row } as T & { recordedForUserId?: unknown; recordedTaskState?: unknown };
-  delete visible.recordedForUserId;
-  delete visible.recordedTaskState;
-  return visible;
+/** The person an approval's record names, or null when it has none. */
+export async function approvalRecordedFor(db: Db, companyId: string, approvalId: string): Promise<string | null> {
+  const [record] = await db.select({ userId: ownerAnswerRecords.recordedForUserId }).from(ownerAnswerRecords)
+    .where(and(eq(ownerAnswerRecords.companyId, companyId), eq(ownerAnswerRecords.approvalId, approvalId)));
+  return record?.userId ?? null;
 }
 
 /** Check the maker at creation or resubmission, in that transaction and only in the item's company. */
@@ -150,26 +150,21 @@ type InteractionRow = typeof issueThreadInteractions.$inferSelect;
  * cannot change between the insert and the record. A card that names no maker gets no record, and neither does one whose
  * record cannot be written: the card is made all the same, and the person answers it.
  */
-export async function recordCardOwner(tx: Db, row: InteractionRow): Promise<InteractionRow> {
-  if (!row.createdByAgentId && !row.createdByUserId) return row;
-  if (!OWNER_PRIMARY_AGENT_INTERACTION_KINDS.includes(row.kind as IssueThreadInteractionKind)) return row;
+export async function recordCardOwner(tx: Db, row: InteractionRow): Promise<void> {
+  if (!row.createdByAgentId && !row.createdByUserId) return;
+  if (!OWNER_PRIMARY_AGENT_INTERACTION_KINDS.includes(row.kind as IssueThreadInteractionKind)) return;
   try {
     // A savepoint of its own: a record that cannot be written leaves the card as it was made.
-    return await tx.transaction(async (savepoint) => {
+    await tx.transaction(async (savepoint) => {
       const record = savepoint as unknown as Db;
       const userId = row.addresseeUserId ?? await personOf(record, row.companyId, "issue_thread_interaction", row.id);
-      if (!userId || await madeByPrimaryAgent(record, row.companyId, userId, row.createdByAgentId)) return row;
+      if (!userId || await madeByPrimaryAgent(record, row.companyId, userId, row.createdByAgentId)) return;
       const state = (await taskStates(record, row.companyId, [row.issueId])).get(row.issueId);
-      if (!state) return row;
-      const [recorded] = await record.update(issueThreadInteractions)
-        .set({ recordedForUserId: userId, recordedTaskState: state })
-        .where(and(eq(issueThreadInteractions.companyId, row.companyId), eq(issueThreadInteractions.id, row.id)))
-        .returning();
-      return recorded ?? row;
+      if (!state) return;
+      await record.insert(ownerAnswerRecords).values({ companyId: row.companyId, interactionId: row.id, recordedForUserId: userId, recordedTaskState: state });
     });
   } catch (err) {
     recordFailed(row.companyId, "after", err);
-    return row;
   }
 }
 
@@ -186,8 +181,7 @@ export async function recordApprovalOwner(tx: Db, companyId: string, approvalId:
   const state = approvalState(links, approval?.payload);
   if (!userId || !state || !approval || await madeByPrimaryAgent(tx, companyId, userId, approval.requestedByAgentId)) return;
   if (before && (links.length !== before.size || links.some((link) => before.get(link.issueId) !== link.state))) return;
-  await tx.update(approvals).set({ recordedForUserId: userId, recordedTaskState: state })
-    .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId)));
+  await tx.insert(ownerAnswerRecords).values({ companyId, approvalId, recordedForUserId: userId, recordedTaskState: state });
 }
 
 function recordFailed(companyId: string, step: "before" | "after", err: unknown) {
@@ -232,7 +226,10 @@ export async function makeRecordedApproval<T extends { id: string }>(
   });
 }
 
-/** Whether the record names this person and nothing it depends on has changed since. */
+/**
+ * Whether the record names this person and nothing it depends on has changed since. Read in statements of their own, after the
+ * caller's locks.
+ */
 export async function recordStillNames(
   db: Db,
   userId: string,
@@ -240,16 +237,17 @@ export async function recordStillNames(
     | { kind: "card"; companyId: string; id: string }
     | { kind: "approval"; companyId: string; id: string },
 ): Promise<boolean> {
+  const { companyId, id } = source;
+  const [record] = await db.select({ userId: ownerAnswerRecords.recordedForUserId, state: ownerAnswerRecords.recordedTaskState }).from(ownerAnswerRecords)
+    .where(and(eq(ownerAnswerRecords.companyId, companyId),
+      eq(source.kind === "card" ? ownerAnswerRecords.interactionId : ownerAnswerRecords.approvalId, id)));
+  if (!record || record.userId !== userId) return false;
   if (source.kind === "card") {
-    const [card] = await db.select({ userId: issueThreadInteractions.recordedForUserId,
-      state: issueThreadInteractions.recordedTaskState, issueId: issueThreadInteractions.issueId })
-      .from(issueThreadInteractions)
-      .where(and(eq(issueThreadInteractions.companyId, source.companyId), eq(issueThreadInteractions.id, source.id)));
-    return Boolean(card?.state) && card!.userId === userId
-      && card!.state === (await taskStates(db, source.companyId, [card!.issueId])).get(card!.issueId);
+    const [card] = await db.select({ issueId: issueThreadInteractions.issueId }).from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, id)));
+    return Boolean(card) && record.state === (await taskStates(db, companyId, [card!.issueId])).get(card!.issueId);
   }
-  const [approval] = await db.select({ userId: approvals.recordedForUserId, state: approvals.recordedTaskState, payload: approvals.payload })
-    .from(approvals).where(and(eq(approvals.companyId, source.companyId), eq(approvals.id, source.id)));
-  return Boolean(approval?.state) && approval!.userId === userId
-    && approval!.state === approvalState(await approvalLinks(db, source.companyId, source.id), approval!.payload);
+  const [approval] = await db.select({ payload: approvals.payload }).from(approvals)
+    .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id)));
+  return Boolean(approval) && record.state === approvalState(await approvalLinks(db, companyId, id), approval!.payload);
 }

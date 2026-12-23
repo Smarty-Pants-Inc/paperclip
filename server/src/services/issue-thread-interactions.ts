@@ -10,7 +10,7 @@ import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merg
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
 import { beforeCardDecision } from "./message-credential.js";
-import { recordCardOwner, withoutOwnerRecord } from "./owner-answer-record.js";
+import { recordCardOwner } from "./owner-answer-record.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -866,7 +866,7 @@ export function hydrateInteraction(
     storedEffectiveResolverPolicy,
   );
   const base = {
-    ...withoutOwnerRecord(row),
+    ...row,
     idempotencyKey: row.idempotencyKey ?? null,
     addresseeAgentId: row.addresseeAgentId ?? null,
     addresseeUserId: row.addresseeUserId ?? null,
@@ -6105,7 +6105,8 @@ function interactionService(
             .returning();
 
           // Whose card it is, once, while this transaction holds the task's lock.
-          const row = await recordCardOwner(tx as unknown as Db, inserted!);
+          const row = inserted!;
+          await recordCardOwner(tx as unknown as Db, row);
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
           if (!agentNamedUserId && (row.addresseeAgentId || row.addresseeUserId)) { // Fork: a person an agent named already has access.
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));

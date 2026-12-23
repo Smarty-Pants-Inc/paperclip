@@ -6687,18 +6687,6 @@
           "notNull": true,
           "default": false
         },
-        "recorded_for_user_id": {
-          "name": "recorded_for_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_task_state": {
-          "name": "recorded_task_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "decided_at": {
           "name": "decided_at",
           "type": "timestamp with time zone",
@@ -50567,18 +50555,6 @@
           "notNull": true,
           "default": false
         },
-        "recorded_for_user_id": {
-          "name": "recorded_for_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_task_state": {
-          "name": "recorded_task_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "payload": {
           "name": "payload",
           "type": "jsonb",
@@ -56021,6 +55997,116 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.owner_answer_records": {
+      "name": "owner_answer_records",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "interaction_id": {
+          "name": "interaction_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "approval_id": {
+          "name": "approval_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_for_user_id": {
+          "name": "recorded_for_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recorded_task_state": {
+          "name": "recorded_task_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "owner_answer_records_company_id_companies_id_fk": {
+          "name": "owner_answer_records_company_id_companies_id_fk",
+          "tableFrom": "owner_answer_records",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "owner_answer_records_interaction_id_issue_thread_interactions_id_fk": {
+          "name": "owner_answer_records_interaction_id_issue_thread_interactions_id_fk",
+          "tableFrom": "owner_answer_records",
+          "tableTo": "issue_thread_interactions",
+          "columnsFrom": [
+            "interaction_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "owner_answer_records_approval_id_approvals_id_fk": {
+          "name": "owner_answer_records_approval_id_approvals_id_fk",
+          "tableFrom": "owner_answer_records",
+          "tableTo": "approvals",
+          "columnsFrom": [
+            "approval_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "owner_answer_records_interaction_uq": {
+          "name": "owner_answer_records_interaction_uq",
+          "nullsNotDistinct": false,
+          "columns": [
+            "interaction_id"
+          ]
+        },
+        "owner_answer_records_approval_uq": {
+          "name": "owner_answer_records_approval_uq",
+          "nullsNotDistinct": false,
+          "columns": [
+            "approval_id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "owner_answer_records_one_item_check": {
+          "name": "owner_answer_records_one_item_check",
+          "value": "num_nonnulls(\"owner_answer_records\".\"interaction_id\", \"owner_answer_records\".\"approval_id\") = 1"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.person_read_tracked_runs": {

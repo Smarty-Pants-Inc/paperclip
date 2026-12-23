@@ -58,12 +58,6 @@ export const issueThreadInteractions = pgTable(
     resolutionSource: text("resolution_source"),
     /** Set by the asker when the card is made: only the person's own click answers it, never an agent for them. */
     ownClickRequired: boolean("own_click_required").notNull().default(false),
-    /**
-     * The person whose own card this was when it was made, written once by the server then, with the state its task had
-     * (server owner-answer-record.ts). Empty when it was nobody's own, or when another place made it.
-     */
-    recordedForUserId: text("recorded_for_user_id"),
-    recordedTaskState: text("recorded_task_state"),
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),
     result: jsonb("result").$type<IssueThreadInteractionResult>(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),

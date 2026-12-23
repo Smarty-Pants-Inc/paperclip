@@ -22,12 +22,6 @@ export const approvals = pgTable(
     decidedForUserId: text("decided_for_user_id"),
     /** Set by the requester when the approval is made: only the person's own click decides it. */
     ownClickRequired: boolean("own_click_required").notNull().default(false),
-    /**
-     * The person whose own approval this was when it was made, written once by the server then, with the state its tasks and links had
-     * (server owner-answer-record.ts). Empty when it was nobody's own, or when another place made it.
-     */
-    recordedForUserId: text("recorded_for_user_id"),
-    recordedTaskState: text("recorded_task_state"),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

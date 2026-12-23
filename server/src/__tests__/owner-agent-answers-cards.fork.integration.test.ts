@@ -33,6 +33,7 @@ import {
   issueOwnerChanges,
   issues,
   issueThreadInteractions,
+  ownerAnswerRecords,
   principalPermissionGrants,
   projects,
   runIdentityContexts,
@@ -209,7 +210,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested", addresseeUserId: w.P,
       title: "Ship the draft?", payload: CONFIRMATION, createdAt: made, updatedAt: made, ...values, issueId } as never).returning();
     // The record of whose card it is, as the interaction route writes it in the same step.
-    return recordCardOwner(ctx.db, row!);
+    await recordCardOwner(ctx.db, row!);
+    return row!;
   }
 
   const accept = (http: ReturnType<typeof app>, issueId: string, cardId: string) =>
@@ -1614,6 +1616,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const gone = await request(app(w.asP)).delete(`/api/issues/${inChannel.issueId}`);
     expect(gone.status, gone.text).toBe(200);
     expect([await counts(inChannel.issueId), await counts(first.issueId)]).toEqual([[], [3]]);
+    // So do the records of a card and of an approval: with the task and its card, and with the approval.
+    const recorded = async (companyId: string) => (await ctx.db.select({ card: ownerAnswerRecords.interactionId, approval: ownerAnswerRecords.approvalId })
+      .from(ownerAnswerRecords).where(eq(ownerAnswerRecords.companyId, companyId)));
+    const { approval: raiseApproval } = raising(w);
+    const last = await raise(await task(w, { ...FREE, assigneeUserId: w.P }));
+    const asked = await raiseApproval([last.issueId]);
+    expect(await recorded(w.companyId)).toEqual(expect.arrayContaining([{ card: last.id, approval: null }, { card: null, approval: asked.id }]));
+    expect((await request(app(w.asP)).delete(`/api/issues/${last.issueId}`)).status).toBe(200);
+    await ctx.db.delete(approvals).where(eq(approvals.id, asked.id));
+    expect((await recorded(w.companyId)).filter(row => row.card === last.id || row.approval === asked.id)).toEqual([]);
     // A company whose tasks have counts is deleted whole (one with no saved runs: with them the server keeps a company).
     const other = await seedCompanyWithBoardAccess(ctx.db, "OX");
     const [moved] = await ctx.db.insert(issues).values({ companyId: other.companyId, title: "Launch step" }).returning();
@@ -1920,9 +1932,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     // No route can be held between its own writes, so a trigger in this test's own database holds the record's write, and
     // shows the approval's id in the session's name.
     await ctx.db.execute(sql.raw(`create function row25_hold_record() returns trigger language plpgsql as $$ begin
-      perform set_config('application_name', new.id::text, true); perform pg_advisory_xact_lock(290011); return new; end $$`));
-    await ctx.db.execute(sql.raw(`create trigger row25_hold_record before update of recorded_for_user_id on approvals
-      for each row when (new.recorded_for_user_id is not null) execute function row25_hold_record()`));
+      perform set_config('application_name', new.approval_id::text, true); perform pg_advisory_xact_lock(290011); return new; end $$`));
+    await ctx.db.execute(sql.raw(`create trigger row25_hold_record before insert on owner_answer_records
+      for each row when (new.approval_id is not null) execute function row25_hold_record()`));
     let id = "";
     try {
       const held = await ctx.db.transaction(async (tx) => {
@@ -1944,7 +1956,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       const done = await held.asked;
       expect([done.status, done.body.id]).toEqual([201, id]);
     } finally {
-      await ctx.db.execute(sql.raw("drop trigger row25_hold_record on approvals"));
+      await ctx.db.execute(sql.raw("drop trigger row25_hold_record on owner_answer_records"));
       await ctx.db.execute(sql.raw("drop function row25_hold_record()"));
     }
     expect((await all(id)).map(([status]) => status)).toEqual([403, 403, 403]);
@@ -1964,7 +1976,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       const made = await Promise.all(Array.from({ length: 12 }, (_, index) => request(x).post(`/api/companies/${w.companyId}/approvals`)
         .send({ type: "request_board_approval", payload: { title: `Order banner ${index}` }, issueIds: orders[index % 2] })));
       expect(made.map(res => res.status)).toEqual(Array.from({ length: 12 }, () => 201));
-      const rows = await ctx.db.execute(sql`select a.recorded_for_user_id as person, (select count(*)::int from issue_approvals l
+      const rows = await ctx.db.execute(sql`select (select r.recorded_for_user_id from owner_answer_records r
+        where r.approval_id = a.id and r.company_id = a.company_id) as person, (select count(*)::int from issue_approvals l
         where l.approval_id = a.id) as links from approvals a where a.company_id = ${w.companyId}
         order by a.created_at desc limit 12`) as unknown as Array<{ person: string | null; links: number }>;
       expect(rows.map(row => [row.person, row.links])).toEqual(Array.from({ length: 12 }, () => [w.P, 2]));
@@ -1978,12 +1991,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const pTask = await task(w, madeBy(w.P));
     // No route makes this write fail on demand, so a constraint in this test's own database refuses it.
-    await ctx.db.execute(sql`alter table approvals add constraint row25_no_record check (recorded_for_user_id is null) not valid`);
+    await ctx.db.execute(sql`alter table owner_answer_records add constraint row25_no_record check (approval_id is null) not valid`);
     let made: { id: string };
     try {
       made = await raise([pTask]);
     } finally {
-      await ctx.db.execute(sql`alter table approvals drop constraint row25_no_record`);
+      await ctx.db.execute(sql`alter table owner_answer_records drop constraint row25_no_record`);
     }
     const linked = await request(app(w.asP)).get(`/api/approvals/${made.id}/issues`);
     expect((linked.body as Array<{ id: string }>).map(row => row.id)).toEqual([pTask]);
@@ -1998,12 +2011,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const pTask = await task(w, madeBy(w.P));
     // No route makes this write fail on demand, so a constraint in this test's own database refuses it.
-    await ctx.db.execute(sql`alter table issue_thread_interactions add constraint row25_no_record check (recorded_for_user_id is null) not valid`);
+    await ctx.db.execute(sql`alter table owner_answer_records add constraint row25_no_record check (interaction_id is null) not valid`);
     let made: { id: string; issueId: string };
     try {
       made = await raise(pTask);
     } finally {
-      await ctx.db.execute(sql`alter table issue_thread_interactions drop constraint row25_no_record`);
+      await ctx.db.execute(sql`alter table owner_answer_records drop constraint row25_no_record`);
     }
     expect([answerOf(await acceptCard(sp.http, made)), await status(made.id)]).toEqual([NOT_THEIRS, "pending"]);
     expect((await acceptCard(app(w.asP), made)).status).toBe(200);

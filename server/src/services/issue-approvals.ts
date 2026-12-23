@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { approvals, issueApprovals, issues } from "@paperclipai/db";
 import { notFound, unprocessable } from "../errors.js";
 import { redactEventPayload } from "../redaction.js";
-import { NO_OWNER_RECORD } from "./owner-answer-record.js";
+import { endApprovalRecord } from "./owner-answer-record.js";
 
 interface LinkActor {
   agentId?: string | null;
@@ -65,7 +65,7 @@ export function issueApprovalService(db: Db) {
   async function changeLinks(tx: Db, companyId: string, approvalId: string, change: () => Promise<Array<{ issueId: string }>>) {
     const approval = and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId));
     await tx.select({ id: approvals.id }).from(approvals).where(approval).for("update");
-    if ((await change()).length > 0) await tx.update(approvals).set(NO_OWNER_RECORD).where(approval);
+    if ((await change()).length > 0) await endApprovalRecord(tx, companyId, approvalId);
   }
 
   return {

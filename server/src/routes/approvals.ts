@@ -10,7 +10,7 @@ import {
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { approvalTasksBefore, makeRecordedApproval, withoutOwnerRecord } from "../services/owner-answer-record.js";
+import { approvalTasksBefore, makeRecordedApproval } from "../services/owner-answer-record.js";
 import { approvalFromPlainSite, evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
@@ -35,7 +35,7 @@ import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-pa
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
-    ...withoutOwnerRecord(approval),
+    ...approval,
     payload: redactEventPayload(approval.payload) ?? {},
   };
 }
