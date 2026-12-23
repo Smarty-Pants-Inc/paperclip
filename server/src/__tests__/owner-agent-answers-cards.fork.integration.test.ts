@@ -205,7 +205,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     resolved_by_user_id, resolved_for_user_id from issue_thread_interactions where id = ${cardId}`) as unknown as Array<Record<string, string | null>>)[0];
   const activityFor = (w: World, action: string) => ctx.db.select().from(activityLog)
     .where(and(eq(activityLog.companyId, w.companyId), eq(activityLog.action, action)));
-  const wakesOf = (agentId: string) => ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+  const wakesOf = (agentId: string) => ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))
+    .orderBy(agentWakeupRequests.requestedAt);
   const inboxGrants = async (w: World) => ctx.db.execute(sql`select principal_id, scope from principal_permission_grants
     where company_id = ${w.companyId} and permission_key = 'inbox:read' order by principal_id`) as unknown as Promise<Array<Record<string, unknown>>>;
   /** The Inbox's decider-behaviour rows of this company (written only while the instance's decision prioritization is on). */
@@ -1488,6 +1489,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const change = async (http: ReturnType<typeof app>, issueId: string, body: Record<string, unknown>) => {
     const res = await request(http).patch(`/api/issues/${issueId}`).send(body);
     expect(res.status, res.text).toBe(200);
+    // The inner counter that this change raises is in no part of the answer, its list of changes included.
+    expect(res.body.changes).toEqual(expect.any(Object));
+    expect(res.text).not.toContain("ownerChangeCount");
   };
   const answerOf = (res: request.Response) => [res.status, codeOf(res) ?? null];
   const approve = async (http: ReturnType<typeof app>, id: string) => answerOf(await request(http).post(`/api/approvals/${id}/approve`).send({}));
