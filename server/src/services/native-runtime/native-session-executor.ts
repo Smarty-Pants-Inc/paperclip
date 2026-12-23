@@ -22680,8 +22680,9 @@ const REMOTE_RUNNER_OOM_SCORE = -400;
 const remoteRunnerOomScoreScript = (toolScoreSource: string) =>
   `{ grep -rqsF oom_score_adj -- '${toolScoreSource.replaceAll("'", "'\\''")}' && unit="/user@$(id -u).service" && cgroup= && ` +
   'while IFS= read -r line; do case "$line" in "0::"*"$unit/"*) cgroup=${line#0::} ;; esac; done < /proc/self/cgroup && test -n "$cgroup" && ' +
-  // The manager's own scope holds the manager and its PAM helper, nothing else.
-  "timeout 5 sudo -n sh -c '" +
+  // The manager's own scope holds the manager and its PAM helper, nothing else. One second, because the server may dial
+  // the Runner RUNNER_LISTEN_WAIT_MS after the launch.
+  "timeout 1 sudo -n sh -c '" +
   `set -eu; lower() { read -r score < "/proc/$1/oom_score_adj"; test "$score" -le ${REMOTE_RUNNER_OOM_SCORE} || echo ${REMOTE_RUNNER_OOM_SCORE} > "/proc/$1/oom_score_adj"; }; ` +
   'found=; while read -r pid; do lower "$pid"; found=1; done < "$1"; test -n "$found"; lower "$2"' +
   `' lower-oom-score "/sys/fs/cgroup\${cgroup%%"$unit/"*}$unit/init.scope/cgroup.procs" "$$"; } </dev/null >/dev/null 2>&1 || :; `;

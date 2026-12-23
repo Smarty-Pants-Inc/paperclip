@@ -1,19 +1,26 @@
 import { spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { fakeCodexAppServer, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, type DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { createRemoteRunnerProcessLauncher, REMOTE_RUNNER_PROCESS_STDERR_FILE } from "./native-session-executor.js";
 
 /**
  * Who does the kernel end when a sandbox runs out of memory? The real launcher starts a stand-in Runner the way a sandbox
  * does: as an ordinary user, in a scope of that user's real `systemd --user`. A throwaway user is that user, and its slice
- * has a small memory limit, so the kernel can only choose among its processes. The Runner, Pi and the tool are stand-ins.
+ * has a small memory limit, so the kernel can only choose among its processes. The Runner, Pi and the tool are stand-ins,
+ * but for the last case: there the real Runner runs a turn.
  *
- * It adds a user and a sudo rule, so it runs on CI's disposable Linux machines, or where PAPERCLIP_TEST_OOM_USER=1 asks for it.
+ * It adds a user and a sudo rule, so it runs on CI's disposable Linux machines, or where PAPERCLIP_TEST_OOM_USER=1 asks for
+ * it. The user's name is new each time, and only a user that this file created is ever changed or removed.
  */
 const enabled = process.platform === "linux" && (process.env.GITHUB_ACTIONS === "true" || process.env.PAPERCLIP_TEST_OOM_USER === "1");
-const USER = "pcoomprobe", SUDOERS = `/etc/sudoers.d/${USER}`;
+const USER = `pcoom-${randomBytes(5).toString("hex")}`, SUDOERS = `/etc/sudoers.d/${USER}`;
 
 type Result = { exitCode: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string };
 const run = (command: string, args: string[]) => new Promise<Result>((resolve, reject) => {
@@ -58,31 +65,34 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   const events = (folder: string, count: number) => root('timeout 60 head -n "$2" <> "$1/events"', folder, String(count));
 
   beforeAll(async () => {
-    await root('id "$1" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$1"', USER);
+    // Fails if the name or its home is taken, and then nothing is removed at the end.
+    await root('test ! -e "/home/$1"; useradd --create-home --home-dir "/home/$1" --shell /bin/bash "$1"', USER);
     uid = (await run("id", ["-u", USER])).stdout.trim();
     base = await root('mktemp -d "/home/$1/oom-XXXXXX"', USER);
     await root('chmod 755 "/home/$1"; chmod 777 "$2"', USER, base);
   }, 60_000);
   afterAll(async () => {
+    if (!uid) return;
     await root('systemctl stop "user@$2.service" "user-$2.slice" || :; rm -f "$3"; userdel --remove "$1"', USER, uid, SUDOERS);
   }, 60_000);
 
-  /** A fresh service manager for the user, then the launcher as the server uses it. */
-  async function launch(options: { sudo?: boolean; pack?: "raises its tools" | "does not"; outsideManager?: boolean; managerAt?: number; runnerAt?: number } = {}) {
+  type Options = { sudo?: boolean; pack?: "raises its tools" | "does not"; outsideManager?: boolean; managerAt?: number; runnerAt?: number };
+  /** A fresh service manager for the user, and the launcher as the server uses it. */
+  async function sandbox(options: Options, runnerInstanceId: string, files: Record<string, string>, copies: Record<string, string>) {
     const folder = await mkdtemp(join(base, "box-")), pack = join(folder, "pack"), binary = join(folder, "paperclip-runnerd");
     await mkdir(join(pack, "cli"), { recursive: true });
+    await mkdir(join(folder, "filesystem/codex-home"), { recursive: true });
     await writeFile(join(pack, "cli/proxy.cjs"), options.pack === "does not" ? "" : "echo 1000 > /proc/self/oom_score_adj");
-    await copyFile(process.execPath, join(folder, "node"));
-    await writeFile(binary, RUNNER, { mode: 0o755 });
-    await writeFile(join(folder, "pi.cjs"), PI);
-    await writeFile(join(folder, "load.sh"), LOAD);
+    for (const [name, source] of Object.entries({ node: process.execPath, ...copies })) await copyFile(source, join(folder, name));
+    for (const [name, text] of Object.entries({ "load.sh": LOAD, ...files })) await writeFile(join(folder, name), text, { mode: 0o755 });
     await root(`systemctl stop "user@$2.service"; rm -f "$3"; if test "$4" = true; then echo "$1 ALL=(root) NOPASSWD: ALL" > "$3"; chmod 440 "$3"; fi
-      mkfifo "$5/events"; chown -R "$1" "$5"; systemctl start "user@$2.service"; systemctl set-property --runtime "user-$2.slice" MemoryMax=400M MemorySwapMax=0
+      mkfifo "$5/events"; chmod -R a+rX "$5"; chown -R "$1" "$5"; systemctl start "user@$2.service"; systemctl set-property --runtime "user-$2.slice" MemoryMax=400M MemorySwapMax=0
       if test -n "$6"; then for p in $(cat "/sys/fs/cgroup/user.slice/user-$2.slice/user@$2.service/init.scope/cgroup.procs"); do echo "$6" > "/proc/$p/oom_score_adj"; done; fi`,
     USER, uid, SUDOERS, String(options.sudo !== false), folder, String(options.managerAt ?? ""));
     const manager = await root('systemctl show "user@$1.service" --property MainPID --value', uid);
     const execute: CommandManagedRuntimeRunner["execute"] = async request => {
-      const command = [`XDG_RUNTIME_DIR=/run/user/${uid}`, `PATH=${folder}:/usr/bin:/bin`, request.command, ...(request.args ?? [])];
+      const environment = Object.entries(request.env ?? {}).flatMap(([name, value]) => name === "PATH" || value === undefined ? [] : [`${name}=${value}`]);
+      const command = [...environment, `XDG_RUNTIME_DIR=/run/user/${uid}`, `PATH=${folder}:/usr/bin:/bin`, request.command, ...(request.args ?? [])];
       // The score the sandbox gives a command: 0, or the row's.
       const start = `echo ${options.runnerAt ?? 0} > /proc/self/oom_score_adj; cd "$1"; user=$2; shift 2; exec `;
       const place = request.args?.[2] !== "paperclip-runner-launch" ? 'sudo -n -u "$user" env "$@"' : options.outsideManager
@@ -91,20 +101,30 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       const result = await run("sudo", ["-n", "bash", "-euc", start + place, "box", folder, USER, ...command]);
       return { ...result, timedOut: false, pid: null, startedAt: null };
     };
-    const standing = events(folder, 3);
-    const handle = createRemoteRunnerProcessLauncher({
+    const launcher = createRemoteRunnerProcessLauncher({
       target: { kind: "remote", transport: "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: folder } as never,
       runner: { execute }, remoteBinary: binary, processIdentityPath: join(folder, "identity"), stateDirectory: join(folder, "state"),
-      diagnosticsDirectory: join(folder, "diagnostics"), runnerInstanceId: "runner-oom", toolScoreSource: () => pack,
-    })({ command: binary, args: ["--runner-id", "runner-oom"], cwd: folder, environment: {} });
+      diagnosticsDirectory: join(folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => pack,
+    });
+    return { folder, binary, manager, launcher,
+      stop: () => root('systemctl stop "user@$1.service"; systemctl stop "$2.scope" 2>/dev/null || :', uid, USER) };
+  }
+
+  /** The launcher starts the stand-ins. */
+  async function launch(options: Options = {}) {
+    const { folder, binary, manager, launcher, stop } = await sandbox(options, "runner-oom", { "paperclip-runnerd": RUNNER, "pi.cjs": PI }, {});
+    const standing = events(folder, 3);
+    const handle = launcher({ command: binary, args: ["--runner-id", "runner-oom"], cwd: folder, environment: {} });
+    // Its verdict on a stand-in that is being killed isn't what these rows ask; they look at the processes themselves.
+    const over = handle.completion.catch(() => undefined);
     const pids = Object.fromEntries((await standing).split("\n").map(line => line.split(" ")));
     const { runner, pi, tool } = pids as { runner: string; pi: string; tool: string };
     return {
-      folder, manager, runner, pi, tool,
+      folder, runner, pi, manager,
       scores: async () => ({ manager: await scoreOf(manager), runner: await scoreOf(runner), pi: await scoreOf(pi), tool: await scoreOf(tool) }),
       living: async () => ({ manager: await alive(manager), runner: await alive(runner), pi: await alive(pi) }),
       log: () => root('cat "$1"', join(folder, "diagnostics", REMOTE_RUNNER_PROCESS_STDERR_FILE)),
-      end: async () => { await root('systemctl stop "user@$1.service"; systemctl stop "$2.scope" 2>/dev/null || :', uid, USER); await handle.completion; },
+      end: async () => { await stop(); await over; },
     };
   }
   type Box = Awaited<ReturnType<typeof launch>>;
@@ -125,7 +145,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   }, 120_000);
 
   /** Another service's processes at score 0, as a container's are. */
-  const container = (box: Box) => root('systemd-run --quiet --wait --collect -p OOMPolicy=continue --slice="user-$1.slice" bash "$2/load.sh"', uid, box.folder);
+  const container = (box: { folder: string }) => root('systemd-run --quiet --wait --collect -p OOMPolicy=continue --slice="user-$1.slice" bash "$2/load.sh"', uid, box.folder);
   /** The same from Pi itself. It is over when Pi says so, or is gone. */
   const helpersOfPi = (box: Box) => root('{ timeout 60 tail --pid="$1" -f /dev/null; echo gone > "$2/events"; } & kill -USR2 "$1"; timeout 60 head -n 1 <> "$2/events"',
     box.pi, box.folder);
@@ -153,5 +173,55 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       await root('timeout 60 tail --pid="$1" -f /dev/null; timeout 60 tail --pid="$2" -f /dev/null', box.manager, box.runner);
       expect(await box.living()).toEqual({ manager: false, runner: false, pi: false });
     } finally { await box.end(); }
+  }, 180_000);
+
+  // The real Runner with its real event journal, connected to the server's real control plane. The provider is the fake
+  // Codex app server. Its turn calls a tool of the server's, and a container's load fills the memory before the answer.
+  realProcessIt("a turn of the real Runner goes on while a container's load fills the memory, and its record is whole", async () => {
+    const controller = await mkdtemp(join(tmpdir(), "runner-oom-turn-")), runnerInstanceId = "runner-oom-turn";
+    const box = await sandbox({}, runnerInstanceId, {}, { "paperclip-runnerd": defaultCapabilityRunnerdBinary(), codex: fakeCodexAppServer });
+    let core!: DurablePrpControlPlane, handle: ReturnType<typeof box.launcher> | undefined, tools = 0, runner = "";
+    const server = createServer();
+    server.on("upgrade", (request, socket, head) => core.handleUpgrade(request, socket, "/runner", head));
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    const bundle = createRunnerdCodexTransport({ runnerBinary: box.binary, runnerStateDirectory: join(box.folder, "state"), stateDirectory: controller,
+      runnerFilesystemRoot: join(box.folder, "filesystem"), sourceCodexHome: join(controller, "no-sign-in"),
+      codexCommand: join(box.folder, "codex"), codexArgs: ["--state-file", join(box.folder, "provider.json"), "--emit-tool-call"],
+      runnerProcessLauncher: spec => {
+        if (handle) throw new Error("The Runner was lost in the middle of the turn");
+        return handle = box.launcher(spec);
+      },
+      prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId: randomUUID(), normalizedSessionId: "session", turnId: "turn", itemId: "item" },
+      controlPlaneRegistration: async authority => { core = authority; return { connectUrl: `ws://127.0.0.1:${port}/runner`, release: () => undefined }; },
+    });
+    bundle.transport.setServerRequestHandler(async () => {
+      tools += 1;
+      runner = await root('sed -n 2p "$1/identity"', box.folder);
+      await container(box);
+      return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
+    });
+    try {
+      await bundle.transport.request("thread/start", { cwd: box.folder, dynamicTools: [{ name: "get_task_context", description: "Read the task.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false } }] });
+      await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Read this task once." }] });
+      let end: unknown;
+      for await (const notice of bundle.transport.notifications()) if (notice.method === "turn/completed") { end = notice; break; }
+      expect(end).toMatchObject({ params: { turn: { status: "completed" } } });
+      // The server's journal of the run: no event is missing, and it ends with the turn's own end.
+      const events = core.store.state.committedEvents, types = events.map(event => event.eventType);
+      expect(events.map(event => event.sourceSeq)).toEqual(events.map((_event, index) => index + 1));
+      expect(types.filter(type => type.startsWith("semantic_tool.") || type.startsWith("turn.")))
+        .toEqual(["turn.accepted", "turn.started", "semantic_tool.input", "semantic_tool.result", "turn.completed"]);
+      expect(types.at(-1)).toBe("turn.completed");
+      expect([tools, await alive(runner), await alive(box.manager)]).toEqual([1, true, true]);
+      expect(await scoreOf(runner)).toBe(-400);
+    } finally {
+      await box.stop();
+      await bundle.transport.close().catch(() => undefined);
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await rm(controller, { recursive: true, force: true });
+    }
   }, 180_000);
 });
