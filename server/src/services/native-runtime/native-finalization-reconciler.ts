@@ -95,7 +95,7 @@ import {
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
-import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
+import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -256,9 +256,9 @@ export async function claimNativeSessionResumptions(input: {
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
-      // A blocked task's stall notification, and a comment on one, need the original admission check again.
+      // A blocked task's stall notification, and a comment or an answered card on one, need the original admission check again.
       const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
-        || (answersCommentOnBlockedTask(run) && carriedOwnerWait(coordinator)));
+        || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)));
       if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
@@ -305,8 +305,8 @@ export async function claimNativeSessionResumptions(input: {
         // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
         // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
         // keeps its own revalidation and its own end when obsolete.
-        // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
-        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
+        // Fork: such a person's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersPersonOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
         waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
