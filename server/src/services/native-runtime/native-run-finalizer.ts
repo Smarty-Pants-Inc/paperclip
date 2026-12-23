@@ -1305,8 +1305,8 @@ async function recoverCommittedNativeChatResponseInScope(
       // which a post-result failure such as copy-back can skip.
       const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
       const externalChatTaskReply = !conversation && externalChatContext;
-      const taskCancelled = !conversation && !externalChatContext && decision.reasonCode === "terminal_status_preserved" &&
-        await answeredCancelledTask({ db: tx, ...input });
+      const taskCancelled = !conversation && !externalChatContext && result.reportedWorkDisposition === "yielded" &&
+        decision.reasonCode === "terminal_status_preserved" && await answeredCancelledTask({ db: tx, ...input });
       const ordinaryTaskReply = (!conversation || (currentConversation && !externalChatContext)) &&
         ((result.reportedWorkDisposition === "done" && terminal.reportedWorkDisposition === "done") ||
           (!conversation && result.reportedWorkDisposition === "needs_review" && terminal.reportedWorkDisposition === "needs_review") ||
@@ -1335,7 +1335,7 @@ async function recoverCommittedNativeChatResponseInScope(
               sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${run.nativeSessionId}`) : undefined,
             sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${accepted.turnId}`,
             sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
-            currentConversation
+            currentConversation || taskCancelled
               ? inArray(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}'`, ["final", "unknown"])
               : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
           )).orderBy(desc(heartbeatRunEvents.seq)).limit(200);
@@ -1356,7 +1356,8 @@ async function recoverCommittedNativeChatResponseInScope(
         if (!finalAgentMessage && currentConversation && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
           finalAgentMessage = await findCommentaryBeforeOwnCard(tx, { companyId: input.companyId, runId: run.id, turnId: accepted.turnId, acknowledgedSteers: acknowledgedSteersOf(run.resultJson) });
         }
-        if (!finalAgentMessage && !blockedTaskReply) return false;
+        // As on the live path, a yielded answer on a cancelled task can stand only in its accepted summary.
+        if (!finalAgentMessage && !blockedTaskReply && !taskCancelled) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
           .from(issueComments).where(and(

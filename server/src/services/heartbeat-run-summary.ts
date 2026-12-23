@@ -787,12 +787,13 @@ function chooseHeartbeatRunResponse(input: {
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
-  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
-    !waitOwnsAnswer;
+  // On a cancelled task the same holds for a yielded answer that stands only in the accepted summary.
+  const nativeAnswer = input.taskCancelled && hasYieldedSemanticResult(resultJson) ? resolveCompletedUpstreamResponse()?.text
+    : explicitProviderFinal && finalAgentText && !isStructuredSemanticResultText(finalAgentText) && !waitOwnsAnswer ? finalAgentText : null;
+  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && !!nativeAnswer && !holdsWholeLines(existingText, nativeAnswer);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
-    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
+    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", nativeAnswer!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
   // The final this reused comment holds, as whole lines (the rule above): readers pair the two by this.
   const finalSourceEventId = readCommentText(input.finalAgentMessage?.sourceEventId);

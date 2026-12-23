@@ -1095,6 +1095,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const responseResultJson = livenessRun.runtimeMode === "native"
           ? await measureRunPhase("response.resolve", () => withAcceptedNativeResult(db, livenessRun, persistedResultJson))
           : persistedResultJson;
+        const taskCancelled = Boolean(issueId) && persistedResultJson?.finalizationReasonCode === "terminal_status_preserved" &&
+          await measureRunPhase("response.resolve", () => answeredCancelledTask({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id }));
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1109,10 +1112,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          taskCancelled: Boolean(issueId) && persistedResultJson?.finalizationReasonCode === "terminal_status_preserved" &&
-            await measureRunPhase("response.resolve", () => answeredCancelledTask({
-              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id })),
-          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
+          taskCancelled,
+          runComments: issueId && existingRunComment && (finalAgentMessage || taskCancelled) && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),

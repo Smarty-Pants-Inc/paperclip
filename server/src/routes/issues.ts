@@ -97,7 +97,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, lt, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -17495,15 +17495,15 @@ export function issueRoutes(
       ) {
         if (actor.actorType === "agent" && actor.agentId) {
           try {
+            // A native run can still turn out to be answered: its Stop makes this request the canceller, under the run lock.
             await db.update(heartbeatRuns).set({
-              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-                cancelledByActorType: "agent", cancelledByAgentId: actor.agentId,
-              })}::jsonb`,
+              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || case when ${heartbeatRuns.runtimeMode} = 'native'
+                then ${JSON.stringify({ taskCancelRequestedByAgentId: actor.agentId })}::jsonb
+                else ${JSON.stringify({ cancelledByActorType: "agent", cancelledByAgentId: actor.agentId })}::jsonb end`,
             }).where(and(
               eq(heartbeatRuns.id, runToCancelForCancelledStatus.id),
               eq(heartbeatRuns.companyId, existing.companyId),
-              // A native run gets its canceller with the Stop itself, under the run lock.
-              ne(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["queued", "running"]),
+              or(inArray(heartbeatRuns.status, ["queued", "running"]), pendingFailedNativeRetryCancellationCondition()),
               sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`,
             ));
           } catch (err) {
@@ -17519,12 +17519,10 @@ export function issueRoutes(
               errorCode: "issue_cancelled",
               eventMessage: "run cancelled because the issue was set to cancelled",
               eventPayload: { issueId: existing.id },
-              keepAcceptedAnswer: true,
-              ...(actor.actorType === "agent" && actor.agentId ? { cancelledByAgentId: actor.agentId } : {}),
             },
           );
-          // A run that finished before the Stop, or only still saves its workspace, was not cancelled.
-          if (cancelled && !["running", "succeeded"].includes(cancelled.status)) {
+          // A run that ended by itself before the Stop, or only still saves its workspace, was not cancelled.
+          if (cancelled?.status === "cancelled") {
             cancelledStatusRunId = cancelled.id;
             await logActivity(db, {
               companyId: cancelled.companyId,

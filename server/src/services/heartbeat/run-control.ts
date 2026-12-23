@@ -370,11 +370,9 @@ export type CancelRunOptions = {
     /** Finish the Stop this caller already recorded on the run. Its fence keeps the run's
      * recorded cancellation, with any budget Stop committed since, instead of replacing it. */
     finishRecordedStop?: boolean;
-    /** Leave a native run alone whose successful answer is already accepted: only its workspace is still being
-     * saved, and its finalizer delivers the answer. Checked under the run lock, before the Stop is recorded. */
-    keepAcceptedAnswer?: boolean;
-    /** With `keepAcceptedAnswer`: the agent that cancels a native run. It is recorded with the Stop, under the same
-     * lock, unless someone already stopped the run. The first canceller and their recorded Stop stay. */
+    /** With `errorCode: "issue_cancelled"`: the agent that cancels a native run. It is recorded with the Stop, under
+     * the run lock, unless someone already stopped the run. The first canceller and their recorded Stop stay.
+     * Without it, the agent whose request the route saved on the run (`taskCancelRequestedByAgentId`) is recorded. */
     cancelledByAgentId?: string;
     /** How long a native Stop waits for another controller's acknowledgement
      * (default 20 s). An agent stop records every run's intent with 0, then waits once. */
@@ -1758,7 +1756,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       let keepRecordedStop = Boolean(options.nativeStopRecovery || options.finishRecordedStop);
       const fence = async (tx: Db) => {
         let agentAttribution: Record<string, string> = {};
-        if (options.keepAcceptedAnswer) {
+        // A cancelled task leaves a native run alone whose successful answer is already accepted: only its workspace is
+        // still being saved, and its finalizer delivers the answer.
+        if (options.errorCode === "issue_cancelled") {
           const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
             eq(heartbeatRuns.companyId, run!.companyId))).for("update");
           if (current && await providerFinished(tx, current)) return null;
@@ -1768,8 +1768,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             // A Stop with a request id records who asked, not yet a cancellation: it is written here in their name.
             const recordedReason = readNonEmptyString(parseObject(parseObject(current.resultJson.executionCancellation).request).reason);
             cancellation = readRunCancellation(current.resultJson) ?? requestedRunCancellation(current.resultJson, recordedReason ?? reason);
-          } else if (current?.runtimeMode === "native" && options.cancelledByAgentId) {
-            agentAttribution = { cancelledByActorType: "agent", cancelledByAgentId: options.cancelledByAgentId };
+          } else if (current?.runtimeMode === "native") {
+            const agentId = options.cancelledByAgentId ?? readNonEmptyString(current.resultJson?.taskCancelRequestedByAgentId);
+            if (agentId) agentAttribution = { cancelledByActorType: "agent", cancelledByAgentId: agentId };
             cancellation = requestedRunCancellation(agentAttribution, reason);
           }
         }
