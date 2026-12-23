@@ -5,6 +5,10 @@ name: Count sign
 # the pull request. If the first look leaves something to read, or a job was cut off, the parts that hold it run once
 # more, and the end of that attempt starts this workflow again.
 #
+# A signature belongs to the commit, so it also shows in any other pull request with the same head. That is why it signs only
+# if the pull request is open, still has the head that was counted, and goes to the line that the run was merged with.
+# Otherwise it signs nothing, and the log says why.
+#
 # There are two ways to sign. The repository variable CI_COUNT_SIGNER chooses:
 #   not set   a commit status, with GitHub's own token
 #   app       a check run of the App whose client ID is in CI_COUNT_APP_CLIENT_ID. Its token does the reading too. No key is
@@ -63,10 +67,21 @@ jobs:
         run: |
           pr="${TITLE#Count #}"
           [[ "$pr" =~ ^[0-9]+$ ]] || { echo "Not a count: $TITLE"; exit 0; }
-          gh api "$REPO/pulls/$pr" --jq '[.head.sha, .changed_files] | @tsv' > pull
-          read -r head changed < pull
-          if [[ "$head" != "$HEAD_SHA" ]]; then echo "The head moved to ${head:0:8}."; exit 0; fi
-          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          none() { echo "Nothing is signed: $1"; exit 0; }
+          gh api "$REPO/pulls/$pr" --jq '[.state, .head.sha, .base.ref, .changed_files] | @tsv' > pull
+          read -r open head line changed < pull
+          [[ "$open" == open ]] || none "#$pr is closed."
+          [[ "$head" == "$HEAD_SHA" ]] || none "the head of #$pr moved to ${head:0:8}."
+          [[ "$line" == fix-line || "$line" == future-line ]] || none "#$pr goes to $line, which is neither fix-line nor future-line."
+          # What the run stood on: GitHub's merge of the line's commit (first parent) and the head (second).
+          merge="$(gh api "$REPO/actions/runs/$RUN" --jq 'first(.referenced_workflows[] | select(.path | contains("/fix-line-ci.yml@")) | .sha)')"
+          [[ -n "$merge" ]] || none "run $RUN doesn't name the merge it stood on."
+          gh api "$REPO/git/commits/$merge" --jq '[.parents[].sha] | @tsv' > parents
+          read -r tip merged more < parents
+          [[ "$merged" == "$HEAD_SHA" && -z "$more" ]] || none "run $RUN stood on ${merge:0:8}, which is no merge of this head."
+          where="$(gh api "$REPO/compare/$line...$tip?per_page=1" --jq .status)"
+          [[ "$where" == identical || "$where" == behind ]] || none "run $RUN was merged with ${tip:0:8}, which is not on $line."
+          { echo "pr=$pr"; echo "line=$line"; } >> "$GITHUB_OUTPUT"
           # A change to a workflow, the count script or its list could make its own run look better than it is.
           gh api --paginate "$REPO/pulls/$pr/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > files
           # GitHub lists 3,000 files at most.
@@ -104,10 +119,11 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           RERUN_TOKEN: ${{ github.token }}
           PR: ${{ steps.look.outputs.pr }}
+          LINE: ${{ steps.look.outputs.line }}
           NEWER: ${{ steps.look.outputs.newer }}
         run: |
           mkdir -p line-reds; before="$(ls line-reds)"
-          node line/scripts/ci/ci-count.mjs --run "$RUN" --pr "$PR" --root line --store line-reds --out verdict.json > report.md
+          node line/scripts/ci/ci-count.mjs --run "$RUN" --pr "$PR" --line "$LINE" --root line --store line-reds --out verdict.json > report.md
           cat report.md
           gh api rate_limit --jq '.resources.core | "Requests this hour with this token: \(.used) of \(.limit)"' || true
           if [[ "$(ls line-reds)" != "$before" ]]; then echo 'keep=yes' >> "$GITHUB_OUTPUT"; fi
@@ -133,8 +149,13 @@ jobs:
           STATE: ${{ steps.judge.outputs.state || steps.look.outputs.state }}
           TEXT: ${{ steps.judge.outputs.text || steps.look.outputs.text }}
           URL: ${{ github.event.workflow_run.html_url }}
+          PR: ${{ steps.look.outputs.pr }}
+          LINE: ${{ steps.look.outputs.line }}
         run: |
           echo "$STATE: $TEXT"
+          # Judging takes minutes: is it still the same pull request?
+          now="$(gh api "$REPO/pulls/$PR" --jq '[.state, .head.sha, .base.ref] | join(" ")')"
+          if [[ "$now" != "open $HEAD_SHA $LINE" ]]; then echo "Nothing is signed: #$PR is now $now."; exit 0; fi
           if [[ "$SIGN_BY" != app ]]; then
             gh api -X POST "$REPO/statuses/$HEAD_SHA" -f state="$STATE" -f context="$SIGN_CONTEXT" -f description="${TEXT:0:139}" -f target_url="$URL" --silent
             exit 0
