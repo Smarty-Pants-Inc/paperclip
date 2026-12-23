@@ -34,13 +34,14 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+process.on("message", (message: Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
+    if (!message.wake) return void await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();

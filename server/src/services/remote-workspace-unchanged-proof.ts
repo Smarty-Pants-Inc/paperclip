@@ -6,6 +6,7 @@ import {
 import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
+import { comparisonMatches, type FolderComparison } from "./remote-workspace-folder-check.js";
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
@@ -55,13 +56,14 @@ async function runnerEndpointNeverAcquired(tx: Pick<Db, "select">, run: { id: st
 }
 
 /**
- * Whether the ended writer of `authority` provably left its files exactly as
- * the saved version it started from. The caller holds the workspace row lock.
- * Any missing, ambiguous or older-release evidence refuses; a refusal keeps
- * today's full save.
+ * Prove this writer did no work. Only a matching folder check or this writer's
+ * own restore also proves the files. A caller without a transport can transfer
+ * the outstanding check, never silently turn it into proof of equality.
  */
 export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, input: {
   workspace: Workspace; authority: RemoteWorkspaceAuthority;
+  /** Present only on a save: null means comparison unavailable, so capture. */
+  comparison?: FolderComparison | null;
   /** The caller owns the writer's finalization, so its own fence is expected. */
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
@@ -69,7 +71,11 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // Fork: settlement must prove an undelivered attach on this exact stopped lease.
   retiredAttachmentOnly?: boolean;
   isSavedRepository: (repository: Repository) => boolean;
-}): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
+}): Promise<
+  | { proven: true; baseline: UnchangedBaseline; folder: "restored" | "matched" }
+  | { proven: false; reason: "folder_check_required"; baseline: UnchangedBaseline }
+  | { proven: false; reason: UnchangedProofRefusal }
+> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
   const baseline = readUnchangedBaseline(workspace.metadata);
@@ -121,6 +127,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   if (profile.nativeWorkspaceSync != null || !reference.success || reference.data.state !== "prepared"
     || reference.data.workspaceId !== workspace.id || reference.data.epoch !== authority.epoch
     || reference.data.snapshotId !== authority.snapshotId || reference.data.leaseId !== authority.location.leaseId
+    || reference.data.providerLeaseId !== authority.location.providerLeaseId
     || reference.data.remoteCwd !== authority.location.remoteCwd) return { proven: false, reason: "reference_mismatch" };
   // A rebound admission checkpoint may name this run; it proves nothing ran
   // only while it holds no turn, result or terminal state of its own.
@@ -146,9 +153,19 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
-    // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
-      and ${workspaceOperations.status} = 'succeeded')`] : []),
+    // Fork: a finished configuration row only says that the run's configuration changed. Its recorder runs no step and
+    // writes no file (recordWorkspaceConfigFreshnessOperation). File work that follows a change has a row of its own.
+    sql`not (${workspaceOperations.phase} = 'workspace_config_freshness' and ${workspaceOperations.status} = 'succeeded')`,
+    // A handoff capture belongs to the prior root and precedes preparation.
+    // A failed read there did not write into this start's restored folder.
+    sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
+      and coalesce(${workspaceOperations.metadata}->>'boundary','') like 'handoff:%'
+      and ((${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata} @>
+        ${JSON.stringify({ snapshotId: baseline.snapshotId, epoch: baseline.epoch })}::jsonb)
+        or (${workspaceOperations.status} = 'failed' and ${workspaceOperations.metadata} @>
+          ${JSON.stringify({ parentSnapshotId: baseline.snapshotId, epoch: baseline.epoch, saveWork: { unknown: false } })}::jsonb
+          and ${workspaceOperations.metadata}#>'{saveWork,activeIds}' = '[]'::jsonb
+          and ${workspaceOperations.metadata}#>>'{exportCleanup,providerLeaseId}' <> ${authority.location.providerLeaseId}))) is true`,
     // A writer whose provider refused its session before any turn changed no file after its own first save,
     // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
     ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
@@ -170,5 +187,14 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   if (repositories.some(row => !row.pinnedCommit || !input.isSavedRepository({ id: row.id, relativePath: row.relativePath,
     repoUrl: row.repoUrl, ref: row.requestedRef === "HEAD" ? null : row.requestedRef, pinnedCommit: row.pinnedCommit })))
     return { proven: false, reason: "repository_unsaved" };
-  return { proven: true, baseline };
+  const location = authority.location;
+  const [restore] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+    eq(workspaceOperations.heartbeatRunId, runId), eq(workspaceOperations.phase, "remote_workspace_restore"),
+    eq(workspaceOperations.status, "succeeded"),
+    sql`${workspaceOperations.metadata} @> ${JSON.stringify({ snapshotId: baseline.snapshotId, epoch: baseline.epoch,
+      exportCleanup: location })}::jsonb`)).limit(1);
+  if (restore) return { proven: true, baseline, folder: "restored" };
+  if (comparisonMatches(workspace, authority, input.comparison)) return { proven: true, baseline, folder: "matched" };
+  return { proven: false, reason: "folder_check_required", baseline };
 }

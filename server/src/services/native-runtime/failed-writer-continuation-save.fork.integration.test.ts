@@ -51,7 +51,7 @@ describe("a fresh continuation never hands on a failed native writer's workspace
   /**
    * A native run that resumed a reused warm sandbox, as the executor leaves it when it throws before any provider
    * work: its coordinator claim keeps its owner, its prepared epoch is the workspace's dirty one (the files the
-   * previous turn left past its last save are on the sandbox), and its setup refreshed the workspace configuration.
+   * previous turn left past its last save are on the sandbox), and its setup ran a provision command.
    */
   async function resumedWriter(endedAgoMs: number) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
@@ -84,7 +84,7 @@ describe("a fresh continuation never hands on a failed native writer's workspace
       executionWorkspaceId: workspaceId, environmentId: environment!.id, provider: "sandbox-test", providerLeaseId,
       status: "active", leasePolicy: "reuse_by_environment", metadata: { remoteCwd, agentId } }).returning();
     await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
-      phase: "workspace_config_freshness", status: "succeeded", startedAt, finishedAt: startedAt });
+      phase: "workspace_provision", status: "succeeded", startedAt, finishedAt: startedAt });
     return { companyId, agentId, issueId, runId, workspaceId, leaseId, providerLeaseId, predecessorRunId, snapshotId, finishedAt,
       run: run!, lease: lease! };
   }
@@ -107,7 +107,7 @@ describe("a fresh continuation never hands on a failed native writer's workspace
 
   /**
    * The failure path, as this build runs it: the heartbeat's fallback, failRun's terminal record, the refused
-   * release (the setup's configuration refresh is not file-neutral), the coordinator's end where the build does
+   * release (the setup's provision command is not file-neutral), the coordinator's end where the build does
    * it (run-completion.ts; its error is only logged, so `missed` leaves the coordinator as the executor left it), then
    * the inline save (heartbeat.ts), which does not get its lock and records nothing.
    */

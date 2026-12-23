@@ -495,6 +495,45 @@ they cannot claim coverage from an older archive. No schema migration is needed.
 large file bodies stay outside the database. Ledger identities deliberately
 survive source-record deletion so object cleanup can finish.
 
+A start that ended before doing work can release its writer without proving
+that an older process stopped writing. For a reused folder,
+`remoteWorkspaceFolderCheck` binds the outstanding check to the original
+workspace, writer, epoch, snapshot, lease, allocation and directory. The next
+preparation checks that source before restoring on another allocation.
+On the same allocation it transfers the obligation without walking the tree.
+A verified restore by the interrupted start itself needs no comparison.
+
+`remoteWorkspaceSavedTree` records a stable capture's metadata digest, not
+part of the archive identity. The interrupted writer's final save compares
+paths, sizes and modification times in whole seconds, plus nanosecond change
+times only without a stop. A file modified within two seconds of capture or
+during it, unreadable files, or a missing comparison cannot prove equality.
+After a stop, an equal-size edit with its old modification time restored can
+look unchanged. When the same disk stays in use, the next turn starts in
+the live folder without trying to archive it first or warning about missing
+files. The new writer inherits the obligation to capture the folder in full
+after the turn. Before moving to another disk the server tries a fresh save.
+Identical content can reuse the committed archive. A stop-only cleanup can
+capture the folder before stopping it. If the old disk is asleep, the server
+arms stop-only cleanup before requesting a resume of that exact folder, then
+stops it again. After ordinary cleanup, each server checks at most once an
+hour for one still-current stopped source at least ten days old. A shared
+lease claim limits each such source to one attempt per day. A later start
+that ended before it had a disk is still named as the writer. The check takes
+it out under the workspace lock, by the rule that the next start uses. A
+writer that is still at work keeps the check away.
+
+A cross-allocation check has a 120-second budget. If the old folder cannot
+be read, the provider reports missing files, or the disk appears incomplete
+(more than ten or at least half the saved files missing), restore the last
+committed snapshot and post one warning. A large changed folder can exceed
+this budget. Unless the provider confirms absence, the old source passes
+from the temporary lease pin to the standard interrupted-file hold in
+`remoteWorkspaceAbandonedEpochs`. Its files can be recovered or discarded
+before the hold expires after 30 days. The transfer commits with the new
+writer; a late answer cannot overwrite the replacement folder.
+Use servers that understand this check until all pending checks have cleared.
+
 Snapshots stream through authenticated encryption into S3. Portable archives
 preserve supported files, modes, empty directories, confined symlinks, and Git
 checkout/index/object state, including unpushed history. Linked worktrees and

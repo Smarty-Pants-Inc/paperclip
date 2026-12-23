@@ -1686,7 +1686,12 @@ async function prepareHeartbeatWorkspaceLocked(
       if (!reserved?.cwd) throw new Error("remote_workspace_reservation_missing");
       persistedExecutionWorkspace = await executionWorkspacesSvc.update(reserved.id, {
         metadata: { ...reserved.metadata, ...nextExecutionWorkspaceMetadata,
-          remoteWorkspace: reserved.metadata?.remoteWorkspace },
+          // These are the reservation's locked receipts, not the earlier config read.
+          remoteWorkspace: reserved.metadata?.remoteWorkspace,
+          remoteWorkspaceSavedTree: reserved.metadata?.remoteWorkspaceSavedTree,
+          remoteWorkspaceCaptureRequired: reserved.metadata?.remoteWorkspaceCaptureRequired,
+          remoteWorkspaceFolderCheck: reserved.metadata?.remoteWorkspaceFolderCheck,
+          remoteWorkspaceUnchangedBaseline: reserved.metadata?.remoteWorkspaceUnchangedBaseline },
       });
       if (!persistedExecutionWorkspace?.cwd) throw new Error("remote_workspace_reservation_missing");
       executionWorkspace.cwd = persistedExecutionWorkspace.cwd;
