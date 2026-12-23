@@ -112,6 +112,16 @@ async function leaveUnconfirmed(db: Db, open: NonNullable<Awaited<ReturnType<typ
   logger.warn({ runId: open.binding.runId, messageId: open.messageId }, "a steered message stayed unconfirmed after its run changed owners");
 }
 
+/** The sender is here, and could not tell from the Runner's error whether the message was taken. The error stands in the journal, so no
+ * other answer comes. True: the message counts as not taken. */
+export async function settleFailedAcceptance(db: Db, runId: string): Promise<boolean> {
+  const open = await openAcceptance(db, runId);
+  if (!open || (await journaledSteer(db, open.binding, open.messageId)).state !== "refused") return false;
+  await rejectSteeredIdentity(db, open.context);
+  logger.info({ runId, messageId: open.messageId }, "a steered message ended with an error of the Runner; the run stays with its person");
+  return true;
+}
+
 /** Before the next owner prepares the run. `runnerLives`: the run is attached to the Runner that may have the message. */
 export async function settleAcceptanceLeftOpen(db: Db, runId: string, runnerLives: boolean): Promise<void> {
   const open = await openAcceptance(db, runId);

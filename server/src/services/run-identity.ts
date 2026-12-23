@@ -11,6 +11,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { conflict, forbidden, HttpError } from "../errors.js";
+import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -711,7 +712,10 @@ export type RunIdentityCapture<Scope extends RunIdentityReadScope | undefined = 
 };
 
 export const RUN_IDENTITY_RECONCILING_CODE = "run_identity_reconciling";
-const DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+// Fork: a sender waits ten seconds for the acceptance, most take less than one. The call waits 7.5 s: the shortest client gives up after 10 s.
+const DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000, 1000] as const;
+/** Fork: the GitHub launcher asks again by itself after a 409, 29 times. */
+const GITHUB_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
 
 export function isRunIdentityReconcilingError(error: unknown): boolean {
   return error instanceof HttpError
@@ -740,13 +744,23 @@ export async function captureRunIdentityWithRetry<Scope extends RunIdentityReadS
   input: { companyId: string; runId: string; agentId: string },
   options?: { readScope?: Scope; retryDelaysMs?: readonly number[] },
 ): Promise<RunIdentityCapture<Scope>> {
-  const retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS;
+  const retryDelaysMs = options?.retryDelaysMs ?? (options?.readScope === "github_credentials"
+    ? GITHUB_RECONCILE_RETRY_DELAYS_MS : DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS);
   const captureOptions = options?.readScope !== undefined ? { readScope: options.readScope } : undefined;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await captureRunIdentity(db, input, captureOptions);
+      const captured = await captureRunIdentity(db, input, captureOptions);
+      // Fork: a Stop that came while the call waited holds for it as for any later call.
+      if (attempt > 0) await assertAgentRunWriteAllowed(db, input.companyId, input);
+      return captured;
     } catch (error) {
-      if (!isRunIdentityReconcilingError(error) || attempt >= retryDelaysMs.length) throw error;
+      if (!isRunIdentityReconcilingError(error)) throw error;
+      if (attempt >= retryDelaysMs.length) {
+        // Fork: the Runner's error stands in the journal, and nobody would ever say more. A call after it is served.
+        const { settleFailedAcceptance } = await import("./open-steering-acceptance.fork.js");
+        if (attempt > retryDelaysMs.length || !await settleFailedAcceptance(db, input.runId).catch(() => false)) throw error;
+        continue;
+      }
       const delayMs = retryDelaysMs[attempt]!;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
@@ -758,6 +772,15 @@ export async function captureRunCompletionIdentity(
   input: { companyId: string; runId: string; agentId: string; issueId: string },
 ): Promise<RunIdentityCapture<"github_credentials">> {
   return captureRunIdentityForPurpose(db, input, { readScope: "github_credentials" }, input.issueId);
+}
+
+/** Fork: the message is from the person the run already works for, so its acceptance changes nothing about whose credentials count. */
+async function keepsPerson(tx: Pick<Db, "select">, run: Pick<FullIdentityRun, "id" | "activeIdentityContextId">, pending: RunIdentityContext) {
+  if (!run.activeIdentityContextId) return false;
+  const [active] = await tx.select({ person: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
+    .where(and(eq(runIdentityContexts.id, run.activeIdentityContextId), eq(runIdentityContexts.runId, run.id)));
+  // A company default names a person who has not asked for anything. Their own message does.
+  return active !== undefined && active.cause !== "company_default" && active.person === pending.responsibleUserId;
 }
 
 async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope | undefined = undefined>(
@@ -814,7 +837,7 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
         await acceptSteeredIdentity(tx, pending);
         run.activeIdentityContextId = pending.id;
         run.responsibleUserId = pending.responsibleUserId;
-      } else if (!preparesTakenOverRun(run.id)) {
+      } else if (!preparesTakenOverRun(run.id) && !await keepsPerson(tx, run, pending)) {
         throw conflict(
           "Message acceptance is being reconciled; retry credential acquisition",
           { code: RUN_IDENTITY_RECONCILING_CODE },
