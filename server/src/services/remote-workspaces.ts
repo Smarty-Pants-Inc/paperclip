@@ -47,6 +47,7 @@ import {
   beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
+import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -870,7 +871,12 @@ export async function prepareRemoteWorkspace(input: {
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    // Fork: preparing the same writer again on the exact locked allocation
+    // must not erase its original baseline. Never infer one from dirty files.
+    const original = readUnchangedBaseline(workspace.metadata);
+    const samePreparation = initial.dirty && current.dirty && current.location && original && !original.releasedAt
+      && original.epoch === authority.epoch && original.runId === input.runId && original.snapshotId === initial.snapshotId;
+    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && (!initial.dirty || samePreparation) && migration === null
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
@@ -1502,10 +1508,12 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     input.signal?.throwIfAborted();
     if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
-    if (saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    // Every limit counts the expanded files, so a workspace gets the same answer however its save is stored.
+    const expandedBytes = await savedWorkspaceExpandedBytes(storage, saved, input.signal);
+    if (expandedBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * saved.byteSize + limits.maxEntries * 16 * 1024;
+    const reservation = 3 * expandedBytes + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }
