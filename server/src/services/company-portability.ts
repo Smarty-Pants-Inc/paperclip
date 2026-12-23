@@ -86,7 +86,7 @@ import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
-import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase, readBoundedResponseBuffer, readBoundedResponseJson, readBoundedResponseText, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
 import { agentService } from "./agents.js";
@@ -2925,7 +2925,7 @@ async function fetchText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchOptionalText(url: string) {
@@ -2934,7 +2934,7 @@ async function fetchOptionalText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchBinary(url: string) {
@@ -2942,7 +2942,7 @@ async function fetchBinary(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  return readBoundedResponseBuffer(response);
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -2954,7 +2954,7 @@ async function fetchJson<T>(url: string): Promise<T> {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.json() as Promise<T>;
+  return readBoundedResponseJson<T>(response);
 }
 
 function dedupeEnvInputs(values: CompanyPortabilityManifest["envInputs"]) {
@@ -3901,7 +3901,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const apiBase = gitHubApiBase(parsed.hostname);
     const tree = await fetchJson<{ tree?: Array<{ path: string; type: string }> }>(
       `${apiBase}/repos/${parsed.owner}/${parsed.repo}/git/trees/${ref}?recursive=1`,
-    ).catch(() => ({ tree: [] }));
+    ).catch((err) => {
+      if (err instanceof Error && /exceeds maximum allowed size/i.test(err.message)) {
+        throw err;
+      }
+      return { tree: [] };
+    });
     const basePrefix = parsed.basePath ? `${parsed.basePath.replace(/^\/+|\/+$/g, "")}/` : "";
     const candidatePaths = (tree.tree ?? [])
       .filter((entry) => entry.type === "blob")
@@ -3917,12 +3922,41 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           relative === ".paperclip.yml"
         );
       });
-    for (const repoPath of candidatePaths) {
+    const MAX_GITHUB_PORTABILITY_FILES = 200;
+    const MAX_GITHUB_PORTABILITY_TOTAL_BYTES = 25 * 1024 * 1024;
+    let totalFetchedFiles = 1;
+    let totalFetchedBytes = Buffer.byteLength(companyMarkdown, "utf8");
+    const assertPackageBudget = (additionalBytes: number) => {
+      totalFetchedFiles += 1;
+      if (totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+        throw unprocessable(
+          `GitHub company package contains too many files (maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+        );
+      }
+      totalFetchedBytes += additionalBytes;
+      if (totalFetchedBytes > MAX_GITHUB_PORTABILITY_TOTAL_BYTES) {
+        throw unprocessable(
+          `GitHub company package exceeds maximum total size (${MAX_GITHUB_PORTABILITY_TOTAL_BYTES} bytes)`,
+        );
+      }
+    };
+    const remainingCandidatePaths = candidatePaths.filter((repoPath) => {
+      const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
+      return files[relativePath] === undefined && files[normalizePortablePath(relativePath)] === undefined;
+    });
+    if (remainingCandidatePaths.length + totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+      throw unprocessable(
+        `GitHub company package contains too many files (${remainingCandidatePaths.length + totalFetchedFiles}; maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+      );
+    }
+    for (const repoPath of remainingCandidatePaths) {
       const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
       if (files[relativePath] !== undefined) continue;
-      files[normalizePortablePath(relativePath)] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[normalizePortablePath(relativePath)] = content;
     }
     const companyDoc = parseFrontmatterMarkdown(companyMarkdown);
     const includeEntries = readIncludeEntries(companyDoc.frontmatter);
@@ -3931,9 +3965,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const relativePath = normalizePortablePath(includeEntry.path);
       if (files[relativePath] !== undefined) continue;
       if (!(repoPath.endsWith(".md") || repoPath.endsWith(".yaml") || repoPath.endsWith(".yml"))) continue;
-      files[relativePath] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[relativePath] = content;
     }
 
     const resolved = buildManifestFromPackageFiles(files);
@@ -3944,8 +3980,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const binary = await fetchBinary(
           resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
         );
+        assertPackageBudget(binary.byteLength);
         resolved.files[companyLogoPath] = bufferToPortableBinaryFile(binary, inferContentTypeFromPath(companyLogoPath));
       } catch (err) {
+        if (err instanceof Error && /too many files|exceeds maximum total size/i.test(err.message)) {
+          throw err;
+        }
         warnings.push(`Failed to fetch company logo ${companyLogoPath} from GitHub: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
