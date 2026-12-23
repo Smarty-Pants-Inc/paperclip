@@ -1,0 +1,181 @@
+// Fork: a start fails, its files are saved, and the provider doesn't confirm that their sandbox has stopped again. The regular
+// clean-up asks again later, up to half an hour. The next start of the task doesn't wait for that: it asks for the open stop itself,
+// before it chooses its box, and goes on in the same conversation. Before, it got a new box while the stop was open, could not open
+// the conversation there (backup_without_reusable_lease), and the task went on in a new one. Real queue, worker, PostgreSQL,
+// executor and Runner. Only the provider and the model are stand-ins.
+import { randomUUID } from "node:crypto";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { afterEach, beforeEach, expect } from "vitest";
+import { agents, companies, environmentLeases, environments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+
+const WORDS = "Check April too.", STOP = "environmentStopLease";
+type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
+type Call = (plugin: string, method: string, params: Record<string, any>, ...rest: unknown[]) => Promise<unknown>;
+type Answer = "yes" | "no" | "silence";
+
+describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let t: Task;
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    // The cases share a database, and each one's clock and passes move every task in it: another case's task stays out of this one.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    resetBacklogContinuationPacingForTests(t.db);
+  });
+  afterEach(async () => { await t?.close(); });
+
+  /** One finished turn. The next start signs its Runner in and never opens the conversation; its files are saved, and from then on
+   * the provider doesn't confirm the stop of that box. `asked`: what it is asked about that box once the second start is there. */
+  async function fallen(answer: () => Promise<Answer>) {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status),
+      { timeout: 60_000 }).toContain("current");
+    expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
+    t.provider.reopenRecordedFolder = true;
+    const [old] = [...t.boxes.keys()], asked: string[] = [], events: string[] = [];
+    let ended = false, reopened = false;
+    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+    manager.call = async (plugin, method, params, ...rest) => {
+      if ((params?.providerLeaseId ?? params?.lease?.providerLeaseId) === old) {
+        if ((await t.runs()).length > 2) asked.push(method);
+        if (ended && method === "environmentResumeLease") reopened = true;
+        if (method === STOP && reopened) {
+          const said = await answer();
+          events.push(said);
+          // As the plug-in's own manager ends a call without an answer.
+          if (said === "silence") await new Promise((_, reject) => setTimeout(() => reject(new JsonRpcCallError({ code: -32001, message: "RPC call timed out" })), Number(rest[0] ?? 30_000))); // test-budget:allow-sleep: the provider is silent for as long as the caller waits, which is the case
+          if (said === "no") throw new JsonRpcCallError({ code: -32000, message: "Boat request failed: 502 Bad Gateway" });
+        }
+      }
+      if (method === "environmentAcquireLease") events.push("new box");
+      return call(plugin, method, params, ...rest);
+    };
+    await t.holdNextResume();
+    await t.say(WORDS);
+    await expect.poll(async () => (await t.opens()).length, { timeout: 60_000 }).toBeGreaterThan(1);
+    t.provider.refuse = ({ providerLeaseId, direction, to }) => providerLeaseId === old && direction === "out" && to.includes("/failover-backups/");
+    await t.drain();
+    expect((await t.runs())[1]!.status, "the start fell").toBe("failed");
+    ended = true;
+    expect(await t.heard(WORDS), "no turn began in the failed start").toBe(0);
+    const owing = async () => (await t.db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, t.companyId),
+      eq(environmentLeases.providerLeaseId, old!))).orderBy(desc(environmentLeases.acquiredAt)).limit(1))[0]!;
+    return { first: first!, old: old!, asked, events, owing };
+  }
+  const answered = async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0;
+  const started = async () => (await t.runs()).length > 2;
+
+  /** The server's own work, one minute after the other. `wakeup`: the server that takes the task's next start. */
+  async function minutes(until: () => Promise<boolean>, wakeup: Task["heartbeat"]["wakeup"], { sweep = () => t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }),
+    beforeJump = async () => undefined, beforeStart = async () => undefined }: { [step in "sweep" | "beforeJump" | "beforeStart"]?: () => Promise<unknown> } = {}) {
+    const saving = async () => (await t.holds()).some(hold => readSystemRecovery(hold.evidence)?.state === "running");
+    for (const end = Date.now() + 200_000; Date.now() < end && !await until();) {
+      // The stored clock never jumps into a save or a clean-up: it would change the stop order that they compare their own with.
+      await expect.poll(async () => { await beforeJump(); return saving(); }, { timeout: 60_000 }).toBe(false);
+      await expect.poll(() => advanceStoredTime(t.db, 60_000).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+        .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.drainActiveRunExecutions();
+      await sweep();
+      await beforeStart();
+      await settleUnrecoverableExecutions(t.db, new Date());
+      await deliverReconciledExecutions(t.db, wakeup);
+      await t.heartbeat.promoteDueScheduledRetries(new Date());
+      await t.drain();
+    }
+  }
+  async function expectSameConversation(first: Awaited<ReturnType<Task["runs"]>>[number]) {
+    const runs = await t.runs(), seen = JSON.stringify(runs.map(run => [run.status, run.errorCode, run.error]));
+    expect.soft(runs, "at the first try").toHaveLength(3);
+    expect.soft(runs.at(-1), seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect.soft((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
+    expect.soft((await t.turns()).map(turn => turn.before), "each turn knew every turn before it").toEqual([0, 1]);
+    expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
+  }
+
+  boxIt("asks for that stop itself, and nothing else, and goes on in the same conversation", async () => {
+    const wakeup = t.heartbeat.wakeup, { first, asked } = await fallen(async () => await started() ? "yes" : "no");
+    await minutes(answered, wakeup);
+    await expectSameConversation(first);
+    expect([...new Set(asked)], "never to remove the box, and nobody works in it").toEqual([STOP]);
+  }, 280_000);
+
+  boxIt.each(["says no", "never answers"] as const)(
+    "changes nothing in the open stop when the provider %s, and the message is heard all the same", async how => {
+    const wakeup = t.heartbeat.wakeup, { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
+    const order = async () => {
+      const { status, leasePolicy, cleanupStatus, providerLeaseId, heartbeatRunId, metadata } = await owing();
+      const { pendingCleanupAttemptId: _id, pendingCleanupController: _who, pendingCleanupLeaseExpiresAtMs: _until, ...rest } = metadata!;
+      return { status, leasePolicy, cleanupStatus, providerLeaseId, heartbeatRunId, metadata: rest };
+    };
+    let before: Awaited<ReturnType<typeof order>> | undefined;
+    await minutes(started, wakeup, { beforeStart: async () => { before = await order(); } });
+    expect(before).toMatchObject({ status: "pending_cleanup", leasePolicy: "retain_on_failure" });
+    expect(asked, "the start asked once").toEqual([STOP]);
+    expect(await order()).toEqual(before);
+    await minutes(answered, wakeup);
+    expect(await t.heard(WORDS), `the message reaches the model once: ${JSON.stringify(await t.turns())}`).toBe(1);
+    expect(asked).not.toContain("environmentDestroyLease");
+  }, 280_000);
+
+  boxIt("waits while a server still has that box, and doesn't ask a second time", async () => {
+    const wakeup = t.heartbeat.wakeup;
+    const waiting = new Set<() => void>(), end = () => { for (const go of waiting) go(); waiting.clear(); };
+    // The clean-up of this server asks, and the provider lets it wait until the next start has looked again and again.
+    const looks = new Set<string>();
+    const { first, events } = await fallen(() => new Promise<Answer>((resolve, reject) => {
+      waiting.add(() => resolve("no"));
+      void (async () => {
+        await expect.poll(started, { timeout: 60_000 }).toBe(true);
+        await expect.poll(async () => {
+          for (const row of await t.db.execute<{ at: string }>(sql`select query_start::text as at from pg_stat_activity where pid <> pg_backend_pid()
+            and query like '%order by "environment_leases"."acquired_at" desc, "environment_leases"."created_at" desc%'`)) looks.add(row.at);
+          return looks.size;
+        }, { timeout: 60_000, interval: 100 }).toBeGreaterThan(5);
+        if (!events.includes("looked")) events.push("looked");
+        resolve("yes");
+      })().catch(reject);
+    }));
+    let sweep: Promise<unknown> = Promise.resolve();
+    await minutes(answered, wakeup, { beforeJump: async () => { end(); await sweep; }, sweep: async () => { sweep = t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); } });
+    await sweep;
+    await expectSameConversation(first);
+    expect(events.slice(events.indexOf("looked")), "one answer, and the new box only after it").toEqual(["looked", "yes", "new box"]);
+  }, 280_000);
+
+  boxIt("looks only at the box of its own task, and only for a stop", async () => {
+    const { owing } = await fallen(async () => "no");
+    await minutes(async () => (await owing()).status === "pending_cleanup" && (await owing()).leasePolicy === "retain_on_failure", t.heartbeat.wakeup);
+    const { id, ...own } = await owing(), [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+    const plan = (issueId: string = t.issueId) => environmentRunOrchestrator(t.db, { pluginWorkerManager: t.pluginWorkerManager }).planPredecessorStop({ companyId: t.companyId,
+      selectedEnvironmentId: t.environmentId, localEnvironmentId: randomUUID(), adapterType: agent!.adapterType, adapterConfig: agent!.adapterConfig as Record<string, unknown>,
+      issueId, heartbeatRunId: randomUUID(), agentId: t.agentId, persistedExecutionWorkspace: { id: own.executionWorkspaceId!, mode: "isolated_workspace" }, executionWorkspaceSettings: null });
+    expect(await plan()).toMatchObject({ leaseId: id, predecessorRunId: own.heartbeatRunId });
+    const [task] = await t.db.insert(issues).values({ companyId: t.companyId, title: "Another task in the same folder", assigneeAgentId: t.agentId }).returning();
+    const [company] = await t.db.insert(companies).values({ name: "Another company", issuePrefix: "OPN" }).returning();
+    const [environment] = await t.db.insert(environments).values({ name: `Other ${t.issueId}`, driver: "sandbox", status: "active", config: { provider: "boat", reuseLease: true } }).returning();
+    expect(await plan(task!.id), "the other task's own start").toBeNull();
+    for (const other of [{ issueId: task!.id }, { companyId: company!.id }, { environmentId: environment!.id }, { metadata: { ...own.metadata, agentId: randomUUID() } }]) {
+      await t.db.insert(environmentLeases).values({ ...own, acquiredAt: new Date(), ...other });
+      expect(await plan(), Object.keys(other)[0]).toMatchObject({ leaseId: id });
+    }
+    // The same box, but it is to be removed: that is never asked for by a start.
+    const { sandboxStopAndRetain: _stop, ...destroy } = own.metadata as Record<string, unknown>;
+    await t.db.update(environmentLeases).set({ metadata: destroy }).where(eq(environmentLeases.id, id));
+    expect(await plan()).toBeNull();
+  }, 280_000);
+});
