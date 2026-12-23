@@ -1411,6 +1411,10 @@ export interface IssueThreadInteractionActorFields {
   resolvedByAgentId?: string | null;
   resolvedByRunId?: string | null;
   resolvedByUserId?: string | null;
+  /** The person a main agent answered this card for; resolvedByUserId stays empty then. */
+  resolvedForUserId?: string | null;
+  /** Set by the asker: only the person's own click answers it. */
+  ownClickRequired?: boolean;
 }
 
 export interface SuggestedTaskDraft {
@@ -1890,6 +1894,8 @@ export interface RequestItemVerdictsResultItem {
   resolvedByUserId?: string | null;
   resolvedByAgentId?: string | null;
   resolvedByRunId?: string | null;
+  /** The person a primary agent gave this item's verdict for (their own switch on). */
+  resolvedForUserId?: string | null;
   resolvedAt: Date | string;
   commentId?: string | null;
 }
