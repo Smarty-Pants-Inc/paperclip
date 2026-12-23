@@ -4444,6 +4444,11 @@ function nativeSessionScopeKey(execution: NativeExecutionInput): string {
   });
 }
 
+/** Fork: under this digest the store keeps the saves of this conversation. */
+export function nativeSessionScopeDigest(execution: NativeExecutionInput): string {
+  return createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
+}
+
 function nativeGitHubLauncherKey(execution: NativeExecutionInput): string {
   return canonicalJson({
     schema: "paperclip.native-github-launcher.v1",

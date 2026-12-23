@@ -47,6 +47,7 @@ import { registerNativePendingEffectWork } from "./native-runtime/native-pending
 import { registerUnsafeWorkspaceExportWork } from "./native-runtime/native-workspace-export-recovery.js";
 import { registerAutomaticCompletionReviewWork } from "./native-runtime/automatic-completion-reviews.js";
 import { registerObsoletePolicyReviewWork } from "./native-runtime/obsolete-policy-reviews.js";
+import { registerBrokenOffTurnWork } from "./native-runtime/broken-off-turn-work.fork.js";
 import { registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
@@ -5971,6 +5972,12 @@ export function heartbeatService(
     ) => instructionCopies.registerStoppedCollectionWork(coordinator,
       () => canRun() && readTaskDrain(new Date()) === null,
       async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    /** Fork: records the conversation of a turn that broke off, out of its stopped sandbox. */
+    registerBrokenOffTurnWork: (coordinator: Parameters<typeof registerBrokenOffTurnWork>[1], canRun: () => boolean) =>
+      registerBrokenOffTurnWork(db, coordinator, environmentRuntime, () => canRun() && readTaskDrain(new Date()) === null, async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
       }),

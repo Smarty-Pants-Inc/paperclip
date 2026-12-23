@@ -6229,6 +6229,20 @@ export function environmentRuntimeService(
         requestedCwd: remoteCwd });
     },
 
+    /**
+     * Fork: opens a stopped sandbox only to read the conversation of a turn that broke off (broken-off-turn-work.fork.ts). Like the
+     * rescue of files it may open one that is held for its files, and only under the claim it has on this very lease.
+     */
+    async resumeBrokenOffTurnLease(input: { lease: EnvironmentLease; environment: Environment; attemptId: string; remoteCwd: string }):
+      Promise<PluginEnvironmentLease | EnvironmentLease | null> {
+      const [held] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId)));
+      if (!held || held.status !== "pending_cleanup" || held.metadata?.pendingCleanupInFlight !== true || held.metadata?.pendingCleanupAttemptId !== input.attemptId
+        || held.providerLeaseId !== input.lease.providerLeaseId || held.environmentId !== input.environment.id || !readStopOnlyCleanup(held)) throw new Error("broken_off_turn_claim_lost");
+      const driver = requireDriverKey(getLeaseDriverKey(held as EnvironmentLease, input.environment));
+      if (!driver.resumeRunLease) throw new Error("broken_off_turn_sandbox_not_openable");
+      return await driver.resumeRunLease({ environment: input.environment, lease: held as EnvironmentLease, requestedCwd: input.remoteCwd });
+    },
+
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {
       if (await nativeWorkspaceExportPendingForLease(db, input.lease)) return null;
       // A pending-cleanup retry names the destroy claim it holds; it is checked against the current row.

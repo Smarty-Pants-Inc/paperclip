@@ -48,6 +48,7 @@ import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { brokenOffFailure, markBrokenOffOwed, recordBrokenOffTurn } from "./native-runtime/broken-off-turn.fork.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -481,6 +482,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
+          // Fork: the files are safe. The sandbox is still open, so the conversation of the turn that broke off is recorded, too.
+          // When that fails it stays owed (broken-off-turn-work.fork.ts); it never takes the files down with it.
+          await recordBrokenOffTurn({ db, companyId: input.companyId, runId: input.runId, providerLeaseId: lease.providerLeaseId!, remoteCwd,
+            runner: target.runner, assertHeld: ownership.assertHeld }).catch(async error => {
+            logger.warn({ runId: input.runId, reason: brokenOffFailure(error) }, "the conversation of a turn that broke off could not be recorded; it is tried again");
+            await markBrokenOffOwed(db, input, brokenOffFailure(error)).catch(() => undefined);
+          });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,

@@ -25,6 +25,7 @@ import type { NativeHarnessBackupExpirationScope } from "../native-harness-backu
 import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
 import { isObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
+import { BROKEN_OFF } from "./broken-off-turn.fork.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
 
 export const NATIVE_HARNESS_BACKUP_EXPIRATION_INTERVAL_MS = 60 * 60 * 1000;
@@ -317,7 +318,7 @@ export function nativeHarnessBackupExpirationService(
         or(eq(nativeHarnessBackups.status, "retired"), lt(nativeHarnessBackups.createdAt, options.closedBefore))))
       .orderBy(asc(nativeHarnessBackups.id)).limit(options.maxEntries + 1);
     const assessments = await assessSessionRetention(db, candidates.slice(0, options.maxEntries)
-      .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "superseded"].includes(candidate.status))
+      .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "superseded", BROKEN_OFF].includes(candidate.status))
       .map(candidate => ({ key: candidate.id, scopeDigest: candidate.scopeDigest,
         identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null } })),
     { closedBefore: options.closedBefore, checkpoint: true });
@@ -332,6 +333,8 @@ export function nativeHarnessBackupExpirationService(
         result.skipped.already_retired = (result.skipped.already_retired ?? 0) + 1;
         continue;
       }
+      // Fork: the only copy of a turn that broke off. It never becomes one too many.
+      if (candidate.status === BROKEN_OFF) continue;
       if (candidate.survivingRunId && !candidate.sessionId) continue;
       try {
         if (candidate.status === "pending" || candidate.status === "superseded") {

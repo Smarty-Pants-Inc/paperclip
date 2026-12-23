@@ -7,6 +7,7 @@ import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { brokenOffWithoutRecordSql } from "./native-runtime/broken-off-turn.fork.js";
 import { replacedSandboxUnsaved } from "./replaced-sandbox-cleanup.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -138,6 +139,11 @@ function localAlwaysHeldSql() {
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
 
+/** Fork: the sandbox still has the only copy of a turn that broke off. It stays until that is recorded, or can't be any more. */
+function brokenOffTurnInSandboxSql() {
+  return sql`exists (select 1 from heartbeat_runs broken where broken.id = ${environmentLeases.heartbeatRunId} and ${brokenOffWithoutRecordSql("broken")})`;
+}
+
 function alwaysHeldSql() {
   return sql`(${localAlwaysHeldSql()}
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
@@ -173,6 +179,7 @@ function alwaysHeldSql() {
         or not coalesce(case when ${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
           then (${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
+    or ${brokenOffTurnInSandboxSql()}
     or exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup')))`;
@@ -306,6 +313,8 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
+  const [broken] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), brokenOffTurnInSandboxSql()));
+  if (broken) return "broken_off_turn_not_recorded";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
   if (shutdown?.state === "pending") return "legacy_shutdown_fence";
   const [other] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(

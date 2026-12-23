@@ -93,7 +93,7 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "The turn was lost when Pi started again." } }];
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
-  if (frame.method === "turn/completed") {
+  if (frame.method === "turn/completed" && frame.params?.turn?.status !== "interrupted") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     // With a history store Pi leaves beside the conversation where it is sealed.
     if (existsSync(shared + "/stamps")) {
@@ -108,6 +108,8 @@ createInterface({ input: child.stdout }).on("line", line => {
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  // Pi ends the turn it works on when it is told to.
+  if (method === "turn/interrupt") endless = false;
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -131,7 +133,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     write({ type: "message", message: { role: "user", content: text } });
     lost = null;
     endless = existsSync(shared + "/next-turn-endless");
-    if (endless) renameSync(shared + "/next-turn-endless", shared + "/turn-endless");
+    if (endless) {
+      renameSync(shared + "/next-turn-endless", shared + "/turn-endless");
+      write({ type: "message", message: { role: "assistant", content: "Halfway through." } });
+    }
     log({ event: "turn", thread, text, before });
     if (existsSync(shared + "/refuse-next-turn")) {
       // The model's provider declines the request: its typed answer ends the turn, at once or after some work.
@@ -621,7 +626,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     workOn: (other: string) => { task = other; },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
-    /** The next turn begins and goes on without an end, until its Runner is gone. */
+    /** The next turn begins and goes on without an end, until it is stopped or its Runner is gone. */
     endlessNextTurn: () => writeFile(join(shared, "next-turn-endless"), ""),
     /** Pi stamps each turn as sealed in a history store. */
     stampsHistory: () => writeFile(join(shared, "stamps"), ""),
