@@ -21,6 +21,7 @@ import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } fro
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
+import { beforeTurnStops } from "../services/message-credential.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { claimedAdapterType } from "../services/conversation-continuation.js";
@@ -8354,6 +8355,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertRunReadAllowed(req, res, existing))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+    await beforeTurnStops(db, existing.companyId, [runId]);
     if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();

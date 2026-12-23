@@ -1,22 +1,19 @@
-import { and, eq, exists, gt, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import {
-  activityLog,
   agents,
-  approvals,
   agentSessionGoalActions,
   agentTaskSessions,
   agentWakeupRequests,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
-  issueQuestionResponseDeliveries,
-  issueThreadInteractions,
   issues,
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
-import { credentialMayAnswer } from "./message-credential.js";
+import { credentialMayAnswer, endedByStop } from "./message-credential.js";
+import { decidedSince } from "./person-decided-since.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 
 /**
@@ -45,6 +42,8 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  *   message back when its turn's own card closes, also when the person rejected that card (leavesMessageStanding);
  * - the agent's session in the chat had no goal during the run, the person's own included: somebody else can set one, its
  *   text goes into the live turn, and no record of the run names who set it;
+ * - nobody has stopped or paused the turn, by the run's own marks of it and by its messages' (beforeTurnStops), and no message that
+ *   it began with was deleted since; one that was taken back while it waited drops out;
  * - the run's context agrees: every comment the run was woken for is one of those messages;
  * - a retry counts only with a recorded start of its own;
  * - a run whose person came from the company's default is never the person's own.
@@ -59,6 +58,7 @@ export type PersonMessageOriginCode =
   | "origin_steered"
   | "origin_goal"
   | "origin_decided_since"
+  | "origin_ended"
   | "origin_unproven";
 
 export type PersonMessageOriginResult =
@@ -71,6 +71,13 @@ export type PersonMessageOriginResult =
       verifiedCommentIds: string[];
     }
   | { ok: false; code: PersonMessageOriginCode; message: string };
+
+/** Names the place and not the words: the agent reads them there. */
+function decidedSinceMessage(place: string) {
+  return `You had asked the person about ${place}, and since this message they have decided or written there. That is their newer word, `
+    + "so the message no longer lets you answer for them. Read it there. Then finish the turn, and ask the person to write in this chat "
+    + "after it, or to answer on the card.";
+}
 
 const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
   origin_not_person:
@@ -87,10 +94,10 @@ const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
   origin_goal:
     "Your session in this chat has a goal, or may have had one during this turn. Someone other than the "
     + "person can set a goal, so this turn cannot answer for the person. Ask the person to answer on the card.",
-  origin_decided_since:
-    "The person has decided on a card or an approval that you asked them about after this message. That is their newer word, so "
-    + "the message no longer lets you answer for them. Finish the turn, and ask the person to write in this chat after it, or to "
-    + "answer on the card.",
+  origin_decided_since: decidedSinceMessage("a card or an approval"),
+  origin_ended:
+    "This turn was stopped or paused, or a message that it began with was deleted, so it cannot answer for the person any more. "
+    + "Finish the turn. Their next message in this chat counts, or they answer on the card.",
   origin_unproven: "The server cannot prove which message started this run.",
 };
 const UNMARKED_MESSAGE =
@@ -230,30 +237,6 @@ async function sessionHadGoal(
     || (present && !endedBefore(status, completedAt)));
 }
 
-/**
- * Whether a card that a turn asked on leaves the person's message of that turn standing. Their decision on the card is their
- * newer word: accepted, rejected or answered, it belongs to that card alone, and a confirmation that they closed was no yes. A
- * question that they skipped or closed says nothing, and neither does a card that expired or that the agent or the server
- * withdrew. A close that is not recorded as one of these leaves nothing standing. A card that expired by something the person did
- * to it is their word too (`expiredByThem`): the server saves so their click on a card whose document had changed, and their
- * answer in words on the card's task. Only when that was a message of this turn itself (`closedByMessage`) is it nothing new.
- * What another member did to it, and a task that was closed with the card on it, says nothing.
- * The turn that asked and still runs (`sameTurn`) goes on after a plain yes, and after an answer once it has it (`answerIsHere`):
- * an answer in words can be a No too, and so can what they ticked on a list or decided on one item of a card (`itemDecided`).
- */
-function leavesMessageStanding(card: { kind: string; status: string; dismissedAt: Date | null; resolvedByUserId: string | null;
-  outcome: string | null; answerIsHere: boolean; itemDecided: boolean; expiredByThem: boolean; closedByMessage: boolean }, sameTurn: boolean): boolean {
-  if (card.itemDecided) return false;
-  if (card.status === "pending" && !card.dismissedAt) return true;
-  if (card.expiredByThem) return card.closedByMessage;
-  if (card.kind === "ask_user_questions") {
-    return card.status === "answered" ? sameTurn && card.answerIsHere : ["pending", "cancelled", "expired"].includes(card.status);
-  }
-  if (card.dismissedAt) return false;
-  if (card.status === "accepted") return sameTurn && (card.kind === "request_confirmation" || card.answerIsHere);
-  return card.status === "expired" || (card.status === "cancelled" && !card.resolvedByUserId && Boolean(card.outcome));
-}
-
 export async function evaluatePersonMessageOrigin(
   db: Db,
   input: {
@@ -283,6 +266,9 @@ export async function evaluatePersonMessageOrigin(
       startedAt: heartbeatRuns.startedAt,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       steeringReceipts: sql<unknown>`${heartbeatRuns.resultJson} -> 'queuedSteeringAcknowledgements'`,
+      // Each is set at the press or right after it, while the run may go on until its turn is interrupted. The marks that only say
+      // that a later run took over the stopped input are not among them.
+      stopped: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'pauseTurnStop', 'pauseStop', 'treeHoldTurnStop'], false)`,
     })
     .from(heartbeatRuns)
     .where(and(
@@ -345,6 +331,9 @@ export async function evaluatePersonMessageOrigin(
   const initiatingMessage = chatMessageWake(initiating, input.personUserId, issueId, promotedChatMessage);
   if (!initiatingMessage) return refuse("origin_not_person");
   const originCommentId = initiatingMessage.commentId;
+  if (run.stopped) return refuse("origin_ended");
+  /** Messages that were deleted before the turn began: it never had them, so they neither count nor stand in its way. */
+  const takenBack = new Set<string>();
 
   async function directHumanComment(commentId: string) {
     const [comment] = await db
@@ -356,6 +345,7 @@ export async function evaluatePersonMessageOrigin(
         authorType: issueComments.authorType,
         metadata: issueComments.metadata,
         senderCredential: issueComments.senderCredential,
+        deletedAt: issueComments.deletedAt,
       })
       .from(issueComments)
       .where(and(
@@ -373,6 +363,11 @@ export async function evaluatePersonMessageOrigin(
       && (comment.authorType === null || comment.authorType === "user")
       && !sourceChannel;
     if (!writtenAsPerson) return "other" as const;
+    if (comment.deletedAt) {
+      if (!run!.startedAt || comment.deletedAt >= run!.startedAt) return "ended" as const;
+      takenBack.add(commentId);
+    }
+    if (endedByStop(comment.senderCredential)) return "ended" as const;
     if (!comment.senderCredential) return "unmarked" as const;
     return credentialMayAnswer(comment.senderCredential) ? "person" as const : "limited" as const;
   }
@@ -402,107 +397,11 @@ export async function evaluatePersonMessageOrigin(
   }
 
   /** The refusal for a message that is not the person's own; `other` is the code for one that somebody else wrote. */
-  function refuseMessage(author: "missing" | "other" | "unmarked" | "limited", other: PersonMessageOriginCode) {
+  function refuseMessage(author: "missing" | "other" | "ended" | "unmarked" | "limited", other: PersonMessageOriginCode) {
     if (author === "limited") return refuse("origin_limited_credential");
+    if (author === "ended") return refuse("origin_ended");
     if (author === "unmarked") return refuse("origin_unproven", UNMARKED_MESSAGE);
     return refuse(author === "missing" ? "origin_unproven" : other);
-  }
-
-  /**
-   * Whether the person has decided, after one of these messages, on a card or an approval that a turn of it asked for. A turn had
-   * the message when it began with it, or when the run's record says that it took, held or gave back the message
-   * (steered-wake-release.ts, and runReceived in conversation-owed-input.ts). An approval keeps no run: one that the agent asked
-   * for after the message counts, sent in again or not, and this run's own only when the person did not simply approve it. That
-   * they sent it back stays on record when the agent sends it in again, which empties the approval's own fields.
-   */
-  async function decidedSince(ids: string[]) {
-    // When the person last decided an item of a card with many, which stays open until every item is decided.
-    const itemAt = sql`(case when ${issueThreadInteractions.kind} = 'request_item_verdicts' then (
-      select max((item ->> 'resolvedAt')::timestamptz) from jsonb_array_elements(case when jsonb_typeof(${issueThreadInteractions.result} -> 'items') = 'array'
-        then ${issueThreadInteractions.result} -> 'items' else '[]'::jsonb end) item
-      where item ->> 'resolvedByUserId' = ${input.personUserId} and item ->> 'resolvedForUserId' is null) end)`;
-    // Null for a card that is open and that they have not touched, so it is never read as decided.
-    const decidedAt = sql`(case when ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.dismissedAt} is null then ${itemAt}
-      else coalesce(greatest(${itemAt}, ${issueThreadInteractions.dismissedAt},
-        case when ${itemAt} is null or ${issueThreadInteractions.resolvedByUserId} is not null then ${issueThreadInteractions.resolvedAt} end), 'infinity') end)`;
-    const messages = and(inArray(issueComments.id, ids), eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId!));
-    const onRecord = and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "approval"),
-      sql`${activityLog.entityId} = ${approvals.id}::text`);
-    const askedAt = sql`greatest(${approvals.createdAt}, (${db.select({ at: sql`max(${activityLog.createdAt})` }).from(activityLog)
-      .where(and(onRecord, eq(activityLog.action, "approval.resubmitted"), eq(activityLog.agentId, input.agentId)))}))`;
-    const [approval] = await db
-      .select({ id: approvals.id })
-      .from(approvals)
-      .innerJoin(issueComments, and(messages, gt(askedAt, issueComments.createdAt)))
-      .where(and(
-        eq(approvals.companyId, input.companyId),
-        eq(approvals.requestedByAgentId, input.agentId),
-        or(
-          and(
-            eq(approvals.decidedByUserId, input.personUserId),
-            ne(approvals.status, "pending"),
-            or(ne(approvals.status, "approved"), sql`coalesce(${approvals.decisionNote}, '') <> ''`,
-              sql`${askedAt} < ${(run!.startedAt ?? run!.createdAt).toISOString()}::timestamptz`),
-          ),
-          exists(db.select({ id: activityLog.id }).from(activityLog).where(and(onRecord, eq(activityLog.action, "approval.revision_requested"),
-            eq(activityLog.actorType, "user"), eq(activityLog.actorId, input.personUserId), gt(activityLog.createdAt, issueComments.createdAt)))),
-        ),
-      ))
-      .limit(1);
-    if (approval) return true;
-    const cards = await db
-      .select({
-        id: issueThreadInteractions.id,
-        sourceRunId: issueThreadInteractions.sourceRunId,
-        kind: issueThreadInteractions.kind,
-        status: issueThreadInteractions.status,
-        dismissedAt: issueThreadInteractions.dismissedAt,
-        resolvedByUserId: issueThreadInteractions.resolvedByUserId,
-        outcome: sql<string | null>`${issueThreadInteractions.result} ->> 'outcome'`,
-        answerIsHere: sql<boolean>`${issueQuestionResponseDeliveries.id} is not null`,
-        itemDecided: sql<boolean>`${itemAt} is not null`,
-        expiredByThem: sql<boolean>`coalesce(${issueThreadInteractions.status} = 'expired' and ${issueThreadInteractions.resolvedByUserId} = ${input.personUserId}
-          and ${issueThreadInteractions.result} ->> 'outcome' is distinct from 'issue_closed', false)`,
-        closedByMessage: sql<boolean>`coalesce(${issueThreadInteractions.result} ->> 'commentId' = any(${sql.param(ids)}::text[]), false)`,
-      })
-      .from(issueThreadInteractions)
-      .leftJoin(issueQuestionResponseDeliveries, and(
-        eq(issueQuestionResponseDeliveries.interactionId, issueThreadInteractions.id),
-        eq(issueQuestionResponseDeliveries.companyId, issueThreadInteractions.companyId),
-        eq(issueQuestionResponseDeliveries.status, "delivered"),
-        eq(issueQuestionResponseDeliveries.targetRunId, run!.id),
-      ))
-      .where(and(
-        eq(issueThreadInteractions.companyId, input.companyId),
-        // On whatever task it stands: a turn can ask elsewhere than in the chat.
-        eq(issueThreadInteractions.createdByAgentId, input.agentId),
-        isNotNull(issueThreadInteractions.sourceRunId),
-        gt(decidedAt, db.select({ at: sql`min(${issueComments.createdAt})` }).from(issueComments).where(messages)),
-      ));
-    const decided = cards.filter((card) => !leavesMessageStanding(card, card.sourceRunId === run!.id));
-    if (decided.length === 0) return false;
-    const [row] = await db
-      .select({ id: issueThreadInteractions.id })
-      .from(issueThreadInteractions)
-      .innerJoin(heartbeatRuns, and(
-        eq(heartbeatRuns.id, issueThreadInteractions.sourceRunId),
-        eq(heartbeatRuns.companyId, issueThreadInteractions.companyId),
-        eq(heartbeatRuns.agentId, input.agentId),
-      ))
-      .innerJoin(issueComments, and(messages, gt(decidedAt, issueComments.createdAt), or(
-        eq(heartbeatRuns.id, run!.id),
-        sql`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = ${issueComments.id}::text`,
-        sql`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' ? ${issueComments.id}::text`,
-        sql`${heartbeatRuns.contextSnapshot} -> 'carriedQuestionCommentIds' ? ${issueComments.id}::text`,
-        sql`${heartbeatRuns.contextSnapshot} #> '{firstTurnQueuedInput,commentIds}' ? ${issueComments.id}::text`,
-        sql`${heartbeatRuns.resultJson} #> '{continuedSessionInput,commentIds}' ? ${issueComments.id}::text`,
-        sql`${heartbeatRuns.resultJson} -> 'queuedSteeringAcknowledgements' ? ${issueComments.id}::text`,
-        sql`${heartbeatRuns.resultJson} -> 'cardHolds' ? ${issueComments.id}::text`,
-        sql`${heartbeatRuns.resultJson} -> 'steeredWakeReleases' ? ${issueComments.id}::text`,
-      )))
-      .where(and(eq(issueThreadInteractions.companyId, input.companyId), inArray(issueThreadInteractions.id, decided.map(({ id }) => id))))
-      .limit(1);
-    return Boolean(row);
   }
 
   // Test 4: the message is the person's, written by them.
@@ -575,10 +474,13 @@ export async function evaluatePersonMessageOrigin(
   ].filter((id): id is string => Boolean(id));
   if (contextCommentIds.some((id) => !verified.has(id))) return refuse("origin_mixed");
 
-  if (await decidedSince([...verified])) return refuse("origin_decided_since");
+  const stands = (commentId: string) => !takenBack.has(commentId);
+  const verifiedCommentIds = [...verified].filter(stands);
+  const decidedOn = await decidedSince(db, input, issueId, run, verifiedCommentIds);
+  if (decidedOn) return refuse("origin_decided_since", decidedSinceMessage(decidedOn));
 
   return { ok: true, issueId, originCommentId,
-    openingCommentIds: [originCommentId, ...initiatingMessage.queuedCommentIds], verifiedCommentIds: [...verified] };
+    openingCommentIds: [originCommentId, ...initiatingMessage.queuedCommentIds].filter(stands), verifiedCommentIds };
 }
 
 const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

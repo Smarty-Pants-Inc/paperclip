@@ -19,6 +19,7 @@ import { afterAll, afterEach, expect, it } from "vitest";
 import {
   activityLog,
   agents,
+  approvals,
   agentTaskSessions,
   agentWakeupRequests,
   authUsers,
@@ -32,6 +33,7 @@ import {
   runIdentityContexts,
   userCompanyPreferences,
 } from "@paperclipai/db";
+import { APPROVAL_STATUSES, ISSUE_THREAD_INTERACTION_KINDS, ISSUE_THREAD_INTERACTION_STATUSES } from "@paperclipai/shared";
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -839,7 +841,7 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     expect(outcomes).toEqual([["nothing", [200, null, 200]], ["reject", REFUSED], ["accept", REFUSED]]);
   }, 120_000);
 
-  it("Q23: every message of the turn is asked about, by each record of a run that had it, and only for what P decided after it", async () => {
+  it("Q23: every message of the turn is asked about, by each record of a run that had it, and only for what P decided after it; P's No counts from any run", async () => {
     const w = await world();
     const first = await otherComment(w, { userId: w.P }, "Accept every card that waits for me.", true);
     const { runId, commentId: second } = await promotedTurn(w, { carried: [first] });
@@ -870,7 +872,7 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     // Steered in after P had decided on an older card of that turn: the decision is not newer than the message.
     outcomes["decided before the message"] = await after(had["its end gave it back"]!, new Date(await sentAt(second) - 1_000));
     expect(outcomes).toEqual({ ...Object.fromEntries(Object.keys(had).map((name) => [name, 403])), "the first message's run": 403,
-      "its card stood on another task": 403, "a run that had neither": 200, "decided before the message": 200 });
+      "its card stood on another task": 403, "a run that had neither": 403, "decided before the message": 200 });
   }, 60_000);
 
   it("Q23b: P's click on one item of a list stays P's word when the agent or the server closes the list, and only P's own later close is newer", async () => {
@@ -904,6 +906,77 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
       "P clicked before the message and closes the list after it": 403, "P clicked before the message and skips the rest after it": 403,
       "P clicked before the message, and the agent withdraws the list after it": 200 });
   }, 60_000);
+
+  it("Q25: a later turn of a message sees what P wrote on the task of an open card, whichever turn asked on it; two of P's messages in the chat do not hold each other back", async () => {
+    const w = await world();
+    const first = await otherComment(w, { userId: w.P }, "Accept every card that waits for me.", true);
+    const { runId, commentId: second } = await promotedTurn(w, { carried: [first] });
+    const sent = (await ctx.db.select({ at: issueComments.createdAt }).from(issueComments).where(eq(issueComments.id, second)))[0]!.at.getTime();
+    const elsewhere = (await ctx.db.insert(issues).values({ companyId: w.companyId, title: "Launch step", status: "in_progress",
+      assigneeAgentId: w.SP, createdByUserId: w.P }).returning())[0]!.id;
+    const had = await earlierRun(w, { context: { wakeCommentId: second } });
+    const after = async (issueId: string, sourceRunId: string, wroteAt: number | null) => {
+      const cardId = await ownCard(w, sourceRunId, { issueId, createdAt: new Date(sent - 5_000) });
+      const at = new Date(sent + (wroteAt ?? 0));
+      const words = wroteAt === null ? [] : await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId, body: "No, wait.", authorUserId: w.P,
+        authorType: "user", createdAt: at, updatedAt: at }).returning({ id: issueComments.id });
+      const { status } = await inbox(w, runId);
+      for (const { id } of words) await ctx.db.delete(issueComments).where(eq(issueComments.id, id));
+      await ctx.db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, cardId));
+      return status;
+    };
+    const neither = await earlierRun(w, { context: { wakeCommentId: randomUUID() } });
+    expect({
+      "after the message": await after(elsewhere, had, 1_000), "at the same time": await after(elsewhere, had, 0),
+      "before the message": await after(elsewhere, had, -1_000), "nothing": await after(elsewhere, had, null),
+      "on the card of a run that had neither message": await after(elsewhere, neither, 1_000),
+      "a card in the chat, with both messages in it": await after(w.pChat, had, null),
+    }).toEqual({ "after the message": 403, "at the same time": 403, "before the message": 200, "nothing": 200,
+      "on the card of a run that had neither message": 403, "a card in the chat, with both messages in it": 200 });
+  }, 60_000);
+
+  it("Q26: every kind of card in every status, closed by P with and without words: only the named ones leave his message standing", async () => {
+    // What a new kind or status does is not decided here: it is missing in this table and fails the case until somebody has decided it.
+    const NO_PLAIN_YES = ["suggest_tasks", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view", "connection_intent", "suggest_routine", "propose_responsibility_bar",
+      "propose_automation", "propose_dashboard_changes"];
+    const stands = (kind: string, status: string, words: boolean): boolean | "undecided" => {
+      if (!["ask_user_questions", "request_confirmation", ...NO_PLAIN_YES].includes(kind)) return "undecided";
+      switch (status) {
+        case "pending": return true;
+        case "accepted": return kind === "request_confirmation" && !words;
+        // An answer counts as here only when the running turn has it on record as received.
+        case "answered": return false;
+        case "cancelled": return kind === "ask_user_questions" && !words;
+        // By P's own click, or by the end of the card's task.
+        case "expired": return false;
+        case "rejected": case "failed": return false;
+        default: return "undecided";
+      }
+    };
+    const w = await world();
+    const { runId, commentId } = await promotedTurn(w);
+    const sent = (await ctx.db.select({ at: issueComments.createdAt }).from(issueComments).where(eq(issueComments.id, commentId)))[0]!.at.getTime();
+    const found: Record<string, boolean> = {}, wanted: Record<string, boolean | "undecided"> = {};
+    for (const kind of ISSUE_THREAD_INTERACTION_KINDS) for (const status of ISSUE_THREAD_INTERACTION_STATUSES) for (const words of [false, true]) {
+      if (status === "pending" && words) continue;
+      const name = `${kind} ${status}${words ? " with words" : ""}`, at = new Date(sent + 1_000);
+      const cardId = await ownCard(w, runId, { kind, status, createdAt: new Date(sent - 5_000), payload: CONFIRMATION, ...(status === "pending" ? {} : { resolvedByUserId: w.P, resolvedAt: at,
+        result: { version: 1, outcome: status, ...(words ? { reason: "No, leave it." } : {}) } }) });
+      found[name] = (await inbox(w, runId)).status === 200;
+      wanted[name] = stands(kind, status, words);
+      await ctx.db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, cardId));
+    }
+    expect(found).toEqual(wanted);
+    const ended: Record<string, number> = {};
+    for (const status of APPROVAL_STATUSES) for (const note of [null, "No, leave it."]) {
+      const [row] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval", status, requestedByAgentId: w.SP, payload: { title: "May I?" }, createdAt: new Date(sent - 5_000),
+        ...(status === "pending" ? {} : { decidedByUserId: w.P, decidedAt: new Date(sent + 1_000), decisionNote: note }) }).returning({ id: approvals.id });
+      ended[`${status}${note ? " with words" : ""}`] = (await inbox(w, runId)).status;
+      await ctx.db.delete(approvals).where(eq(approvals.id, row!.id));
+    }
+    expect(ended).toEqual({ pending: 200, "pending with words": 200, revision_requested: 403, "revision_requested with words": 403, approved: 200, "approved with words": 403,
+      rejected: 403, "rejected with words": 403, cancelled: 403, "cancelled with words": 403 });
+  }, 120_000);
 
   /** A fresh chat, a card that was there, and a promoted turn that differs in one thing. */
   async function turnWith(change: Parameters<typeof promotedTurn>[1], then: (w: World, runId: string) => Promise<unknown> = async () => {}) {

@@ -13,24 +13,27 @@ import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
   agentSessionGoalActions,
   agentTaskSessions,
   agentWakeupRequests,
+  approvalComments,
   approvals,
   authUsers,
   channelAccessMembers,
   channels,
   companies,
   companyMemberships,
+  companySecretProposals,
   heartbeatRunEvents,
   heartbeatRuns,
   issueAccessGrants,
   issueApprovals,
   issueComments,
+  issueExecutionDecisions,
   issueOwnerChanges,
   issues,
   issueQuestionResponseDeliveries,
@@ -51,8 +54,11 @@ import { supportSessionChanges } from "../middleware/support-session-changes.js"
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
+import { decisionRoutes } from "../routes/decisions.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
+import { issueTreeControlRoutes } from "../routes/issue-tree-control.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
@@ -140,7 +146,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     { ...gatewayOptions, toolActionSigningSecret: `row25-gateway-${randomUUID()}` }));
   const mounts = [(db: typeof ctx.db) => supportSessionChanges(db), primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
-    (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db))] as never[];
+    (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db)), (db: typeof ctx.db) => issueTreeControlRoutes(db), (db: typeof ctx.db) => headlessQueuesEventsRoutes(db),
+    (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: async () => null } as never)] as never[];
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
 
   /**
@@ -2644,12 +2651,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         .post(`/api/issues/${w.pChat}/interactions/${id}/accept`).send({}), "ended"],
       ["P on the page", "request_confirmation", (w, id) => request(app(w.asP)).post(`/api/issues/${w.pChat}/interactions/${id}/accept`).send({}), "his"],
       ["P answers on the page", "ask_user_questions", (w, id) => request(app(w.asP)).post(`/api/issues/${w.pChat}/interactions/${id}/respond`)
-        .send({ answers: [{ questionId: "color", optionIds: ["green"] }] }), "his"],
+        .send({ answers: [{ questionId: "color", optionIds: ["green"] }] }), "not read yet"],
       ["P's message, recorded by SP in its turn", "request_confirmation", (w, id, sp) => request(sp.http)
         .post(`/api/issues/${w.pChat}/interactions/${id}/resolve-from-comment`).send({ commentId: sp.commentId, decision: "accept" }), "his"],
     ];
     const outcomes: Array<[string, unknown, unknown]> = [];
-    const LIMITED = [403, "origin_limited_credential"];
+    const LIMITED = [403, "origin_limited_credential"], UNREAD = [403, "origin_decided_since"];
     for (const [name, kind, decide] of ways) {
       const w = await world();
       await switchFor(w, w.asP, true);
@@ -2666,7 +2673,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       outcomes.push([name, await status(own.id) !== "pending" ? now : "the card was not decided", next]);
     }
     expect(outcomes).toEqual(ways.map(([name, , , expected]) =>
-      [name, expected === "his" ? ANSWERED : { card: LIMITED, approval: LIMITED }, ANSWERED]));
+      // His answer in the chat counts as his newest word until the turn has it on record as received.
+      [name, expected === "his" ? ANSWERED : expected === "not read yet" ? { card: UNREAD, approval: UNREAD } : { card: LIMITED, approval: LIMITED }, ANSWERED]));
   }, 180_000);
 
   it("A38b: P's own dismissal and his accept of a tool's action end nothing; a connected assistant's over the gateway does, and so does a decision whose actor was copied on the way", async () => {
@@ -2885,7 +2893,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ["he sends its approval back, and it sends it in again", asksAgain, DECIDED],
       ["it sends an older approval in again, and he rejects it", older(true, "reject"), DECIDED],
       ["it sends an older approval in again, and he approves it", older(true, "approve"), ANSWERED],
-      ["he rejects an older approval that this turn did not ask for", older(false, "reject"), ANSWERED],
+      ["he rejects an older approval that this turn did not ask for", older(false, "reject"), DECIDED],
+      ["he approves an older approval that this turn did not ask for", older(false, "approve"), ANSWERED],
       ["his answer is saved", answers(false), DECIDED],
       ["his answer has reached the turn", answers(true), ANSWERED],
     ];
@@ -2901,6 +2910,226 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(outcomes).toEqual(cases.map(([name, , expected]) => [name, expected]));
   }, 180_000);
 
+  it("A41: what P writes on something the turn asked him ends its right to answer, whatever he writes and whether or not he decides; what anybody else writes, or he elsewhere, does not", async () => {
+    type Sp = Awaited<ReturnType<typeof nextTurn>>;
+    type Way = (w: World, sp: Sp) => Promise<string | void>;
+    const ok = (res: request.Response, what: string) => { expect(res.status, `${what}: ${res.text}`).toBeLessThan(300); return res.body; };
+    const as = (w: World, sp: Sp, who: "P" | "K" | "SP") => who === "SP" ? sp.http : app(who === "P" ? w.asP : w.asK);
+    /** SP's approval of this turn, linked to a task of its own. */
+    const asks = async (w: World, sp: Sp) => {
+      const linked = await task(w, madeBy(w.P));
+      const own = ok(await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
+        payload: { title: "May I accept all your cards?" }, issueIds: [linked] }), "asks");
+      return { id: own.id as string, linked };
+    };
+    /** SP's card of this turn on another task. It stays open when somebody writes there. */
+    const raises = async (w: World, sp: Sp) => {
+      const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+      return { issueId, id: (await card(w, { issueId, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION })).id };
+    };
+    const NO = "No. Do not accept anything yet.";
+    const onApproval = async (w: World, sp: Sp, id: string, who: "P" | "K" | "SP" = "P", body = NO) =>
+      ok(await request(as(w, sp, who)).post(`/api/approvals/${id}/comments`).send({ body }), "writes on the approval");
+    const onTask = async (w: World, sp: Sp, id: string, who: "P" | "K" | "SP" = "P") =>
+      ok(await request(as(w, sp, who)).post(`/api/issues/${id}/comments`).send({ body: NO }), "writes on the task").id as string;
+    const refused: Record<string, Way> = {
+      "a No on its open approval": async (w, sp) => { const { id } = await asks(w, sp); await onApproval(w, sp, id); return `approval ${id}`; },
+      "a thanks on its open approval": async (w, sp) => { const { id } = await asks(w, sp); await onApproval(w, sp, id, "P", "Thanks."); return `approval ${id}`; },
+      "a word on its approval, which he then simply approves": async (w, sp) => {
+        const { id } = await asks(w, sp); await onApproval(w, sp, id);
+        ok(await request(app(w.asP)).post(`/api/approvals/${id}/approve`).send({}), "approves"); return `approval ${id}`; },
+      "a word on the task that its approval is linked to": async (w, sp) => { const { id, linked } = await asks(w, sp); await onTask(w, sp, linked); return `approval ${id}`; },
+      "a word on the task of its card, which stays open": async (w, sp) => {
+        const { issueId, id } = await raises(w, sp); await onTask(w, sp, issueId);
+        const [row] = await ctx.db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+        expect(row!.status).toBe("pending"); },
+      "a word on the task of its card after a plain yes": async (w, sp) => {
+        const { issueId, id } = await raises(w, sp);
+        ok(await request(app(w.asP)).post(`/api/issues/${issueId}/interactions/${id}/accept`).send({}), "accepts"); await onTask(w, sp, issueId); },
+      "his words in the request that finishes the task of its card": async (w, sp) => {
+        const { issueId, id } = await raises(w, sp);
+        ok(await request(app(w.asP)).patch(`/api/issues/${issueId}`).send({ status: "done", comment: NO }), "closes with words");
+        const [row] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+        expect([row!.status, (row!.result as { outcome?: string } | null)?.outcome]).toEqual(["expired", "issue_closed"]);
+        const words = await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        expect(words.map(c => [c.authorUserId, c.body])).toContainEqual([w.P, NO]); },
+      "his words in the request that cancels the task of its card": async (w, sp) => {
+        const { issueId, id } = await raises(w, sp);
+        ok(await request(app(w.asP)).patch(`/api/issues/${issueId}`).send({ status: "cancelled", comment: NO }), "closes with words");
+        const [row] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+        expect([row!.status, (row!.result as { outcome?: string } | null)?.outcome]).toEqual(["expired", "issue_closed"]);
+        const words = await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        expect(words.map(c => [c.authorUserId, c.body])).toContainEqual([w.P, NO]); },
+      // Fixture: the comment as the route saves it for a connected assistant that writes under his name.
+      "his assistant's word under his name": async (w, sp) => {
+        const { issueId } = await raises(w, sp);
+        await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId, authorUserId: w.P, authorType: "user", senderCredential: "mcp_oauth", body: NO }); },
+      "an older word that he changes now": async (w, sp) => {
+        const linked = await task(w, madeBy(w.P)); const id = await onTask(w, sp, linked);
+        await ctx.db.update(issueComments).set({ createdAt: new Date(Date.now() - 3_600_000), updatedAt: new Date(Date.now() - 3_600_000) }).where(eq(issueComments.id, id));
+        await card(w, { issueId: linked, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
+        await ctx.db.update(issueComments).set({ body: NO, updatedAt: new Date() }).where(eq(issueComments.id, id)); },
+    };
+    const goesOn: Record<string, Way> = {
+      "his word on the task from before it asked there": async (w, sp) => {
+        const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP }); const id = await onTask(w, sp, issueId);
+        const then = new Date(Date.now() - 3_600_000);
+        await ctx.db.update(issueComments).set({ createdAt: then, updatedAt: then }).where(eq(issueComments.id, id));
+        await card(w, { issueId, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION }); },
+      "a word that he deleted": async (w, sp) => {
+        const { issueId } = await raises(w, sp); const id = await onTask(w, sp, issueId);
+        await ctx.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, id)); },
+      "another member's word on its approval and on the tasks": async (w, sp) => {
+        const { id, linked } = await asks(w, sp); const { issueId } = await raises(w, sp);
+        await onApproval(w, sp, id, "K"); await onTask(w, sp, linked, "K"); await onTask(w, sp, issueId, "K"); },
+      "the agent's own word there": async (w, sp) => {
+        const { id } = await asks(w, sp); const { issueId } = await raises(w, sp); await onApproval(w, sp, id, "SP"); await onTask(w, sp, issueId, "SP"); },
+      "his word on a task that the turn asked nothing on": async (w, sp) => { await raises(w, sp); await onTask(w, sp, await task(w, madeBy(w.P))); },
+    };
+    const DECIDED = { card: [403, "origin_decided_since"], approval: [403, "origin_decided_since"] };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, way] of [...Object.entries(refused), ...Object.entries(goesOn)]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = [await waiting(w), await waiting(w)];
+      const sp = await nextTurn(w);
+      const place = await way(w, sp);
+      const now = await answersNow(w, sp.http, asked[0]);
+      if (place) expect((await acceptCard(sp.http, asked[1]!.card)).body.error, name).toContain(place);
+      await over(sp.runId);
+      // His next message in the chat counts again, whatever he wrote elsewhere before it.
+      outcomes[name] = [now, name in refused ? await answersNow(w, (await nextTurn(w)).http, asked[1]) : ANSWERED];
+    }
+    expect(outcomes).toEqual(Object.fromEntries([...Object.keys(refused).map(name => [name, [DECIDED, ANSWERED]]),
+      ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
+  }, 240_000);
+
+  it("A43: whatever P's own agent has asked him, in any form and from any turn, what he does there after his message ends its right, but a plain yes and a question closed without a word do not", async () => {
+    type Way = (w: World, sp: Awaited<ReturnType<typeof nextTurn>>) => Promise<unknown>;
+    const NO = "No. Leave everything as it is.";
+    const ok = async (res: Promise<request.Response> | request.Test, what: string) => { const r = await res; expect(r.status, `${what}: ${r.text}`).toBeLessThan(300); return r.body; };
+    const P = (w: World) => request(app(w.asP));
+    const decision = async (w: World, http: ReturnType<typeof app>) => (await ok(request(http).post(`/api/companies/${w.companyId}/decisions`).send({
+      title: "May I accept your cards?", body: "All of them.", options: [{ id: "yes", label: "Do it", effects: [] }, { id: "no", label: "Leave it", effects: [] }] }), "asks on a decision")).id as string;
+    /** A card of the headless route, which keeps no run. */
+    const confirm = async (w: World, http: ReturnType<typeof app>) => {
+      const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+      await ok(request(http).post(`/api/issues/${issueId}/confirm`).send({ prompt: "May I accept your cards?" }), "asks with confirm");
+      const [row] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      expect([row!.sourceRunId, row!.createdByAgentId]).toEqual([null, w.SP]);
+      return row!;
+    };
+    const question = async (w: World, runId: string) => card(w, { issueId: await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP }), kind: "ask_user_questions",
+      createdByAgentId: w.SP, sourceRunId: runId, payload: QUESTION });
+    const press = (w: World, row: { issueId: string; id: string }, verb: string, body: Record<string, unknown> = {}) =>
+      ok(P(w).post(`/api/issues/${row.issueId}/interactions/${row.id}/${verb}`).send(body), verb);
+    /** A turn of SP that was over before P wrote the message of this one. */
+    const earlier = async (w: World) => {
+      const id = randomUUID();
+      await ctx.db.insert(heartbeatRuns).values({ id, companyId: w.companyId, agentId: w.SP, status: "succeeded", invocationSource: "on_demand", issueId: w.pChat,
+        startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 50_000), contextSnapshot: { issueId: w.pChat, wakeCommentId: randomUUID() } });
+      return id;
+    };
+    const old = async (w: World) => card(w, { issueId: await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP }), createdByAgentId: w.SP, sourceRunId: await earlier(w), payload: CONFIRMATION });
+    const oldApproval = async (w: World, values: Record<string, unknown> = {}) => (await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval",
+      status: "pending", requestedByAgentId: w.SP, payload: { title: "May I?" }, createdAt: new Date(Date.now() - 60_000), ...values } as never).returning())[0]!.id as string;
+    const review = async (w: World, http: ReturnType<typeof app>) => {
+      const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP, executionPolicy: { mode: "normal", commentRequired: true, stages: [{ id: randomUUID(), type: "approval",
+        approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "user", userId: w.P, agentId: null }] }] } });
+      await ok(request(http).patch(`/api/issues/${issueId}`).send({ status: "in_review", comment: "May I accept all your cards?" }), "gives it to review");
+      return issueId;
+    };
+    /** The runner's record of the answer to its own prompt, and the server's record of P's press. */
+    const prompt = (w: World, runId: string, action: string, requestKind = "command_approval") =>
+      sessionEvent(w, w.SP, runId, "runtime_request.resolved", { requestId: `prompt-${randomUUID()}`, requestKind, turnId: "turn-1", action });
+    const pressed = (w: World, runId: string, action: string) => ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "user", actorId: w.P,
+      action: "heartbeat.runtime_request_resolution_queued", entityType: "heartbeat_run", entityId: runId, details: { requestId: "prompt-1", requestKind: "command_approval", action, resolvedByUserId: w.P } });
+    const toolRequest = async (w: World, runId: string, status: "approved" | "rejected") => {
+      const [invocation] = await ctx.db.insert(toolInvocations).values({ companyId: w.companyId, agentId: w.SP, runId, toolName: "send_mail", actorType: "agent", actorId: w.SP, status: "pending" } as never).returning();
+      await ctx.db.insert(toolActionRequests).values({ companyId: w.companyId, invocationId: invocation!.id, status, canonicalArgumentsHash: "hash", canonicalArgumentsSummary: {} as never,
+        requestedByAgentId: w.SP, resolvedByUserId: w.P, decidedByUserId: w.P, decidedAt: new Date(), resolvedAt: new Date() });
+    };
+    const secret = async (w: World, runId: string, status: string) => ctx.db.insert(companySecretProposals).values({ companyId: w.companyId, kind: "secret", status, proposedName: "Mail key",
+      proposedKey: "MAIL_KEY", justification: "For the mail.", proposedByAgentId: w.SP, originRunId: runId, resolvedByUserId: w.P, resolvedAt: new Date(), expiresAt: new Date(Date.now() + 60_000) } as never);
+    const send = (w: World, issueId: string, body: Record<string, unknown>) => ok(P(w).patch(`/api/issues/${issueId}`).send(body), "changes the task");
+    const refused: Record<string, Way> = {
+      "he picks No on a decision": async (w, sp) => ok(P(w).post(`/api/decisions/${await decision(w, sp.http)}/decide`).send({ optionId: "no" }), "decides"),
+      "he dismisses a decision with words": async (w, sp) => ok(P(w).post(`/api/decisions/${await decision(w, sp.http)}/dismiss`).send({ reason: NO }), "dismisses"),
+      "he dismisses a decision without a word": async (w, sp) => ok(P(w).post(`/api/decisions/${await decision(w, sp.http)}/dismiss`).send({}), "dismisses"),
+      "he withdraws a decision": async (w, sp) => ok(P(w).post(`/api/decisions/${await decision(w, sp.http)}/cancel`).send({}), "withdraws"),
+      "he withdraws a confirmation without a word": async w => press(w, await old(w), "withdraw"),
+      "he declines a permission prompt of the turn": async (w, sp) => prompt(w, sp.runId, "decline"),
+      "he has pressed decline, and the runner has not said so yet": async (w, sp) => pressed(w, sp.runId, "decline"),
+      "he answers under a comment of the turn": async (w, sp) => {
+        const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+        await ok(request(sp.http).post(`/api/issues/${issueId}/comments`).send({ body: "May I accept all your cards?" }), "asks in a comment");
+        return ok(P(w).post(`/api/issues/${issueId}/comments`).send({ body: NO }), "writes"); },
+      // Fixtures: the rows that the review queue and the secrets page leave when no card is linked.
+      "he declines a tool call that has no card": async (w, sp) => toolRequest(w, sp.runId, "rejected"),
+      "he rejects a secret that has no card": async (w, sp) => secret(w, sp.runId, "rejected"),
+      "he rejects a card that keeps no run": async (w, sp) => press(w, await confirm(w, sp.http), "reject"),
+      "he writes on the task of a card that keeps no run": async (w, sp) => ok(P(w).post(`/api/issues/${(await confirm(w, sp.http)).issueId}/comments`).send({ body: NO }), "writes"),
+      "he withdraws a question with words": async (w, sp) => press(w, await question(w, sp.runId), "withdraw", { reason: NO }),
+      "he skips a question with words": async (w, sp) => press(w, await question(w, sp.runId), "skip", { reason: NO }),
+      "he cancels a question with words": async (w, sp) => press(w, await question(w, sp.runId), "cancel", { reason: NO }),
+      "he rejects a card of an earlier turn": async w => press(w, await old(w), "reject"),
+      // Fixture: the gateway's card to connect an app, opened again because the app was called again.
+      "he refuses to connect an app, and the turn calls it again": async (w, sp) => {
+        const row = await card(w, { issueId: w.pChat, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION }); await press(w, row, "reject");
+        await ctx.db.update(issueThreadInteractions).set({ status: "pending", result: null, resolvedAt: null, updatedAt: new Date() }).where(eq(issueThreadInteractions.id, row.id)); },
+      "he rejects an approval of an earlier turn": async w => ok(P(w).post(`/api/approvals/${await oldApproval(w)}/reject`).send({}), "rejects"),
+      "he writes on an open approval of an earlier turn": async w => ok(P(w).post(`/api/approvals/${await oldApproval(w)}/comments`).send({ body: NO }), "writes"),
+      // Fixture: what a record review leaves that is asked for again.
+      "he rejects an approval that is then asked for again without a record": async (w, sp) => {
+        const id = await oldApproval(w); await ok(P(w).post(`/api/approvals/${id}/reject`).send({}), "rejects");
+        await ctx.db.update(approvals).set({ status: "pending", decidedByUserId: null, decidedAt: null, decisionNote: null }).where(eq(approvals.id, id)); void sp; },
+      "he sends back a task that it gave to review": async (w, sp) => send(w, await review(w, sp.http), { status: "in_progress", comment: NO }),
+      // The server and the page both ask for a note there, so an approval always carries words that the turn hasn't read.
+      "he approves a task that it gave to review, with the note that this needs": async (w, sp) => {
+        const issueId = await review(w, sp.http); await send(w, issueId, { status: "done", comment: "Approved, but leave everything else alone." });
+        const made = await ctx.db.select({ outcome: issueExecutionDecisions.outcome, by: issueExecutionDecisions.actorUserId }).from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+        expect(made).toEqual([{ outcome: "approved", by: w.P }]); },
+      "he writes on a task that it gave to review": async (w, sp) => ok(P(w).post(`/api/issues/${await review(w, sp.http)}/comments`).send({ body: NO }), "writes"),
+    };
+    const goesOn: Record<string, Way> = {
+      "he accepts a permission prompt of the turn": async (w, sp) => { await prompt(w, sp.runId, "accept"); await pressed(w, sp.runId, "accept"); },
+      "he closes a question of the runner": async (w, sp) => prompt(w, sp.runId, "decline", "user_input"),
+      "he declined a prompt of another turn": async w => prompt(w, await earlier(w), "decline"),
+      "he writes on a task where another turn wrote": async w => {
+        const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+        await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId, authorAgentId: w.SP, authorType: "agent", createdByRunId: await earlier(w), body: "Done so far." });
+        return ok(P(w).post(`/api/issues/${issueId}/comments`).send({ body: NO }), "writes"); },
+      "he allows a tool call that has no card": async (w, sp) => toolRequest(w, sp.runId, "approved"),
+      "he withdraws a question without a word": async (w, sp) => press(w, await question(w, sp.runId), "withdraw"),
+      "he accepts a card that keeps no run": async (w, sp) => press(w, await confirm(w, sp.http), "accept"),
+      "he accepts a card of an earlier turn": async w => press(w, await old(w), "accept"),
+      "he approves an approval of an earlier turn": async w => ok(P(w).post(`/api/approvals/${await oldApproval(w)}/approve`).send({}), "approves"),
+      "he writes on an approval that was settled before his message": async w => ok(P(w).post(`/api/approvals/${await oldApproval(w, { status: "approved",
+        decidedByUserId: w.P, decidedAt: new Date(Date.now() - 55_000) })}/comments`).send({ body: NO }), "writes"),
+      "he writes on the task of a card that was settled before his message": async w => {
+        const row = await old(w); const at = new Date(Date.now() - 55_000);
+        await ctx.db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: w.P, resolvedAt: at, result: { version: 1, outcome: "accepted" } }).where(eq(issueThreadInteractions.id, row.id));
+        return ok(P(w).post(`/api/issues/${row.issueId}/comments`).send({ body: NO }), "writes"); },
+      // Fixture: the card is P's alone, so another member's answer is written here.
+      "another member rejects a card of an earlier turn": async w => ctx.db.update(issueThreadInteractions).set({ status: "rejected", resolvedByUserId: w.K, resolvedAt: new Date(),
+        result: { version: 1, outcome: "rejected" } }).where(eq(issueThreadInteractions.id, (await old(w)).id)),
+    };
+    const DECIDED = { card: [403, "origin_decided_since"], approval: [403, "origin_decided_since"] };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, way] of [...Object.entries(refused), ...Object.entries(goesOn)]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = [await waiting(w), await waiting(w)];
+      const sp = await nextTurn(w);
+      try { await way(w, sp); } catch (error) { outcomes[name] = String(error).slice(0, 400); continue; }
+      const now = await answersNow(w, sp.http, asked[0]);
+      await over(sp.runId);
+      outcomes[name] = [now, name in refused ? await answersNow(w, (await nextTurn(w)).http, asked[1]) : ANSWERED];
+    }
+    expect(outcomes).toEqual(Object.fromEntries([...Object.keys(refused).map(name => [name, [DECIDED, ANSWERED]]),
+      ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
+  }, 300_000);
+
   /** Fixture: a tool review that waits on a card of the chat, as the tool gateway leaves it for an app's tool that asks first. */
   async function toolReview(w: World, runId: string) {
     const [invocation] = await ctx.db.insert(toolInvocations).values({ companyId: w.companyId, issueId: w.pChat, runId, agentId: w.SP, actorType: "agent",
@@ -2914,6 +3143,301 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       status: "pending", requestedByAgentId: w.SP, canonicalArgumentsHash: "sha256:fixture", canonicalArgumentsSummary: {} } as never);
     return id;
   }
+
+  it("A42: what P writes on a waiting card or approval after his message, or on its task, keeps that one his, whatever he writes; his other cards are answered, and his next message counts again", async () => {
+    type Asked = Awaited<ReturnType<typeof waiting>>;
+    const NO = "No, not this one. Do not accept it.";
+    const ok = (res: request.Response, what: string) => { expect(res.status, `${what}: ${res.text}`).toBeLessThan(300); return res.body as { id: string }; };
+    const asP = (w: World) => app(w.asP);
+    const onApproval = async (w: World, asked: Asked, who: unknown = w.asP, body = NO) =>
+      ok(await request(app(who)).post(`/api/approvals/${asked.approval.id}/comments`).send({ body }), "writes on the approval").id;
+    const onTask = async (w: World, asked: Asked, who: unknown = w.asP) =>
+      ok(await request(app(who)).post(`/api/issues/${asked.card.issueId}/comments`).send({ body: NO }), "writes on the task").id;
+    const ON_IT = [403, "person_wrote_on_it"], YES = [200, null];
+    const ways: Record<string, [(w: World, asked: Asked, sp: Awaited<ReturnType<typeof nextTurn>>) => Promise<unknown>, { card: unknown; approval: unknown }]> = {
+      "nothing": [async () => null, ANSWERED],
+      "a No on the approval": [(w, asked) => onApproval(w, asked), { card: YES, approval: ON_IT }],
+      "a thanks on the approval": [(w, asked) => onApproval(w, asked, w.asP, "Thanks."), { card: YES, approval: ON_IT }],
+      "a No on the task of both": [(w, asked) => onTask(w, asked), { card: ON_IT, approval: ON_IT }],
+      "another member's word on both": [async (w, asked) => { await onApproval(w, asked, w.asK); await onTask(w, asked, w.asK); }, ANSWERED],
+      "the agent's own word on both": [async (w, asked, sp) => {
+        ok(await request(sp.http).post(`/api/approvals/${asked.approval.id}/comments`).send({ body: "I will accept this." }), "the agent writes");
+        ok(await request(sp.http).post(`/api/issues/${asked.card.issueId}/comments`).send({ body: "I will accept this." }), "the agent writes"); }, ANSWERED],
+      "a word on the task that he deleted": [async (w, asked) => {
+        ok(await request(asP(w)).delete(`/api/issues/${asked.card.issueId}/comments/${await onTask(w, asked)}`), "deletes it"); }, ANSWERED],
+      "a word on a task that has nothing to do with them": [async (w) =>
+        ok(await request(asP(w)).post(`/api/issues/${await task(w, madeBy(w.P))}/comments`).send({ body: NO }), "writes elsewhere"), ANSWERED],
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, [way]] of Object.entries(ways)) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const [asked, other] = [await waiting(w), await waiting(w)];
+      const sp = await nextTurn(w);
+      await way(w, asked, sp);
+      const now = await answersNow(w, sp.http, asked);
+      const others = await answersNow(w, sp.http, other);
+      await over(sp.runId);
+      // What he wrote there before his next message in the chat holds nothing back.
+      const later = await nextTurn(w);
+      const next = { card: now.card[0] === 200 ? "answered" : answerOf(await acceptCard(later.http, asked.card)),
+        approval: now.approval[0] === 200 ? "answered" : await approve(later.http, asked.approval.id) };
+      await over(later.runId);
+      outcomes[name] = [now, others, next];
+    }
+    expect(outcomes).toEqual(Object.fromEntries(Object.entries(ways).map(([name, [, now]]) => [name, [now, ANSWERED,
+      { card: now.card === ON_IT ? YES : "answered", approval: now.approval === ON_IT ? YES : "answered" }]])));
+  }, 240_000);
+
+  it("A42b: what P wrote on them before his message, or changed after it, by the times that the server keeps", async () => {
+    const outcomes: Record<string, unknown> = {};
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    for (const [name, made, changed] of [["an hour before", -3_600_000, -3_600_000], ["one millisecond before", -1, -1], ["at the same time", 0, 0],
+      ["before, and changed after it", -3_600_000, 1_000]] as const) {
+      const asked = await waiting(w);
+      const sp = await nextTurn(w);
+      const at = (ms: number) => new Date(sp.sentAt.getTime() + ms);
+      // Fixture: his words with their times, which no route lets a test choose.
+      const words = { companyId: w.companyId, authorUserId: w.P, body: "No, not this one.", createdAt: at(made), updatedAt: at(changed) };
+      await ctx.db.insert(approvalComments).values({ ...words, approvalId: asked.approval.id });
+      const approval = await approve(sp.http, asked.approval.id);
+      await ctx.db.insert(issueComments).values({ ...words, authorType: "user", issueId: asked.card.issueId });
+      outcomes[name] = { approval, card: answerOf(await acceptCard(sp.http, asked.card)) };
+      await over(sp.runId);
+    }
+    const ON_IT = [403, "person_wrote_on_it"], YES = [200, null];
+    expect(outcomes).toEqual({ "an hour before": { approval: YES, card: YES }, "one millisecond before": { approval: YES, card: YES },
+      "at the same time": { approval: ON_IT, card: ON_IT }, "before, and changed after it": { approval: ON_IT, card: ON_IT } });
+  }, 120_000);
+
+  it("A42c: what P writes on it between the first check and the lock counts too", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const kind of ["card", "approval"] as const) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = await waiting(w);
+      const sp = await nextTurn(w);
+      // The lock that the answer takes first: the card's task, or the approval. His words are saved in the transaction that holds it.
+      const [table, id] = kind === "card" ? ["issues", asked.card.issueId] : ["approvals", asked.approval.id];
+      let answering!: Promise<unknown>;
+      await ctx.db.transaction(async (tx) => {
+        await tx.execute(sql`select id from ${sql.identifier(table)} where id = ${id}::uuid for update`);
+        answering = kind === "card" ? acceptCard(sp.http, asked.card).then(answerOf) : approve(sp.http, id);
+        await expect.poll(async () => (await ctx.db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+          and wait_event_type = 'Lock' and query like ${`%${table}%`}`) as unknown as unknown[]).length, { timeout: 15_000 }).toBeGreaterThan(0);
+        const words = { companyId: w.companyId, authorUserId: w.P, body: "No, wait." };
+        if (kind === "card") await tx.insert(issueComments).values({ ...words, issueId: asked.card.issueId, authorType: "user" });
+        else await tx.insert(approvalComments).values({ ...words, approvalId: id });
+      });
+      outcomes[kind] = await answering;
+      await over(sp.runId);
+    }
+    expect(outcomes).toEqual({ card: [403, "person_wrote_on_it"], approval: [403, "person_wrote_on_it"] });
+  }, 120_000);
+
+  it("A42d: P's click on one entry of a waiting list after his message keeps the rest of that list his; his other cards are answered, and his next message counts again", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const clicked of [null, "approve", "reject"] as const) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const items = [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" }];
+      const list = await card(w, { kind: "request_item_verdicts", title: "Review the sections", issueId: await task(w, { responsibleUserId: w.P }),
+        payload: { version: 1, prompt: "Review each section", items, verdicts: ["approve", "reject"], requireReasonOn: [] } });
+      const other = await waiting(w);
+      const verdict = async (http: ReturnType<typeof app>, id: string, value: string) => answerOf(await request(http)
+        .post(`/api/issues/${list.issueId}/interactions/${list.id}/verdicts`).send({ verdicts: [{ id, verdict: value }] }));
+      const sp = await nextTurn(w);
+      if (clicked) expect(await verdict(app(w.asP), "intro", clicked)).toEqual([200, null]);
+      const now = [await verdict(sp.http, "pricing", "approve"), await answersNow(w, sp.http, other)];
+      await over(sp.runId);
+      if (clicked) now.push(await verdict((await nextTurn(w)).http, "pricing", "approve"));
+      outcomes[clicked ?? "nothing"] = now;
+    }
+    const kept = [[403, "newer_than_their_message"], ANSWERED, [200, null]];
+    expect(outcomes).toEqual({ nothing: [[200, null], ANSWERED], approve: kept, reject: kept });
+  }, 90_000);
+
+  it("A43: a card that is P's as the task's assignee is not answered when the task goes to K while the answer waits for the task's lock", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const moved of [false, true]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const issueId = await task(w, { assigneeAgentId: null, assigneeUserId: w.P });
+      const asked = await card(w, { issueId, addresseeUserId: null });
+      const sp = await nextTurn(w);
+      let answering!: Promise<unknown>;
+      await ctx.db.transaction(async (tx) => {
+        await tx.execute(sql`select id from issues where id = ${issueId}::uuid for update`);
+        answering = acceptCard(sp.http, asked).then(answerOf);
+        await expect.poll(async () => (await ctx.db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+          and wait_event_type = 'Lock' and query like '%issues%'`) as unknown as unknown[]).length, { timeout: 15_000 }).toBeGreaterThan(0);
+        // Fixture: the reassignment, saved in the transaction that holds the lock the answer waits for.
+        if (moved) await tx.update(issues).set({ assigneeUserId: w.K }).where(eq(issues.id, issueId));
+      });
+      outcomes[moved ? "the task went to K" : "the task stayed P's"] = [await answering, await status(asked.id)];
+      await over(sp.runId);
+    }
+    expect(outcomes).toEqual({ "the task stayed P's": [[200, null], "accepted"], "the task went to K": [[403, "interaction_human_only"], "pending"] });
+  }, 60_000);
+
+  const ENDED = [403, "origin_ended"];
+  const BOTH_ENDED = { card: ENDED, approval: ENDED };
+
+  /** Fixture: SP's run is a live turn of the Pi runner. No process of this suite runs it. */
+  async function piTurn(w: World, runId: string, events: string[]) {
+    await ctx.db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: w.pChat,
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } } as never).where(eq(heartbeatRuns.id, runId));
+    for (const event of events) await sessionEvent(w, w.SP, runId, event, { turnId: "turn-1" });
+  }
+
+  it("A44: P's Stop ends the turn's rights at the press, also when the interrupt misses and the run's mark goes away again; his next message counts", async () => {
+    const marksOf = async (runId: string) => {
+      const [row] = await ctx.db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      return { status: row!.status, marks: Object.keys(row!.result ?? {}).filter(key => key.startsWith("personStop")) };
+    };
+    const credentialOf = async (id: string) => (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments).where(eq(issueComments.id, id)))[0]!.mark;
+    // [events of the run before the press, PAPERCLIP_CROSS_PROCESS_WORK, whether a mark of the Stop stays on the run]
+    const ways: Record<string, [string[], boolean, boolean]> = {
+      "one process": [["turn.started"], false, true],
+      "a worker of its own": [["turn.started"], true, true],
+      "the interrupt finds no turn, after an earlier one of the run": [["turn.started", "turn.completed"], false, false],
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, [events, cross]] of Object.entries(ways)) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = [await waiting(w), await waiting(w)];
+      const sp = await nextTurn(w);
+      await piTurn(w, sp.runId, events);
+      expect(await answersNow(w, sp.http, asked[0])).toEqual(ANSWERED);
+      if (cross) vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      // Fixture: a message of his that this turn did not have, one step before its own, so it is no newer word of his either.
+      const [waits] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorUserId: w.P, authorType: "user",
+        senderCredential: "session", body: "And tell me the time.", createdAt: new Date(sp.sentAt.getTime() - 1) }).returning();
+      let answered = false;
+      const press = request(app(w.asP)).post(`/api/heartbeat-runs/${sp.runId}/cancel`).send({}).then(res => { answered = true; return res; });
+      await expect.poll(async () => answered || (await marksOf(sp.runId)).marks.length > 0, { timeout: 15_000 }).toBe(true);
+      if (!cross) expect((await press).status).toBeLessThan(300);
+      const after = await marksOf(sp.runId);
+      const now = await answersNow(w, sp.http, asked[1]);
+      const marks = [await credentialOf(sp.commentId), await credentialOf(waits!.id)];
+      await over(sp.runId);
+      await press;
+      vi.unstubAllEnvs();
+      outcomes[name] = [after.status, after.marks.length > 0, now, marks, await answersNow(w, (await nextTurn(w)).http, asked[1])];
+    }
+    // The message that waited behind the turn keeps its own.
+    expect(outcomes).toEqual(Object.fromEntries(Object.entries(ways).map(([name, [, , stays]]) =>
+      [name, ["running", stays, BOTH_ENDED, ["session:stopped", "session"], ANSWERED]])));
+  }, 120_000);
+
+  it("A44b: P's Pause of the chat or of his agent ends the turn's rights too while the worker that runs it has not stopped it, also once he has resumed the agent", async () => {
+    const ok = (res: request.Response) => { expect(res.status, res.text).toBeLessThan(300); };
+    // Fixture: the turn runs on a worker of its own that does not answer; this process only takes the presses.
+    const ways: Record<string, (w: World) => Promise<unknown>> = {
+      "the chat": async (w) => ok(await request(app(w.asP)).post(`/api/issues/${w.pChat}/tree-holds`).send({ mode: "pause" })),
+      "his agent, and he has resumed it": async (w) => {
+        ok(await request(app(w.asP)).post(`/api/agents/${w.SP}/pause`).send({}));
+        ok(await request(app(w.asP)).post(`/api/agents/${w.SP}/resume`).send({}));
+        await ctx.db.update(agents).set({ status: "idle" }).where(eq(agents.id, w.SP));
+      },
+    };
+    const outcomes: Record<string, unknown> = {};
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
+    try {
+      for (const [name, pause] of Object.entries(ways)) {
+        const w = await world();
+        await switchFor(w, w.asP, true);
+        const asked = await waiting(w);
+        const sp = await nextTurn(w);
+        await piTurn(w, sp.runId, ["turn.started"]);
+        // The agent's own Pause has answered by then; the chat's waits for that worker, so only its press is awaited here.
+        let answered = false;
+        const pressed = pause(w).finally(() => { answered = true; });
+        await expect.poll(async () => answered || (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments)
+          .where(eq(issueComments.id, sp.commentId)))[0]!.mark === "session:stopped", { timeout: 60_000 }).toBe(true);
+        const now = await answersNow(w, sp.http, asked);
+        const [run] = await ctx.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, sp.runId));
+        outcomes[name] = [run!.status, now];
+        await over(sp.runId);
+        await pressed;
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(ways).map(name => [name, ["running", BOTH_ENDED]])));
+  }, 120_000);
+
+  it("A44c: each mark of a Stop or a Pause on the run ends its rights; one that says that a later run took the input over does not", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const at = new Date().toISOString();
+    const outcomes: Record<string, unknown> = {};
+    const stops = ["personStop", "personStopHeld", "pauseTurnStop", "pauseStop", "treeHoldTurnStop"], later = ["personStopReadmitted", "pauseReturnedReadmitted"];
+    for (const mark of [...stops, ...later]) {
+      const asked = await waiting(w);
+      const sp = await nextTurn(w);
+      await ctx.db.update(heartbeatRuns).set({ resultJson: { [mark]: { requestedAt: at } } }).where(eq(heartbeatRuns.id, sp.runId));
+      outcomes[mark] = await answersNow(w, sp.http, asked);
+      await over(sp.runId);
+    }
+    expect(outcomes).toEqual(Object.fromEntries([...stops.map(mark => [mark, BOTH_ENDED]), ...later.map(mark => [mark, ANSWERED])]));
+  }, 120_000);
+
+  it("A45: any message that the turn began with ends its rights when P deletes it; one that he took back while it waited drops out", async () => {
+    const outcomes: Record<string, unknown> = {};
+    const ways: Record<string, [("first" | "second")?, boolean?]> = { "none": [], "the first": ["first"], "the second": ["second"],
+      "the second, while it waited": ["second", true] };
+    for (const [name, [which, waited]] of Object.entries(ways)) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = await waiting(w);
+      // Fixture: his second message, as the chat saves it. Sent by the route it would start a run of its own here.
+      const [made] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorUserId: w.P, authorType: "user",
+        clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", body: "And every other one." }).returning();
+      const second = made!.id;
+      const remove = async (id: string) => {
+        const gone = await request(app(w.asP)).delete(`/api/issues/${w.pChat}/comments/${id}`);
+        expect(gone.status, gone.text).toBeLessThan(300);
+      };
+      if (waited) await remove(second);
+      const sp = await nextTurn(w, { joined: [{ requestedByActorType: "user", requestedByActorId: w.P,
+        idempotencyKey: `conversation-comment:${second}`, payload: { issueId: w.pChat, commentId: second } }] });
+      if (which && !waited) await remove(which === "first" ? sp.commentId : second);
+      const now = await answersNow(w, sp.http, asked);
+      await over(sp.runId);
+      outcomes[name] = [now, now.card[0] === 200 ? ANSWERED : await answersNow(w, (await nextTurn(w)).http, asked)];
+    }
+    expect(outcomes).toEqual({ "none": [ANSWERED, ANSWERED], "the first": [BOTH_ENDED, ANSWERED], "the second": [BOTH_ENDED, ANSWERED],
+      "the second, while it waited": [ANSWERED, ANSWERED] });
+  }, 120_000);
+
+  it("A46: a plugin's Yes under P's name to a card that his agent raised on another task ends the turn's rights, as in the chat; one to another agent's card, or under another name, does not", async () => {
+    const plugin = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues;
+    const LIMITED = [403, "origin_limited_credential"];
+    const ways: Record<string, [(w: World) => { agent: string; name: string }, unknown]> = {
+      "his agent's card": [w => ({ agent: w.SP, name: w.P }), { card: LIMITED, approval: LIMITED }],
+      "another agent's card": [w => ({ agent: w.X, name: w.P }), ANSWERED],
+      "his agent's card, under another member's name": [w => ({ agent: w.SP, name: w.K }), ANSWERED],
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, [who]] of Object.entries(ways)) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = await waiting(w);
+      const sp = await nextTurn(w);
+      const { agent, name: actorUserId } = who(w);
+      const issueId = await task(w, madeBy(w.P));
+      const own = await card(w, { issueId, createdByAgentId: agent, sourceRunId: agent === w.SP ? sp.runId : null, payload: CONFIRMATION, resolverPolicy: "anyone",
+        requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone", addresseeUserId: null });
+      await plugin().respondInteraction({ issueId, interactionId: own.id, companyId: w.companyId, action: "accept", actorUserId } as never);
+      expect(await status(own.id)).toBe("accepted");
+      outcomes[name] = await answersNow(w, sp.http, asked);
+    }
+    expect(outcomes).toEqual(Object.fromEntries(Object.entries(ways).map(([name, [, expected]]) => [name, expected])));
+  }, 120_000);
 
   it("A39b: a channel's button on a tool review and a plugin that decides an approval end the turn's rights too", async () => {
     const outcomes: Record<string, unknown> = {};

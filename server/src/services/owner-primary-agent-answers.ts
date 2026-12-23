@@ -1,6 +1,7 @@
 import { and, eq, gte, inArray, lte, ne, or, sql } from "drizzle-orm";
 import {
   agents,
+  approvalComments,
   approvals,
   companies,
   companyMemberships,
@@ -61,6 +62,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  *   (thereBeforeMessage): what came up later waits for P's next message;
  * - P has not written again in the chat since that message (wroteAgain): P's newest word goes first. An answer that is
  *   already saved stays;
+ * - P has not written on this card or approval, or on a task of it, since that message (wroteOnIt): P's word there is about
+ *   this item, so it alone stays P's and the others go on;
  * - P did not raise the card himself, by any sign-in: the review rule that keeps the sender of a task from deciding it
  *   holds for his agent too, also after that rule or the sender was changed;
  * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
@@ -114,6 +117,7 @@ export type OwnerPrimaryAgentRefusalCode =
   | "not_recorded_as_theirs"
   | "newer_than_their_message"
   | "person_wrote_again"
+  | "person_wrote_on_it"
   | "own_click_required"
   | "change_consent_his_own"
   | "app_question_his_own"
@@ -190,6 +194,9 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
     "The person has written again in this chat since the message that this turn answers, so this turn cannot answer for them any more. "
     + "Finish the turn. Their newer message comes next, if it has not had its own turn yet: go by it there. If it has, ask them to "
     + "write again.",
+  person_wrote_on_it:
+    "The person has written on this card or approval, or on its task, since the message that this turn answers. Read what they wrote "
+    + "there. This one stays theirs until they write again in this chat; the others are not affected.",
   own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",
@@ -281,6 +288,15 @@ async function thereBeforeMessage(
   return Boolean(message);
 }
 
+/** P's own messages that the turn began with: the ones that opened it, and one that joined it only if P sent it before the start. */
+function messagesItBeganWith({ companyId, runId, origin }: { companyId: string; runId: string; origin: Extract<PersonMessageOriginResult, { ok: true }> }) {
+  return sql`select message.id, date_trunc('milliseconds', message.created_at) as sent_at
+        from issue_comments message join heartbeat_runs run on run.company_id = message.company_id and run.id = ${runId}::uuid
+        where message.company_id = ${companyId}::uuid and message.issue_id = ${origin.issueId}::uuid
+          and message.id = any(${sql.param(origin.verifiedCommentIds)}::uuid[])
+          and (message.id = any(${sql.param(origin.openingCommentIds)}::uuid[]) or message.created_at <= run.started_at)`;
+}
+
 /**
  * Whether the chat holds a message under P's name that is not older than the newest one the turn began with. Any sign-in's
  * counts, a connected assistant's too: it only refuses, and it may be P's "stop" from elsewhere. An agent's or the server's
@@ -290,15 +306,9 @@ async function wroteAgain(
   db: Db,
   input: { companyId: string; runId: string; forUserId: string; origin: Extract<PersonMessageOriginResult, { ok: true }> },
 ): Promise<boolean> {
-  const { companyId, runId, forUserId, origin } = input;
+  const { companyId, forUserId, origin } = input;
   const [row] = await db.execute<{ again: boolean }>(sql`
-    with began as (
-      select message.id, date_trunc('milliseconds', message.created_at) as sent_at
-        from issue_comments message join heartbeat_runs run on run.company_id = message.company_id and run.id = ${runId}::uuid
-        where message.company_id = ${companyId}::uuid and message.issue_id = ${origin.issueId}::uuid
-          and message.id = any(${sql.param(origin.verifiedCommentIds)}::uuid[])
-          and (message.id = any(${sql.param(origin.openingCommentIds)}::uuid[]) or message.created_at <= run.started_at)
-    )
+    with began as (${messagesItBeganWith(input)})
     select not exists (select 1 from began) or exists (
       select 1 from issue_comments later
         where later.company_id = ${companyId}::uuid and later.issue_id = ${origin.issueId}::uuid
@@ -307,6 +317,33 @@ async function wroteAgain(
           and later.created_at >= (select max(sent_at) from began)
     ) as again`);
   return row?.again !== false;
+}
+
+/**
+ * Whether P has written on this very card or approval since the newest message that the turn began with: a comment on the
+ * approval, on a task that it is linked to, or on the card's task. Whatever it says and whoever sent it under P's name, it is
+ * P's newer word about this item, and nothing there wakes the agent. An edited comment counts from its last change, a deleted
+ * one not at all, equal times do. The chat itself is left out: its newest message has a rule of its own (wroteAgain).
+ */
+async function wroteOnIt(
+  db: Db,
+  input: { companyId: string; runId: string; forUserId: string; origin: Extract<PersonMessageOriginResult, { ok: true }> },
+  item: { approvalId: string | null; taskIds: string[] },
+): Promise<boolean> {
+  const { companyId, forUserId, origin } = input;
+  const [row] = await db.execute<{ wrote: boolean }>(sql`
+    with began as (${messagesItBeganWith(input)}), words as (
+      select greatest(said.created_at, said.updated_at) as said_at from issue_comments said
+        where said.company_id = ${companyId}::uuid and said.issue_id = any(${sql.param(item.taskIds)}::uuid[]) and said.issue_id <> ${origin.issueId}::uuid
+          and said.author_user_id = ${forUserId} and said.author_agent_id is null and said.derived_author_agent_id is null and said.deleted_at is null
+      union all
+      select greatest(noted.created_at, noted.updated_at) from ${approvalComments} noted
+        where noted.company_id = ${companyId}::uuid and noted.approval_id = ${item.approvalId}::uuid
+          and noted.author_user_id = ${forUserId} and noted.author_agent_id is null
+    )
+    select not exists (select 1 from began) or exists (
+      select 1 from words where date_trunc('milliseconds', said_at) >= (select max(sent_at) from began)) as wrote`);
+  return row?.wrote !== false;
 }
 
 async function companyCapRequiresHuman(db: Db, companyId: string, kind: string) {
@@ -502,6 +539,9 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
     // Last, so that what these two say to do ("finish the turn", "their next message counts") helps.
     if (await wroteAgain(db, { companyId, runId, forUserId, origin })) return refused("person_wrote_again", baseDetails);
+    if (await wroteOnIt(db, { companyId, runId, forUserId, origin }, { approvalId: null, taskIds: [card.issue.id] })) {
+      return refused("person_wrote_on_it", baseDetails);
+    }
     if (!await thereBeforeMessage(db, { companyId, runId, forUserId, origin, source: { kind: "card", id: interaction.id, payload } })) {
       return refused("newer_than_their_message", baseDetails);
     }
@@ -521,6 +561,9 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       return refused("not_recorded_as_theirs", baseDetails);
     }
     if (await wroteAgain(db, { companyId, runId, forUserId, origin })) return refused("person_wrote_again", baseDetails);
+    if (await wroteOnIt(db, { companyId, runId, forUserId, origin }, { approvalId: card.approval.id, taskIds: linkedTasks.map(({ id }) => id) })) {
+      return refused("person_wrote_on_it", baseDetails);
+    }
     if (!await thereBeforeMessage(db, { companyId, runId, forUserId, origin, source: { kind: "approval", id: card.approval.id } })) {
       return refused("newer_than_their_message", baseDetails);
     }
