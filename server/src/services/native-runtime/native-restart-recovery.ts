@@ -31,7 +31,7 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -1183,7 +1183,8 @@ export async function carriesSettledPredecessorSession(
   if (typeof providerSessionId !== "string" || !providerSessionId || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
   )).limit(1);
@@ -1199,7 +1200,8 @@ export async function carriesSettledPredecessorSessionLineage(
   if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
     or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
