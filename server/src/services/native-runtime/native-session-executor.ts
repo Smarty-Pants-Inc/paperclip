@@ -22437,8 +22437,8 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'elif test ! -e "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then printf runner_state_absent; exit 1; ' +
   'else exit 1; fi; base64 < "$3"';
 
-// Fork: keep ordinary rotations on the existing script. A collision may need
-// the kept Pi decision, not permission to replace the prior conversation.
+// Fork: keep ordinary rotations on the existing script. A collision can be a start
+// that fell before its turn; never permission to replace the prior conversation.
 export async function archiveRemoteRunnerAuthorityState(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">;
   remoteStateDirectory: string;

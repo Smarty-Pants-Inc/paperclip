@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
+import { sandboxRunRunnerGone } from "./sandbox-runner-port-holders.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -17,27 +19,34 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
 type Run = { db: Db; execution: NativeExecutionInput };
+/** The orders that end a Runner, in the order the controller gives them. */
+const ENDING = ["runner.drain", "runner.suspend"];
+/** Every state a Runner writes for itself. */
+const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
 
-/** The delivered crash decision chooses B, never a filename or an incoming wake. The saved
- * provider session predates B; its presence isn't an accepted turn. Require B's own failed
- * attach and settled maintenance commands, on the same Runner, lease and session as A. */
-async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
-  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId) return null;
-  const kept = await readKeptPiCrash(db, execution.binding);
-  if (!kept || kept.nativeSessionId !== prior.normalizedSessionId || kept.sourceRunId === prior.runId ||
-      kept.sourceRunId === kept.runId || live.runId !== kept.sourceRunId) return null;
-  const { companyId, issueId, agentId, sourceRunId: runId } = kept;
+/** A start that failed before any turn gives way to the next start of the same saved conversation, whoever begins it:
+ * the server's own repeat, a Retry or a person's message. The live state only names the failed run B. B's own rows and
+ * journal prove the failed attach, on the same Runner, workspace and session as A. A Runner that ended in order shows it
+ * in its state; of any other the box must say that its process is gone (`gone`). */
+async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>,
+  gone: (runId: string) => Promise<boolean>) {
+  const { companyId, issueId, agentId, runId: currentRunId } = execution.binding, runId = live.runId;
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
+      typeof runId !== "string" || !isUuidLike(runId) || runId === prior.runId || runId === currentRunId) return null;
+  const own = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
+    eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId));
+  const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(own, eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.status, "running")));
   const [failed] = await db.select({ detail: nativeRunFinalizations.failureDetail }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
       eq(nativeRunFinalizations.failureCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), isNull(nativeRunFinalizations.resultId),
       isNull(nativeRunFinalizations.leaseOwner)))
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.nativeSessionId, kept.nativeSessionId), eq(heartbeatRuns.runnerInstanceId, prior.runnerInstanceId),
+    .where(and(own, eq(heartbeatRuns.id, runId), eq(heartbeatRuns.runnerInstanceId, prior.runnerInstanceId),
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
       eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
-  if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return null;
+  if (!current || crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return null;
   // Includes both acceptance events and every progress event, in this company only.
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
@@ -46,22 +55,32 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   if (event || result) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor || journal.workCommandIds.length !== 1) return null;
-  if ([...journal.records.keys()].filter(key => key.startsWith("command:")).length !== 3) return null;
   const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
   if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId ||
-      identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== kept.nativeSessionId) return null;
-  const commands = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
-  if (!commands || live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null ||
-      live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length !== 0 ||
-      live.lastControllerCommandSeq !== 3 || Object.keys(commands).length !== 3) return null;
-  for (const [index, type] of ["run.attach", "runner.drain", "runner.suspend"].entries()) {
-    const seq = index + 1;
-    const command = JSON.parse(journal.records.get(`command:${seq}`) ?? "null");
-    const receipt = commands[command?.commandId];
-    if (!receipt || command.type !== type || command.status !== (index === 0 ? "failed" : "completed") ||
-        receipt.commandId !== command.commandId || receipt.commandType !== type || receipt.controllerSeq !== seq || receipt.status !== command.status) return null;
+      identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== prior.normalizedSessionId) return null;
+  const receipts = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
+  if (!receipts || live.compactedThroughControllerSeq !== 0 || live.warmTransition != null || !Array.isArray(live.outbox)) return null;
+  // The journal holds every command before it is sent. After the failed attach only the orders to end may follow.
+  const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).length;
+  const commands = Array.from({ length: sent }, (_, index) => JSON.parse(journal.records.get(`command:${index + 1}`) ?? "null"));
+  const seen = Object.keys(receipts).length;
+  if (seen < 1 || seen > sent || live.lastControllerCommandSeq !== seen) return null;
+  for (const [index, command] of commands.entries()) {
+    const receipt = receipts[command?.commandId], first = index === 0;
+    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" : !ENDING.includes(command.type))) return null;
+    if (!receipt ? index < seen : receipt.commandId !== command.commandId || receipt.commandType !== command.type ||
+        receipt.controllerSeq !== index + 1 || (first && receipt.status !== "failed")) return null;
   }
-  return identity;
+  const ended = live.lifecycle === "suspended" && sent === 3 && seen === 3 && live.outbox.length === 0 &&
+    live.pendingTerminalDelivery == null && live.pendingProviderCleanup == null && commands.every((command, index) =>
+      command.type === ["run.attach", ...ENDING][index] && command.status === (index ? "completed" : "failed") &&
+      receipts[command.commandId]!.status === command.status);
+  if (ended) return identity;
+  // Cut off while it ended: what it could not deliver or finish may only belong to those orders, never to a turn.
+  const open = [live.pendingTerminalDelivery, live.pendingProviderCleanup].filter(value => value != null) as Record<string, unknown>[];
+  if (open.some(value => !commands.some((command, index) => index > 0 && command.commandId === value.commandId)) ||
+      live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType))) return null;
+  return await gone(runId) ? identity : null;
 }
 
 // Fork: unlike the suspended crash above, this Runner was stopped while
@@ -109,7 +128,7 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
 // that survived a lost reply is safe to finish only if it still names the same file.
 const files = `
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const [live, archived, liveHash, archiveHash, destination] = process.argv.slice(1);
+const [live, archived, liveHash, archiveHash, destination, start] = process.argv.slice(1);
 function check(ok) { if (!ok) process.exit(1); }
 function directory(p) { check(fs.lstatSync(p).isDirectory()); }
 function read(p) {
@@ -130,8 +149,10 @@ function linked(p, file) {
   const stat = fs.lstatSync(p, { bigint: true });
   return stat.isFile() && stat.dev === file.dev && stat.ino === file.ino;
 }
+const dir = path.dirname(destination), note = path.join(dir, 'moved-for');
+const done = () => process.stdout.write('archived:' + liveHash + ':' + archiveHash);
+function move() {
 verify(live, liveHash); verify(archived, archiveHash);
-const dir = path.dirname(destination);
 try { fs.mkdirSync(dir, {mode: 0o700}); } catch (e) { if (e.code !== 'EEXIST') throw e; }
 directory(dir);
 try { fs.linkSync(live, destination); } catch (e) { if (e.code !== 'EEXIST') throw e; }
@@ -154,7 +175,13 @@ fs.rmdirSync(capture);
 verify(archived, archiveHash);
 verify(destination, liveHash);
 check(!fs.lstatSync(live, { throwIfNoEntry: false }));
-process.stdout.write('archived:' + liveHash + ':' + archiveHash);
+fs.writeFileSync(note, start, { mode: 0o600 });
+done();
+}
+// A sandbox can run one command twice and hand back the second answer. Only the start that made the move hears
+// "done" again; to any other start an empty place is no answer.
+if (fs.lstatSync(live, { throwIfNoEntry: false })) move();
+else { check(read(note).toString() === start); verify(archived, archiveHash); verify(destination, liveHash); done(); }
 `;
 
 export async function resolveRunnerAuthorityCollision(input: {
@@ -175,7 +202,7 @@ export async function resolveRunnerAuthorityCollision(input: {
     const bytes = Buffer.from(line, "base64");
     const state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
     if (bytes.toString("base64") !== line || state.schema !== "paperclip.runner.durable.state.v1" ||
-        (state.lifecycle !== "suspended" && state.lifecycle !== "connecting") ||
+        !LIFECYCLES.includes(String(state.lifecycle)) ||
         !Number.isSafeInteger(state.lastControllerCommandSeq) || Number(state.lastControllerCommandSeq) < 0) {
       throw new Error("runner_remote_authority_archive_failed");
     }
@@ -183,10 +210,14 @@ export async function resolveRunnerAuthorityCollision(input: {
   });
   if (!live || !archived || archived.state.lifecycle !== "suspended" || !matches(archived.state, prior) ||
       live.state.runId === prior.runId || !input.current) return null;
-  const failed = live.state.lifecycle === "connecting" ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state);
+  // Fork: a Runner that lost its server is connecting again too. Only one that never got a command was stopped at sign-in.
+  const session = posix.dirname(posix.dirname(sourcePath));
+  const failed = live.state.lifecycle === "connecting" && live.state.lastControllerCommandSeq === 0
+    ? await stoppedSignInIdentity(input.current, prior, live.state)
+    : await failedAttachIdentity(input.current, prior, live.state, runId => sandboxRunRunnerGone({ runner, runId, runnerInstanceId: prior.runnerInstanceId,
+      runtimeRoot: posix.dirname(posix.dirname(session)), sessionDirectory: posix.basename(session) }));
   if (!failed) return null;
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
-  const answer = await execute(movePair, live.hash, archived.hash, destination);
+  const answer = await execute(movePair, live.hash, archived.hash, destination, input.current.execution.binding.runId);
   return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
 }
