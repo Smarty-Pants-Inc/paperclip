@@ -19,6 +19,7 @@
   "server/src/services/native-runtime/pre-turn-retry-keeps-session.archive-and-writer.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ssh-checkpoint.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts",
+  "server/src/__tests__/steered-person-server-path.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged-retry.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-rejected-upload.fork.integration.test.ts",
