@@ -27,6 +27,13 @@ function capSource(run: Run): string | null {
 }
 export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
 
+/** A continuation fenced for waiting input before its turn. Its receipt is written only once its executor has left, so the
+ * executor itself lets go of the run: whoever owns a finalization holds back the next run of the task. */
+export function withdrawnBeforeTurn(run: Pick<Run, "resultJson">) {
+  const fence = run.resultJson?.startupCancellation as { errorCode?: unknown } | null | undefined;
+  return run.resultJson?.firstTurnDispatchCommitted !== true && fence?.errorCode === CAP_START_REFUSED;
+}
+
 /** How long the start waits for the stopped run's own clean-up, from the decision to continue. */
 const CLEANUP_WAIT_MS = 30 * 60_000;
 const CLEANUP_LATE_MESSAGE = "The run before stopped at a limit, and its clean-up did not finish within 30 minutes. Retry the task to go on.";
