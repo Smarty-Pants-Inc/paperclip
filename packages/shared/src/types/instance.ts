@@ -45,7 +45,8 @@ export interface InstanceGeneralSettings {
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
-  /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only. */
+  /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
+   * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
   modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
 }
 
