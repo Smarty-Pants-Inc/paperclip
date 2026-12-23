@@ -777,10 +777,11 @@ function adapterExecutionTargetShellCommand(target: AdapterCommandCapableExecuti
 
 // An SSH command opens a new connection (ConnectTimeout=10, possibly through a
 // Tailscale proxy) and sources the host's login profiles before it runs. Small
-// GitHub preparation commands need that setup time plus their own work; a
-// sandbox runner keeps its existing budget. Launcher staging still runs as a
+// GitHub preparation commands need that setup time plus their own work. Launcher staging still runs as a
 // bridge control command, which caps every such command at 30 seconds.
 const SSH_GITHUB_PREPARATION_TIMEOUT_MS = 60_000;
+// Fork: a sandbox under load answers a small command late. This is the time the bridge allows a control command anyway.
+const SANDBOX_GITHUB_PREPARATION_TIMEOUT_MS = 30_000;
 
 function githubPreparationTimeoutMs(target: AdapterCommandCapableExecutionTarget, sandboxTimeoutMs: number): number {
   return target.transport === "ssh" ? SSH_GITHUB_PREPARATION_TIMEOUT_MS : sandboxTimeoutMs;
@@ -1814,7 +1815,7 @@ async function githubOperationLauncherBasePath(
     command: "sh",
     args: ["-c", "printf '\\000%s\\000' \"$PATH\""],
     cwd: target.remoteCwd,
-    timeoutMs: githubPreparationTimeoutMs(target, 15_000),
+    timeoutMs: githubPreparationTimeoutMs(target, SANDBOX_GITHUB_PREPARATION_TIMEOUT_MS),
   });
   // Frame the value so login banners cannot become executable search paths.
   const remotePath = result.stdout.match(/\0([^\0]+)\0/)?.[1];
@@ -1980,7 +1981,7 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
       command: "sh", args: ["-c", probe, "paperclip-git-context", input.hostCredentials ? "host" : "managed"],
       // The caller's cwd belongs to the controller. Copied sandbox/SSH
       // workspaces can live at a different path on the execution target.
-      cwd: remote.remoteCwd, timeoutMs: githubPreparationTimeoutMs(remote, 15_000),
+      cwd: remote.remoteCwd, timeoutMs: githubPreparationTimeoutMs(remote, SANDBOX_GITHUB_PREPARATION_TIMEOUT_MS),
     });
     if (result.exitCode !== 0) throw gitContextUnavailable(gitContextProbeFailureReason(result));
     const payload = result.stdout.split("\0PAPERCLIP_GIT_CONTEXT_V1\0")[1]?.split("\0PAPERCLIP_GIT_CONTEXT_END\0")[0];
@@ -2396,7 +2397,7 @@ export async function prepareGitHubOperationLaunchers(input: {
         private: program === "broker.json",
       })),
       ensureDirectories: [configDirectory], action: "stage GitHub operation launchers",
-      timeoutMs: githubPreparationTimeoutMs(remote, 15_000), shellCommand: adapterExecutionTargetShellCommand(remote),
+      timeoutMs: githubPreparationTimeoutMs(remote, SANDBOX_GITHUB_PREPARATION_TIMEOUT_MS), shellCommand: adapterExecutionTargetShellCommand(remote),
     });
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
