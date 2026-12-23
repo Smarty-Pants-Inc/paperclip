@@ -81,6 +81,13 @@ function saysNothing(entry: Entry): SQL {
       and not ${entry.details} ?| array['title', 'description', 'assigneeUserId', 'assigneeAgentId']))), false)`;
 }
 
+/** Whether by this entry the person put words on a task other than a comment: into its text, a document or a file, or with a vote. */
+function putWords(entry: Entry): SQL {
+  return sql`((${entry.action} = 'issue.updated' and ${entry.details} ?| array['title', 'description']) or ${entry.action} = 'issue.attachment_added'
+    or (${entry.action} like 'issue.document%' and ${entry.action} <> 'issue.document_annotation_remapped')
+    or (${entry.action} = 'issue.feedback_vote_saved' and (${entry.details} ->> 'vote' is distinct from 'up' or ${entry.details} ->> 'hasReason' = 'true')))`;
+}
+
 /**
  * Whether the person has decided or written, after one of these messages, on something that their own agent has asked them: an
  * approval, a card, a standalone decision, a task that it gave to review, a tool call or a secret that waits for a yes, a task
@@ -311,6 +318,8 @@ export async function decidedSince(
   // open: the question can stand in its title, its text or a file.
   const touchedTasks = [...new Set([...wroteOnTasks, ...actedOnTasks])].filter((id) => UUID_RE.test(id));
   const given = alias(activityLog, "given");
+  const askedThere = alias(issueComments, "asked_there");
+  const askedCard = alias(issueThreadInteractions, "asked_card");
   const did = alias(activityLog, "did");
   /** What they wrote or did on this task, after the message and after the agent's part. */
   const answeredOn = (asked: PgColumn) => or(wroteOn(issues.id, asked), exists(db.select({ id: did.id }).from(did).where(and(
@@ -331,6 +340,18 @@ export async function decidedSince(
       exists(db.select({ id: given.id }).from(given).where(and(eq(given.companyId, input.companyId), eq(given.entityType, "issue"),
         sql`${given.entityId} = ${issues.id}::text`, eq(given.agentId, input.agentId), agentWrote(given), answeredOn(given.createdAt),
         or(inArray(given.runId, turns), openForThem)))),
+      // Asked in a comment: whatever they do there answers it, not only another comment.
+      exists(db.select({ id: askedThere.id }).from(askedThere).where(and(eq(askedThere.companyId, input.companyId), sql`${askedThere.issueId} = ${issues.id}`,
+        eq(askedThere.authorAgentId, input.agentId), inArray(askedThere.createdByRunId, turns), answeredOn(askedThere.createdAt)))),
+      // Asked by a card or an approval that stands on it, still open at the message: their words count there wherever they put them.
+      exists(db.select({ id: did.id }).from(did).where(and(eq(did.companyId, input.companyId), eq(did.entityType, "issue"),
+        sql`${did.entityId} = ${issues.id}::text`, eq(did.actorType, "user"), eq(did.actorId, input.personUserId), sinceMessage(did.createdAt), putWords(did), or(
+          exists(db.select({ id: askedCard.id }).from(askedCard).where(and(eq(askedCard.companyId, input.companyId), sql`${askedCard.issueId} = ${issues.id}`,
+            eq(askedCard.createdByAgentId, input.agentId), openAtMessage(askedCard.resolvedAt), sql`${askedCard.createdAt} <= ${did.createdAt}`))),
+          exists(db.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
+            eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, issueApprovals.companyId))).where(and(
+            eq(issueApprovals.companyId, input.companyId), sql`${issueApprovals.issueId} = ${issues.id}`, eq(approvals.requestedByAgentId, input.agentId),
+            openAtMessage(approvals.decidedAt), sql`${approvals.createdAt} <= ${did.createdAt}`))))))),
     )))
     .limit(1);
   if (onTask) return `task ${onTask.task ?? onTask.id}`;

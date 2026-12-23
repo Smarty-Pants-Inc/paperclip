@@ -3237,6 +3237,22 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         [`a task for him from an earlier turn: he writes there and hands it back by ${route}`, [(w: World) => before(w, sp => ask(w, sp)),
           async (w: World, _sp: Turn, issueId: string) => { await write(w, issueId); return go(w.asP, "post", `/issues/${issueId}/${route}`, body as Record<string, unknown>); }]])),
     });
+    /** SP asks in a comment on a task of P's own, or by a card or an approval that stands on it. */
+    const inComment = async (w: World, sp: Turn) => {
+      const issueId = await task(w, madeBy(w.P));
+      return { issueId, id: (await go(sp.actor, "post", `/issues/${issueId}/comments`, { body: ASK })).id };
+    };
+    const byCard = async (w: World, sp: Turn) => (await card(w, { issueId: await task(w, madeBy(w.P)), createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION })).issueId;
+    Object.assign(refused, {
+      "a comment of its on his own task: he cancels the task": [null, async (w: World, sp: Turn) => change(w, (await inComment(w, sp)).issueId, { status: "cancelled" })],
+      "a comment of its on his own task: he votes against it, with a reason": [null, async (w: World, sp: Turn) => {
+        const { issueId, id } = await inComment(w, sp); return go(w.asP, "post", `/issues/${issueId}/feedback-votes`, { targetType: "issue_comment", targetId: id, vote: "down", reason: NO }); }],
+      "a comment of its on his own task: he writes No into the text": [null, async (w: World, sp: Turn) => change(w, (await inComment(w, sp)).issueId, { description: NO })],
+      "a comment of its on his own task: he renames the task to No": [null, async (w: World, sp: Turn) => change(w, (await inComment(w, sp)).issueId, { title: NO })],
+      "a card of its on his own task: he writes No into the text": [null, async (w: World, sp: Turn) => change(w, await byCard(w, sp), { description: NO })],
+      "a card of its on his own task: he renames the task to No": [null, async (w: World, sp: Turn) => change(w, await byCard(w, sp), { title: NO })],
+      "an approval of its on his own task: he writes No into the text": [null, async (w: World, sp: Turn) => change(w, (await linked(w, sp)).issueId, { description: NO })],
+    });
     /** In the chat itself: a message of SP's to vote on, and a document on the chat's own task. */
     const vote = async (w: World, body: Record<string, unknown>) => {
       const [said] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, authorAgentId: w.SP, authorType: "agent", body: ASK }).returning();
@@ -3266,6 +3282,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "a task for him from an earlier turn: another member takes it over": [w => before(w, sp => ask(w, sp)), (w, _sp, issueId) => go(w.asK, "patch", `/issues/${issueId}`, { assigneeUserId: w.K })],
       "a task of his own that it never touched: he writes there and deletes it": [w => task(w, madeBy(w.P)), async (w, _sp, issueId) => {
         await write(w, issueId); await wipe(w.asP, issueId); }],
+      "a comment of its on his own task: he closes the task without a word": [null, async (w, sp) => change(w, (await inComment(w, sp)).issueId, { status: "done" })],
+      "a card of its on his own task: he only changes the priority": [null, async (w, sp) => change(w, await byCard(w, sp), { priority: "high" })],
       "a task of his own that it never touched: he writes there": [w => task(w, madeBy(w.P)), (w, _sp, issueId) => write(w, issueId)],
       "a document of his own: he changes it": [async w => { const issueId = await task(w, madeBy(w.P)); await doc(w.asP, issueId, "Mine."); return issueId; }, async (w, _sp, issueId) => {
         const read = await request(app(w.asP)).get(`/api/issues/${issueId}/documents/plan`); return doc(w.asP, issueId, "Mine, again.", read.body.latestRevisionId); }],
