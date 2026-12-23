@@ -5,9 +5,9 @@
 // PostgreSQL, executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -115,6 +115,11 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
           .filter(row => row.metadata?.snapshotId === remoteWorkspace.snapshotId && row.metadata?.boundary === "final"), "saved by the rescue").toHaveLength(1);
         return;
       }
+      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+      const saves = async () => {
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      };
       const third = (await t.runs())[2]!;
       expect(third).toMatchObject({ status: "failed", errorCode: "native_continuation_requires_reconciliation", runtimeMode: "native" });
       expect((await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, third.id)))[0], "never claimed")
@@ -124,6 +129,12 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       if (operationBefore) await t.db.insert(workspaceOperations).values({ companyId: t.companyId, executionWorkspaceId: (await space()).id,
         heartbeatRunId: second.id, issueId: t.issueId, phase: "remote_workspace_snapshot", status: "running", startedAt: new Date() });
       if (minutesDown) await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
+      // A server also tries to save the folder's files meanwhile, each time in vain. The time it has for that is over here.
+      const saving = async () => (await t.holds()).filter(hold => ["scheduled", "running", "awaiting_evidence"].includes((hold.evidence.systemRecovery as { state?: string } | undefined)?.state ?? ""));
+      if (minutesDown) for (await saves(); (await saving()).length; await saves()) for (const hold of await saving()) {
+        const ended = Date.now() - 1_000;
+        await t.db.update(issueRecoveryActions).set({ evidence: { ...hold.evidence, systemRecovery: { ...hold.evidence.systemRecovery as object, nextAttemptAt: ended, deadlineAt: ended } } }).where(eq(issueRecoveryActions.id, hold.id));
+      }
       if (minutesDown) await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutesDown * 60_000));
       const givenUp = async () => ((await space()).metadata as { remoteWorkspaceAbandonedEpochs?: unknown[] }).remoteWorkspaceAbandonedEpochs?.length ?? 0;
       if (command) expect(await givenUp(), "something else may have written into the folder").toBe(1);
@@ -131,10 +142,10 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
 
       // The provider is back; the server goes on by itself. These are its own passes, each wait it recorded taken as over.
       manager.call = call;
-      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }), later = new Date(Date.now() + 2 * 60 * 60_000);
+      const later = new Date(Date.now() + 2 * 60 * 60_000);
       await expect.poll(async () => {
-        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
-        await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+        await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{pendingCleanupRetryAfterMs}', '0')` }).where(eq(environmentLeases.status, "pending_cleanup"));
+        await saves();
         await settleUnrecoverableExecutions(t.db, later);
         await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
         await t.heartbeat.reconcileStrandedAssignedIssues();
