@@ -537,6 +537,8 @@ the save with `remote_workspace_archive_invalid_header`. Turning the switch off
 again is safe: later saves are in the first format, and the compressed ones stay
 readable.
 
+A restore in a sandbox checks each compressed file as it writes it. The server's
+own restore checks all of them first, so it expands each one twice:
 Before writing anything, a restore expands each compressed file up to its
 listed size and checks its size and its hash. It expands the files again as it writes them.
 A compressed file that fails these checks gives

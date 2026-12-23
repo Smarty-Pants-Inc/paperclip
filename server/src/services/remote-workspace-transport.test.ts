@@ -759,8 +759,8 @@ fs.unlinkSync(${JSON.stringify(kill)});process.kill(process.pid,'SIGKILL');}retu
 
   describe("restoring into a sandbox disk that cannot hold two workspace copies", () => {
     const MiB = 1024 * 1024;
-    // The sandbox disk is a folder with a byte capacity. Every write the restore
-    // commands make through a file handle counts what the folder already holds.
+    // The sandbox disk is a folder with a byte capacity. Every write the restore commands make through a file
+    // handle, or synchronously through a file descriptor, counts what the folder already holds.
     async function boundedDisk(capacity: number, kill?: { afterWrites: number }) {
       const disk = path.join(scratch, "disk"), preload = path.join(scratch, `disk-${randomUUID()}.cjs`);
       await fs.mkdir(disk, { recursive: true });
@@ -782,6 +782,11 @@ fs.promises.writeFile=async(file,data,...rest)=>{
  if(String(file).startsWith(disk+path.sep)&&used()+Buffer.byteLength(data)>capacity)
   throw Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC',errno:-28,syscall:'write'});
  return writeFile.call(fs.promises,file,data,...rest);};
+const writeFileSync=fs.writeFileSync;
+fs.writeFileSync=(file,data,...rest)=>{
+ if(helper&&typeof file==='number'&&used()+Buffer.byteLength(data)>capacity)
+  throw Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC',errno:-28,syscall:'write'});
+ return writeFileSync(file,data,...rest);};
 require('node:module').syncBuiltinESMExports();`);
       const { remote, execute } = target();
       const actual = execute.getMockImplementation()!;
@@ -823,7 +828,8 @@ require('node:module').syncBuiltinESMExports();`);
       return { disk, remote, execute, used, root: path.join(disk, "workspace-root") };
     }
     async function savedWorkspace() {
-      const files = Array.from({ length: 4 }, (_, index) => ({ name: `part-${index}.bin`, bytes: randomBytes(MiB) }));
+      // Files above 1 MiB are restored one by one. Smaller ones share rounds, which need up to 8 MiB beside the archive.
+      const files = Array.from({ length: 4 }, (_, index) => ({ name: `part-${index}.bin`, bytes: randomBytes(MiB + 1) }));
       await fs.mkdir(path.join(workspace, "nested"));
       for (const file of files) await fs.writeFile(path.join(workspace, "nested", file.name), file.bytes);
       const { remote } = target();
