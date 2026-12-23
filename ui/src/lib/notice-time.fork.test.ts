@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { formatNoticeTimes } from "./notice-time.fork";
 
 // The zone is the machine's own, as in a browser: the expected words are made from local times.
-const answered = new Date(2026, 11, 23, 15, 40, 10), words = (when: string) => `Your agent no longer remembers its answer from ${when}. Remind it.`;
+const answered = new Date(2026, 11, 23, 15, 40, 10), words = (when: string) => `Your agent goes on without its answer from ${when}: it couldn’t be saved.`;
 
 describe("a moment that the server names in a notice", () => {
   it("is today's time in the reader's zone", () => {

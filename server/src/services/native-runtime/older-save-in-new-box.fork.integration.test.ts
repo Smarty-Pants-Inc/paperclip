@@ -73,7 +73,7 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       /** The answer that is lost, by its time: the person has written since. */
       const forgotten = async () => {
         const [answer] = await t.db.select().from(issueComments).where(eq(issueComments.createdByRunId, second.id));
-        return [`The agent’s computer stopped responding. Your agent is continuing, but it no longer remembers its answer from ${answer!.createdAt.toISOString()}. If something in it still matters, remind it.`];
+        return [`Your agent goes on without its answer from ${answer!.createdAt.toISOString()}: it couldn’t be saved.`];
       };
       /** What the person reads while a start waits for the sandbox, for each run. */
       const waits = async () => (await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, t.companyId), eq(heartbeatRunEvents.agentId, t.agentId),

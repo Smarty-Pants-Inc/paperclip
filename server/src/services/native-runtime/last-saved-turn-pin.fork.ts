@@ -48,11 +48,12 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
 }
 
 /**
- * The same for the person, who still reads those answers in the task. `answeredAt`: when something else was written since the one
+ * The same for the person, who still reads those answers in the task. A changed setting can be behind it as well as a sandbox that
+ * is gone, so it only says what is true of both. `answeredAt`: when something else was written since the one
  * answer, it is named by its time. The page shows that in the reader's own zone (ui: notice-time.fork.ts).
  */
 export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
   if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
-  return `The agent’s computer stopped responding. Your agent is continuing, but it no longer remembers ${which}. If something in ${one ? "it" : "them"} still matters, remind it.`;
+  return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
 }

@@ -170,7 +170,7 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
       .filter(row => row.authorType === "system" && (row.presentation as { kind?: unknown } | null)?.kind === "system_notice").map(row => row.body);
     expect.soft(told).toEqual([saved
-      ? `The agent’s computer stopped responding. Your agent is continuing, but it no longer remembers its answer from ${answers[0]!.createdAt.toISOString()}. If something in it still matters, remind it.`
+      ? `Your agent goes on without its answer from ${answers[0]!.createdAt.toISOString()}: it couldn’t be saved.`
       : expect.stringContaining("Your saved conversation couldn't be opened, so this answer comes in a new conversation.")]);
     if (saved) expect.soft((await t.model()).at(-1)!.text).toContain("You don't remember your last turn in this conversation");
     // It is stopped and keeps its disk, however often the cleanup comes by.
