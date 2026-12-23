@@ -2,9 +2,11 @@
 // the card says so before, the notice after it, and the agent hears it in that turn. The notice comes from the start that has
 // the restored folder: until then nobody knows whether the save can be opened.
 import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
-import { CONTINUED_FROM_LAST_SAVE_NOTICE, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
+import { executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { CONTINUED_FROM_LAST_SAVE_NOTICE, readRemoteWorkspaceAuthority, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
+import { remoteWorkspaceLeavesSaveNextAction } from "./recovery/stranded-notice.js";
+import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { RETRY_FROM_LAST_SAVE_KEY, savedFilesUnrecoverable, unrecoverableSavedFilesNotice, type SystemRecoveryState } from "./system-recovery-state.js";
 import type { WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 
@@ -14,9 +16,22 @@ export async function retryContinuesFromLastSave(db: Db, source: WorkspaceRecove
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, source.runId)));
   if (!run) return {};
   const { ownSavedRemoteWorkspace } = await import("./fresh-workspace-continuation.js");
-  const own = await ownSavedRemoteWorkspace(db, { companyId: source.companyId, issueId: source.issueId, agentId: run.agentId, runId: run.id, source: run });
+  const own = await ownSavedRemoteWorkspace(db, { companyId: source.companyId, issueId: source.issueId, agentId: run.agentId, runId: run.id, source: run, retry: true });
   const { heldSourceEpoch } = await import("./fresh-continuation-fallback.js");
   return { [RETRY_FROM_LAST_SAVE_KEY]: own !== null && (own.writerRunId !== run.id || await heldSourceEpoch(db, run) !== null) };
+}
+
+/** What the card says after a start that could not open the task's last save, once the next Retry goes on without it. Null: the usual words. */
+export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { companyId: string; issueId: string; errorCode: string | null | undefined }): Promise<string | null> {
+  if (input.errorCode !== REMOTE_WORKSPACE_RESTORE_FAILED_CODE) return null;
+  const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
+  const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
+  if (!snapshotId) return null;
+  const { saveNextRetryLeaves } = await import("./remote-workspace-snapshot-storage.js");
+  const savedAt = await saveNextRetryLeaves(db as Db, { companyId: input.companyId, issueId: input.issueId, workspaceId: bound.id, snapshotId });
+  return savedAt && remoteWorkspaceLeavesSaveNextAction(savedAt);
 }
 
 type Unrecoverable = Parameters<typeof unrecoverableSavedFilesNotice>[0];
@@ -50,12 +65,15 @@ export async function sayWhatFilesTheTurnHas(db: Db, input: { companyId: string;
 
 /** What the agent hears in the turn that the notice is about, also when a start of that turn failed before. */
 export async function filesNotBroughtOver(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }): Promise<string | null> {
+  // Only a continuation that a person asked for is about files that were given up.
+  const continues = input.context.explicitUserContinuation as { previousRunId?: unknown } | null | undefined;
+  if (!continues) return null;
   const said = "The files changed after the last save were not brought over; do again what you need.";
   // Its prompt is written before the folder stands, so the person's notice can still be owed.
   const [owed] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
     eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence} ? ${OWED_KEY}`)).limit(1);
   if (owed) return said;
-  const from = (input.context.explicitUserContinuation as { previousRunId?: unknown } | null | undefined)?.previousRunId;
+  const from = continues.previousRunId;
   if (typeof from !== "string") return null;
   const [notice] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     eq(issueComments.issueId, input.issueId), eq(issueComments.authorType, "system"), eq(issueComments.body, CONTINUED_FROM_LAST_SAVE_NOTICE),

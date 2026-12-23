@@ -252,7 +252,11 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
  * or the Retry itself when it is prepared a second time, and if the store still has its save.
  * What a person's message does there (go on, wait for a save, or take the last saved files) is right for Retry too. */
 export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string;
-  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "finishedAt" | "controllerLeaseExpiresAt"> }) {
+  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "finishedAt" | "controllerLeaseExpiresAt">;
+  /** For a person's Retry, and not for a message. */
+  retry: boolean;
+  /** What `lookAtOwnSave` said before the task was locked. A save made since then counts as there. Left out: the store is asked here. */
+  seen?: SeenSave | null }) {
   const { source } = input;
   if (!terminalRunStatuses.includes(source.status) || !source.finishedAt || adapterExecutionControls.has(source.id) ||
       (source.controllerLeaseExpiresAt && source.controllerLeaseExpiresAt > new Date())) return null;
@@ -266,8 +270,10 @@ export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string
   if (!authority?.snapshotId || workspace.sourceIssueId !== input.issueId || !reusableWorkspaceStatuses.includes(workspace.status)
     || workspace.mode === "shared_workspace" && workspace.projectWorkspaceId || ![null, source.id, input.runId].includes(authority.writerRunId)) return null;
   // The conversation's folder can only be had again from its save. If that cannot be opened, the task goes on in a new one, as it always did.
-  const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
-  if (!await savedWorkspaceStored(db, { companyId: input.companyId, issueId: input.issueId, workspaceId: workspace.id, snapshotId: authority.snapshotId })) return null;
+  if (input.seen === undefined) {
+    const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
+    if (!await savedWorkspaceStored(db, { companyId: input.companyId, issueId: input.issueId, workspaceId: workspace.id, snapshotId: authority.snapshotId, retry: input.retry })) return null;
+  } else if (input.seen?.snapshotId === authority.snapshotId && !input.seen.stored) return null;
   return { ...authority, workspaceId: workspace.id };
 }
 
@@ -290,16 +296,23 @@ async function admittedToOwnFolder(db: Db, input: { companyId: string; issueId: 
   return !!admitted;
 }
 
-/** Fork: the task's own folder has a save, and nobody can open it any more. A conversation goes on only in its folder, so a start that
- * gets another one for that reason must not insist on it. */
-export async function ownSaveNeverOpens(db: Db, input: { companyId: string; issueId: string }): Promise<boolean> {
+export type SeenSave = { workspaceId: string; snapshotId: string; stored: boolean };
+/** Fork: the save of the task's own folder and whether it can still be had. It asks the store, so never while the task is locked. */
+export async function lookAtOwnSave(db: Db, input: { companyId: string; issueId: string; retry: boolean }): Promise<SeenSave | null> {
   const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
   const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
-  if (!snapshotId) return false;
+  if (!snapshotId) return null;
   const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
-  return !await savedWorkspaceStored(db, { ...input, workspaceId: bound.id, snapshotId });
+  return { workspaceId: bound.id, snapshotId, stored: await savedWorkspaceStored(db, { ...input, workspaceId: bound.id, snapshotId }) };
+}
+
+/** Fork: the task's own folder has a save, and nobody can open it any more. A conversation goes on only in its folder, so a start that
+ * gets another one for that reason must not insist on it. */
+export async function ownSaveNeverOpens(db: Db, input: { companyId: string; issueId: string; retry: boolean }): Promise<boolean> {
+  const save = await lookAtOwnSave(db, input);
+  return save !== null && !save.stored;
 }
 
 /** This chooses a strategy, never establishes termination or effect safety.
@@ -635,7 +648,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         return readiness;
       }
       // Fork: the failed start left no record of the task's saved folder. That is no reason for another one. Every other reason stands.
-      const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source });
+      const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source, retry: true });
       if (own && (await neverReachedFolder(db, source, holds)
         || await admittedToOwnFolder(db, { companyId: run.companyId, issueId, retryRequestId: wake.id, workspaceId: own.workspaceId }))) return asMessage();
     }

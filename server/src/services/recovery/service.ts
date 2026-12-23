@@ -1,3 +1,4 @@
+import { leavesSaveNextAction } from "../last-save-notice.fork.js";
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
@@ -3262,6 +3263,7 @@ export function recoveryService(
     if (isAssignmentRefusal(recoveryCause) && !refusal) return null;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const leavesSave = await leavesSaveNextAction(database, { companyId: input.issue.companyId, issueId: input.issue.id, errorCode: input.latestRun?.errorCode }); // Fork
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
@@ -3300,6 +3302,7 @@ export function recoveryService(
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
+        : leavesSave ? leavesSave
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -5004,6 +5007,7 @@ export function recoveryService(
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
+      nextAction: await leavesSaveNextAction(tx, { companyId: input.issue.companyId, issueId: input.issue.id, errorCode: input.latestRun?.errorCode }), // Fork
       retryOffered,
       continuesAutomatically: deliveryOwned && Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && recoveryAction.ownerType === "board" && input.latestRun?.agentId === input.issue.assigneeAgentId

@@ -164,22 +164,49 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     manager.call = (plugin, method, params, ...rest) => call(plugin, method === "environmentReleaseLease" ? "environmentStopLease" : method, params, ...rest);
   }
 
-  // The save is whole, and still no box takes it. A message can only try again. Retry was the way out, and stays it.
-  boxIt("answers in a new folder when no box takes the saved files, however often", async () => {
+  // The save is whole, and still no box takes it. A message can only try again, an agent's too. The person's first Retry tries once more.
+  // The card then says what the next one goes on without, and that one answers. The save itself stays in the store.
+  boxIt("answers the second Retry in a new folder when no box takes the saved files, and says so before", async () => {
     const first = await firstTurn();
+    const [save] = await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, folder(first).snapshotId!));
     releaseStopsBox();
     t.provider.resume = () => "expired";
     refuse((method, params) => method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws"));
+    const card = async () => (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction);
+    const hours = async () => { await t.drain(); for (let n = 0; n < 8 && !await t.heard(WORDS); n++) { await pass(); await t.heartbeat.reconcileStrandedAssignedIssues(); } };
     await t.say(WORDS);
-    await t.drain();
-    for (let n = 0; n < 6 && !await t.heard(WORDS); n++) await pass();
-    process.stdout.write(`BEFORE RETRY\n${await seen()}\n`);
+    await hours();
     expect(await t.heard(WORDS), "no start had the files").toBe(0);
-    for (let n = 0; n < 2 && !await t.heard(WORDS); n++) { await press(); await t.drain(); for (let k = 0; k < 6 && !await t.heard(WORDS); k++) await pass(); }
-    process.stdout.write(`AFTER RETRY\n${await seen()}\n`);
-    expect(await t.heard(WORDS), await seen()).toBe(1);
-    expect(folder((await t.runs()).at(-1)!).workspaceId).not.toBe(folder(first).workspaceId);
-  }, 240_000);
+    expect(await card(), "before the first Retry").toEqual([expect.stringContaining("Press Retry")]);
+    expect((await card())[0]).not.toContain("without them");
+    await press();
+    await hours();
+    expect(await t.heard(WORDS), "nor had the first Retry").toBe(0);
+    const [says] = await card();
+    const date = /^The files saved on (.+) UTC could not be put back into a sandbox, so no agent work started\. Press Retry to continue without them, in a new conversation\. That save is kept\.$/.exec(says ?? "")?.[1];
+    expect(date, `${says}\n${await seen()}`).toMatch(/^[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}$/);
+    // The test's clock moves the stored times back, before the card is written and after it.
+    const [{ savedAt }] = await t.db.select({ savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, save!.id)) as [{ savedAt: Date }];
+    expect(Date.parse(`${date} UTC`)).toBeGreaterThanOrEqual(savedAt.getTime() - 60_000);
+    expect(Date.parse(`${date} UTC`)).toBeLessThanOrEqual(save!.createdAt.getTime());
+    expect((await notices()).at(-1)).toContain(says);
+    // An agent writes on the task. That start tries the save again, and does not go on without it.
+    const before = (await t.runs()).length;
+    await t.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, t.issueId));
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: t.agentId, body: MORE }).returning();
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "agent", requestedByActorId: t.agentId,
+      payload: { issueId: t.issueId, commentId: comment!.id }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    await hours();
+    expect((await t.turns()).length, "nobody was answered in a new conversation").toBe(1);
+    expect((await t.runs()).slice(before).filter(run => run.errorCode !== "remote_workspace_restore_failed" && run.status !== "cancelled"), await seen()).toEqual([]);
+    await press();
+    await hours();
+    const last = (await t.runs()).at(-1)!, runs = await seen();
+    expect(await t.heard(WORDS), runs).toBe(1);
+    expect(last.status, runs).toBe("succeeded");
+    expect(folder(last).workspaceId).not.toBe(folder(first).workspaceId);
+    expect((await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, save!.id)))[0], "that save is kept").toMatchObject({ status: "committed", objectKey: save!.objectKey });
+  }, 300_000);
 
   // The start before had run the task's set-up command, and its box gave out no file until the server had used up its tries to save them.
   boxIt.each([["Retry", "its box"], ["a message", "its box"], ["Retry", "every box"], ["a message", "every box"]] as const)(

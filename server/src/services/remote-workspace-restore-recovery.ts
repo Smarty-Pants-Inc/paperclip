@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
+import { leavesSaveNextAction } from "./last-save-notice.fork.js";
 import { REMOTE_WORKSPACE_RESTORE_NEXT_ACTION } from "./recovery/stranded-notice.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -45,7 +46,7 @@ export async function escalateRemoteWorkspaceRestoreFailure(db: Db, run: Run): P
         restoreFailure: run.error,
         executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
       },
-      nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION,
+      nextAction: await leavesSaveNextAction(tx, { companyId: run.companyId, issueId: issue.id, errorCode: run.errorCode }) ?? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, // Fork
       maxAttempts: null,
       wakePolicy: null,
       createOnly: true,

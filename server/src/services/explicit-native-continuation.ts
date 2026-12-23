@@ -4,7 +4,7 @@ import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-eviden
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { lastSaveNoticeOwed } from "./last-save-notice.fork.js";
-import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, unusedOpeningReleased, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, unusedOpeningReleased, type ContinuationReadiness, type SeenSave } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
@@ -250,6 +250,8 @@ export async function admitExplicitNativeContinuation(input: {
   queuedCommentRequestId?: string;
   /** Fork: only the locked, re-verified question receipt can take this path. */
   resumingSavedResultAnswer?: boolean;
+  /** Fork: the save of the task's own folder, looked at before the task was locked. */
+  savedFolder?: SeenSave | null;
   durableChatRequest?: DurableChatWakeupRequest;
   interactionPayload?: unknown;
   dryRun?: boolean;
@@ -859,7 +861,8 @@ export async function admitExplicitNativeContinuation(input: {
     // conversation belongs to, so the turn goes on there, as a message does. What was not saved is given up as content only, in
     // this same step: until then it holds the folder.
     const own = sourceRunIds.size === 1 && freshCandidates.every(candidate => candidate.remote)
-      ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run }) : null;
+      ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run,
+        retry: Boolean(input.taskRetryRequestId), seen: input.savedFolder === undefined && input.dryRun ? null : input.savedFolder }) : null;
     if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) {
       givenUp = last.run; lastSaveIn = own.workspaceId; holdsFolder = own.writerRunId === last.run.id;
     }

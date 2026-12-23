@@ -3361,7 +3361,7 @@ export function heartbeatService(
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
         } else if (context.preTurnRetrySession && !context.requireSameSession && !run.nativeSessionId
-          && await ownSaveNeverOpens(db, { companyId: run.companyId, issueId })) {
+          && await ownSaveNeverOpens(db, { companyId: run.companyId, issueId, retry: typeof context.taskRetryRequestId === "string" })) {
           // Fork: a new folder, because the old one cannot be had again, has no way back to its conversation.
           delete context.preTurnRetrySession;
           context.forceFreshSession = true;
