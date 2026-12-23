@@ -257,16 +257,24 @@ export async function recordFetchedRepositories(db: Db, workspace: Workspace, in
     ? { refused, ...(heads ? { heads } : {}) } : null));
 }
 
+const UNNAMED = "a repository";
 /** A repository as a person knows it: the last part of its address, never the address. */
 function repositoryName(repoUrl: string) {
   const name = path.posix.basename(repoUrl.replace(/[?#].*$/u, "").replace(/[/:]+$/u, "").replace(/^.*:(?!\/\/)/u, "")).replace(/\.git$/iu, "");
-  return /^[A-Za-z0-9._-]{1,100}$/u.test(name) ? name : "a repository";
+  return /^[A-Za-z0-9._-]{1,100}$/u.test(name) ? name : UNNAMED;
 }
 const listed = (names: string[]) => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
 type Repository = { path: string; repoUrl: string; refused: boolean; head?: { commit: string | null; branch: string | null } };
 const NOTICE = "This is a Paperclip system notice, not a message from a person. ";
 const names = (repositories: Repository[]) => listed([...new Set(repositories.map(({ repoUrl }) => repositoryName(repoUrl)))]);
+/** The same for a person, who may not know that such a word is a repository's name. */
+const theRepositories = (repositories: Repository[]) => {
+  const all = [...new Set(repositories.map(({ repoUrl }) => repositoryName(repoUrl)))], named = all.filter(name => name !== UNNAMED);
+  if (!named.length) return UNNAMED;
+  return `the ${all.length > 1 ? "repositories" : "repository"} ${listed(named.length < all.length ? [...named, "another one"] : named)}`;
+};
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const several = (repositories: Repository[]) => new Set(repositories.map(({ repoUrl }) => repositoryName(repoUrl))).size > 1;
 const standing = (repositories: Repository[]) => listed([...new Set(repositories.map(({ repoUrl, head }) => repositoryName(repoUrl) + (head?.commit
   ? ` (${head.branch ? `branch ${head.branch}` : "no branch"}, commit ${head.commit.slice(0, 12)})` : "")))]);
@@ -275,8 +283,8 @@ function refusedWords(refused: Repository[]) {
   if (!refused.length) return "";
   // The main repository's place is the folder itself, which has files by the next start: no later start fetches it there.
   const main = refused.filter(repository => repository.path === "."), many = several(refused);
-  return ` ${names(refused)} ${many ? "aren't" : "isn't"} in the folder either: access to ${many ? "them" : "it"} was refused.${
-    main.length ? ` Once access works again, ask the agent here to fetch ${main.length < refused.length ? names(main) : "it"}.` : ""}`;
+  return ` ${capital(theRepositories(refused))} ${many ? "aren't" : "isn't"} in the folder either: access to ${many ? "them" : "it"} was refused.${
+    main.length ? ` Once access works again, ask the agent here to fetch ${main.length < refused.length ? theRepositories(main) : "it"}.` : ""}`;
 }
 /** How much later the missing save was made, always rounded up: a person wants to know how much is gone, not when. */
 function spanBetween(older: string, missing: string | undefined): { made: string; those: string } | null {
@@ -293,7 +301,7 @@ function firstNotice(fetched: Repository[], refused: Repository[]) {
   const main = refused.filter(repository => repository.path === ".");
   return {
     person: `The saved files of this task are missing. The task goes on in the same conversation, in a new folder${
-      fetched.length ? `, with ${names(fetched)} fetched again` : ""}. Files that were only in the old folder are gone. If you need one of them, `
+      fetched.length ? `, with ${theRepositories(fetched)} fetched again` : ""}. Files that were only in the old folder are gone. If you need one of them, `
       + `ask the agent to make it again.${refusedWords(refused)}`,
     agent: `${NOTICE}The saved files of this task are missing in the store. You go on in the same conversation, in a new folder with the same path. ${
       fetched.length ? `In it, fetched again from the remote: ${standing(fetched)}.` : "It is empty."}${without} `
@@ -361,15 +369,15 @@ export async function tellMissingSave(db: Db, input: { companyId: string; worksp
     const still = refused.filter(repository => repository.path !== ".");
     const changed = [opened.length ? `${names(opened)} could be fetched now and is in the folder.` : "",
       still.length ? `The remote of ${names(still)} still refuses access, so that is not in the folder.` : ""].filter(Boolean).join(" ");
-    const news = [opened.length ? `${names(opened)} ${several(opened) ? "are" : "is"} in the folder now.` : "",
-      still.length ? `${names(still)} ${several(still) ? "are" : "is"} still missing: access to ${several(still) ? "them" : "it"} is refused.` : ""].filter(Boolean).join(" ");
-    const say = async (key: string, body: string, title: string, tone: "warning" | "info", open = false) => {
+    const news = [opened.length ? `${capital(theRepositories(opened))} ${several(opened) ? "are" : "is"} in the folder now.` : "",
+      still.length ? `${capital(theRepositories(still))} ${several(still) ? "are" : "is"} still missing: access to ${several(still) ? "them" : "it"} is refused.` : ""].filter(Boolean).join(" ");
+    const say = async (key: string, body: string, title: string, tone: "warning" | "info") => {
       const clientRequestId = `missing-save:${record.snapshotId}${key}`;
       const { issueService } = await import("./issues.js");
-      await issueService(tx as unknown as Db).addComment(input.issueId, body, {}, { authorType: "system", clientRequestId, presentation: { ...systemNoticePresentation({ tone, title }), detailsDefaultOpen: open } });
+      await issueService(tx as unknown as Db).addComment(input.issueId, body, {}, { authorType: "system", clientRequestId, presentation: { ...systemNoticePresentation({ tone, title }), detailsDefaultOpen: true } });
     };
-    // A loss stands open: a person must not have to look for it.
-    if (!before) await say("", whole.person, record.older ? "Newest files are missing" : "Saved files are missing", "warning", true);
+    // Each stands open: closed, only its title is seen, and a person must not have to look for what is missing or back.
+    if (!before) await say("", whole.person, record.older ? "Newest files are missing" : "Saved files are missing", "warning");
     else if (JSON.stringify(before.refused) !== JSON.stringify(paths) && changed) {
       await say(`:${input.runId}:${createHash("sha256").update(JSON.stringify(paths)).digest("hex").slice(0, 16)}`, news, "Repositories of this task", still.length ? "warning" : "info");
     }

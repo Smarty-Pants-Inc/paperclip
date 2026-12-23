@@ -285,7 +285,7 @@ exec $own "$@"
       expect(words[0]!.text).toMatch(new RegExp(`${plain} \\([^)]*commit ${await heads(name)}\\)`));
     }
     for (const name of (expected.refused ?? []).map(name => name.replace(".git", ""))) {
-      expect(told[0]).toContain(`${name} isn't in the folder either: access to it was refused.`);
+      expect(told[0]).toContain(`The repository ${name} isn't in the folder either: access to it was refused.`);
       expect(words[0]!.text).toContain(`${name} refused access`);
     }
 
@@ -680,11 +680,11 @@ exec $own "$@"
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(existsSync(join(await folder(), (await repositories())["closed.git"]!, "code.txt"))).toBe(true);
     expect(await heardLast()).toContain("closed could be fetched now and is in the folder.");
-    expect((await said()).filter(text => text === "closed is in the folder now.")).toHaveLength(1);
-    // The loss stands open, the later news doesn't.
+    expect((await said()).filter(text => text === "The repository closed is in the folder now.")).toHaveLength(1);
+    // Both stand open: closed, only the title would be seen.
     expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)).orderBy(asc(issueComments.createdAt)))
       .filter(comment => comment.body.includes(SAYS_MISSING) || comment.body.includes("in the folder now")).map(comment => comment.presentation))
-      .toMatchObject([{ title: "Saved files are missing", detailsDefaultOpen: true }, { detailsDefaultOpen: false }]);
+      .toMatchObject([{ title: "Saved files are missing", detailsDefaultOpen: true }, { title: "Repositories of this task", detailsDefaultOpen: true }]);
     await t.say("Check August."); await t.drain();
     expect(await heardLast()).not.toContain("savedFolderNotice");
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2, 3, 4, 5, 6]);
@@ -735,8 +735,8 @@ exec $own "$@"
     expect(await git(join(root, (await repositories())["second.git"]!), "rev-parse", "HEAD")).toMatch(new RegExp(`^${await heads("second.git")}`));
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     const told = (await said()).filter(text => text.includes(SAYS_MISSING));
-    expect(told).toEqual([expect.stringContaining("closed isn't in the folder either: access to it was refused. Once access works again, ask the agent here to fetch it.")]);
-    expect(told[0]).toContain("with second fetched again");
+    expect(told).toEqual([expect.stringContaining("The repository closed isn't in the folder either: access to it was refused. Once access works again, ask the agent here to fetch it.")]);
+    expect(told[0]).toContain("with the repository second fetched again");
     expect((await t.turns()).at(-1)!.text).toContain(`In it, fetched again from the remote: second (branch main, commit ${await heads("second.git")}).`);
     // What the notice says to do holds: what is fetched into the folder in a turn is saved with it and comes back in the next sandbox.
     await removeBox(); await rm(join(directory, "closed"));
