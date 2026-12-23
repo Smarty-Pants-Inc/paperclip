@@ -1004,7 +1004,8 @@ function automaticOwnerScope(input: SteerQueuedCommentInput, owner: NativeComman
 }
 
 export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueueOptions & { command?: NativeSteeringCommand;
-  owner?: NativeCommandOwner; noSessionRead?: true; automaticSend?: AutomaticSteeringSend } = {}) {
+  owner?: NativeCommandOwner; noSessionRead?: true; automaticSend?: AutomaticSteeringSend;
+  /** Fork: the receiver's stored receipt, after its sender gave up. The run can have ended since. */ lateReceipt?: true } = {}) {
   const { command, owner, automaticSend, automaticAnswer } = options;
   // A receipt or replay that holds the task, wake and run never asks the live session (THE RULE (d)).
   const lockedDisposition = command || options.noSessionRead ? "temporarily_unavailable" as const : undefined;
@@ -1117,7 +1118,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             // PRP event ingestion needs this row to persist its ACK. Re-read and
             // lock it now so concurrent receipts survive the result merge.
             const [acknowledgedRun] = await tx.select().from(heartbeatRuns).where(and(
-              runScope, command ? undefined : eq(heartbeatRuns.status, "running"),
+              runScope, command || options.lateReceipt ? undefined : eq(heartbeatRuns.status, "running"),
             )).for("update");
             if (!acknowledgedRun || !runTargetsIssue(acknowledgedRun, issue.id)) return null;
             if (command && turnId !== command.turnId) throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
@@ -1397,6 +1398,10 @@ async function recordPendingManualSteer(adapter: ReturnType<typeof createQueuedC
   });
 }
 
+/** Fork: the messages this process has sent, and whose own call still waits for the receiver's answer and settles it. */
+const waitingSends = new Set<string>();
+export const pressIsWaiting = (runId: string, commentId: string) => waitingSends.has(`${runId}:${commentId}`);
+
 export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueOptions & { allowLegacyAgentTurn?: boolean } = {}) {
   const { automaticAnswer, resumeManual } = options;
   const local = async (input: SteerQueuedCommentInput, authority?: SteeringAuthority): Promise<SteerQueuedCommentResult> => {
@@ -1441,6 +1446,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       return { ...result, queue: await readBoardQueuedComments({ executor: db, issue,
         activeRun: run && runTargetsIssue(run, issue.id) ? run : null, actor: input.actor }) };
     };
+    const sending = `${input.targetRunId}:${input.commentId}`;
     let attempted = false;
     let alreadyDispatching = false;
     let reservation: Record<string, unknown> | null = null;
@@ -1550,6 +1556,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       });
       if (prepared.duplicate) return refreshQueue({ queue: prepared.queue, turnId: prepared.turnId, duplicate: true });
       attempted = true;
+      waitingSends.add(sending);
       const acknowledgement = await deliverSteeredMessage(db, {
         companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId,
         message: prepared.message, identity, expectedTurnId: prepared.turnId ?? undefined,
@@ -1582,9 +1589,14 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       });
       return refreshQueue({ queue, turnId: acknowledgement.turnId, duplicate: false });
     } catch (error) {
+      // Fork: the receiver's receipt can have come while this call gave up.
+      if (waitingSends.delete(sending) && steeringDeliveryIsUncertain(error, attempted)) void import("./late-steering-receipt.fork.js")
+        .then(({ settleLateSteers }) => settleLateSteers(db, { companyId: input.issue.companyId, issueId: input.issue.id })).catch(() => {});
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
       if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
       throw error;
+    } finally {
+      if (attempted) waitingSends.delete(sending);
     }
   };
   if (!crossProcessWorkEnabled()) return local;
