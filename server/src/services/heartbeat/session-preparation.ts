@@ -20,13 +20,13 @@ import {
 import {
   buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, readSessionNoticeOwed, type SessionNoticeOwedCategory,
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
-  stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
+  sessionCatalogDigest, SESSION_OMITTED_CATALOG_KEY, stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
-import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
+import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel, sessionRoutingCatalog } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
-import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
+import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
 /** Session categories whose change alone keeps a saved Pi conversation. */
 const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
@@ -41,7 +41,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & { retryOfRunId?: string | null };
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -158,6 +158,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     return !canRefresh;
   })();
+  // Fork: every automatic restart path checks its claimed opening and
+  // visible task history here, before selecting a thread.
+  if (taskSession && issueRef && context.forceFreshSession !== true &&
+      (run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
+    const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
+    if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
+      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context })) context.forceFreshSession = true;
+  }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||
     willForceFreshForToolRefresh ||
@@ -242,10 +250,40 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
           }
         : null,
     };
-  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
+  const catalog = agent.adapterType === "paperclip_runner" ? sessionRoutingCatalog(runtimeConfig, agent.adapterConfig.model) : null;
+  const digest = catalog && sessionCatalogDigest(catalog.models);
+  const withoutCatalog = (candidate: SessionMetadataInput) => {
+    const config = candidate.effectiveAdapterConfig;
+    if (!catalog || config.managedAiRouting !== runtimeConfig.managedAiRouting) return candidate;
+    return { ...candidate, effectiveAdapterConfig: { ...config, managedAiRouting: catalog.withoutModels } };
+  };
+  // Fork: older servers compare the complete catalog. Keep their exact writer;
+  // list-free fingerprints are read candidates only.
+  const primary = sessionConfigMetadataInput;
+  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
-  const storedFingerprintDiffers = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  const differsFromPrimary = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  // A change of writer alone is not a change of settings. In particular a
+  // failed run can republish an older checkpoint with its own skill versions.
+  // On an exact match, authorize against the run that owns the checkpoint.
+  // A default selected outside the hints does not mean the catalog changed.
+  // Only replay a list-free writer for that default if its omitted list is
+  // provably unchanged. The next save includes the full list in that case.
+  // Fork: compare a list-free writer only on a same-version miss.
+  const alternate = differsFromPrimary && storedConfig?.version === sessionConfigMetadata.version &&
+    (catalog?.listed || (digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest))
+    ? withoutCatalog(primary) : null;
+  const priorRouting = alternate ? await buildEffectiveRunSessionConfigMetadata(alternate) : null;
+  // Fork: the expanded blank-key writer existed both before and after catalog
+  // omission. Replay only the shapes allowed above, never a removed catalog.
+  // An exact writer-only match still checks the selected checkpoint's skills.
+  const differsFromRouting = differsFromPrimary && (!priorRouting || priorRouting.fingerprint !== storedConfig?.fingerprint);
+  const expandedWriters = managedAiRuntime && differsFromRouting && storedConfig?.version === sessionConfigMetadata.version
+    ? (alternate ? [primary, alternate] : [primary]).map(candidate => ({ ...candidate, retainExpandedAuthPlaceholders: true }))
+    : [];
+  const expandedMetadata = await Promise.all(expandedWriters.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)));
+  const storedFingerprintDiffers = differsFromRouting && !expandedMetadata.some(candidate => candidate.fingerprint === storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
@@ -350,17 +388,22 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         },
       })) : [];
   const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
-  // Fork: read the short-lived expanded writer only on a miss. Always save
-  // the primary fingerprint so older servers can resume this turn too.
-  if (managedAiRuntime && storedFingerprintDiffers) {
-    const expanded = { ...sessionConfigMetadataInput, retainExpandedAuthPlaceholders: true };
-    compatibleCandidateInputs.push(expanded);
-    if (skillVersionChanges) compatibleCandidateInputs.push({ ...expanded,
-      previousSkillVersions: Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from])) });
+  // Fork: a published skill can change at the same time as the writer.
+  if (skillVersionChanges && expandedWriters.length) {
+    const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
+    compatibleCandidateInputs.push(...expandedWriters.map(candidate => ({ ...candidate, previousSkillVersions })));
   }
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
+  // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
+  compatibleCandidateInputs.push(...expandedWriters);
+  compatibleConfigMetadata.push(...expandedMetadata);
+  if (alternate && priorRouting) {
+    const replays = compatibleInputs.map(withoutCatalog);
+    compatibleCandidateInputs.push(alternate, ...replays);
+    compatibleConfigMetadata.push(priorRouting, ...await Promise.all(replays.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))));
+  }
   const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
@@ -496,6 +539,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
+  // Names the reset only; it never decides one.
+  const credentialIdentityResetReason = credentialIdentityResetRunId !== null && managedAiRuntime
+    ? nameCredentialIdentityReset(taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity, managedAiRuntime) : null;
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   if (piSession && issueRef) {
@@ -555,7 +601,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, credentialIdentityResetReason, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {
@@ -688,6 +734,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       // This identity-only reset is independent of configuration freshness.
       // Bind its authority to this run; a matching start receipt is still required.
       credentialIdentityResetRunId: prepared.credentialIdentityResetRunId,
+      credentialIdentityResetReason: prepared.credentialIdentityResetReason,
       resetReasons: prepared.sessionResetReasons,
       changedCategories: sessionConfigFreshness.changedCategories,
       keptChangedCategories: sessionConfigFreshness.keptChangedCategories,

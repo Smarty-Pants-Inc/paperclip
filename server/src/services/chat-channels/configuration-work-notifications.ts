@@ -14,10 +14,16 @@ export async function notifyChatEndpointConfiguration(
   if (endpoint.provider === "github") {
     await notifyDeliveryWork(transaction, DELIVERY_QUEUES.connectionEvents);
     await notifyGitHubWebhookRecovery(transaction, { kind: "endpoint", id: endpoint.id });
+    await notifyGitHubReviewSweep(transaction);
   }
   if (endpoint.provider === "discord") {
     await notifyDiscordCommandRegistration(transaction, { kind: "endpoint", id: endpoint.id });
   }
+}
+
+/** A GitHub endpoint or its review configuration changed: the review sweep reads whether it has one to sweep. */
+export async function notifyGitHubReviewSweep(transaction: object) {
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.chatGitHubReviewSweep);
 }
 
 export async function notifyChatConnectionConfiguration(transaction: object, connectionId: string, transport: ToolConnectionTransport = "chat_sdk") {

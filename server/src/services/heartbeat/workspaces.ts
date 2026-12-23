@@ -2158,6 +2158,11 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
 const SESSION_AI_CREDENTIAL_IDENTITY_KEY = "paperclipAiCredentialIdentity";
 
 const SESSION_CONFIGURED_MODEL_KEY = "__paperclipConfiguredModel";
+export const SESSION_OMITTED_CATALOG_KEY = "__paperclipOmittedCatalogDigest";
+
+export function sessionCatalogDigest(models: readonly unknown[]) {
+  return createHash("sha256").update(stableStringifyForFingerprint(models)).digest("hex");
+}
 
 const SESSION_CONFIG_FINGERPRINT_KEY = "__paperclipConfigFingerprint";
 
@@ -2178,6 +2183,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
+  SESSION_OMITTED_CATALOG_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
@@ -2222,6 +2228,8 @@ export type EffectiveRunSessionConfigMetadata = {
   connectionSources?: Record<string, string>;
   /** Before hashes were recorded, keep the original evidence cutoff across publications. */
   connectionSourceRunId?: string;
+  /** Comparison only: the precise model list this writer left out of the fingerprint. */
+  omittedCatalogDigest?: string;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -3375,6 +3383,8 @@ export function attachPaperclipSessionMetadataToSessionParams(
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
   if (configMetadata) {
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
+    if (configMetadata.omittedCatalogDigest) next[SESSION_OMITTED_CATALOG_KEY] = configMetadata.omittedCatalogDigest;
+    else delete next[SESSION_OMITTED_CATALOG_KEY];
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
