@@ -226,6 +226,37 @@ suite("fresh-continuation fallback in the production shape", () => {
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
   }, 60_000);
 
+  // The check names the wait it read first. What counts is that no decision is open any more, whichever closed last.
+  it.each([
+    { held: "approval_pending", closes: "the approval, then the question" }, { held: "approval_pending", closes: "the question, then the approval" },
+    { held: "question_pending", closes: "the approval, then the question" }, { held: "question_pending", closes: "the question, then the approval" },
+  ] as const)("brings a $held check forward when $closes closes", async ({ held: reason, closes }) => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const ask = async () => (await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning())[0]!.id;
+    const request = async () => {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending", payload: {} } as typeof approvals.$inferInsert).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+      return approval!.id;
+    };
+    const question = await ask();
+    let approval = reason === "approval_pending" ? await request() : null;
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    approval ??= await request();
+    const answer = () => issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const approve = () => approvalService(db).approve(approval!, userId);
+    const [first, last] = closes.startsWith("the approval") ? [approve, answer] : [answer, approve];
+    await first();
+    expect(await nextCheckAt(f.actionId!)).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+    await last();
+    expect(await nextCheckAt(f.actionId!)).toBeLessThanOrEqual(Date.now());
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
+  }, 60_000);
+
   it("does not expedite a held task's question_pending check when a board question with no source run is answered", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
     const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
