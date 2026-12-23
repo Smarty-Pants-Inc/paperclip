@@ -75,7 +75,8 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   /** The server's own periodic work, five minutes later. */
   async function pass() {
     await t.heartbeat.drainActiveRunExecutions();
-    await expect.poll(() => advanceStoredTime(t.db, 5 * 60_000).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+    // Retry is pressed through the route, which has a service of its own: its start can begin at any moment here.
+    await advanceStoredTime(t.db, 5 * 60_000, { betweenStarts: true });
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
