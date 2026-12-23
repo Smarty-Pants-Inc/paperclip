@@ -86,6 +86,13 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     for (const entry of await work.load({ companyId: t.companyId, issueId: t.issueId, runId: run.id })) await work.check(entry);
     return { runs, run, lines: await written(run) };
   }
+  /** The stand-in ends with a report only. A model's last words are what the repair pass posts. */
+  async function lastWords(run: typeof heartbeatRuns.$inferSelect, text: string) {
+    const [result] = await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run.id));
+    await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: run.id, agentId: t.agentId, seq: 100_000, eventType: "item.completed",
+      payload: { prpEvent: { runId: run.id, normalizedSessionId: run.nativeSessionId, turnId: result!.turnId, sourceEventId: "last-words",
+        payload: { kind: "agentMessage", channel: "final", providerPhase: "final", text } } } });
+  }
   const line = (names: string) => ({ authorType: "system", authorAgentId: null, createdByRunId: null, body: `${names} been opened again since.`,
     presentation: { kind: "system_notice" } });
   const name = async (taskId: string) => {
@@ -133,6 +140,15 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     expect(await deliveries(stays!)).toHaveLength(1);
   }, 240_000);
 
+  boxIt.each(["one of two", "the only"] as const)("%s reported task is deleted while the agent answers", async which => {
+    const [stays, deleted] = which === "the only" ? [null, ...await reported()] : await reported(2);
+    await during("turn.started", async () => reports().deliver((await due(stays ?? deleted!)).id), () => issueService(t.db).remove(deleted!));
+    const { run, lines } = await ended();
+    expect(lines).toMatchObject([{ authorAgentId: t.agentId, createdByRunId: run.id, body: "Checked." }]);
+    expect(await deliveries(deleted!)).toEqual([]);
+    if (stays) expect(await deliveries(stays)).toMatchObject([{ status: "delivered", responseCommentId: lines[0]!.id }]);
+  }, 240_000);
+
   boxIt("the line names only what the chat's person may see", async () => {
     const [open, hidden] = await reported(2), other = randomUUID();
     await t.db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
@@ -164,6 +180,55 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
       payload: { reason: "Conversation session changed; this reply belongs to an earlier session" } }]);
   }, 240_000);
 
+  // The run stands there with nothing left to say: its words are in the thread already, or it has no last words. It isn't refused an answer.
+  boxIt.each(["the answer is in the thread already", "there is no answer"] as const)("the server's repair pass comes 25 hours later, and %s", async shape => {
+    const [taskId] = await reported();
+    await t.db.execute(sql.raw(`create or replace function no_reply() returns trigger language plpgsql as $$ begin
+      raise exception 'the comment was not saved'; end $$;
+      create trigger no_reply before insert on issue_comments for each row when (new.issue_id = '${t.issueId}' and new.author_agent_id is not null) execute function no_reply()`));
+    await during("turn.started", async () => reports().deliver((await due(taskId!)).id), () => reopen(taskId!));
+    const run = (await t.drain())[1]!, words = "The ledgers are counted: 12.";
+    await t.db.execute(sql.raw("drop trigger no_reply on issue_comments"));
+    if (shape !== "there is no answer") {
+      await lastWords(run, words);
+      await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: t.agentId, createdByRunId: run.id, body: words });
+    }
+    await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(heartbeatRuns.id, run.id));
+    const work = nativeResponsePresentationWork(t.db);
+    for (const entry of await work.load({ companyId: t.companyId, issueId: t.issueId, runId: run.id })) await work.check(entry);
+    const [after] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(after!.resultJson?.responsePublication ?? null, "no answer was refused").not.toMatchObject({ state: "failed" });
+    expect((await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id)))
+      .filter(e => (e.payload as { reason?: string } | null)?.reason === "reopened_report_answer_too_old")).toEqual([]);
+    if (shape !== "there is no answer") expect(after!.resultJson?.presentationDecision).toMatchObject({ commentAction: "reuse" });
+    expect((await written(run)).filter(c => c.authorAgentId)).toHaveLength(shape === "there is no answer" ? 0 : 1);
+  }, 240_000);
+
+  boxIt("an answer in words that the run has already written gets the line too, once", async () => {
+    const [taskId] = await reported();
+    await during("turn.started", async () => reports().deliver((await due(taskId!)).id), () => reopen(taskId!));
+    const run = (await t.drain())[1]!, [answer, notice] = await written(run);
+    // As it was before the answer was taken for the report: only the run's own words stand there.
+    await t.db.delete(issueComments).where(eq(issueComments.id, notice!.id));
+    await t.db.update(chatCompletionDeliveries).set({ responseCommentId: null }).where(eq(chatCompletionDeliveries.taskId, taskId!));
+    const say = () => issueService(t.db).addComment(t.issueId, answer!.body, { agentId: t.agentId, runId: run.id }, { completionReply: true });
+    expect((await say()).id).toBe(answer!.id);
+    expect((await say()).id).toBe(answer!.id);
+    expect(await written(run)).toMatchObject([{ id: answer!.id }, line(`${await name(taskId!)} has`)]);
+  }, 240_000);
+
+  boxIt("a task that is opened again just as its report joins the turn gets its line", async () => {
+    const [taskId] = await reported(), report = await due(taskId!);
+    await during("turn.started", () => reports().deliver(report.id), async () => {
+      await reopen(taskId!);
+      // The turn's start read the finished task before this, and wrote 'queued' after it.
+      await t.db.update(chatCompletionDeliveries).set({ status: "queued" }).where(eq(chatCompletionDeliveries.id, report.id));
+    });
+    const { lines } = await ended();
+    expect(lines).toMatchObject([{ authorAgentId: t.agentId, body: "Checked." }, line(`${await name(taskId!)} has`)]);
+    expect(await deliveries(taskId!)).toMatchObject([{ id: report.id, status: "superseded", responseCommentId: lines[0]!.id }]);
+  }, 240_000);
+
   boxIt.each(["a moment", "23 hours", "25 hours"] as const)("the server's repair pass finds an answer that the end of the run couldn't post, %s later", async later => {
     const [taskId] = await reported();
     await t.db.execute(sql.raw(`create or replace function no_reply() returns trigger language plpgsql as $$ begin
@@ -173,11 +238,7 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     const run = (await t.drain())[1]!;
     expect(await written(run)).toEqual([]);
     await t.db.execute(sql.raw("drop trigger no_reply on issue_comments"));
-    // The stand-in ends with a report only. A model's last words are what the repair pass posts.
-    const [result] = await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run.id));
-    await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: run.id, agentId: t.agentId, seq: 100_000, eventType: "item.completed",
-      payload: { prpEvent: { runId: run.id, normalizedSessionId: run.nativeSessionId, turnId: result!.turnId, sourceEventId: "last-words",
-        payload: { kind: "agentMessage", channel: "final", providerPhase: "final", text: "The ledgers are counted: 12." } } } });
+    await lastWords(run, "The ledgers are counted: 12.");
     if (later !== "a moment") await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - parseInt(later) * 3_600_000) }).where(eq(heartbeatRuns.id, run.id));
     const work = nativeResponsePresentationWork(t.db), scope = { companyId: t.companyId, issueId: t.issueId, runId: run.id };
     const found = await work.load(scope);

@@ -1,7 +1,7 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
@@ -409,6 +409,8 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
     // row so a concurrent reopen cannot leave us with its pre-commit snapshot.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, delivery.taskId), eq(issues.companyId, run.companyId))).for("update");
     const row = await loadAudience(tx, delivery.id);
+    // A task that was deleted meanwhile took its report with it. The answer about the others stays.
+    if (!row && admitted) continue;
     if (!row || row.source?.id !== issueId || row.handoff.agentId !== run.agentId || !sameConversation(row) ||
       !admitted && !current(row)) throw new ChatCompletionSupersededError();
     if (row.delivery.responseCommentId) {
@@ -417,20 +419,18 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
     }
     if (!["queued", "superseded"].includes(row.delivery.status) || row.delivery.targetRunId !== runId) throw new ChatCompletionSupersededError();
   }
-  if (rows.length !== ids(run).length) throw new ChatCompletionSupersededError();
+  if (!admitted && rows.length !== ids(run).length) throw new ChatCompletionSupersededError();
   return null;
 }
 /** The opening reply owns only the frozen input; later steering requires explicit attribution.
  * Returns the reported tasks that were opened again before this reply. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
-  let reported = answers;
-  if (!reported) {
-    const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    reported = run ? ids(run) : [];
-  }
-  if (!reported.length) return [];
-  const mine = and(eq(deliveries.targetRunId, runId), inArray(sql<string>`${deliveries.id}::text`, reported));
-  const reopened = await reopenedTasksForReader(tx, runId, reported);
+  const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const reported = answers ?? (run ? ids(run) : []);
+  if (!run || !reported.length) return [];
+  const mine = reportsOfRun(run, reported);
+  await setReopenedReportsAside(tx, mine);
+  const reopened = await reopenedTasksForReader(tx, run.companyId, mine);
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })
     .where(and(mine, eq(deliveries.status, "queued")));
   // A report that was set aside stays so. It only keeps the answer that told of it, which is posted once.
@@ -438,36 +438,49 @@ export async function acknowledgeChatCompletionReply(tx: Connection, runId: stri
   return reopened;
 }
 
+/** Fork: this run's own reports, in its own company. */
+const reportsOfRun = (run: Pick<Run, "id" | "companyId">, reported: string[]) => and(eq(deliveries.companyId, run.companyId),
+  eq(deliveries.targetRunId, run.id), inArray(sql<string>`${deliveries.id}::text`, reported))!;
+/** Fork: a task can be opened again just as its report joins the turn. The report then still says 'queued', though its news has changed. */
+async function setReopenedReportsAside(tx: Connection, mine: SQL) {
+  await tx.update(deliveries).set({ status: "superseded" }).where(and(mine, eq(deliveries.status, "queued"),
+    sql`exists (select 1 from ${issues} where ${issues.companyId} = ${deliveries.companyId} and ${issues.id} = ${deliveries.taskId} and ${issues.status} <> 'done')`));
+}
+
 /** Fork: how long after its end a run's answer about a task that was opened again may still be posted by the repair pass. */
 const REOPENED_ANSWER_WINDOW_MS = 24 * 60 * 60_000;
 const REOPENED_ANSWER_TOO_OLD = "reopened_report_answer_too_old";
 /** Fork: true when the repair pass finds such an answer too late: it would read as said today. The run keeps the reason, and the
- * pass leaves it alone from then on. The page goes on showing the run as before. */
+ * pass leaves it alone from then on. The page goes on showing the run as before. Ask only with an answer in hand that isn't
+ * posted yet: a run that has none left to post isn't refused anything. */
 export async function leavesOldReopenedAnswer(tx: Connection, run: Pick<Run, "id" | "companyId" | "agentId" | "contextSnapshot" | "resultJson" | "finishedAt">) {
   const reported = ids(run as Run);
   if (!reported.length || !run.finishedAt || run.finishedAt.getTime() > Date.now() - REOPENED_ANSWER_WINDOW_MS) return false;
-  const [lost] = await tx.select({ id: deliveries.id }).from(deliveries).where(and(eq(deliveries.companyId, run.companyId), eq(deliveries.targetRunId, run.id),
-    inArray(sql<string>`${deliveries.id}::text`, reported), eq(deliveries.status, "superseded"), isNull(deliveries.responseCommentId))).limit(1);
+  const mine = reportsOfRun(run, reported);
+  await setReopenedReportsAside(tx, mine);
+  const [lost] = await tx.select({ id: deliveries.id }).from(deliveries).where(and(mine, eq(deliveries.status, "superseded"),
+    isNull(deliveries.responseCommentId))).limit(1);
   if (!lost) return false;
   if ((run.resultJson?.responsePublication as { state?: unknown } | undefined)?.state === "failed") return true;
   const now = new Date().toISOString();
   await tx.update(heartbeatRuns).set({ updatedAt: new Date(), resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
     responsePublication: { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 0, firstAttemptAt: now, lastAttemptAt: now,
       lastReason: "publication_refused", lastError: null, nextAttemptAt: null, reasonCode: REOPENED_ANSWER_TOO_OLD, failedAt: now } })}::jsonb` })
-    .where(eq(heartbeatRuns.id, run.id));
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
   await appendHeartbeatRunEventBatch(tx as Db, [{ companyId: run.companyId, runId: run.id, agentId: run.agentId, eventType: "lifecycle",
     stream: "system", level: "warn", message: "The run's answer was not posted", payload: { reason: REOPENED_ANSWER_TOO_OLD } }]);
   return true;
 }
 
 /** Fork: the reported tasks that were opened again, as far as the chat's own person may see them. */
-async function reopenedTasksForReader(tx: Connection, runId: string, reported: string[]) {
-  const rows = await tx.select({ taskId: deliveries.taskId, companyId: deliveries.companyId, conversationId: handoffs.conversationId }).from(deliveries)
+async function reopenedTasksForReader(tx: Connection, companyId: string, mine: SQL) {
+  const rows = await tx.select({ taskId: deliveries.taskId, conversationId: handoffs.conversationId }).from(deliveries)
     .innerJoin(handoffs, and(eq(handoffs.taskId, deliveries.taskId), eq(handoffs.companyId, deliveries.companyId)))
-    .where(and(eq(deliveries.targetRunId, runId), inArray(sql<string>`${deliveries.id}::text`, reported), eq(deliveries.status, "superseded")))
+    // Told once: a report that already has its answer brings no second line.
+    .where(and(mine, eq(deliveries.status, "superseded"), isNull(deliveries.responseCommentId)))
     .orderBy(asc(deliveries.createdAt), asc(deliveries.id));
   if (!rows[0]) return [];
-  const { companyId, conversationId } = rows[0], taskIds = rows.map(row => row.taskId);
+  const { conversationId } = rows[0], taskIds = rows.map(row => row.taskId);
   const [chat] = await tx.select({ person: issues.conversationUserId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, conversationId)));
   if (!chat?.person) return [];
   const tasks = await tx.select({ id: issues.id, identifier: issues.identifier }).from(issues).where(and(eq(issues.companyId, companyId),
