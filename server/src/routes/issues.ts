@@ -7875,11 +7875,15 @@ export function issueRoutes(
     if (req.actor.type !== "agent" || issue.status !== "blocked" || nextStatus === "blocked" || isClosedIssueStatus(nextStatus)) return true;
     const hold = await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true });
     if (!hold?.recoveryActionId) return true;
-    res.status(409).json({
-      error: `Issue stays blocked until its execution recovery hold is released. ${hold.nextAction}`,
-      details: { issueId: issue.id, recoveryActionId: hold.recoveryActionId, cause: hold.cause, nextAction: hold.nextAction },
-    });
+    res.status(409).json(recoveryHoldRefusal(issue.id, hold));
     return false;
+  }
+
+  function recoveryHoldRefusal(issueId: string, hold: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>) {
+    return {
+      error: `Issue stays blocked until its execution recovery hold is released. ${hold.nextAction}`,
+      details: { issueId, recoveryActionId: hold.recoveryActionId, cause: hold.cause, nextAction: hold.nextAction },
+    };
   }
 
   async function assertExplicitResumeIntentAllowed(
@@ -7888,7 +7892,7 @@ export function issueRoutes(
     issue: Parameters<typeof decideIssueAccess>[1],
     options: {
       resumeIntent?: boolean;
-      leavingBlockedToCancelledForAssignee?: boolean;
+      cancelsBlocked?: boolean;
     } = {},
   ) {
     if (
@@ -7936,12 +7940,17 @@ export function issueRoutes(
       return false;
     }
 
-    if (
-      issue.status === "blocked" &&
-      options.leavingBlockedToCancelledForAssignee !== true
-    ) {
+    if (issue.status === "blocked") {
       const readiness = await svc.getDependencyReadiness(issue.id);
-      if (readiness.unresolvedBlockerCount > 0) {
+      // Fork: a cancellation resumes nothing, so an open blocker does not refuse it. An execution recovery hold does.
+      const hold = readiness.unresolvedBlockerCount > 0 && options.cancelsBlocked
+        ? await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true })
+        : null;
+      if (hold?.recoveryActionId) {
+        res.status(409).json(recoveryHoldRefusal(issue.id, hold));
+        return false;
+      }
+      if (readiness.unresolvedBlockerCount > 0 && !options.cancelsBlocked) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -17156,17 +17165,16 @@ export function issueRoutes(
         }))
       )
         return;
-      // Cancelling a blocked task is not a follow-up. Only its assigned agent
-      // may cancel it past the unresolved-blocker resume gate; every other
-      // agent keeps the base refusal. The assignee is rechecked under the task
-      // lock before the write. "done" stays gated: a review stage can turn the
-      // requested done into in_review and wake a reviewer, so it is not an
-      // effective exit from blocked.
-      const agentBlockedCancelAsAssignee =
+      // Fork: cancelling a blocked task is not a follow-up, so an open blocker does not refuse it to an agent that may
+      // change the task (its assignee, the assignee's manager). A call that also names another assignee is refused as
+      // before, and the assignee is read again under the task's lock. "done" stays gated: a review stage can turn it into
+      // in_review and wake a reviewer.
+      const agentCancelsBlocked =
+        req.actor.type === "agent" &&
         isBlocked &&
         updateFields.status === "cancelled" &&
-        req.actor.type === "agent" &&
-        req.actor.agentId === existing.assigneeAgentId;
+        (normalizedAssigneeAgentId === undefined || normalizedAssigneeAgentId === existing.assigneeAgentId) &&
+        (req.body.assigneeUserId === undefined || req.body.assigneeUserId === existing.assigneeUserId);
       const agentStatusTransitionRequiresResumeAuthority =
         req.actor.type === "agent" &&
         typeof updateFields.status === "string" &&
@@ -17228,7 +17236,7 @@ export function issueRoutes(
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
-          leavingBlockedToCancelledForAssignee: agentBlockedCancelAsAssignee,
+          cancelsBlocked: agentCancelsBlocked,
         }))
       ) {
         return;
@@ -18106,12 +18114,8 @@ export function issueRoutes(
         (updateFields.resultSchemaRef !== undefined ||
           updateFields.status === "done" ||
           deferredNativeStageApproval);
-      const needsBlockedCancellationLockGuard =
-        req.actor.type === "agent" &&
-        isBlocked &&
-        updateFields.status === "cancelled";
       const needsLockedIssueHook =
-        needsBlockedCancellationLockGuard ||
+        agentCancelsBlocked ||
         needsAgentResultSchemaLockGuard ||
         rawOutputBody !== undefined ||
         completesTaskOrFinalStage ||
@@ -18148,30 +18152,20 @@ export function issueRoutes(
                   validatedPatchCommentSchemaBlocks: validatedBaseCommentSchemaBlocks,
                 });
                 resolvedLockedOutputBlock = completion.lockedOutputBlock;
-                if (
-                  needsBlockedCancellationLockGuard &&
-                  req.actor.type === "agent" &&
-                  lockedIssue.status === "blocked" &&
-                  (lockedPatch.status ?? lockedIssue.status) === "cancelled"
-                ) {
-                  // Recheck the assignee under the task row lock: a concurrent
-                  // reassignment must not let the former assignee cancel a
-                  // blocked task past the unresolved-blocker gate.
-                  const lockedReadiness = await svc.getDependencyReadiness(
-                    lockedIssue.id,
-                    tx,
-                  );
-                  if (
-                    lockedReadiness.unresolvedBlockerCount > 0 &&
-                    lockedIssue.assigneeAgentId !== req.actor.agentId
-                  ) {
-                    throw conflict(
-                      "Issue follow-up blocked by unresolved blockers",
-                      {
-                        unresolvedBlockerIssueIds:
-                          lockedReadiness.unresolvedBlockerIssueIds,
-                      },
-                    );
+                // Fork: whoever may change the task was decided for the assignee read above. Another one meanwhile, or a new
+                // recovery hold, brings the refusal back.
+                if (agentCancelsBlocked && lockedIssue.status === "blocked" && lockedPatch.status === "cancelled") {
+                  const readiness = await svc.getDependencyReadiness(lockedIssue.id, tx);
+                  if (readiness.unresolvedBlockerCount > 0) {
+                    if (lockedIssue.assigneeAgentId !== existing.assigneeAgentId || lockedIssue.assigneeUserId !== existing.assigneeUserId) {
+                      throw conflict("Issue follow-up blocked by unresolved blockers",
+                        { issueId: lockedIssue.id, unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds });
+                    }
+                    const hold = await getExecutionBlocker(tx as unknown as Db, lockedIssue.companyId, lockedIssue.id, { recoveryHoldOnly: true });
+                    if (hold?.recoveryActionId) {
+                      const refusal = recoveryHoldRefusal(lockedIssue.id, hold);
+                      throw conflict(refusal.error, refusal.details);
+                    }
                   }
                 }
               },

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agentWakeupRequests,
@@ -12,8 +12,10 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
+  issueTreeHolds,
   issues,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -36,6 +38,8 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
   }, 30_000);
 
   afterEach(async () => {
+    await db.delete(issueTreeHolds);
+    await db.delete(issueRecoveryActions);
     await db.delete(issueThreadInteractions);
     await db.delete(issueRelations);
     await db.delete(issueComments);
@@ -185,6 +189,21 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
   });
 
+  it("keeps what the stopped run had recorded", async () => {
+    const f = await seedBlockedTask();
+    await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.blockedIssueId));
+    await db.update(heartbeatRuns).set({ resultJson: { partial: "kept" } }).where(eq(heartbeatRuns.id, f.runId));
+    const [before] = await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1,
+      eventType: "tool.execution.completed", payload: { tool: "read_file", output: "kept" } }).returning();
+    const res = await request(appFor(agentActor(f.companyId, f.agentId, f.runId)))
+      .patch(`/api/issues/${f.blockedIssueId}`).send({ status: "cancelled" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run).toMatchObject({ resultJson: { partial: "kept" } });
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
+    expect(events.find((event) => event.id === before!.id)).toEqual(before);
+  });
+
   it.each(["todo", "in_progress"])(
     "still refuses an agent moving a blocked task to %s while blockers are unresolved",
     async (status) => {
@@ -202,48 +221,121 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
     },
   );
 
-  it("refuses a peer agent cancelling another agent's blocked task with unresolved blockers", async () => {
-    const f = await seedBlockedTask();
-    const peerAgentId = randomUUID();
-    const peerRunId = randomUUID();
-    await db.insert(agents).values({
-      id: peerAgentId,
-      companyId: f.companyId,
-      name: "Peer",
-      role: "engineer",
-      status: "idle",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
-    });
-    await db.insert(heartbeatRuns).values({
-      id: peerRunId,
-      companyId: f.companyId,
-      agentId: peerAgentId,
-      invocationSource: "manual",
-      status: "running",
-      startedAt: new Date(),
-      contextSnapshot: { issueId: f.blockedIssueId },
-    });
+  /** Another agent of the company with a running run. */
+  async function anotherAgent(companyId: string, taskId: string, values: Partial<typeof agents.$inferInsert> = {}) {
+    const agentId = randomUUID(), runId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Another agent", role: "engineer", status: "idle",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {}, ...values });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running",
+      startedAt: new Date(), contextSnapshot: { issueId: taskId } });
+    return agentActor(companyId, agentId, runId);
+  }
 
-    const res = await request(appFor(agentActor(f.companyId, peerAgentId, peerRunId)))
-      .patch(`/api/issues/${f.blockedIssueId}`)
-      .send({ status: "cancelled" });
-
-    expect(res.status, JSON.stringify(res.body)).toBe(409);
-    expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
-
+  async function expectUntouched(f: Awaited<ReturnType<typeof seedBlockedTask>>, assigneeAgentId: string | undefined = f.agentId) {
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.blockedIssueId));
-    expect(issue?.status).toBe("blocked");
-    expect(issue?.assigneeAgentId).toBe(f.agentId);
-    const [interaction] = await db
-      .select()
-      .from(issueThreadInteractions)
-      .where(eq(issueThreadInteractions.id, f.interactionId));
-    expect(interaction?.status).not.toBe("expired");
+    expect(issue).toMatchObject({ status: "blocked", cancelledAt: null, assigneeAgentId, assigneeUserId: null });
+    const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(interaction?.status).toBe("pending");
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+  }
+
+  it("lets the assignee's manager cancel the blocked task in one call", async () => {
+    const f = await seedBlockedTask();
+    const manager = await anotherAgent(f.companyId, f.blockedIssueId, { name: "Lead", role: "manager" });
+    await db.update(agents).set({ reportsTo: manager.agentId }).where(eq(agents.id, f.agentId));
+    const res = await request(appFor(manager)).patch(`/api/issues/${f.blockedIssueId}`).send({ status: "cancelled" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ id: f.blockedIssueId, status: "cancelled", assigneeAgentId: f.agentId });
+    expect((await db.select().from(issues).where(eq(issues.id, f.blockerIssueId)))[0]?.status).toBe("todo");
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
   });
+
+  it("asks who may change the task as for a task without an open blocker", async () => {
+    // Every agent that sees a task may change it, with an open blocker or without one.
+    const f = await seedBlockedTask();
+    const colleague = await anotherAgent(f.companyId, f.blockedIssueId);
+    const cancel = (id: string) => request(appFor(colleague)).patch(`/api/issues/${id}`).send({ status: "cancelled" });
+    await db.insert(issues).values({ companyId: f.companyId, id: randomUUID(), title: "Not blocked", status: "todo", priority: "medium",
+      assigneeAgentId: f.agentId, issueNumber: 3, identifier: "FREE-3" });
+    const [free] = await db.select().from(issues).where(eq(issues.identifier, "FREE-3"));
+    expect((await cancel(free!.id)).status, "without a blocker").toBe(200);
+    // A task that the agent may not see stays closed to it.
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, f.blockedIssueId));
+    const refused = await cancel(f.blockedIssueId);
+    expect([403, 404], JSON.stringify(refused.body)).toContain(refused.status);
+    await expectUntouched(f);
+    await db.update(issues).set({ visibility: "open" }).where(eq(issues.id, f.blockedIssueId));
+    expect((await cancel(f.blockedIssueId)).status, "with a blocker").toBe(200);
+  });
+
+  it("refuses a low-trust agent, a paused task and a recovery hold", async () => {
+    const f = await seedBlockedTask();
+    const cancel = () => request(appFor(agentActor(f.companyId, f.agentId, f.runId)))
+      .patch(`/api/issues/${f.blockedIssueId}`).send({ status: "cancelled" });
+
+    await db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
+      trustBoundary: { mode: "low_trust_review", companyId: f.companyId, rootIssueId: f.blockedIssueId } } } }).where(eq(agents.id, f.agentId));
+    const lowTrust = await cancel();
+    expect(lowTrust.status, "low trust").toBe(403);
+    expect(lowTrust.body.error).toBe("Low-trust actors cannot use this control-plane surface");
+    await expectUntouched(f);
+    await db.update(agents).set({ permissions: {} }).where(eq(agents.id, f.agentId));
+
+    const [pause] = await db.insert(issueTreeHolds).values({ companyId: f.companyId, rootIssueId: f.blockedIssueId, mode: "pause",
+      status: "active", reason: "A person paused this", createdByActorType: "user", createdByUserId: "board" }).returning();
+    const paused = await cancel();
+    expect(paused.status, "paused").toBe(409);
+    expect(paused.body.error).toBe("Issue follow-up blocked by active subtree pause hold");
+    await expectUntouched(f);
+    await db.delete(issueTreeHolds).where(eq(issueTreeHolds.id, pause!.id));
+
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.blockedIssueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: f.runId, status: "active",
+      nextAction: "Inspect the source run.", evidence: { runId: f.runId } }).returning();
+    const held = await cancel();
+    expect(held.status, "recovery hold").toBe(409);
+    expect(held.body).toMatchObject({ details: { recoveryActionId: hold!.id } });
+    await expectUntouched(f);
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+
+    expect((await cancel()).status, "nothing holds it").toBe(200);
+  });
+
+  it("refuses a cancellation that names a new assignee in the same call", async () => {
+    const f = await seedBlockedTask();
+    const manager = await anotherAgent(f.companyId, f.blockedIssueId, { name: "Lead", role: "manager" });
+    await db.update(agents).set({ reportsTo: manager.agentId }).where(eq(agents.id, f.agentId));
+    for (const actor of [manager, agentActor(f.companyId, f.agentId, f.runId)]) {
+      for (const body of [{ assigneeAgentId: manager.agentId }, { assigneeAgentId: null }]) {
+        const res = await request(appFor(actor)).patch(`/api/issues/${f.blockedIssueId}`).send({ status: "cancelled", ...body });
+        expect(res.status, JSON.stringify([body, res.body])).toBe(409);
+        expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+        await expectUntouched(f);
+      }
+    }
+    const same = await request(appFor(manager)).patch(`/api/issues/${f.blockedIssueId}`).send({ status: "cancelled", assigneeAgentId: f.agentId });
+    expect(same.status, JSON.stringify(same.body)).toBe(200);
+  });
+
+  it("refuses the cancellation when the task gets another assignee while it is being decided", async () => {
+    const f = await seedBlockedTask();
+    const next = await anotherAgent(f.companyId, f.blockedIssueId);
+    let sent!: Promise<request.Response>;
+    await db.transaction(async (tx) => {
+      await tx.update(issues).set({ assigneeAgentId: next.agentId }).where(eq(issues.id, f.blockedIssueId));
+      sent = request(appFor(agentActor(f.companyId, f.agentId, f.runId))).patch(`/api/issues/${f.blockedIssueId}`)
+        .send({ status: "cancelled" }).then((res) => res);
+      await vi.waitFor(async () => {
+        const waiting = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+          where wait_event_type = 'Lock' and datname = current_database()`);
+        expect(waiting[0]!.n).toBeGreaterThan(0);
+      }, { timeout: 20_000 });
+    });
+    const res = await sent;
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+    await expectUntouched(f, next.agentId);
+  }, 40_000);
 
   it("still refuses an assigned agent closing a blocked task as done while blockers are unresolved", async () => {
     const f = await seedBlockedTask();
