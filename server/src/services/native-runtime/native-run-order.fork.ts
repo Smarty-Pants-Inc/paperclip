@@ -33,6 +33,15 @@ export function lastWorkedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null>
 }
 
 /**
+ * The order of STARTS, not of saved states: when each run was last claimed. An event that arrives late says nothing about
+ * which start came first. A start that failed before it left a claim record counts from its end; a run that has neither
+ * stands where it was made.
+ */
+export function lastStartedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date> {
+  return sql<Date>`coalesce(${lastClaimAt(run)}, ${run}.finished_at, ${run}.created_at)`;
+}
+
+/**
  * Whether `otherRunId` worked after `runId`. With `ownTurn`, only a turn that `runId` itself delivered counts: a run that
  * has delivered none begins now, after everything that has ended. Compared in SQL: a Date drops the microseconds.
  */
