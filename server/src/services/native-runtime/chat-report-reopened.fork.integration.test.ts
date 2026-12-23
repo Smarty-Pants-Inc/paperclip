@@ -7,8 +7,9 @@ import { afterEach, beforeEach, expect } from "vitest";
 import { authUsers, chatCompletionDeliveries, chatTaskHandoffs, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
+import { ChatCompletionSupersededError, chatCompletionDeliveryService, existingChatCompletionReply } from "../chat-completion-delivery.js";
 import { issueService } from "../issues.js";
+import { FIRST_TURN_QUEUED_INPUT_KEY } from "./first-turn-queued-input.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 
 const HELD = 340_001;
@@ -215,6 +216,27 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     expect((await say()).id).toBe(answer!.id);
     expect((await say()).id).toBe(answer!.id);
     expect(await written(run)).toMatchObject([{ id: answer!.id }, line(`${await name(taskId!)} has`)]);
+  }, 240_000);
+
+  // The question before each reply reads only a few keys of the run. Each of these answers needs one that is easily left out.
+  boxIt("the finished answer isn't refused after its task is opened again, and an old report still is", async () => {
+    const [taskId] = await reported();
+    await during("turn.started", async () => reports().deliver((await due(taskId!)).id), () => reopen(taskId!));
+    const { run } = await ended(), asked = () => existingChatCompletionReply(t.db, run.id, t.issueId);
+    const context = (value: Record<string, unknown>) => t.db.update(heartbeatRuns).set({ contextSnapshot: value }).where(eq(heartbeatRuns.id, run.id));
+    // As it was before the answer was taken for the report.
+    await t.db.update(chatCompletionDeliveries).set({ responseCommentId: null }).where(eq(chatCompletionDeliveries.taskId, taskId!));
+    expect(await asked()).toBeNull();
+    const { chatCompletionUpdates: told, ...before } = run.contextSnapshot!;
+    expect(told).toHaveLength(1);
+    await context(before);
+    await expect(asked(), "a report that its turn never got").rejects.toBeInstanceOf(ChatCompletionSupersededError);
+    // The only task is deleted: the answer stands, unless a person's message joined the turn and gets one of its own.
+    await context(run.contextSnapshot!);
+    await issueService(t.db).remove(taskId!);
+    expect(await asked()).toBeNull();
+    await context({ ...run.contextSnapshot, [FIRST_TURN_QUEUED_INPUT_KEY]: { runId: run.id, commentIds: [randomUUID()] } });
+    await expect(asked(), "a message that joined the turn").rejects.toBeInstanceOf(ChatCompletionSupersededError);
   }, 240_000);
 
   boxIt("a task that is opened again just as its report joins the turn gets its line", async () => {
