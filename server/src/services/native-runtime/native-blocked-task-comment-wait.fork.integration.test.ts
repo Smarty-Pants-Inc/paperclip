@@ -4,15 +4,16 @@
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 // The same holds for an open task that waits for another one, and for a paused task: a comment starts its run there too.
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { ownerWaitLine } from "./owner-wait-line.fork.js";
 
 const WORDS = "Can you look at April as well?";
 
@@ -104,6 +105,32 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await look("a person paused the agent", db => db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId)), []);
     await look("a person paused the task after it was let in", pause, []);
     await look("the pause stood when it was let in", async db => { await pause(db); await context({ treeHoldInteraction: true })(db); }, [second.id]);
+  }, 200_000);
+
+  boxIt("says why it waits, once for each reason, and at the bound why it did not start", async () => {
+    const afterMs = ownerWaitLine.afterMs;
+    ownerWaitLine.afterMs = 0;
+    const { second } = await commentWaits("in_progress", false).finally(() => { ownerWaitLine.afterMs = afterMs; });
+    const look = (minutes: number) => claimNativeSessionResumptions({ db: t.db, runIds: [second.id], runnerInstanceId: "here",
+      now: new Date(Date.now() + minutes * 60_000), deferIneligible: false, onError: error => { throw error; } });
+    const lines = async () => (await t.db.select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, second.id), eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(heartbeatRunEvents.seq))
+      .filter(event => event.payload?.state !== "saving_last_turn").map(event => event.message);
+    const said = () => t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, second.id), eq(heartbeatRunEvents.eventType, "native.runner_connection")));
+    expect(await said()).toHaveLength(1);
+    await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+    for (const minutes of [1, 2, 3]) expect(await look(minutes)).toEqual([]);
+    expect(await lines()).toEqual(["This turn waits: the agent is paused or can't start."]);
+    await t.db.update(agents).set({ status: "idle" }).where(eq(agents.id, t.agentId));
+    await t.db.update(issues).set({ status: "done" }).where(eq(issues.id, t.issueId));
+    for (const minutes of [4, 5]) expect(await look(minutes)).toEqual([]);
+    expect(await look(11)).toEqual([]);
+    expect(await lines()).toEqual(["This turn waits: the agent is paused or can't start.", "This turn waits: the task is not open.",
+      "This turn did not start: the task is not open."]);
+    const [ended] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
+    expect(ended).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+    expect(ended!.error).toContain("the task is not open");
+    expect(ended!.error).not.toContain("did not hand it over");
   }, 200_000);
 
   boxIt("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused", async () => {
