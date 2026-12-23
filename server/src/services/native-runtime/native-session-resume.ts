@@ -946,6 +946,24 @@ export function matchesNativeSessionProviderLevelVariant(
     PI_SESSION_THINKING_LEVELS.some(level => level !== provider.piRpcThinkingLevel && matches({ ...withoutLevel, piRpcThinkingLevel: level }));
 }
 
+/**
+ * Whether a digest made from a whole provider names one that the resume accepts from an earlier run. A digest cannot be read back, so the
+ * models that this conversation's runs recorded are tried in the current provider's place. A match proves that all the rest is the same.
+ */
+export function matchesSavedNativeSessionProvider(
+  provider: SessionProvider,
+  earlierModels: readonly string[],
+  matches: (saved: SessionProvider) => boolean,
+): boolean {
+  if (matches(provider) || matchesNativeSessionProviderLevelVariant(provider, matches)) return true;
+  if (provider.kind !== "pi_rpc") return false;
+  return earlierModels.some(model => {
+    const saved: SessionProvider = { ...provider, model };
+    return nativeSessionProvidersMatchAcrossPiSelections(saved, provider) &&
+      (matches(saved) || matchesNativeSessionProviderLevelVariant(saved, matches));
+  });
+}
+
 function nativeCheckpointWorkspaceScope(
   execution: NativeExecutionInput,
   owningRunId: string,
