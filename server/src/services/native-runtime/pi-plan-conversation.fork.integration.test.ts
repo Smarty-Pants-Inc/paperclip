@@ -189,7 +189,7 @@ child.on('exit', code => process.exit(code ?? 0));
         await db.insert(documents).values({ ...plan, id: documentId, latestBody: "1. Read it.", latestRevisionId: revisionId, latestRevisionNumber: 1 });
         await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: "plan" });
         await db.insert(documentRevisions).values({ ...plan, id: revisionId, documentId, revisionNumber: 1, body: "1. Read it." });
-        const card = await issueThreadInteractionService(db).create({ id: issueId, companyId, projectId, goalId: null }, { kind: "request_confirmation",
+        const card = await issueThreadInteractionService(db).create({ id: issueId, companyId }, { kind: "request_confirmation",
           continuationPolicy: "wake_assignee", sourceRunId: runId, payload: { version: 1, prompt: "Approve this plan?",
             target: { type: "issue_document", issueId, documentId, key: "plan", revisionId, revisionNumber: 1 } } }, { agentId });
         await request(app).post(`/api/issues/${issueId}/interactions/${card.id}/accept`).send({}).expect(200);
