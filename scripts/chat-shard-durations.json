@@ -17,6 +17,7 @@
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
     "server/src/__tests__/chat-channels/github-masked-patches.fork.integration.test.ts": 12656,
+    "server/src/__tests__/chat-channels/github-read-binary-file.fork.integration.test.ts": 13430,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.fork-drain.integration.test.ts": 7758,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
     "server/src/__tests__/chat-channels/github-review-check-retry.fork.integration.test.ts": 35000,
