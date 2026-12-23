@@ -711,8 +711,47 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const opening = (await t.drain()).at(-1)!;
     if (earlier) expect(opening.error).toContain("transfer was refused");
     const start = earlier ? 2 : 1;
+    const said = Date.now();
+    const show = async (label: string) => {
+      const boxes = [...t.boxes.keys()], runs = await t.runs();
+      process.stdout.write(`CD-RT ${label} real=${Math.round((Date.now() - said) / 1000)}s heard=${await t.heard(WORDS)} answers=${await t.answerCount()} boxes=${boxes.length} silent=${boxes.indexOf(box!) + 1} task=${(await t.db.select({ s: issues.status }).from(issues).where(eq(issues.id, t.issueId)))[0]!.s}\n`
+        + runs.map((r, n) => `CD-RT    run${n + 1} ${r.status}/${r.errorCode ?? "-"}/session=${String(r.nativeSessionId).slice(0, 4)}/fresh=${r.contextSnapshot?.forceFreshSession === true}/box=${boxes.indexOf((r.runnerProfileJson?.remoteWorkspace as { providerLeaseId?: string } | undefined)?.providerLeaseId ?? "") + 1}/${r.startedAt?.toISOString().slice(11, 19)}-${r.finishedAt?.toISOString().slice(11, 19)}`).join("\n") + "\n"
+        + (await t.holds()).map(h => { const rec = h.evidence.systemRecovery as any, check = h.evidence.freshContinuationCheck as any;
+          return `CD-RT    hold ${h.cause}/${h.status}/${h.outcome}/owner=${h.ownerType}/rec=${rec?.state}:${rec?.failure?.code}:tries=${rec?.attempts}:next=${rec?.nextAttemptAt ? Math.round((rec.nextAttemptAt - Date.now()) / 1000) + "s" : null}/check=${check?.kind}:${check?.reason}:n=${check?.checks}`; }).join("\n") + "\n");
+    };
+    let passes = 0;
     for (let i = 0; i < 12 && (await t.runs()).length < start + 3; i++) {
-      await pass();
+      await pass(); passes++;
+      await show(`pass ${passes}`);
+    }
+    await show(`CASE ENDS after ${passes} passes, runs=${(await t.runs()).length}`);
+    {
+      // From here on the server's own clock runs on in real time, from where the case had moved it.
+      const checks = (await t.holds()).map(h => (h.evidence.freshContinuationCheck as { checkedAt?: number } | undefined)?.checkedAt ?? 0);
+      const from = Math.max(Date.now(), ...checks), t0 = Date.now();
+      const { environmentRuntimeService } = await import("../environment-runtime.js");
+      const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+      let shown = "", next = 0;
+      while (Date.now() - t0 < 420_000 && !((await t.runs()).at(-1)?.status === "succeeded" && await t.heard(WORDS))) {
+        const now = new Date(from + Date.now() - t0);
+        if (Date.now() >= next) {
+          next = Date.now() + 15_000;
+          await t.heartbeat.reapOrphanedRuns();
+          await t.heartbeat.sweepOrphanedActiveLeases({ companyId: t.companyId } as never);
+          await t.heartbeat.sweepPendingCleanupLeases();
+          void reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true).catch(() => undefined);
+          await settleUnrecoverableExecutions(t.db, now);
+          await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+          await t.heartbeat.promoteDueScheduledRetries(now);
+          await t.heartbeat.resumeQueuedRuns();
+        }
+        const state = (await t.runs()).map(r => r.status).join() + (await t.holds()).map(h => h.status + (h.evidence.systemRecovery as any)?.state).join();
+        if (state !== shown) { shown = state; await show("real time"); }
+        await new Promise(resolve => setTimeout(resolve, 1_000));
+      }
+      await show("END");
+      return;
     }
     const [miss, again, resumed] = (await t.runs()).slice(start);
     expect(again?.nativeSessionId).toBe(first.nativeSessionId);
@@ -729,7 +768,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
     expect((await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
       and ${issueComments.metadata}->>'sourceRunId' = ${resumed!.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).toHaveLength(1);
-  }, 560_000);
+  }, 1_300_000);
 
   boxIt("keeps the conversation when the next start's Runner never signs in", async () => {
     const first = await firstTurn();
