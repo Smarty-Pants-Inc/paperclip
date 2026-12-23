@@ -553,45 +553,59 @@ a save with `remote_workspace_archive_invalid_header`.
 
 Such a save has the full list of the folder, so the list's digest is the one that a
 whole save of the same folder has. A file that the base has with the same bytes at
-the same path is only marked. Everything else is in the save itself. The base is a
-whole save (v1 or v2) of the same workspace. `base_snapshot_id` names it while the
-save is pending, and never another one after that. Migration 0609 refuses a base
-from another workspace, a base that needs a base itself, and the deletion of a base
-that a save which isn't deleted still names.
+the same path is only marked, as long as it has not changed since the base. A file
+that was changed or removed once is carried again, also when it has the same bytes
+as in the base. Everything else is in the save itself. The base is a whole save (v1
+or v2) of the same workspace. `base_snapshot_id` names it while the save is pending,
+and never another one after that. Migration 0609 refuses a base from another
+workspace, a base that needs a base itself, and the deletion of a base that a save
+which isn't deleted still names.
 
-- **When it is read,** the server puts the two together in private scratch as one
-  full archive, checks every file against the list, and hands that to the ordinary
-  restore. At most 16 GiB of expanded files, 15 minutes, and a twentieth of the
-  disk stays free. No Git runs on the server for this.
+- **When it is read,** the server downloads both, puts them together in private
+  scratch as one full archive, checks every file against the list, and hands that to
+  the ordinary restore. Putting them together may take at most 15 minutes, not
+  counting the downloads before it. Before it writes, the server checks the free
+  space once, with the same margin as a restore. That reserves nothing. No Git runs
+  on the server for this.
 - **Before the restored folder is put in place,** the sandbox counts the Git objects
   of each repository again, unreachable ones included. The save recorded the number
   and one digest of all names.
+- **When its files are recovered into another workspace,** the server checks each
+  file against the list, as for every save. It does not count the Git objects there,
+  so a repository among those files can lack one that nothing refers to.
 - **Files** reads one file from the save or the base, and only one that the chosen
   save's own list names. If the base is lost, the save's own files can still be
   opened. The Changed view needs the complete folder. It reports
   `workspace_unavailable` if either part cannot be verified. Its scratch limit
   counts the larger of rebuilding the archive and extracting it, not both at
   once. The stored sizes include the notes, even for a very small folder.
-- **When it is received,** its row must name the base already, and only a later build
-  writes such a row. The server checks that each file is in the save, whole, or is
-  in the base's list and was still taken from the base by the save before it. If
-  that fails, nothing is stored and the save fails by name.
+- **When it is received,** its row must name the base already, and no row of this
+  build does. So the server refuses such an archive from a sandbox that sends it by
+  itself, before it stores anything. A sandbox can only spoil its own save that way.
+  For a row that names its base, the server checks that each file is in the save,
+  whole, or is in the base's list and was still taken from the base by the save
+  before it.
 
 `remote_workspace_snapshot_base_invalid` says that the base is missing, damaged, or
 its key doesn't open. `remote_workspace_snapshot_delta_invalid` says that the save
-itself is damaged or doesn't match. A start that ends with either name is not
-retried, and never starts the task in an empty folder. A storage outage and a full
-disk keep their own names.
+itself is missing, damaged or doesn't match. A start that ends with either name is
+not retried, and never starts the task in an empty folder. A storage outage and a
+full disk keep their own names.
 
-**This build also finishes a save that a later build began.** Such a row is pending
-or uploaded and names a base:
+**This build does not finish a save of a later build.** After a step back, a run can
+have an unfinished save, pending or uploaded, whose row names a base. This build
+leaves that row, its upload and its base as they are. The run's next try saves the
+whole folder in a row of its own, with the next generation, and publishes that. A
+later try finds the newest row. Two limits remain. If the sandbox is gone too, this
+build cannot save that run, although the later build's upload is still in the store.
+And the abandoned operation keeps the base from the cleanup, also once it is closed.
+That is a few rows after a step back, and a build that writes such saves has to retire
+them. A stopped SSH writer still saves once for each boundary, so its unfinished save
+stays the reason to refuse another.
 
-- A sound upload is published, but only while the base can be read.
-- A whole archive makes the save a whole one. The row lets the base go in the
-  transaction that publishes the whole upload, not before.
-- If the base of an uploaded save can't be read, the save fails with
-  `remote_workspace_snapshot_base_invalid`. Its row, its upload and the base stay
-  as they are.
+If the later build had already let the base go, to start the same save over as a
+whole one, this build finishes that row with a whole archive. It never publishes it
+from an upload that needs the base.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
@@ -616,9 +630,10 @@ the check, but a crash can leave it behind.
 
 **A base that a save still names is not up for deletion** (v3). Cleanup asks this
 before it looks for a replacement: at the claim, before the deletion and in a dry
-run. Cleanup cannot verify a save that needs a base yet. It neither deletes such a
-save nor accepts it as a replacement, so once published it stays in the store, and
-its base with it. A build that writes such saves needs a cleanup that can.
+run. Cleanup cannot verify a save that needs a base yet. It neither deletes a
+published one nor accepts it as a replacement, so that save stays in the store, and
+its base with it. An unfinished one is treated like any other unfinished upload. A
+build that writes such saves needs a cleanup that can end them.
 
 The restore runs without a row lock so a new save can publish while it runs.
 The locked checks must then find the same replacement and the same bytes. If

@@ -8,7 +8,11 @@ import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
 import { executionWorkspaces, executionWorkspaceSnapshots as snapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
-import { sandboxedTasks, type LeaveOut } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
+import { baseListPath, captureAgainstBase, sandboxedTasks } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
+import { readCurrentControllerProcessStamp } from "./controller-process-identity.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
+import { OWNABLE_KINDS } from "./recovery/ownership-registry.js";
+import { workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, DELTA_WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 import { createRemoteWorkspaceFiles } from "./remote-workspace-files.js";
@@ -74,15 +78,15 @@ const dropFile = (match: RegExp) => (parts: Parts) => {
 const objectFile = (name: string) => new RegExp(`/objects/${name.slice(0, 2)}/${name.slice(2)}$`);
 
 describe("a save that leaves out what the workspace's last whole save has", () => {
-  const boxes = sandboxedTasks("delta-save-"), { task, save, object, listPath, store, requests, refuse } = boxes;
+  const boxes = sandboxedTasks("delta-save-"), { task, save, object, store, requests, refuse } = boxes;
   let db: typeof boxes.db;
   beforeAll(() => { ({ db } = boxes); });
   const files = () => workspaceFileResourceService(db, undefined, { remoteFiles: createRemoteWorkspaceFiles(db, {
     loadSavedWorkspace: createSavedWorkspaceLoader(db, boxes.storage), openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(db, boxes.storage) }) });
   const rowOf = async (runId: string) => (await db.select().from(snapshots).where(eq(snapshots.sourceRunId, runId)))[0]!;
 
-  /** A task with one whole save: a repository, a large file and a small one. The box keeps the list of that save. */
-  async function wholeSaved(leaveOut: LeaveOut = {}) {
+  /** A task with one whole save: a repository, a large file and a small one. No product code compresses a save yet, so for that the box does. */
+  async function wholeSaved(options: { compress?: boolean } = {}) {
     const work = await task(), run = await work.start(), repo = path.join(run.root, "repo");
     await fs.mkdir(repo); await git(repo, "init", "-q", "-b", "main");
     await fs.writeFile(path.join(repo, "code.ts"), "export const answer = 41;\n".repeat(200));
@@ -90,8 +94,8 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     await fs.writeFile(path.join(run.root, "large.bin"), randomBytes(3 * 1024 * 1024));
     await fs.writeFile(path.join(run.root, "even.log"), "the same line again\n".repeat(100_000));
     await fs.writeFile(path.join(run.root, "small.txt"), "only in the first save\n");
-    const base = await run.save({ leaveOut });
-    expect(await save(base.snapshotId)).toMatchObject({ format: leaveOut.compress ? COMPRESSED_WORKSPACE_ARCHIVE_FORMAT : WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
+    const base = await run.save(options.compress ? { handsOver: archivePath => workspaceArchive({ kind: "capture", cwd: run.root, archivePath, compressFiles: true }) } : {});
+    expect(await save(base.snapshotId)).toMatchObject({ format: options.compress ? COMPRESSED_WORKSPACE_ARCHIVE_FORMAT : WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
     return { ...work, base: base.snapshotId, box: run.providerLeaseId, root: run.root, repo };
   }
   type Work = Awaited<ReturnType<typeof wholeSaved>>;
@@ -106,16 +110,16 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     return { ...work, run, stash, before: await tree(work.root) };
   }
   async function deltaSaved(options: { compress?: boolean; change?: (stash: string) => (parts: Parts) => void } = {}) {
-    const work = await changed(await wholeSaved({ compress: options.compress }));
-    const { snapshotId: delta } = await work.run.save({ leaveOut: options.change ? { change: rewrite(options.change(work.stash)) } : {} });
+    const work = await changed(await wholeSaved(options));
+    const delta = await work.run.saveAgainstBase(options.change ? { change: rewrite(options.change(work.stash)) } : {});
     expect(await save(delta)).toMatchObject({ status: "committed", format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base });
     return { ...work, delta };
   }
   /** The next save of the same box, after one small change. */
-  async function nextSave(work: Work, leaveOut?: LeaveOut) {
+  async function nextSave(work: Work, how: "whole" | "against its base" = "whole") {
     const run = await work.start(work.box);
     await fs.writeFile(path.join(work.root, "turn"), randomUUID());
-    return (await run.save({ leaveOut })).snapshotId;
+    return how === "whole" ? (await run.save()).snapshotId : run.saveAgainstBase();
   }
   /** A start that has to fail. Then the run ends and its box stops, as on the server, and the workspace is free for the next one. */
   async function refusedStart(work: Work) {
@@ -144,66 +148,66 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     expect(await objectNames(repo)).toBe(await objectNames(work.repo));
     expect(await git(repo, "show", `${work.stash}:code.ts`)).toBe("a change that was stashed and dropped");
     expect(await git(repo, "status", "--porcelain")).toBe("");
-    // A box made from such a save holds no list, so its next save is whole.
-    const whole = await next.save({ leaveOut: {} });
-    expect(await save(whole.snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
+    // What this build saves next is whole.
+    expect(await save((await next.save()).snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
   }, 180_000);
 
   it("carries again what was changed or removed once, and is refused if the box takes it from the base", async () => {
-    const work = await wholeSaved(), large = await fs.readFile(path.join(work.root, "large.bin")), size = async (id: string) => (await save(id)).byteSize!;
+    const work = await wholeSaved(), large = await fs.readFile(path.join(work.root, "large.bin")), listPath = baseListPath(work.root);
     const second = await work.start(work.box);
     await fs.rm(path.join(work.root, "large.bin"));
-    expect(await size((await second.save({ leaveOut: {} })).snapshotId)).toBeLessThan(100_000);
-    expect(await fs.readFile(listPath(work.root), "utf8")).not.toContain("large.bin");
+    expect((await save(await second.saveAgainstBase())).byteSize!).toBeLessThan(100_000);
+    expect(await fs.readFile(listPath, "utf8")).not.toContain("large.bin");
     const third = await work.start(work.box);
     await fs.writeFile(path.join(work.root, "large.bin"), large);
-    const again = (await third.save({ leaveOut: {} })).snapshotId;
-    expect(await save(again)).toMatchObject({ format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base });
-    expect(await size(again)).toBeGreaterThan(large.length);
+    const again = await save(await third.saveAgainstBase());
+    expect(again).toMatchObject({ status: "committed", format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base });
+    expect(again.byteSize!).toBeGreaterThan(large.length);
     // The box is the agent's: it can put the removed file back on the list. The server knows better.
-    const fourth = await work.start(work.box), list = JSON.parse(await fs.readFile(listPath(work.root), "utf8")) as { files: unknown[] };
+    const fourth = await work.start(work.box), list = JSON.parse(await fs.readFile(listPath, "utf8")) as { files: unknown[] };
     list.files.push(["large.bin", large.length, createHash("sha256").update(large).digest("hex")]);
-    await fs.writeFile(listPath(work.root), JSON.stringify(list)); await fs.writeFile(path.join(work.root, "turn"), "4");
-    await expect(fourth.save({ leaveOut: {} })).rejects.toThrow(DELTA_INVALID);
-    expect(await save((await fourth.save()).snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, status: "committed" });
-    expect((await fs.readFile(path.join((await work.start()).root, "large.bin"))).equals(large)).toBe(true);
+    await fs.writeFile(listPath, JSON.stringify(list));
+    await expect(fourth.saveAgainstBase()).rejects.toThrow(DELTA_INVALID);
   }, 180_000);
 
   it("is whole when the box holds another save's list", async () => {
-    const work = await wholeSaved(), kept = JSON.parse(await fs.readFile(listPath(work.root), "utf8")) as { files: unknown[] };
-    for (const wrong of [{ ...kept, snapshotId: randomUUID() }, { ...kept, manifestDigest: "0".repeat(64) }]) {
-      const run = await work.start(work.box);
-      await fs.writeFile(listPath(work.root), JSON.stringify(wrong)); await fs.writeFile(path.join(work.root, "turn"), randomUUID());
-      expect(await save((await run.save({ leaveOut: {} })).snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, status: "committed" });
-    }
-    expect((await tree((await work.start()).root))["large.bin"]).toBe((await tree(work.root))["large.bin"]);
-  }, 180_000);
+    const folder = await fs.mkdtemp(path.join(boxes.directory, "list-")), listPath = baseListPath(folder), snapshotId = randomUUID();
+    await fs.writeFile(path.join(folder, "a"), "a");
+    const capture = (base?: { snapshotId: string; manifestDigest: string }) => workspaceArchive({ kind: "capture", cwd: folder,
+      archivePath: path.join(boxes.directory, `${randomUUID()}.pcws`), ...(base ? { base: { ...base, listPath } } : { keepList: { snapshotId, listPath } }) });
+    const { manifestDigest } = await capture();
+    expect((await capture({ snapshotId, manifestDigest })).schema).toBe(DELTA_WORKSPACE_ARCHIVE_FORMAT);
+    expect((await capture({ snapshotId: randomUUID(), manifestDigest })).schema).toBe(WORKSPACE_ARCHIVE_FORMAT);
+    expect((await capture({ snapshotId, manifestDigest: "0".repeat(64) })).schema).toBe(WORKSPACE_ARCHIVE_FORMAT);
+  });
 
-  // The server checks what it receives before it stores anything. The first row is what a sandbox can send to this build
-  // by itself: no save of this build names a base.
-  it.each<[string, RegExp, (stash: string) => { named?: boolean; change?: (parts: Parts) => void; before?: (work: Work) => Promise<void> }]>([
-    ["the save names no base", BASE_INVALID, () => ({ named: false })],
-    ["the archive names another base", DELTA_INVALID, () => ({ change: parts => { (parts.notes.base as Record<string, unknown>).snapshotId = randomUUID(); } })],
-    ["the base is lost", BASE_INVALID, () => ({ before: async work => { await (await object(work.base)).remove(); } })],
-    ["a file is neither in the archive nor in the base", DELTA_INVALID, () => ({ change: parts => { parts.rows[fileAt(parts, /^notes\.md$/).index] = { how: 2, body: Buffer.alloc(0) }; } })],
-    ["a file is shorter than its list says", DELTA_INVALID, () => ({ change: parts => { fileAt(parts, /^notes\.md$/).entry.size! += 1; } })],
-    ["a repository has no count of its Git objects", DELTA_INVALID, stash => ({ change: parts => { dropFile(objectFile(stash))(parts); parts.notes.git = []; } })],
-    ["it expands to more than the server allows", DELTA_INVALID, () => ({ change: parts => { fileAt(parts, /^notes\.md$/).entry.size = 16 * 1024 ** 3 + 1; } })],
-  ])("stores nothing and names the refusal when %s, and the next whole save goes through", async (_, refusal, how) => {
-    const work = await changed(await wholeSaved()), { named, change, before } = how(work.stash);
-    await before?.(work);
-    const written = requests("PUT");
-    await expect(work.run.save({ leaveOut: { named, ...(change ? { change: rewrite(change) } : {}) } })).rejects.toThrow(refusal);
+  it("is refused by name when a sandbox hands it over by itself, before anything is stored", async () => {
+    const work = await changed(await wholeSaved()), base = await save(work.base), written = requests("PUT");
+    await expect(work.run.save({ handsOver: archivePath => captureAgainstBase({ db, storage: boxes.storage, base, folder: work.root, archivePath, snapshotId: randomUUID() }) }))
+      .rejects.toThrow(BASE_INVALID);
     expect(requests("PUT")).toBe(written);
     const refused = await rowOf(work.run.runId);
-    expect(refused).toMatchObject({ status: "pending", objectKey: null, baseSnapshotId: named === false ? null : work.base });
+    expect(refused).toMatchObject({ status: "pending", objectKey: null, baseSnapshotId: null });
     expect(refused.metadata ?? {}).not.toHaveProperty("uploads");
     expect(readRemoteWorkspaceAuthority((await work.workspace()).metadata)).toMatchObject({ dirty: true, snapshotId: work.base });
-    const { snapshotId } = await work.run.save();
-    expect(await save(snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
-    const { root } = await work.start();
-    expect((await tree(root))["notes.md"]).toBe(work.before["notes.md"]);
-    expect(await git(path.join(root, "repo"), "show", `${work.stash}:code.ts`)).toBe("a change that was stashed and dropped");
+  }, 180_000);
+
+  // What the upload checks for a row that names its base. In this build only the test makes such a row.
+  it.each<[string, RegExp, (work: Work & { stash: string }) => (archivePath: string) => Promise<void>]>([
+    ["the archive names another base", DELTA_INVALID, () => rewrite(parts => { (parts.notes.base as Record<string, unknown>).snapshotId = randomUUID(); })],
+    ["the base is lost", BASE_INVALID, work => async () => (await object(work.base)).remove()],
+    ["the base has no key on record", BASE_INVALID, work => async () => { await db.update(snapshots).set({ key: null }).where(eq(snapshots.id, work.base)); }],
+    ["a file is neither in the archive nor in the base", DELTA_INVALID, () => rewrite(parts => { parts.rows[fileAt(parts, /^notes\.md$/).index] = { how: 2, body: Buffer.alloc(0) }; })],
+    ["a file is shorter than its list says", DELTA_INVALID, () => rewrite(parts => { fileAt(parts, /^notes\.md$/).entry.size! += 1; })],
+    ["a repository has no count of its Git objects", DELTA_INVALID, work => rewrite(parts => { dropFile(objectFile(work.stash))(parts); parts.notes.git = []; })],
+    ["it expands to more than the server allows", /^remote_workspace_snapshot_expanded_too_large$/, () => rewrite(parts => { fileAt(parts, /^notes\.md$/).entry.size = 32 * 1024 ** 3; })],
+  ])("stores nothing and names the refusal when %s", async (_, refusal, change) => {
+    const work = await changed(await wholeSaved()), written = requests("PUT");
+    await expect(work.run.saveAgainstBase({ change: change(work) })).rejects.toThrow(refusal);
+    expect(requests("PUT")).toBe(written);
+    const refused = await rowOf(work.run.runId);
+    expect(refused).toMatchObject({ status: "pending", objectKey: null, baseSnapshotId: work.base });
+    expect(refused.metadata ?? {}).not.toHaveProperty("uploads");
   }, 180_000);
 
   it("refuses the start when one dropped stash is missing from the save", async () => {
@@ -231,11 +235,15 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     const outage = await refusedStart(work);
     expect(outage.message).not.toContain("invalid"); expect(outage.retryable).toBe(true);
     store.beforeGet = undefined;
+    // The save's own object. A save that is refused for its base is named after the base, so the base is good here.
     const own = await object(work.delta), whole = await own.read();
-    await own.write(flip(whole, -40)); boxes.restart();
-    const broken = await refusedStart(work);
-    expect(broken.message).toBe("remote_workspace_restore_failed: step=snapshot_download; remote_workspace_snapshot_delta_invalid");
-    await own.write(whole);
+    for (const spoil of [() => own.write(flip(whole, -40)), () => own.write(whole.subarray(0, -1)), () => own.remove()]) {
+      await spoil(); boxes.restart();
+      const broken = await refusedStart(work);
+      expect(broken.message).toBe("remote_workspace_restore_failed: step=snapshot_download; remote_workspace_snapshot_delta_invalid");
+      expect(broken.retryable).toBe(false);
+      await own.write(whole);
+    }
     expect(await fs.readFile(path.join((await work.start()).root, "notes.md"), "utf8")).toContain("new here");
   }, 300_000);
 
@@ -288,9 +296,9 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     const work = await task(), first = await work.start();
     await git(first.root, "init", "-q", "-b", "main");
     await fs.writeFile(path.join(first.root, "a"), randomBytes(2 * 1024 * 1024));
-    const base = (await first.save({ leaveOut: {} })).snapshotId, second = await work.start(first.providerLeaseId);
+    const base = (await first.save()).snapshotId, second = await work.start(first.providerLeaseId);
     await fs.writeFile(path.join(second.root, "b"), "b");
-    const { snapshotId } = await second.save({ leaveOut: {} });
+    const snapshotId = await second.saveAgainstBase();
     expect((await save(snapshotId)).format).toBe(DELTA_WORKSPACE_ARCHIVE_FORMAT);
     return { ...work, base, snapshotId };
   }
@@ -310,37 +318,44 @@ describe("a save that leaves out what the workspace's last whole save has", () =
 
   it("shows a folder that is smaller than the save's own notes", async () => {
     const work = await task(), first = await work.start();
-    await fs.writeFile(path.join(first.root, "a"), "a"); await first.save({ leaveOut: {} });
+    await fs.writeFile(path.join(first.root, "a"), "a"); await first.save();
     const second = await work.start(first.providerLeaseId);
     await fs.writeFile(path.join(first.root, "b"), "b");
-    const { snapshotId } = await second.save({ leaveOut: {} }), saved = await save(snapshotId);
+    const snapshotId = await second.saveAgainstBase(), saved = await save(snapshotId);
     expect(saved.format).toBe(DELTA_WORKSPACE_ARCHIVE_FORMAT);
     const loaded = await createSavedWorkspaceLoader(db, boxes.storage)({ companyId: work.companyId, workspaceId: saved.executionWorkspaceId, snapshotId });
     try { expect(await tree(loaded.root)).toEqual(await tree(first.root)); } finally { await loaded.cleanup(); }
   }, 120_000);
 
-  it.each(["lost base", "damaged save"])("reports workspace_unavailable in Files Changed for a %s", async damage => {
-    const work = await smallDelta();
+  it.each<[string, RegExp, boolean, (work: { base: string; snapshotId: string }) => Promise<unknown>]>([
+    ["the base is lost", BASE_INVALID, true, async work => (await object(work.base)).remove()],
+    ["the base has no key on record", BASE_INVALID, true, work => db.update(snapshots).set({ key: null }).where(eq(snapshots.id, work.base))],
     // The last byte of a body, not of the list: only a full read can detect this.
-    if (damage === "lost base") await (await object(work.base)).remove();
-    else { const own = await object(work.snapshotId); await own.write(flip(await own.read(), -17)); }
-    expect(await files().list(work.issueId, { workspace: "execution", mode: "changed" })).toMatchObject({ state: "unavailable", unavailableReason: "workspace_unavailable", items: [] });
-    expect(await files().list(work.issueId, { workspace: "execution", mode: "all" })).toMatchObject({ state: "available" });
+    ["the last file in the save is damaged", DELTA_INVALID, true, async work => { const own = await object(work.snapshotId); await own.write(flip(await own.read(), -17)); }],
+    ["the save's own list is damaged", DELTA_INVALID, false, async work => { const own = await object(work.snapshotId); await own.write(flip(await own.read(), 100)); }],
+    ["the save's own object is lost", DELTA_INVALID, false, async work => (await object(work.snapshotId)).remove()],
+  ])("names it and reports workspace_unavailable in Files when %s", async (_, named, listed, spoil) => {
+    const work = await smallDelta(), ref = { companyId: work.companyId, workspaceId: (await work.workspace()).id, snapshotId: work.snapshotId };
+    await spoil(work);
+    await expect(createSavedWorkspaceLoader(db, boxes.storage)(ref)).rejects.toThrow(named);
+    const list = (mode: "changed" | "all") => files().list(work.issueId, { workspace: "execution", mode });
+    if (listed) {
+      expect(await list("changed")).toMatchObject({ state: "unavailable", unavailableReason: "workspace_unavailable", items: [] });
+      expect(await list("all")).toMatchObject({ state: "available" });
+    } else {
+      await expect(createSavedWorkspaceArchiveOpener(db, boxes.storage)(ref)).rejects.toThrow(named);
+      for (const mode of ["changed", "all"] as const) await expect(list(mode)).rejects.toMatchObject({ status: 422, details: { code: "workspace_unavailable" } });
+    }
   }, 120_000);
 
-  it("is reused for an unchanged folder only while its base can be read", async () => {
-    const work = await deltaSaved(), again = await work.start(work.box), written = requests("PUT");
-    // Without its record of the unchanged tree, the box captures the same folder again.
-    const forget = () => fs.rm(path.join(work.root, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
-    await forget();
-    expect(await again.save({ leaveOut: {} })).toMatchObject({ snapshotId: work.delta, unchanged: true });
-    expect(await rowOf(again.runId)).toMatchObject({ status: "deleted", baseSnapshotId: work.base });
-    expect(requests("PUT")).toBe(written);
-    const last = await work.start(work.box);
-    await (await object(work.base)).remove(); await forget();
-    await expect(last.save({ leaveOut: {} })).rejects.toThrow(BASE_INVALID);
-    const { snapshotId } = await last.save();
-    expect(await save(snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
+  it("is followed by a whole save when nothing has changed since", async () => {
+    const work = await deltaSaved(), again = await work.start(work.box);
+    const { snapshotId } = await again.save();
+    expect(snapshotId).not.toBe(work.delta);
+    expect(await save(snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, parentSnapshotId: work.delta,
+      manifestDigest: (await save(work.delta)).manifestDigest });
+    // It needs nothing of the two before it.
+    await (await object(work.base)).remove(); await (await object(work.delta)).remove();
     expect((await tree((await work.start()).root))["large.bin"]).toBe(work.before["large.bin"]);
   }, 180_000);
 
@@ -363,26 +378,6 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     const restored = (await work.start()).root;
     expect(await fs.readFile(path.join(restored, "notes.md"), "utf8")).toBe("new here\n".repeat(500));
     expect(await objectNames(path.join(restored, "repo"))).toBe(await objectNames(work.repo));
-  }, 180_000);
-
-  it("retries an interrupted Git inventory instead of blaming the repository", async () => {
-    const work = await deltaSaved(), bin = await fs.mkdtemp(path.join(boxes.directory, "interrupt-"));
-    const original = process.env.PATH!;
-    // Deliver a real signal only to the inventory command. No exit status or Git output is fabricated.
-    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
-case " $* " in *" --batch-all-objects "*) kill -TERM $$;; esac
-PATH=\${PATH#*:}
-exec git "$@"
-`, { mode: 0o755 });
-    try {
-      process.env.PATH = bin + path.delimiter + original;
-      const error = await refusedStart(work);
-      expect(error.message).toContain("step=sandbox_restore");
-      expect(error.message).not.toContain("invalid_git_repository");
-      expect(error.retryable).toBe(true);
-    } finally { process.env.PATH = original; }
-    const restored = await work.start();
-    expect(await git(path.join(restored.root, "repo"), "show", `${work.stash}:code.ts`)).toBe("a change that was stashed and dropped");
   }, 180_000);
 
   it("is recovered into another workspace as the chosen save alone, or left out when its base is lost", async () => {
@@ -418,113 +413,68 @@ exec git "$@"
   }, 180_000);
 
   describe("left unfinished by a later build", () => {
-    /** The later build's save of a changed box, interrupted while its row has this status. */
-    async function interrupted(status: "pending" | "uploaded") {
+    /** The stamp of a server process that is gone: a real one that has ended. */
+    async function endedServer() {
+      const child = exec(process.execPath, ["-e", ""]), { pid } = child.child;
+      await child;
+      return { ...readCurrentControllerProcessStamp(), bootId: randomUUID(), pid: pid!, processStartedAt: null };
+    }
+    const operationOf = async (snapshotId: string) => (await db.select().from(workspaceOperations)
+      .where(eq(workspaceOperations.id, (await save(snapshotId)).sourceOperationId)))[0]!;
+    /** The reconciler's own pass over abandoned saves and their rows. */
+    const reconcile = () => runOwnershipReconciliationPass(db, { state: createOwnershipReportState(),
+      kinds: OWNABLE_KINDS.filter(kind => ["remote_snapshot_save", "remote_snapshot_ledger"].includes(kind.id)) });
+
+    it.each([["reserved", "failed"], ["reserved", "running"], ["uploaded", "failed"], ["uploaded", "running"]] as const)(
+      "stays as it is, and the run saves whole beside it (%s, its operation %s)", async (at, status) => {
       const work = await changed(await wholeSaved());
-      const uploaded = async () => { if ((await rowOf(work.run.runId))?.status === "uploaded") throw new Error("the server went away"); };
-      if (status === "uploaded") await expect(work.run.save({ leaveOut: {}, assertOwned: uploaded })).rejects.toThrow("the server went away");
-      // The store has taken the upload, but its row never says so.
-      else await withoutPublication(() => expect(work.run.save({ leaveOut: {} })).rejects.toThrow());
-      const row = await rowOf(work.run.runId);
-      expect(row).toMatchObject({ status, baseSnapshotId: work.base, metadata: { uploads: [{ format: DELTA_WORKSPACE_ARCHIVE_FORMAT }] } });
-      return { ...work, row, upload: (row.metadata!.uploads as Array<{ objectKey: string }>)[0]!.objectKey };
-    }
-    /** The database takes no upload as published meanwhile. */
-    async function withoutPublication(run: () => Promise<unknown>) {
-      await db.execute(sql`alter table execution_workspace_snapshots add constraint interrupt_upload check (status <> 'uploaded') not valid`);
-      try { await run(); } finally { await db.execute(sql`alter table execution_workspace_snapshots drop constraint interrupt_upload`); }
-    }
-    const inStore = async (work: Work, key: string) => (await boxes.storage.headObject(work.companyId, key)).exists;
-    const startsWith = async (work: Awaited<ReturnType<typeof changed>>) => {
-      const { root } = await work.start(), restored = await tree(root);
-      for (const name of ["notes.md", "large.bin", "even.log", "repo/code.ts"]) expect([name, restored[name]]).toEqual([name, work.before[name]]);
-      expect(await objectNames(path.join(root, "repo"))).toBe(await objectNames(work.repo));
-    };
+      const left = await work.run.saveAgainstBase({ leave: { at, ...(status === "running" ? { owner: await endedServer() } : {}) } });
+      const row = await save(left), operation = await operationOf(left);
+      expect(row).toMatchObject({ status: at === "reserved" ? "pending" : "uploaded", baseSnapshotId: work.base });
+      expect(operation.status).toBe(status);
+      const { snapshotId } = await work.run.save(), published = await save(snapshotId);
+      expect(published).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, parentSnapshotId: work.base, sourceRunId: work.run.runId });
+      expect(published.generation).toBe(row.generation + 1);
+      expect(await save(left)).toEqual(row);
+      expect(await operationOf(left)).toEqual(operation);
+      if (row.objectKey) expect(await (await object(left)).exists()).toBe(true);
 
-    it("is published from its upload, also when the box is gone", async () => {
-      const work = await interrupted("uploaded"), written = requests("PUT"), box = path.dirname(path.dirname(work.root));
-      await fs.rename(box, `${box}.away`);
-      const { snapshotId } = await work.run.save();
-      await fs.rename(`${box}.away`, box);
-      expect(snapshotId).toBe(work.row.id);
-      expect(await save(snapshotId)).toMatchObject({ status: "committed", format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base, objectKey: work.upload });
-      expect(requests("PUT")).toBe(written);
-      await startsWith(work);
-    }, 180_000);
+      // The reconciler closes the abandoned operation. The published save stays the current one, also for a late retry of the same run.
+      await reconcile();
+      expect(await operationOf(left)).toMatchObject({ status: "failed" });
+      if (status === "running") expect((await operationOf(left)).metadata).toMatchObject({ lastFailure: { code: "remote_workspace_save_abandoned" } });
+      expect(await save(left)).toMatchObject({ status: at === "reserved" ? "deleted" : "uploaded", baseSnapshotId: work.base });
+      expect((await work.run.save()).snapshotId).toBe(snapshotId);
+      const current = async () => readRemoteWorkspaceAuthority((await work.workspace()).metadata);
+      expect(await current()).toMatchObject({ snapshotId, dirty: false, writerRunId: null });
+      expect(await save(snapshotId)).toEqual(published);
+      expect(await (await object(work.base)).exists()).toBe(true);
 
-    it("fails by name while its base can't be read, keeps row, upload and base as they are, and is published when the base is back", async () => {
-      const work = await interrupted("uploaded"), base = await object(work.base), good = await base.read(), baseRow = await save(work.base), upload = await object(work.row.id);
-      const sent = await upload.read(), key = (value: typeof baseRow.key) => db.update(snapshots).set({ key: value }).where(eq(snapshots.id, work.base));
-      for (const [spoil, repair] of [[() => base.remove(), () => base.write(good)], [() => base.write(flip(good, -40)), () => base.write(good)],
-        [() => key({ ...baseRow.key!, ciphertext: "AAAA" }), () => key(baseRow.key)], [() => key(null), () => key(baseRow.key)]] as const) {
-        await spoil();
-        const spoiled = await save(work.base), written = requests("PUT", "DELETE");
-        for (let attempt = 0; attempt < 2; attempt++) await expect(work.run.save()).rejects.toThrow(BASE_INVALID);
-        expect(await rowOf(work.run.runId)).toEqual(work.row);
-        expect(await save(work.base)).toEqual(spoiled);
-        expect(requests("PUT", "DELETE")).toBe(written);
-        expect((await upload.read()).equals(sent)).toBe(true);
-        const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, work.row.sourceOperationId));
-        expect(operation).toMatchObject({ status: "failed", metadata: { lastFailure: { code: "remote_workspace_snapshot_base_invalid" } } });
-        expect(readRemoteWorkspaceAuthority((await work.workspace()).metadata)).toMatchObject({ dirty: true, snapshotId: work.base });
-        await repair();
-      }
-      // A store that answers with an error says nothing about the base.
-      store.beforeGet = async read => { if (read === baseRow.objectKey) refuse(); };
-      await expect(work.run.save()).rejects.not.toThrow(/invalid/);
-      store.beforeGet = undefined;
-      const { snapshotId } = await work.run.save();
-      expect(await save(snapshotId)).toMatchObject({ status: "committed", baseSnapshotId: work.base, objectKey: work.upload });
-      await startsWith(work);
-    }, 300_000);
+      // The next run goes on in the same sandbox, and one in a new sandbox gets the same files.
+      const next = await work.start(work.box);
+      expect(next.root).toBe(work.root);
+      expect(await tree(next.root)).toEqual(work.before);
+      expect(await current()).toMatchObject({ snapshotId });
+      await fs.writeFile(path.join(next.root, "notes.md"), "the next run was here\n");
+      const latest = await next.save();
+      expect(await save(latest.snapshotId)).toMatchObject({ status: "committed", parentSnapshotId: snapshotId, baseSnapshotId: null });
+      const restored = await tree((await work.start()).root);
+      for (const name of ["large.bin", "even.log", "repo/code.ts"]) expect([name, restored[name]]).toEqual([name, work.before[name]]);
+      expect(restored["notes.md"]).toBe((await tree(next.root))["notes.md"]);
+    }, 240_000);
 
-    it("is not published on this server's own copy of a base that the store has lost", async () => {
-      const work = await interrupted("uploaded"), base = await object(work.base), good = await base.read(), targetPath = path.join(boxes.directory, `${randomUUID()}.pcws`);
-      const load = () => fs.rm(targetPath, { force: true }).then(async () => loadWorkspaceSnapshotArchive({ storage: boxes.storage, targetPath,
-        reference: (await getWorkspaceSnapshot(db, { companyId: work.companyId, workspaceId: work.row.executionWorkspaceId, snapshotId: work.row.id }))! }));
-      await load(); await base.remove(); await load();
-      await expect(work.run.save()).rejects.toThrow(BASE_INVALID);
-      expect(await rowOf(work.run.runId)).toEqual(work.row);
-      await base.write(good);
-      expect(await save((await work.run.save()).snapshotId)).toMatchObject({ status: "committed", objectKey: work.upload });
-    }, 180_000);
-
-    it.each([["the same folder", false], ["a folder that has changed since", true]] as const)("is whole once a whole archive of %s is stored, whatever was uploaded before", async (_, edited) => {
-      const work = await interrupted("pending");
-      if (edited) { await fs.writeFile(path.join(work.root, "notes.md"), "written after that upload\n"); work.before = await tree(work.root); }
+    it("is finished whole when that build let the base go first, and not from the upload that needs it", async () => {
+      const work = await changed(await wholeSaved()), left = await work.run.saveAgainstBase({ leave: { at: "uploaded" } }), { objectKey: upload } = await save(left);
+      // How a later build starts a save over as a whole one. Its first upload stays listed for the cleanup.
+      await db.update(snapshots).set({ status: "pending", baseSnapshotId: null, format: WORKSPACE_ARCHIVE_FORMAT, objectKey: null, sha256: null, byteSize: null,
+        key: null, manifestDigest: null }).where(eq(snapshots.id, left));
       const { snapshotId } = await work.run.save(), saved = await save(snapshotId);
-      expect(saved).toMatchObject({ id: work.row.id, status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
-      // Nothing holds the base for this save any more. The earlier upload stays listed for the cleanup.
-      expect(saved.metadata).not.toHaveProperty("importedWorkspaceChildren");
-      expect((saved.metadata!.uploads as Array<{ objectKey: string }>).map(upload => upload.objectKey)).toEqual([work.upload, saved.objectKey]);
-      expect(await inStore(work, work.upload)).toBe(true);
+      expect(saved).toMatchObject({ id: left, status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
+      expect((saved.metadata!.uploads as Array<{ objectKey: string }>).map(attempt => attempt.objectKey)).toEqual([upload, saved.objectKey]);
       await (await object(work.base)).remove();
-      await startsWith(work);
-    }, 180_000);
-
-    it("is not published from an upload that needs the base once another server has let the base go", async () => {
-      const work = await changed(await wholeSaved()), { objectKey } = await save(work.base);
-      // This server has read the row and now reads the base's list. Meanwhile a later build starts the save over as a whole one.
-      store.beforeGet = async key => {
-        if (key === objectKey) await db.update(snapshots).set({ baseSnapshotId: null }).where(eq(snapshots.sourceRunId, work.run.runId));
-      };
-      await expect(work.run.save({ leaveOut: {} })).rejects.toThrow(/^remote_workspace_snapshot_publication_changed$/);
-      store.beforeGet = undefined;
-      expect(await rowOf(work.run.runId)).toMatchObject({ status: "pending", baseSnapshotId: null, objectKey: null, format: WORKSPACE_ARCHIVE_FORMAT });
-      expect(await save((await work.run.save()).snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
-      await startsWith(work);
-    }, 180_000);
-
-    it("keeps its base until the whole upload is published", async () => {
-      const work = await interrupted("pending");
-      await withoutPublication(() => expect(work.run.save()).rejects.toThrow());
-      const between = await rowOf(work.run.runId), uploads = between.metadata!.uploads as Array<{ objectKey: string }>;
-      expect(between).toMatchObject({ status: "pending", baseSnapshotId: work.base, metadata: { importedWorkspaceChildren: work.row.metadata!.importedWorkspaceChildren } });
-      expect(uploads.map(upload => upload.objectKey)).toEqual([work.upload, expect.any(String)]);
-      const written = requests("PUT");
-      expect(await save((await work.run.save()).snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, objectKey: uploads[1]!.objectKey });
-      expect(requests("PUT")).toBe(written);
-      await startsWith(work);
+      const { root } = await work.start();
+      expect((await tree(root))["large.bin"]).toBe(work.before["large.bin"]);
+      expect(await objectNames(path.join(root, "repo"))).toBe(await objectNames(work.repo));
     }, 180_000);
   });
 
@@ -547,7 +497,7 @@ exec git "$@"
       .then(() => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId}`));
 
     it.each([true, false])("is not offered to the cleanup in any state of the save that needs it (a newer whole save: %s)", async newer => {
-      const work = await wholeSaved(), first = await nextSave(work, {}), due = new Date(Date.now() + DAY), workspaceId = (await work.workspace()).id;
+      const work = await wholeSaved(), first = await nextSave(work, "against its base"), due = new Date(Date.now() + DAY), workspaceId = (await work.workspace()).id;
       await onlyOf(work);
       // Only the base's own deadline is due. One other save names the base, and there is a newer save that could replace it, or none.
       const { generation } = await save(newer ? await nextSave(work) : first);
@@ -582,8 +532,7 @@ exec git "$@"
 
     it("stays with a replaced save that needs it, which this cleanup neither deletes nor takes as a replacement", async () => {
       const work = await wholeSaved();
-      await fs.rm(listPath(work.root));
-      const older = work.base, base = await nextSave(work, {}), delta = await nextSave(work, {}), content = await tree(work.root);
+      const older = work.base, base = await nextSave(work), delta = await nextSave(work, "against its base"), content = await tree(work.root);
       await onlyOf(work);
       expect([await save(base), await save(delta)]).toMatchObject([{ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null }, { format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: base }]);
       // The one save that is newer than all others needs a base. So it proves nothing, and the older save stays.

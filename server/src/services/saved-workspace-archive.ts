@@ -170,6 +170,11 @@ async function* expandFile(stored: Readable, entry: SavedArchiveEntry, start: nu
  */
 export async function savedWorkspaceExpandedBytes(storage: StorageService, saved: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<number> {
   if (!saved.format) return saved.byteSize;
+  if (saved.format === DELTA_WORKSPACE_ARCHIVE_FORMAT) return unlessDamaged(DELTA_INVALID, saved, () => expandedBytes(storage, saved, signal));
+  return expandedBytes(storage, saved, signal);
+}
+
+async function expandedBytes(storage: StorageService, saved: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<number> {
   const ranges = await openWorkspaceSnapshotRanges({ storage, reference: saved, signal });
   try {
     const expanded = saved.byteSize - ranges.plaintextBytes + await expandedWorkspaceArchiveBytes(ranges.plaintextBytes,
@@ -250,7 +255,7 @@ export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageServic
       eq(executionWorkspaceSnapshots.id, input.snapshotId), eq(executionWorkspaceSnapshots.status, "committed")));
     const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     if (!row || !saved) throw new Error("remote_workspace_snapshot_unavailable");
-    const needsBase = saved.format === DELTA_WORKSPACE_ARCHIVE_FORMAT, opened: Ranges[] = [];
+    const opened: Ranges[] = [];
     const open = async (reference: WorkspaceSnapshotRef) => {
       const ranges = await openWorkspaceSnapshotRanges({ storage, reference, signal: input.signal,
         ...(options.idleTimeoutMs ? { idleTimeoutMs: options.idleTimeoutMs } : {}) });
@@ -259,12 +264,15 @@ export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageServic
     };
     const close = () => { for (const ranges of opened) ranges.close(); };
     try {
-      const ranges = await open(saved), { base: from } = saved;
-      const base = !needsBase || !from ? null : await unlessDamaged(BASE_INVALID, from, async () => {
-        const baseRanges = await open(from);
-        return { ranges: baseRanges, index: await indexOf(from, baseRanges, input.signal) };
-      }).catch((error: unknown) => { if (error instanceof Error && error.message === BASE_INVALID) return null; throw error; });
-      const built = await indexOf(saved, ranges, input.signal, needsBase ? base?.index ?? null : undefined);
+      const part = async (reference: WorkspaceSnapshotRef, base?: ArchiveIndex | null) => {
+        const ranges = await open(reference);
+        return { ranges, index: await indexOf(reference, ranges, input.signal, base) };
+      };
+      const needsBase = saved.format === DELTA_WORKSPACE_ARCHIVE_FORMAT, { base: from } = saved;
+      // Without its base a save's own files still open.
+      const base = !needsBase || !from ? null : await unlessDamaged(BASE_INVALID, from, () => part(from))
+        .catch((error: unknown) => { if (error instanceof Error && error.message === BASE_INVALID) return null; throw error; });
+      const { ranges, index: built } = needsBase ? await unlessDamaged(DELTA_INVALID, saved, () => part(saved, base?.index ?? null)) : await part(saved);
       return {
         snapshotId: saved.id,
         savedAt: row.updatedAt.toISOString(),

@@ -44,8 +44,8 @@ import {
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  BASE_INVALID, baseReadable, beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, isUnresolvableDelta,
-  loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
+  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, isUnresolvableDelta, loadWorkspaceSnapshotArchive,
+  newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { DELTA_WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
@@ -1179,7 +1179,14 @@ export async function saveRemoteWorkspace(input: {
     const [previous] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.companyId, workspace.companyId),
       eq(workspaceOperations.executionWorkspaceId, workspace.id), eq(workspaceOperations.heartbeatRunId, input.runId),
       eq(workspaceOperations.phase, "remote_workspace_snapshot"), sql`${workspaceOperations.metadata}->>'boundary' = ${boundary}`,
-      sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`)).limit(1).for("update");
+      sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`,
+      // Only a later build begins a save that names a base, and this build can't finish one. It leaves that row, its upload
+      // and its base as they are, and saves whole in a row of its own. A stopped writer still saves once for each boundary.
+      input.stoppedWriter ? undefined : sql`not exists (select 1 from execution_workspace_snapshots begun
+        where begun.company_id = ${workspaceOperations.companyId} and begun.execution_workspace_id = ${workspaceOperations.executionWorkspaceId}
+          and begun.source_operation_id = ${workspaceOperations.id} and begun.status in ('pending', 'uploaded') and begun.base_snapshot_id is not null)`,
+    )).orderBy(sql`case when ${workspaceOperations.metadata}->>'generation' ~ '^[0-9]+$'
+      then (${workspaceOperations.metadata}->>'generation')::numeric end desc nulls last`).limit(1).for("update");
     if (previous) {
       if (previous.issueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
       if (object(previous.metadata?.retiredSave).schema === RETIRED_SAVE_SCHEMA) throw new Error("remote_workspace_snapshot_retired");
@@ -1332,8 +1339,6 @@ export async function saveRemoteWorkspace(input: {
     if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
       throw new Error("remote_workspace_repository_missing");
     }
-    // No save of this build needs a base, but it also finishes one that a later build began: only while the base can be read.
-    if (!unchanged && !await baseReadable(storage, saved)) throw new Error(BASE_INVALID);
     // A stopped writer's second check is the last step before publication.
     if (input.stoppedWriter) {
       await input.stoppedWriter.assertQuiet();

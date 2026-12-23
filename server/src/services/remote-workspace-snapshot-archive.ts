@@ -72,8 +72,6 @@ export async function workspaceArchive(input: {
   basePath?: string;
   baseListPath?: string;
   outputPath?: string;
-  /** Rebuild only: the most that all files may hold when they are expanded. */
-  maxExpandedBytes?: number;
   /** Restore only: count each repository's objects again, if the archive says how many there were. This runs Git. */
   countGitObjects?: boolean;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2" | "paperclip.remote-workspace-archive.v3"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
@@ -1145,7 +1143,6 @@ export async function workspaceArchive(input: {
     try {
       const named = delta.notes?.base;
       if (!named || named.snapshotId !== input.baseSnapshotId) throw new Error("remote_workspace_snapshot_delta_invalid");
-      if (input.maxExpandedBytes !== undefined && delta.bodySize > input.maxExpandedBytes) fail("too_large_to_expand");
       if (input.basePath) base = await openArchive(input.basePath, "r", named.manifestDigest).catch(blame("base"));
       if (base?.notes?.base) throw new Error("remote_workspace_snapshot_base_invalid");
       const baseEntries = base ? base.manifest.entries
@@ -1382,13 +1379,13 @@ export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targ
 
 /** Writes the full archive of one that needs a base. Everything is checked against the list before the file counts as written. */
 export function rebuildRemoteWorkspaceArchive(input: { archivePath: string; basePath: string; outputPath: string; expectedManifestDigest: string;
-  baseSnapshotId: string; maxExpandedBytes: number; signal?: AbortSignal }) {
+  baseSnapshotId: string; signal?: AbortSignal }) {
   return runArchiveWorker({ ...input, kind: "rebuild" });
 }
 
 /** Checks an archive that needs a base when it is received: each file is in it, whole, or in the base's list. Writes nothing. */
 export function checkRemoteWorkspaceDelta(input: { archivePath: string; baseListPath: string; expectedManifestDigest: string;
-  baseSnapshotId: string; stillFromBase?: ReadonlySet<string>; maxExpandedBytes: number; signal?: AbortSignal }) {
+  baseSnapshotId: string; stillFromBase?: ReadonlySet<string>; signal?: AbortSignal }) {
   return runArchiveWorker({ ...input, kind: "rebuild" });
 }
 
