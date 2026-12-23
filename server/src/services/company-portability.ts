@@ -83,6 +83,7 @@ import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
+import { ENVIRONMENT_LEASES_READ_DROPPED_WARNING, ENVIRONMENT_LEASES_READ_PERMISSION } from "./environment-leases-grant-scope.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -2364,9 +2365,10 @@ function stripEmptyValues(value: unknown, opts?: { preserveEmptyStrings?: boolea
   if (isPlainRecord(value)) {
     const next: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
-      // An inbox:read grant's null scope is the explicit "every member" and is refused when absent on
-      // import, so it must survive the export's empty-value stripping.
-      if (key === "scope" && entry === null && value.permissionKey === INBOX_READ_PERMISSION) {
+      // An inbox:read or environment_leases:read grant's null scope is the explicit unscoped form and is
+      // refused when absent on import, so it must survive the export's empty-value stripping.
+      if (key === "scope" && entry === null
+        && (value.permissionKey === INBOX_READ_PERMISSION || value.permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION)) {
         next[key] = null;
         continue;
       }
@@ -3591,6 +3593,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       if (!stillThere) warn(`The inbox:read grant of re-activated agent ${agentId} was removed: ${INBOX_READ_DROPPED_WARNING}`);
     }
     for (const grant of permissionGrants) {
+      // Packages never carry environment_leases:read; importedGrants drops it already.
+      if (grant.permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION) continue;
       await access.setPrincipalPermission(
         companyId,
         "agent",
@@ -3994,8 +3998,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const grants = permissionGrantsByAgentId.get(row.principalId) ?? [];
       grants.push({
         permissionKey: row.permissionKey as PermissionKey,
-        // inbox:read keeps its stored scope exactly: coercing an unreadable one to null would export a widened grant.
-        scope: row.permissionKey === INBOX_READ_PERMISSION
+        // inbox:read and environment_leases:read keep their stored scope exactly: coercing an unreadable one
+        // to null would export a widened grant.
+        scope: row.permissionKey === INBOX_READ_PERMISSION || row.permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION
           ? row.scope as Record<string, unknown> | null
           : isPlainRecord(row.scope) ? row.scope : null,
       });
@@ -5364,6 +5369,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             entityType: "agent",
             entityId: agent.id,
             details: { reason: "packages_never_carry_inbox_read", slug: manifestAgent.slug ?? null },
+          });
+          continue;
+        }
+        if (grant.permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION) {
+          warnings.push(`Dropped the environment_leases:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${ENVIRONMENT_LEASES_READ_DROPPED_WARNING}`);
+          await logActivity(db, {
+            companyId,
+            actorType: actorAgentId ? "agent" : "user",
+            actorId: actorAgentId ?? actorUserId ?? "system",
+            agentId: actorAgentId ?? null,
+            action: "company.import_environment_leases_read_grant_dropped",
+            entityType: "agent",
+            entityId: agent.id,
+            details: { reason: "packages_never_carry_environment_leases_read", slug: manifestAgent.slug ?? null },
           });
           continue;
         }

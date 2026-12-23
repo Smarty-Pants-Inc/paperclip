@@ -1271,6 +1271,10 @@ export const PERMISSION_KEYS = [
   // Fork: read (never change) another person's Mine inbox. Granted as data, never by default; only a
   // board user grants it. Unscoped (every member) or exactly { userId }; see inbox-read-grant-scope.ts.
   "inbox:read",
+  // Fork: read (never change) environment lease rows for the agent's own company. Granted as data,
+  // never by default; only a board user with users:manage_permissions grants it, unscoped, to one
+  // named agent. See environment-leases-grant-scope.ts.
+  "environment_leases:read",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",

@@ -1,5 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { INBOX_READ_DROPPED_WARNING, retireInboxReadWhenRestrictionLifted, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
+import { ENVIRONMENT_LEASES_READ_DROPPED_WARNING, ENVIRONMENT_LEASES_READ_PERMISSION, stripEnvironmentLeasesReadFromDefaults } from "./environment-leases-grant-scope.js";
 import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { PluginHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
@@ -3339,13 +3340,19 @@ export function buildHostServices(
           : null;
         const allowedJoinTypes = params.allowedJoinTypes ?? "both";
         const humanRole = allowedJoinTypes === "agent" ? null : params.humanRole ?? "operator";
-        // Fork: an invitation never carries inbox:read, plugin-made ones included.
+        // Fork: an invitation never carries inbox:read or environment_leases:read, plugin-made ones included.
         const strippedDefaults = stripInboxReadFromDefaults(params.defaultsPayload ?? null);
+        const environmentLeasesStrippedDefaults = stripEnvironmentLeasesReadFromDefaults(strippedDefaults.defaults);
+        const inviteDefaults = environmentLeasesStrippedDefaults.defaults;
+        const inviteWarnings = [
+          ...(strippedDefaults.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
+          ...(environmentLeasesStrippedDefaults.dropped ? [ENVIRONMENT_LEASES_READ_DROPPED_WARNING] : []),
+        ];
         const insertValues = {
           companyId,
           inviteType: "company_join" as const,
           allowedJoinTypes,
-          defaultsPayload: mergeInviteDefaults(strippedDefaults.defaults, normalizedAgentMessage, humanRole),
+          defaultsPayload: mergeInviteDefaults(inviteDefaults, normalizedAgentMessage, humanRole),
           expiresAt: new Date(Date.now() + COMPANY_INVITE_TTL_MS),
           invitedByUserId: null,
         };
@@ -3379,9 +3386,10 @@ export function buildHostServices(
             expiresAt: created.expiresAt.toISOString(),
             hasAgentMessage: Boolean(normalizedAgentMessage),
             ...(strippedDefaults.dropped ? { inboxReadDropped: true } : {}),
+            ...(environmentLeasesStrippedDefaults.dropped ? { environmentLeasesReadDropped: true } : {}),
           },
         });
-        return { ...redactInvite(created), token, ...(strippedDefaults.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {}) };
+        return { ...redactInvite(created), token, ...(inviteWarnings.length > 0 ? { warnings: inviteWarnings } : {}) };
       },
       async revokeInvite(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -3438,9 +3446,12 @@ export function buildHostServices(
           const membership = await access.getMembership(companyId, params.principalType as PrincipalType, params.principalId);
           if (!membership) throw new Error("Principal is not a member of this company");
         }
-        // Reading other people's inboxes is a person's grant decision; a plugin never makes it.
+        // Reading other people's inboxes or environment leases is a person's grant decision; a plugin never makes it.
         if (params.grants.some((grant) => grant.permissionKey === "inbox:read")) {
           throw new Error("A plugin cannot set the inbox:read permission; a board user grants it");
+        }
+        if (params.grants.some((grant) => grant.permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION)) {
+          throw new Error("A plugin cannot set the environment_leases:read permission; a board user grants it");
         }
         await access.setPrincipalGrants(
           companyId,

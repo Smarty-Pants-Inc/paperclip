@@ -110,6 +110,7 @@ import {
 } from "../services/company-member-roles.js";
 import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
 import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
+import { ENVIRONMENT_LEASES_READ_DROPPED_WARNING, stripEnvironmentLeasesReadFromDefaults } from "../services/environment-leases-grant-scope.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -3233,10 +3234,16 @@ export function accessRoutes(
         }
       }
     }
-    // Fork: an invitation never carries inbox:read, whoever creates it; one duplicate key would fail after
-    // the hire, so it is refused here too.
+    // Fork: an invitation never carries inbox:read or environment_leases:read, whoever creates it; one
+    // duplicate key would fail after the hire, so it is refused here too.
     assertNoDuplicateInviteGrantKeys(input.defaultsPayload);
     const stripped = stripInboxReadFromDefaults(input.defaultsPayload ?? null);
+    const environmentLeasesStripped = stripEnvironmentLeasesReadFromDefaults(stripped.defaults);
+    const inviteDefaults = environmentLeasesStripped.defaults;
+    const inviteWarnings = [
+      ...(stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
+      ...(environmentLeasesStripped.dropped ? [ENVIRONMENT_LEASES_READ_DROPPED_WARNING] : []),
+    ];
     if (stripped.dropped) {
       await logActivity(db, {
         companyId: input.companyId,
@@ -3248,12 +3255,23 @@ export function accessRoutes(
         details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "create" },
       });
     }
+    if (environmentLeasesStripped.dropped) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: input.req.actor.type === "agent" ? "agent" : "user",
+        actorId: input.req.actor.type === "agent" ? input.req.actor.agentId ?? "unknown-agent" : input.req.actor.userId ?? "board",
+        action: "invite.environment_leases_read_grant_dropped",
+        entityType: "company",
+        entityId: input.companyId,
+        details: { reason: "invitation_defaults_never_carry_environment_leases_read", stage: "create" },
+      });
+    }
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
       defaultsPayload: mergeInviteDefaults(
-        stripped.defaults,
+        inviteDefaults,
         normalizedAgentMessage,
         effectiveHumanRole,
       ),
@@ -3291,7 +3309,7 @@ export function accessRoutes(
       token,
       created,
       normalizedAgentMessage,
-      warnings: stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : [],
+      warnings: inviteWarnings,
     };
   }
 
@@ -4402,9 +4420,14 @@ export function accessRoutes(
       let createdAgentId: string | null = existing.createdAgentId ?? null;
       // Fork: settle the invite's grants before anything is written. A duplicate permission key would meet
       // the unique grant key only after the hire and membership commit, so it is refused now (422); and an
-      // invite never confers inbox:read: dropped, logged, and said in the answer.
+      // invite never confers inbox:read or environment_leases:read: dropped, logged, and said in the answer.
       assertNoDuplicateInviteGrantKeys(invite.defaultsPayload as Record<string, unknown> | null);
       const inviteStripped = stripInboxReadFromDefaults(invite.defaultsPayload as Record<string, unknown> | null);
+      const environmentLeasesStripped = stripEnvironmentLeasesReadFromDefaults(inviteStripped.defaults);
+      const inviteWarnings = [
+        ...(inviteStripped.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
+        ...(environmentLeasesStripped.dropped ? [ENVIRONMENT_LEASES_READ_DROPPED_WARNING] : []),
+      ];
       if (existing.requestType === "human") {
         if (!existing.requestingUserId)
           throw conflict("Join request missing user identity");
@@ -4493,7 +4516,7 @@ export function accessRoutes(
           "member",
           "active"
         );
-        const grants = agentJoinGrantsFromDefaults(inviteStripped.defaults, hiredAgentId);
+        const grants = agentJoinGrantsFromDefaults(environmentLeasesStripped.defaults, hiredAgentId);
         await access.setPrincipalGrants(
           companyId,
           "agent",
@@ -4510,6 +4533,17 @@ export function accessRoutes(
             entityType: "agent",
             entityId: hiredAgentId,
             details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
+          });
+        }
+        if (environmentLeasesStripped.dropped) {
+          await logActivity(db, {
+            companyId,
+            actorType: req.actor.type === "agent" ? "agent" : "user",
+            actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
+            action: "invite.environment_leases_read_grant_dropped",
+            entityType: "agent",
+            entityId: hiredAgentId,
+            details: { reason: "invitation_defaults_never_carry_environment_leases_read", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
           });
         }
       }
@@ -4550,7 +4584,7 @@ export function accessRoutes(
 
       res.json({
         ...toJoinRequestResponse(approved),
-        ...(inviteStripped.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {})
+        ...(inviteWarnings.length > 0 ? { warnings: inviteWarnings } : {})
       });
     }
   );

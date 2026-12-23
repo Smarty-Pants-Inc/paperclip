@@ -31,6 +31,7 @@ import {
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
+import { assertEnvironmentLeasesReadGrantPrincipals, assertEnvironmentLeasesReadGrantScopes } from "./environment-leases-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -530,11 +531,13 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
   ) {
     await assertInboxReadGrantScopes(db, companyId, grants);
+    assertEnvironmentLeasesReadGrantScopes(grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId)))
         .for("update").then(rows => rows[0] ?? null);
       if (!found) return null;
+      assertEnvironmentLeasesReadGrantPrincipals(found.principalType, grants);
       await assertNoInboxReadWidening(tx as unknown as Db, companyId, found.principalType, found.principalId, grants);
       await tx
         .delete(principalPermissionGrants)
@@ -582,6 +585,7 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
   ) {
     await assertInboxReadGrantScopes(db, companyId, data.grants);
+    assertEnvironmentLeasesReadGrantScopes(data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
@@ -600,6 +604,7 @@ export function accessService(db: Db) {
         .for("update")
         .then((rows) => rows[0] ?? null);
       if (!existing) return null;
+      assertEnvironmentLeasesReadGrantPrincipals(existing.principalType, data.grants);
 
       const nextMembershipRole =
         data.membershipRole !== undefined ? data.membershipRole : existing.membershipRole;
@@ -1086,6 +1091,8 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
   ) {
     await assertInboxReadGrantScopes(db, companyId, grants);
+    assertEnvironmentLeasesReadGrantScopes(grants);
+    assertEnvironmentLeasesReadGrantPrincipals(principalType, grants);
     await db.transaction(async (tx) => {
       await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
       await tx
@@ -1191,6 +1198,8 @@ export function accessService(db: Db) {
     }
 
     await assertInboxReadGrantScopes(db, companyId, [{ permissionKey, scope }]);
+    assertEnvironmentLeasesReadGrantScopes([{ permissionKey, scope }]);
+    assertEnvironmentLeasesReadGrantPrincipals(principalType, [{ permissionKey, scope }]);
     await assertNoInboxReadWidening(db, companyId, principalType, principalId, [{ permissionKey, scope }]);
     await ensureMembership(companyId, principalType, principalId, "member", "active");
 
