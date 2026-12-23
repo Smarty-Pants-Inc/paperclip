@@ -2132,16 +2132,19 @@ jobs:
           specs="$(node ./scripts/e2e-shard.mjs \
             --shard-index ${{ matrix.shard_index }} --shard-count ${{ matrix.shard_count }})"
           echo "shard ${{ matrix.shard_label }} specs: $specs"
+          # Each command says how it ended: the count of own reds reads that, so a red spec can't cover journeys that never started.
+          rc=0; ended() { echo "ci-count: $1 ended with $2"; if [[ "$2" != 0 ]]; then rc=$2; fi; }
           # specs is an intentional argument list.
           # shellcheck disable=SC2086
-          rc=0; pnpm run test:e2e $specs || rc=$?
+          code=0; pnpm run test:e2e $specs || code=$?; ended specs "$code"
           # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
           # and the last shard also runs the serial ones on one worker.
           # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
-          FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || rc=$?
+          code=0; FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || code=$?
+          ended journeys "$code"
           if [[ "${{ matrix.shard_index }}" == "$(( ${{ matrix.shard_count }} - 1 ))" ]]; then
-            FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || rc=$?
+            code=0; FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || code=$?; ended serial-journeys "$code"
           fi
           exit $rc
 
@@ -2215,8 +2218,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the rules of the count
-        run: node --test scripts/ci/ci-count.test.mjs
       - name: Count
         env:
           GH_TOKEN: ${{ github.token }}

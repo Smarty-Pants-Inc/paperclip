@@ -1373,231 +1373,227 @@
  ],
  "intermittent": [
   {
-   "file": "sandbox-callback-bridge-request-commands.fork",
+   "file": "packages/adapter-utils/src/sandbox-callback-bridge-request-commands.fork.integration.test.ts",
    "title": "a read costs a poll and a write",
    "error": "AssertionError: expected [ 'poll', 'write', 'poll', …(#) ] to deeply equal [ 'poll', 'write', 'poll', …(#) ]",
    "since": "2026-12-22",
    "seen": "the cut's own run 51223510889"
   },
   {
-   "file": "issue-agent-participation-candidates-perf.test.ts",
+   "file": "server/src/__tests__/issue-agent-participation-candidates-perf.test.ts",
    "title": "avoids per-issue lateral storms",
    "error": "AssertionError: expected [ …(#) ] to include 'activity_log_company_agent_issue_idx'",
    "since": "2026-12-22",
    "seen": "the cut's own run 51223510889"
   },
   {
-   "file": "settings-change-keeps-conversation.fork",
+   "file": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts",
    "title": "a conversation lost only when the program starts",
    "error": "AssertionError: [\"native_session_recovery_failed: resume_failed\",\"native_session_interrupted\"]: expected 'failed' to be 'succeeded' // Object.is equality",
    "since": "2026-12-22",
    "seen": "the cut's own run 51223510889"
   },
   {
-   "file": "warm-turn-prepare-cache.test.ts",
+   "file": "server/src/__tests__/warm-turn-prepare-cache.test.ts",
    "title": "caches Turn 1 cold prepare",
    "error": "AssertionError: expected # to be less than #",
+   "at": "expect(turn2.elapsedMs).toBeLessThan(150)",
    "since": "2026-12-22",
    "seen": "the cut's own run 51223510889"
   },
   {
-   "file": "heartbeat/recovery.test.ts",
+   "file": "server/src/services/heartbeat/recovery.test.ts",
    "title": "sweeps fresh plugin task pending_cleanup",
    "error": "AssertionError: expected '#' to be '#' // Object.is equality",
+   "at": "expect(retriedIds[0]).toBe(freshId)",
    "since": "2026-12-22",
    "seen": "the cut's own run 51223510889"
   },
   {
-   "file": "native-runner-restart-checkpoint-cost",
+   "file": "server/src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts",
    "title": "keeps checkpoint SQL independent",
    "error": "AssertionError: expected # to be greater than #",
+   "at": "expect(checkpointWrites).toBeGreaterThan(0)",
    "since": "2026-12-22",
    "seen": "the cut's own run 51223510889"
   },
   {
-   "file": "native-ended-run-bridge.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
    "title": "lets the server's stop of the box through at its first try, and the waiting message starts",
    "error": "AssertionError: expected [ 'failed', +# ] to deeply equal [ 'succeeded', # ]",
    "since": "2026-12-23",
    "seen": "#3764, #3776, #3760"
   },
   {
-   "file": "retry-after-failed-setup.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
    "title": "the server's own next run answers in a new conversation when the unsaved folder stays behi",
    "error": "AssertionError: expected '#' not to be '#' // Object.is equality",
+   "at": "expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id)",
    "since": "2026-12-23",
    "seen": "the plain line under load, 1 of 10; #3645, #3760"
   },
   {
-   "file": "saved-tool-result-answer.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
    "title": "holds only a bounded number of 40 large results while the file store is late, and answers ",
-   "error": "AssertionError: expected",
+   "error": "to have a length of # but got",
+   "at": "expect(ran).toHaveLength(count)",
    "since": "2026-12-23",
    "seen": "the plain line, 8 of 8 rounds: the test's own time limit, so the numbers in the error vary; repair is written"
   },
   {
-   "file": "saved-tool-result-answer.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
+   "title": "holds only a bounded number of 40 large results while the file store is late, and answers ",
+   "error": "{ held: #, uploads: # } to deeply equal { held: #, uploads: # }",
+   "at": "expect({ held: held(), uploads: store.upl",
+   "since": "2026-12-23",
+   "seen": "the plain line, 8 of 8 rounds: the test's own time limit, so the numbers in the error vary; repair is written"
+  },
+  {
+   "file": "server/src/services/native-runtime/saved-tool-result-answer.fork.integration.test.ts",
    "title": "saves the results of one company while another company's burst fills its own share",
-   "error": "AssertionError: expected",
+   "error": "{ held: # } to deeply equal { held: # }",
+   "at": "expect({ held: held() }).toEqual({ held:",
    "since": "2026-12-23",
    "seen": "the plain line, 8 of 8 rounds: the test's own time limit, so the numbers in the error vary; repair is written"
   },
   {
-   "file": "sandbox-callback-bridge-request-commands.fork.integration.test.ts",
+   "file": "packages/adapter-utils/src/sandbox-callback-bridge-request-commands.fork.integration.test.ts",
    "title": "one after the other: a write is read once more, by one command, and the queue is empty aft",
    "error": "AssertionError: expected [ 'poll', 'read', 'write', …(#) ] to deeply equal [ 'poll', 'read', 'write', …(#) ]",
    "since": "2026-12-23",
    "seen": "#3790, #3760: the last write is counted late"
   },
   {
-   "file": "channel.integration.test.ts",
+   "file": "server/src/__tests__/photon/channel.integration.test.ts",
    "title": "a lost active-reconnect retirement reply preserves queued Photon admission and idempotent ",
    "error": "Error: Photon receiver is no longer current",
    "since": "2026-12-23",
    "seen": "#3645, #3760"
   },
   {
-   "file": "native-own-call-row-lock.fork.integration.test.ts",
-   "title": "writes nothing for a call whose run was taken over during its read",
-   "error": "Error: Test timed out in #ms.",
-   "since": "2026-12-23",
-   "seen": "30 s limit; #3777 repairs the test"
-  },
-  {
-   "file": "back-after-signout.fork.journey.ts",
+   "file": "tests/e2e/back-after-signout.fork.journey.ts",
    "title": "Back shows a kept page at once to the person who is signed in, and to nobody after a sign-",
    "error": "Error: expect(received).toBe(expected) // Object.is equality",
    "since": "2026-12-23",
    "seen": "#3654, #3790, #3775"
   },
   {
-   "file": "disconnect-resilience.spec.ts",
+   "file": "tests/e2e/disconnect-resilience.spec.ts",
    "title": "a restored title draft cannot overwrite an edit made after its cached base",
    "error": "Error: expect(locator).toHaveAttribute(expected) failed",
    "since": "2026-12-23",
    "seen": "53 runs"
   },
   {
-   "file": "native-warm-idle-close-retry.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
    "title": "a warm owner whose idle close failed",
    "error": "Error: ENOTEMPTY: directory not empty, rmdir '/tmp/pv-Bb#TkR/t/native-restart-runtime-EgnnVy/idle-close-state/#/runner'",
    "since": "2026-12-23",
    "seen": "clean-up of the folder, all cases pass; 9 other runs"
   },
   {
-   "file": "pause-stops-every-run.integration.test.ts",
+   "file": "server/src/__tests__/pause-stops-every-run.integration.test.ts",
    "title": "a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged ",
    "error": "AssertionError: expected undefined to match object { …(#) }",
    "since": "2026-12-23",
    "seen": "68 other runs"
   },
   {
-   "file": "peer-ipc.test.ts",
+   "file": "server/src/services/peer-ipc.test.ts",
    "title": "cancels a live run owned by Peer B (worker) from Peer A (web) in <50ms after persisting du",
    "error": "AssertionError: expected # to be less than #",
+   "at": "expect(abortedAtMs - startedMs).toBeLessThan(50)",
    "since": "2026-12-23",
    "seen": "131 other runs"
   },
   {
-   "file": "heartbeat-startup-fresh-dispatch.fork-split.integration.test.ts",
+   "file": "server/src/__tests__/heartbeat-startup-fresh-dispatch.fork-split.integration.test.ts",
    "title": "claims a new task while another agent's saved messages wait",
    "error": "Error: Maintenance child shutdown timed out: \":#,\"hostname\":\"runnervmee#he\",\"inProgress\":#,\"violations\":#,\"kinds\":{\"wake_request_deferred\":{\"gone\":#,\"alive\":#,\"",
    "since": "2026-12-23",
    "seen": "6 of 6 alone; 23 other runs"
   },
   {
-   "file": "sandbox-callback-bridge-request-commands.fork.integration.test.ts",
+   "file": "packages/adapter-utils/src/sandbox-callback-bridge-request-commands.fork.integration.test.ts",
    "title": "a large request is still read by itself, and arrives whole",
    "error": "AssertionError: expected [ 'poll', 'size', 'read' ] to deeply equal [ 'poll', 'size', 'read', 'write' ]",
    "since": "2026-12-23",
    "seen": "#3790, #3760: the last write is counted late"
   },
   {
-   "file": "missing-server-telemetry-emissions.test.ts",
+   "file": "server/src/__tests__/missing-server-telemetry-emissions.test.ts",
    "title": "returns finalizeNativeRun and projectCommittedRun without awaiting",
    "error": "AssertionError: expected 'timed_out' to be 'returned'",
    "since": "2026-12-23",
    "seen": "#2174, #2499, #3796: a race against 250 ms"
   },
   {
-   "file": "native-tool-call-limit-continuation.fork.integration.test.ts",
+   "file": "server/src/__tests__/native-tool-call-limit-continuation.fork.integration.test.ts",
    "title": "takes the original Board route when the comment misses the cap commit",
    "error": "AssertionError: expected Set{} to deeply equal Set{",
    "since": "2026-12-23",
    "seen": "#3326, #3790 with #3792: green on the same commit (144 of 144)"
   },
   {
-   "file": "budget-policy-write-contention.test.ts",
+   "file": "server/src/__tests__/budget-policy-write-contention.test.ts",
    "title": "saves every policy when several are written for one company at once",
    "error": "AssertionError: expected [ { status: 'rejected'",
    "since": "2026-12-23",
    "seen": "#2344, #2434, #3062, #3790: serialization, 8 tries used up; green on the same commit"
   },
   {
-   "file": "IssueDetail.agentChatPanel.test.tsx",
+   "file": "ui/src/pages/IssueDetail.agentChatPanel.test.tsx",
    "title": "opens the drawer for a saved chat and closes it again",
    "error": "AssertionError: expected '' to contain 'Side panel for",
    "since": "2026-12-23",
    "seen": "51 other runs; #3463: green on the same commit, 6 of 6"
   },
   {
-   "file": "pi-exited-idle-settle.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts",
    "title": "the next turn respects the suspended cut: torn history",
    "error": "NativePredecessorRetirementUnprovenError: The previous run's session on this sandbox could not be retired (runner_state_identity_mismatch: remote_warm_session_u",
    "since": "2026-12-23",
    "seen": "#3774: alone 16 of 16 on the same commit"
   },
   {
-   "file": "chat-final-with-own-card.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/chat-final-with-own-card.fork.integration.test.ts",
    "title": "an answer waiting for its own new run survives a pause",
    "error": "AssertionError: expected +# to be #",
+   "at": "expect(runs.length + waitingWake).toBe(1)",
    "since": "2026-12-23",
    "seen": "the line itself: a pause before the card's run starts (SMA-17649), accepted"
   },
   {
-   "file": "moved-task-first-preparation-edges.fork.integration.test.ts",
+   "file": "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts",
    "title": "H: a start that gave its run to the next server writes no project on it",
    "error": "Error: timed out waiting for the shutdown to hand the run over",
    "since": "2026-12-23",
    "seen": "#3508, #3643, #3525, #3790: under full load only"
   },
   {
-   "file": "pre-turn-busy-upload.fork.integration.test.ts",
-   "title": "file recovery runs first during the wait: upload and other person",
-   "error": "AssertionError: expected '#' not to be '#'",
-   "since": "2026-12-23",
-   "seen": "about 1 in 4 on the line: the second person in the first one's conversation; accepted for build 17, a row for 18"
-  },
-  {
-   "file": "pi-exited-idle-settle.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts",
    "title": "the next turn respects the suspended cut: unconfirmed syncOut",
    "error": "runner_remote_process_identity_unavailable",
    "since": "2026-12-23",
    "seen": "#3796; the file is red under full load in 3 of 9 full runs of Dec 22 and 23, another case each time"
   },
   {
-   "file": "PluginChatTurnEmbeds.test.tsx",
+   "file": "ui/src/components/plugin-chat-embed/PluginChatTurnEmbeds.test.tsx",
    "title": "mounts only the latest turn live with hostInline context after availability check",
    "error": "AssertionError: expected null not to be null",
+   "at": "expect(mountedBrowser).not.toBeNull()",
    "since": "2026-12-23",
    "seen": "#3808 and #3814, neither touches it"
   },
   {
-   "file": "native-distribution-integrity.test.ts",
-   "title": "retains spawned native bytes until the exact child exits",
-   "error": "Error: Test timed out in #ms.",
-   "since": "2026-12-23",
-   "seen": "#3808: 5 s limit on a slow machine"
-  },
-  {
-   "file": "native-warm-handover-capture.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
    "title": "hands over the exact suspended tree: mapped overlap",
    "error": "Error: Timed out waiting for idle capture",
    "since": "2026-12-23",
    "seen": "#3809 (workflow file and scripts only): a time limit under full load"
   },
   {
-   "file": "native-warm-handover-capture.fork.integration.test.ts",
+   "file": "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
    "title": "hands over the exact suspended tree: overlap",
    "error": "AssertionError: expected [ 'warm', 'suspended' ] to deeply equal [ 'warm' ]",
    "since": "2026-12-23",
@@ -1605,5 +1601,9 @@
   }
  ],
  "byDesign": [],
- "jobs": []
+ "jobs": [],
+ "unhandled": [
+  "TypeError: db.select(...).from(...).where(...).orderBy(...).limit(...).as is not a function",
+  "Error: Saved run history requires this company record. Leave or pause the company instead of deleting it."
+ ]
 }
