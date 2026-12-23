@@ -1,8 +1,9 @@
 // Fork fixture: a provider that speaks the app-server protocol over stdio, without network, model or credentials.
-// Usage: node late-accounting.fork.mjs <state file> [finish] [late] [hold] [foreign]. The words describe the first turn:
+// Usage: node late-accounting.fork.mjs <state file> [finish] [late] [hold] [compacts] [foreign]. The words describe the first turn:
 //   finish   it reports its result through paperclip_finish before it ends
 //   late     usage reports keep coming after its turn/completed: 300 at once, then one every 5 ms for 300 ms
 //   hold     it never ends while this process lives; the next process finds it interrupted
+//   compacts it compacts its context twice and tells each of them three times, once more after the next message
 //   foreign  right after its turn/completed another turn starts that nobody asked for
 // Every later turn reports a result and ends without late reports.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -39,7 +40,15 @@ const usage = (turnId) => ({
   },
 });
 
+const compacted = (turnId, compactionId) => ({
+  method: 'thread/compacted',
+  params: { threadId: THREAD, turnId, trigger: 'automatic', compactionId, preTokens: 100 },
+});
+
 function end(turn) {
+  // Anthropic names a compaction by a message, OpenAI by an id of its own.
+  const compactions = inFirst(turn, 'compacts') ? [compacted(turn, 'msg_earlier'), compacted(turn, 'cmp_own')] : [];
+  send(...compactions, ...compactions);
   send(
     {
       method: 'item/completed',
@@ -49,6 +58,7 @@ function end(turn) {
         item: { id: `message-${turn}`, type: 'agentMessage', text: `Answer of ${turn}.` },
       },
     },
+    ...compactions,
     usage(turn),
   );
   if (inFirst(turn, 'hold')) return;

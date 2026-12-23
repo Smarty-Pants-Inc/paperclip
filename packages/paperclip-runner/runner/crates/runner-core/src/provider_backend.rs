@@ -821,6 +821,27 @@ fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
     })
 }
 
+/// Fork: a compaction has one id and gets one event, however often Pi tells of it. A manual one always passes: whoever asked
+/// for it looks for exactly one receipt, and a second must stay visible there.
+fn first_automatic_notice(
+    recorded: &mut VecDeque<String>,
+    event: &NormalizedProviderEvent,
+) -> bool {
+    const KEPT: usize = 256;
+    let id = event.payload["compactionId"].as_str().unwrap_or_default();
+    if event.payload["reason"] == "manual" {
+        return true;
+    }
+    if recorded.iter().any(|known| known == id) {
+        return false;
+    }
+    if recorded.len() == KEPT {
+        recorded.pop_front();
+    }
+    recorded.push_back(id.to_owned());
+    true
+}
+
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -969,7 +990,10 @@ fn normalize_provider_notification(
                 .is_some_and(|id| params["turnId"] == *id);
         if provider == "pi_rpc" && method == "thread/compacted" {
             return Ok(if bound_pi_turn {
-                pi_compaction(params).into_iter().collect()
+                pi_compaction(params)
+                    .filter(|event| first_automatic_notice(&mut state.recorded_compactions, event))
+                    .into_iter()
+                    .collect()
             } else {
                 vec![]
             });
@@ -1590,6 +1614,9 @@ struct CodexProviderState {
     descendant_child_turn_owners: std::collections::BTreeMap<(String, String), String>,
     #[serde(skip)]
     codex_subagents: std::collections::BTreeMap<String, CodexSubagentMetadata>,
+    /// Fork: Pi's automatic compactions that have their event, the newest last. Not saved: a provider ends with its Runner.
+    #[serde(skip)]
+    recorded_compactions: VecDeque<String>,
     #[serde(default)]
     settled_provider_turn_filter: DurableReplayFilter,
     #[serde(default)]
@@ -1702,6 +1729,7 @@ impl CodexProviderState {
             descendant_owner_turns: std::collections::BTreeMap::new(),
             descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
+            recorded_compactions: VecDeque::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,
@@ -9957,6 +9985,7 @@ done
             descendant_owner_turns: std::collections::BTreeMap::new(),
             descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
+            recorded_compactions: VecDeque::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,

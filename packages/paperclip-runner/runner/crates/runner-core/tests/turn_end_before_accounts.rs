@@ -447,3 +447,22 @@ fn a_turn_left_open_without_a_result_is_lost_and_its_conversation_goes_on() {
         runner.shutdown().unwrap();
     }
 }
+
+#[test]
+fn a_compaction_that_pi_tells_again_is_recorded_once() {
+    let conversation = Conversation::new("pi_rpc", &["finish", "compacts"]);
+    let mut runner = conversation.opened();
+    start_turn(&mut runner, 3);
+    let mut events = Vec::new();
+    follow(&mut runner, &mut events, |events| {
+        count(events, "turn.completed") > 0
+    })
+    .unwrap();
+    let recorded = events
+        .iter()
+        .filter(|event| event.event_type == "context.compacted")
+        .map(|event| event.payload["compactionId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(recorded, ["msg_earlier", "cmp_own"]);
+    runner.shutdown().unwrap();
+}
