@@ -101,7 +101,6 @@ import { onboardingGreetingNeeded } from "../onboarding-chat.js";
 import { primaryAgentLinkStopHoldsRun } from "../recovery/onboarding-first-task-wait.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
-import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
