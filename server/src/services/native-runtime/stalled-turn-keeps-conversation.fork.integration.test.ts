@@ -1255,7 +1255,26 @@ child.on('exit', code => process.exit(code ?? 0));
     const provider = processesBelow(runner);
     process.kill(runner, "SIGSTOP");
     try {
-      await t.workers();
+      const stopping = t.workers();
+      // The executor's pre-result failure takes the task, then its coordinator. Hold that first lock
+      // while the watchdog reports an unconfirmed stop: the executor must still be able to finish.
+      let available = false;
+      try {
+        await waitForCondition("the cancelled run released the task", async () =>
+          (await t.read(run)).status === "cancelled" && (await t.issue()).executionRunId !== run, 60_000);
+        await t.db.transaction(async tx => {
+          const [holder] = await tx.select({ pid: sql<number>`pg_backend_pid()` }).from(issues)
+            .where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId))).for("update");
+          await waitForCondition("the stop is waiting for the task", async () => (await t.db.execute(sql`select 1 from pg_stat_activity
+            where datname = current_database() and ${holder!.pid} = any(pg_blocking_pids(pid))
+              and query ilike '%from "issues"%for no key update%'`)).length > 0, 90_000);
+          const [owner] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+            .where(and(eq(nativeRunFinalizations.companyId, t.companyId), eq(nativeRunFinalizations.runId, run)))
+            .for("update", { skipLocked: true });
+          available = owner?.id === run;
+        });
+      } finally { await stopping; }
+      expect(available, "the watchdog must not hold the coordinator while waiting for the task").toBe(true);
       expect(await t.read(run)).toMatchObject({ status: "cancelled", errorCode: "run_stalled", resultJson: { stallTurnStop: { settlement: { settled: false } } } });
       const [hold] = await activeHolds(t);
       expect(hold).toMatchObject({ cause: "stalled_stop_unsettled", ownerType: "board" });

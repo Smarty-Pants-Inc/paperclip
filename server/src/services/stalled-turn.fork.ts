@@ -31,6 +31,7 @@ import type { NativeExecutionInput, PrpEvent, PrpStructuredRunResult } from "../
 import { requestedRunCancellation } from "./run-cancellation.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 import { releaseSteer } from "./steered-wake-release.js";
+import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 /** The task waits with its conversation saved: one message goes on in it. */
 export const STALLED_CONVERSATION_KEPT = "stalled_conversation_kept";
@@ -392,12 +393,14 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     return;
   }
   const unread = await readUnreadSteeredMessages(db, { companyId, runId, issueId });
-  await db.transaction(async tx => {
-    // The coordinator, the task, then the run: the order of the run's own finalization.
-    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
-      eq(nativeRunFinalizations.runId, runId))).for("update");
-    if (!coordinator || coordinator.issueId !== issueId || await stalledRunPeerUntil(tx, companyId, runId) !== null) return;
+  await retryTransientLockContention(() => db.transaction(async tx => {
+    // A frozen Runner's executor can still be recording a pre-result failure: like it, take the task
+    // before the coordinator. A result finalizer takes them in reverse, so never wait for its row
+    // with the task locked. On NOWAIT contention release the task and start the transaction over.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, runId))).for("update", { noWait: true });
+    if (!coordinator || coordinator.issueId !== issueId || await stalledRunPeerUntil(tx, companyId, runId) !== null) return;
     await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runScope(companyId, runId)).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(runScope(companyId, runId));
     const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
@@ -447,7 +450,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     }
     if (Object.keys(released).length) await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} ||
       ${JSON.stringify({ steeredWakeReleases: released })}::jsonb` }).where(runScope(companyId, runId));
-  });
+  }), 5, { shouldRetry: error => postgresErrorCode(error) === "55P03" });
 }
 
 /** The run ended by itself, or by someone else's Stop, before the stall's stop was done. The hold that this stop wrote
