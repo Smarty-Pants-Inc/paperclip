@@ -5112,6 +5112,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return this.options.recoveryPurpose === "stop_cleanup";
   }
 
+  /**
+   * Fork: a person pressed Stop while the provider starts. Until the Runner is connected and takes the word, nothing can end
+   * its start, and it settles its state only once the start is over. The start has its own limit, so this ends in any case.
+   */
+  async startCanBeEnded(): Promise<void> {
+    const until = Date.now() + RESTORING_REOPEN_TIMEOUT_MS;
+    while (Date.now() < until && !this.#closed && this.#failure === null && (this.#handle !== null || this.options.adoptExistingRunner)
+      && this.#core !== null && this.#core.runningStartCommandId() !== null && this.#core.runnerHearsStopDuringStart() !== true) {
+      await new Promise(resolveWait => setTimeout(resolveWait, 25));
+    }
+  }
+
+  /** Fork: a Runner was launched or adopted by this transport. */
+  #runnerTouched = false;
+
+  leftConversationSettled(): boolean {
+    return this.#shutdownSettled || (this.#closeFinished && !this.#runnerTouched && !this.options.adoptExistingRunner);
+  }
+
   runnerExitConfirmed(): boolean {
     return this.#closeFinished && !this.#startupComplete
       && (this.#providerIdentity === null || this.#openingCommandUnanswered())
@@ -7804,7 +7823,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
       refreshBootstrapTicket: () => this.#refreshBootstrapTicket(core),
     });
-    this.#handle = handle;
+    this.#handle = handle; this.#runnerTouched = true;
     this.#watchRunner(handle);
     // A remote launcher returns before runnerd exists; only a local spawn reaches this gap.
     if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
@@ -8908,7 +8927,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             : this.#refreshBootstrapTicket(core),
         });
     if (handle) {
-      this.#handle = handle;
+      this.#handle = handle; this.#runnerTouched = true;
       this.#watchRunner(handle);
       // A remote launcher returns before runnerd exists; only a local spawn reaches this gap.
       if (!this.options.runnerProcessLauncher) crashPoint("runner.process.after_spawn_before_identity");
@@ -11253,7 +11272,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           attempt += 1;
           continue;
         }
-        this.#handle = recoveredHandle;
+        this.#handle = recoveredHandle; this.#runnerTouched = true;
         if (recoveredHandle.restart) restart = recoveredHandle.restart;
         this.#evidence.runnerExited = false;
         this.#evidence.runnerExitCode = null;

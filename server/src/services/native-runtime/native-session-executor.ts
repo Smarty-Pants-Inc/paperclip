@@ -315,6 +315,7 @@ import {
   NativeRunnerClosedBeforeAttachmentError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionCloseUnrecoverableError,
+  ProviderStartStoppedError,
   NativeSessionProtocolIntegrityError,
   completeRetainedNativeSessionCleanup,
   completeTerminatedLocalNativeSessionCleanup,
@@ -14411,7 +14412,7 @@ async function performNativeCancellation(
     startup.executionContext?.abort(new Error("native_session_cancelled"));
     // Fork: Pi's start can wait minutes for the sandbox's disk. One that reattaches a provider that may have worked is
     // cancelled through its session, as before.
-    if (startup.providerWorkMayPrecede !== true) startup.startStop?.abort(new Error("native_session_cancelled"));
+    if (startup.providerWorkMayPrecede !== true) startup.startStop?.abort(new ProviderStartStoppedError());
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
   const execution = retiredRunnerExit ? undefined : nativeSessionStartups.get(runId);
@@ -15087,8 +15088,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     }
     if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && (startup.startStop?.signal.aborted ||
         startup.executionContext?.signal.reason instanceof Error && startup.executionContext.signal.reason.message === "native_session_cancelled")) {
-      // Fork: the Stop ended Pi's start before there was a session, so no turn of this run was ever sent.
-      if (startup.startStop?.signal.aborted && startup.startHandedToDriver && startup.sessionPublished !== true) await recordStartEndedByStop(input.db, input.execution.binding);
+      // Fork: the Stop ended Pi's start before there was a session, so no turn of this run was ever sent. Without the driver's word
+      // that the Runner left its state in order, the next message must not open the conversation from it.
+      const stopped: unknown = startup.startStop?.signal.reason;
+      if (stopped instanceof ProviderStartStoppedError && stopped.conversationSettled && startup.startHandedToDriver && startup.sessionPublished !== true) await recordStartEndedByStop(input.db, input.execution.binding);
       throw new NativeCancellationPendingRecoveryError();
     }
     const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);

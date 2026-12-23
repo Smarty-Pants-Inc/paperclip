@@ -6195,13 +6195,19 @@ export class DurablePrpControlPlane {
    * open. A Runner that does not name `startStopVersion` in its hello is not told, and its start ends by its own limit.
    */
   endRunningStart(): boolean {
+    const commandId = this.runningStartCommandId();
+    if (commandId === null) return false;
+    this.#startStopCommandId = commandId;
+    for (const connection of this.#connections) this.#sendStartStop(connection);
+    return true;
+  }
+
+  /** Fork: the command that starts the provider and has no answer yet; null when there is none. */
+  runningStartCommandId(): string | null {
     const [command] = this.#nextPendingCommand();
     const starts = command?.type === "run.attach" || command?.type === "session.open"
       || command?.type === "runner.drain" && command.payload.providerStartWaitMs !== undefined;
-    if (!command || !starts || command.payload.paperclipNextAuthority !== undefined) return false;
-    this.#startStopCommandId = command.commandId;
-    for (const connection of this.#connections) this.#sendStartStop(connection);
-    return true;
+    return command && starts && command.payload.paperclipNextAuthority === undefined ? command.commandId : null;
   }
 
   #sendStartStop(connection: AuthorityConnection): void {

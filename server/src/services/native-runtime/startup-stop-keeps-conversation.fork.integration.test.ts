@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -22,17 +23,33 @@ import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint
 // is still starting (after the runtime chose the native path, before its executor claims the run), through the board's
 // own Stop route; then a message continues the task. Real heartbeat, queue admission, runnerd, PRP and run completion;
 // the provider command is a proxy around the fake app server that records each thread the Runner opens or resumes.
+/** The way from the Runner to its server, through a port of its own that a test can cut. It is open again at once. */
+async function line(target: string) {
+  const { hostname, port } = new URL(target), open = new Set<Socket>();
+  const server = createServer(runner => {
+    const upstream = connect(Number(port), hostname);
+    for (const [from, to] of [[runner, upstream], [upstream, runner]] as const) {
+      open.add(from);
+      from.pipe(to);
+      from.on("error", () => to.destroy()).on("close", () => { open.delete(from); to.destroy(); });
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  server.unref();
+  return { url: target.replace(`:${port}`, `:${(server.address() as { port: number }).port}`), cut: () => { for (const socket of open) socket.destroy(); } };
+}
+
 describeEmbeddedPostgres("a person's Stop while a run is still starting (fork)", () => {
   const fixture = nativeRestartFixture();
 
-  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm" } = {}) {
+  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; diskWhole?: boolean } = {}) {
     const provider = options.provider ?? "pi_rpc", lifecycle = options.lifecycle ?? "per_turn";
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), hold = join(root, "hold"), held = join(root, "held");
-    const slow = join(root, "slow"), reading = join(root, "reading");
+    const slow = join(root, "slow"), reading = join(root, "reading"), lines: Awaited<ReturnType<typeof line>>[] = [];
     await mkdir(root);
     await writeFile(calls, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -99,13 +116,17 @@ child.on('exit', code => process.exit(code ?? 0));
         const bundle = createRunnerdCodexTransport({
           ...(provider === "pi_rpc" ? { provider: "pi_rpc" as const, piProxyPath: proxy, piRpcModel: model, codexCommand: fakeCodexAppServer }
             : { codexCommand: proxy }),
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [], sandboxDiskRestoring: () => existsSync(slow),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [], sandboxDiskRestoring: () => !options.diskWhole && existsSync(slow),
           stateDirectory: join(root, execution.session.normalizedSessionId!),
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
-          controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
+          controlPlaneRegistration: async authority => {
+            const registration = await registerRunnerPrpAuthority({ companyId, runId, authority }), way = await line(registration.connectUrl);
+            lines.push(way);
+            return { ...registration, connectUrl: way.url };
+          },
         });
         transports.push(bundle);
         return bundle.transport;
@@ -191,7 +212,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, comment, stop, commentThenStopWhileStarting,
       newSessionLine, providerWork, hold: () => writeFile(hold, ""), held: () => existsSync(held),
-      diskIsSlow: () => writeFile(slow, ""), diskIsBack: () => rm(slow), reading: () => existsSync(reading),
+      diskIsSlow: () => writeFile(slow, ""), diskIsBack: () => rm(slow), reading: () => existsSync(reading), cutLine: () => lines.at(-1)!.cut(),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
   type Task = Awaited<ReturnType<typeof task>>;
@@ -313,6 +334,29 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(next.status, next.error ?? "the next run").toBe("succeeded");
       expect(next.sessionIdBefore).toBe(t.first.sessionIdAfter);
       expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
+      expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+      expect(await t.newSessionLine(next.id)).toBe(false);
+    }, 240_000);
+
+  // A Runner whose line breaks while it starts Pi signs in again only after the start, so it can't hear the Stop before.
+  realProcessIt.each(["per_turn", "warm"] as const)(
+    "(f) the line to the Runner breaks while Pi starts, then a person presses Stop: the next message goes on in the same conversation (%s Runner)",
+    async lifecycle => {
+      const t = await task({ lifecycle, diskWhole: true });
+      await t.diskIsSlow();
+      const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+      await waitForCondition("Pi asks for the saved conversation", async () => t.reading(), 60_000);
+      t.cutLine();
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+      const runId = (await t.runs()).find(run => run.id !== t.first.id)!.id, answer = await t.stop(runId, t.avery);
+      await draining;
+      const stopped = (await t.runs()).find(run => run.id === runId)!;
+      expect(["cancelled", "failed"], `${stopped.status}, the Stop was answered with ${answer.status}`).toContain(stopped.status);
+      await t.diskIsBack();
+      await t.comment(t.avery, "Only April, please.");
+      const next = (await t.drain()).at(-1)!;
+      expect(next.id).not.toBe(runId);
+      expect(next.status, next.error ?? "the next run").toBe("succeeded");
       expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
       expect(await t.newSessionLine(next.id)).toBe(false);
     }, 240_000);
