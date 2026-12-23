@@ -102,6 +102,8 @@ let maskingBefore: Promise<void> = Promise.resolve();
  * the reader has left. Answers take turns in the order they came: side by side, many large ones would all be ready late.
  */
 async function maskInTurn<T, R>(rows: readonly T[], signal: AbortSignal | undefined, mask: (part: T[]) => R[]): Promise<R[]> {
+  // The last rows of the running reply, or one answer's reasoning: too little work to wait in line for.
+  if (rows.length <= ROWS_PER_PART) return mask([...rows]);
   const before = maskingBefore;
   let done!: () => void;
   maskingBefore = new Promise((resolve) => { done = resolve; });

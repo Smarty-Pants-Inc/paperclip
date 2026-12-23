@@ -155,4 +155,26 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(masked.runs).toHaveLength(RUNS * ROWS);
     expect(changes, "changes from one answer to another").toBe(RUNS - 1);
   }, 60_000);
+
+  it("does not keep a small answer waiting behind six large ones", async () => {
+    const ready: string[] = [];
+    let small: Promise<void> | undefined, asked = 0, ms = 0;
+    masked.onRow = () => {
+      if (small) return;
+      asked = performance.now();
+      small = fetch(`${origin}/api/heartbeat-runs/${runIds[0]}/events?afterSeq=${ROWS - 10}&limit=${ROWS}`).then(async answer => {
+        expect((await answer.json() as unknown[]).length).toBe(10);
+        ms = Math.round(performance.now() - asked);
+        ready.push("small");
+      });
+    };
+    // The six reads go on at the same moment, so all of them stand in line when the small one comes.
+    const release = await hold("heartbeat_run_events");
+    const large = Promise.all(runIds.map(async (_, run) => { await (await events(run)).text(); ready.push("large"); }));
+    await vi.waitFor(() => expect(eventReads).toBe(RUNS), { timeout: 10_000 }).finally(release);
+    await large;
+    await small;
+    console.log("small behind six large", JSON.stringify({ ready, ms }));
+    expect(ready.indexOf("small"), "large answers that were ready before the small one").toBeLessThan(2);
+  }, 60_000);
 });
