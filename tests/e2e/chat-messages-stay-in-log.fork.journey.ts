@@ -156,6 +156,45 @@ for (const width of [393, 1280]) {
   });
 }
 
+// A look at the queue can take longer than the delivery it was made before. The first message then has its answer from the
+// queue it names, the second one from the queue after that. Neither waits.
+test("answered messages stay in their place when an older look at the queue comes after their answers", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const chat = await json(await request.post(f.chatPath, { data: {} }));
+    const says = async (body: string) => json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body, clientRequestId: crypto.randomUUID() } }));
+    await page.goto(f.route);
+    await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 30_000 });
+    const texts = ["First, the invoice.", "Second, the total."];
+    const places = await watchPlaces(page, texts);
+    // The first turn lasts three seconds. Both messages are sent in it, so the server is asked, not the page.
+    await says(`fixture:${Buffer.from(JSON.stringify({ action: "delayed" })).toString("base64url")}`);
+    await expect.poll(async () => JSON.stringify(await json(await request.get(`/api/issues/${chat.id}/comments`))), { timeout: 60_000, intervals: [50] })
+      .toContain("Turn started before feature disable.");
+    for (const text of texts) await says(text);
+    // What the server says while both wait. The page's next look gets this answer, and gets it late.
+    const older = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    expect(older.entries.map((entry: { comment: { body: string } }) => entry.comment.body)).toEqual(texts);
+    let answer = () => {}, looks = 0;
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(/\/api\/issues\/[^/]+\/queued-comments$/, async route => {
+      if (looks++) return route.continue();
+      await answered;
+      await route.fulfill({ json: older });
+    });
+    await expect(log(page).getByText(/Reply generation \d+: Second, the total\./)).toBeVisible({ timeout: 90_000 });
+    expect(looks, "a look was under way").toBeGreaterThan(0);
+    await page.waitForTimeout(1_000);
+    answer();
+    await page.waitForTimeout(3_000);
+    expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
+    await inOrder(page, texts);
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
 // Between two replies the queue waits for the last run to be settled. The messages are simply next: nothing failed.
 test("no line speaks of a recovery while three messages wait for their turn", async ({ page, request }) => {
   const f = await setup(request);
