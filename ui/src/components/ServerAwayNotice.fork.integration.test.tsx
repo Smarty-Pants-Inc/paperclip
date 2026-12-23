@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createChunkLoadRecovery, RELOAD_ABANDONED_MS, RELOAD_DELAYS_MS, SERVER_ASK_MS } from "@/lib/chunk-load-recovery";
 import { AppErrorBoundary } from "./AppErrorBoundary";
+import { DeferredOverlay } from "./DeferredOverlay";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { SERVER_AWAY_AFTER_MS, SERVER_AWAY_LONG_MS, SERVER_AWAY_TEXT, ServerAwayNotice } from "./ServerAwayNotice";
 
@@ -17,7 +18,7 @@ vi.mock("@/lib/chunk-load-recovery", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/chunk-load-recovery")>(),
   reloadForChunkLoadError: (error: unknown) => recovery.current!.reloadForChunkLoadError(error),
   onChunkLoadReloadAbandoned: (listener: () => void) => recovery.current!.onChunkLoadReloadAbandoned(listener),
-  cancelPendingChunkLoadReload: () => recovery.current!.cancelPendingChunkLoadReload(),
+  cancelPendingChunkLoadReload: (error?: unknown) => recovery.current!.cancelPendingChunkLoadReload(error),
 }));
 
 let container: HTMLDivElement, up: boolean, reload: ReturnType<typeof vi.fn<() => void>>, stop: () => void;
@@ -71,6 +72,28 @@ it.each(boundaries)("%s says it while the server is away, reloads once it answer
   expect(reported).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("hit an error");
   expect([...container.querySelectorAll("button")].map(button => button.textContent)).toContain("Reload page");
+  act(() => { root.unmount(); });
+});
+
+it("a window whose code is missing reloads the page only while the person has it open", async () => {
+  const Missing = missing(), root = createRoot(container);
+  const show = (requested: boolean) => act(async () => { root.render(<DeferredOverlay requested={requested} title="New task" onClose={() => {}}><Missing /></DeferredOverlay>); });
+  await show(true);
+  expect(document.body.textContent).toContain("Loading new task…");
+  await pass(30_000);
+  // Closed again: the person goes on with something else.
+  await show(false);
+  expect(document.body.textContent).toBe("");
+  up = true;
+  await pass(5 * 60_000);
+  expect(reload).not.toHaveBeenCalled();
+  await show(true);
+  await pass(SERVER_ASK_MS + RELOAD_DELAYS_MS[1]!);
+  expect(reload).toHaveBeenCalledTimes(1);
+  expect(reported).not.toHaveBeenCalled();
+  await pass(RELOAD_ABANDONED_MS);
+  expect(document.body.textContent).toContain("Couldn't open new task");
+  expect(reported).toHaveBeenCalledTimes(1);
   act(() => { root.unmount(); });
 });
 

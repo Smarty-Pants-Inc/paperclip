@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer, request as ask } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { expect, test, type Page } from "@playwright/test";
-import { json, setup } from "./agent-chat.shared";
+import { json, send, setup } from "./agent-chat.shared";
 
 // Ours. While the server restarts, the front door answers 502 in its place. An open page must outlive that: it stays as it is,
 // a reload waits for the server and comes back by itself, and nothing the person wrote is lost.
@@ -154,5 +154,82 @@ test("a part of the app that is still missing when the server is back ends in th
     await expect(page.getByText(/hit an error/)).toBeVisible({ timeout: 45_000 });
     await expect(page.getByRole("button", { name: "Reload page" })).toBeVisible();
     await expect(waiting(page)).toHaveCount(0);
+  } finally { await door.close(); await f.restore(); }
+});
+
+/** The whole pages that are asked for from now on. */
+const wholePages = (page: Page) => {
+  const asked: string[] = [];
+  page.on("request", sent => { if (sent.isNavigationRequest() && sent.frame() === page.mainFrame()) asked.push(sent.url()); });
+  return asked;
+};
+
+test("a waiting message that is being edited keeps its new text over a reload", async ({ page, request, baseURL }) => {
+  const f = await setup(request), door = await frontDoor(new URL(baseURL!));
+  try {
+    await page.goto(`${door.origin}${f.route}`);
+    await expect(composer(page)).toBeVisible({ timeout: 30_000 });
+    await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+    await send(page, { action: "hold" });
+    await expect(page.getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    await send(page, "Book the small room.");
+    const message = page.getByTestId("task-chat-scroller").getByText("Book the small room.");
+    await expect(message).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole("button", { name: "Edit message" })).toHaveCount(1, { timeout: 20_000 });
+    await message.hover();
+    await page.getByRole("button", { name: "Edit message" }).click();
+    await expect(composer(page)).toContainText("Book the small room.");
+    await composer(page).press("ControlOrMeta+a");
+    await composer(page).pressSequentially("Book the large room, with");
+    door.leave();
+    await page.reload();
+    await expect(waiting(page)).toBeVisible();
+    door.comeBack();
+    await expect(page.getByText("Editing queued message")).toBeVisible({ timeout: 40_000 });
+    await expect(composer(page)).toHaveText("Book the large room, with");
+    await shot(page, "edit-again");
+    await composer(page).press("ControlOrMeta+End");
+    await composer(page).pressSequentially(" a screen.");
+    await page.getByRole("button", { name: /save/i }).last().click();
+    const chat = await json(await request.get(f.chatPath));
+    const stored = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries.map((entry: { comment: { body: string } }) => entry.comment.body);
+    await expect.poll(stored, { timeout: 20_000 }).toEqual(["Book the large room, with a screen."]);
+    // Saved: the next reload opens no editor.
+    await page.reload();
+    await expect(page.getByTestId("task-chat-scroller").getByText("Book the large room, with a screen.")).toBeVisible({ timeout: 30_000 });
+    await page.waitForTimeout(2_000);
+    await expect(page.getByText("Editing queued message")).toHaveCount(0);
+    await expect(composer(page)).toHaveText("");
+  } finally { await door.close(); await f.restore(); }
+});
+
+test("a part of the app that was only fetched ahead while the server was away does not reload the page later", async ({ page, request, baseURL }) => {
+  const f = await setup(request), door = await frontDoor(new URL(baseURL!));
+  try {
+    await page.goto(`${door.origin}${f.route}`);
+    await expect(composer(page)).toBeVisible({ timeout: 30_000 });
+    const failed: string[] = [];
+    page.on("response", answer => { if (answer.status() === 502 && /\/assets\/NewIssueDialog-/.test(answer.url())) failed.push(answer.url()); });
+    const pages = wholePages(page);
+    door.leave();
+    const newTask = page.getByRole("button", { name: /^New task$/i }).first();
+    await newTask.hover();
+    await expect.poll(() => failed.length, { message: "the window's code was asked for ahead" }).toBeGreaterThan(0);
+    await composer(page).click();
+    await page.keyboard.type("Typed after that");
+    await page.waitForTimeout(4_000);
+    door.comeBack();
+    await page.waitForTimeout(12_000);
+    expect(pages, "whole pages asked for").toEqual([]);
+    await expect(composer(page)).toContainText("Typed after that");
+    // Asked for, it opens: at once, or after the page has reloaded itself for it.
+    const task = page.getByRole("dialog").locator('[contenteditable="true"],textarea').first();
+    await expect(async () => {
+      if (!(await task.isVisible())) await newTask.click({ timeout: 2_000 });
+      await expect(task).toBeVisible({ timeout: 4_000 });
+    }).toPass({ timeout: 60_000 });
+    // The chat's own composer, behind the window.
+    await expect(page.getByTestId("task-chat-composer-input").first()).toContainText("Typed after that");
+    await shot(page, "new-task-open");
   } finally { await door.close(); await f.restore(); }
 });

@@ -49,6 +49,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
+import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
@@ -643,6 +644,7 @@ export function TaskChatComposer({
   queuedEditRef.current = queuedEdit;
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
+  useKeptQueuedEdit(draftKey, queuedEdit, body);
 
   useLayoutEffect(() => {
     setTakeoverBusy(false);

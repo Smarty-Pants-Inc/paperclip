@@ -1,12 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createChunkLoadRecovery, RELOAD_DELAYS_MS, SERVER_ASK_MS } from "./chunk-load-recovery";
+import { browserServerAnswers, createChunkLoadRecovery, RELOAD_DELAYS_MS, SERVER_ASK_MS } from "./chunk-load-recovery";
 import { SERVER_AWAY_TEXT } from "@/components/ServerAwayNotice";
 import { embedServiceWorkerOfflineStyles } from "./vite-sw-build-id";
 
-// Fork. While the server restarts, the front door answers in its place: 502, 503 or 504. An open page must outlive that.
+// Fork. While the server restarts, the front door answers in its place: 502, 503 or 504; Cloudflare with 520 to 530 when the whole
+// machine or its tunnel is away. An open page must outlive that.
 const uiRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const ORIGIN = "https://app.example.test";
 const CODE = `${ORIGIN}/assets/adapters-Ab12Cd34.js`;
@@ -36,13 +38,22 @@ function worker() {
 const status = (code: number) => async () => new Response("<h1>Bad gateway</h1>", { status: code, headers: { "Content-Type": "text/html" } });
 const code = { url: CODE, mode: "cors", destination: "script" };
 
-describe.each([502, 503, 504])("while the front door answers %i in the server's place", away => {
+describe.each([502, 503, 504, 520, 522, 526, 530])("while the front door answers %i in the server's place", away => {
   it("gives a build file from the stored copy", async () => {
     const ask = worker();
     await ask(code, async () => new Response("export const a = 1;"));
     const response = await ask(code, status(away));
     expect(response!.status).toBe(200);
     expect(await response!.text()).toBe("export const a = 1;");
+  });
+
+  it("keeps the stored copy although the front door calls its own page private, and gives it up once the server itself does", async () => {
+    const ask = worker(), told = { "Cache-Control": "private, max-age=0, no-store, no-cache, must-revalidate" };
+    await ask(code, async () => new Response("export const a = 1;"));
+    const refused = async () => new Response("<h1>Bad gateway</h1>", { status: away, headers: told });
+    for (let again = 0; again < 2; again++) expect(await (await ask(code, refused))!.text()).toBe("export const a = 1;");
+    expect(await (await ask(code, async () => new Response("withdrawn", { headers: told })))!.text()).toBe("withdrawn");
+    expect((await ask(code, status(away)))!.status).toBe(away);
   });
 
   it("leaves a build file it never stored, a picture and an embedded page as answered", async () => {
@@ -61,6 +72,22 @@ describe.each([502, 503, 504])("while the front door answers %i in the server's 
     expect(page).not.toMatch(/<svg|<button|__PAPERCLIP_|Bad gateway/);
     expect(page.replace(/<style>[\s\S]*?<\/style>|<script>[\s\S]*?<\/script>|<[^>]*>/g, "")).not.toMatch(/paperclip/i);
   });
+});
+
+it.each([502, 504, 520, 526, 530, 200, 401, 404, 500, 501, 505, 519, 531])("the worker, the page that waits and a page that misses a build file take %i alike", async status => {
+  const away = [502, 504, 520, 526, 530].includes(status), page = { url: `${ORIGIN}/ACME`, mode: "navigate", destination: "document" };
+  const given = (await worker()(page, async () => new Response("<p>answer</p>", { status })))!;
+  expect((await given.text()).includes(SERVER_AWAY_TEXT.title), "the worker waits").toBe(away);
+  // The waiting page, with its own script in a page of its own.
+  const waiting = await (await worker()(page, async () => new Response("", { status: 502 })))!.text();
+  const reload = vi.fn(), timers: (() => void)[] = [];
+  runInNewContext(/<script>([\s\S]*?)<\/script>/.exec(waiting)![1]!, { localStorage: { getItem: () => null }, document: {}, location: { reload }, AbortSignal,
+    fetch: async () => ({ status }), setTimeout: (run: () => void, ms: number) => { if (ms === 5_000) timers.push(run); } });
+  timers.shift()!();
+  await vi.waitFor(() => expect(reload.mock.calls.length + timers.length).toBe(1));
+  expect(reload.mock.calls.length === 0, "the page waits on").toBe(away);
+  vi.stubGlobal("fetch", async () => ({ status }));
+  try { expect(!(await browserServerAnswers()), "a missing part waits").toBe(away); } finally { vi.unstubAllGlobals(); }
 });
 
 it("leaves a page and a build file that are really gone alone", async () => {
@@ -94,11 +121,11 @@ describe("a page that misses a build file", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
-  it("ends in the error page when the server answers and the file still cannot be loaded, and at once for a fault of the page", async () => {
+  it.each([60_000, 306_000])("ends in the error page after three reloads when the server answers after %i ms and the file still cannot be loaded, and at once for a fault of the page", async away => {
     const storage = memory();
     // It waited for the server first; the pages after it find the server there and the file still missing.
     open(storage).reloadForChunkLoadError(missing());
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(away);
     expect(reload).not.toHaveBeenCalled();
     up = true;
     await vi.advanceTimersByTimeAsync(SERVER_ASK_MS);
@@ -140,6 +167,41 @@ describe("a page that misses a build file", () => {
     up = true;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not reload for a part that was only fetched ahead while the server was away, until that part is asked for", async () => {
+    const page = new EventTarget(), recovery = createChunkLoadRecovery({ storage: () => memory(), reload, navigationEvents: null, unloadEvents: null, serverAnswers: async () => up });
+    recovery.startChunkLoadRecovery(page as unknown as Window);
+    const ahead = (payload: Error) => page.dispatchEvent(Object.assign(new Event("vite:preloadError", { cancelable: true }), { payload }));
+    ahead(missing());
+    await vi.advanceTimersByTimeAsync(30_000);
+    up = true;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(reload).not.toHaveBeenCalled();
+    // Asked for: its boundary takes it.
+    expect(recovery.reloadForChunkLoadError(missing())).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads for a part fetched ahead as before when the server is there and the file is gone after an update", async () => {
+    up = true;
+    const page = new EventTarget();
+    createChunkLoadRecovery({ storage: () => memory(), reload, navigationEvents: null, unloadEvents: null, serverAnswers: async () => up }).startChunkLoadRecovery(page as unknown as Window);
+    page.dispatchEvent(Object.assign(new Event("vite:preloadError", { cancelable: true }), { payload: missing() }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the reload while another missing part still waits for it", async () => {
+    const recovery = open(), closed = missing(), shown = missing();
+    recovery.reloadForChunkLoadError(closed);
+    recovery.reloadForChunkLoadError(shown);
+    expect(recovery.cancelPendingChunkLoadReload(closed)).toBe(false);
+    expect(recovery.readChunkLoadRecoveryOutcome(closed)).toBe("reload_cancelled");
+    up = true;
+    await vi.advanceTimersByTimeAsync(SERVER_ASK_MS);
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("still waits longer before each further reload", async () => {
