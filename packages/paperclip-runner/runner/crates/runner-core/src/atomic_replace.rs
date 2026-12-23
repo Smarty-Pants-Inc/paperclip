@@ -158,14 +158,19 @@ pub(crate) fn state_digest(bytes: &[u8]) -> StateDigest {
 
 /// Fork: the contents this Runner read or wrote last, newest last. More than one, because a disk can come back with an older one.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LastContents(std::collections::VecDeque<StateDigest>);
+pub(crate) struct LastContents {
+    contents: std::collections::VecDeque<StateDigest>,
+    /// A save has found another writer's state. From then on every save asks, not only one that is made again: the save after a
+    /// refused one, such as the end of a turn, would go over that state otherwise.
+    met_another: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl LastContents {
     pub(crate) fn add(&mut self, content: StateDigest) {
-        if self.0.len() == 64 {
-            self.0.pop_front();
+        if self.contents.len() == 64 {
+            self.contents.pop_front();
         }
-        self.0.push_back(content);
+        self.contents.push_back(content);
     }
 }
 
@@ -191,7 +196,8 @@ impl OwnContents {
 
     fn may_replace(&self, file: &Path) -> io::Result<()> {
         match self.found(file)? {
-            Some(found) if found != self.saving && !self.before.0.contains(&found) => {
+            Some(found) if found != self.saving && !self.before.contents.contains(&found) => {
+                self.before.met_another.store(true, Ordering::Relaxed);
                 Err(io::Error::other(
                     "the saved state belongs to another writer now and was left as it is",
                 ))
@@ -210,8 +216,9 @@ impl OwnContents {
         &self,
         temporary: &Path,
         target: &Path,
-        mut ask: bool,
+        ask: bool,
     ) -> io::Result<()> {
+        let mut ask = ask || self.before.met_another.load(Ordering::Relaxed);
         let started = Instant::now();
         rename_replace_retrying_exdev_with(
             temporary,
