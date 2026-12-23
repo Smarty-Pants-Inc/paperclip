@@ -3,7 +3,7 @@ import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlT
 import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
-import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
@@ -824,7 +824,7 @@ export async function admitExplicitNativeContinuation(input: {
       return blocked("cleanup_pending", "Waiting for the previous run to finish cleanup. Your message is saved.");
     // Ours (fork): a failed native writer still holds the task's dirty epoch, and the save recorded for its files
     // (often by this Retry) is still being captured. A fresh workspace now would leave those files behind, never
-    // captured: the Retry waits for the capture and continues from it, or starts fresh once the capture is exhausted.
+    // captured: the Retry waits for the capture and continues from it, or goes on from the last save once the capture is exhausted.
     if (freshIntent && await pendingFailedWriterCapture(db, run)) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
     if (freshIntent && !superseded.has(run.id) && !await hasVerifiedWorkspaceRepair(db, run)) {
@@ -837,6 +837,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
   if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
+  let givenUp: (typeof freshCandidates)[number]["run"] | null = null;
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
     // contained and the directory is safe to reuse. Otherwise start the fresh
@@ -853,14 +854,21 @@ export async function admitExplicitNativeContinuation(input: {
       retained = checked;
     }
     const last = freshCandidates.at(-1)!;
-    readiness = retained && only ? { mode: "reuse_issue_workspace", retryIntentId: only.intent, sourceRunId: only.run.id,
+    // Fork: nothing saves the failed start's files any more. The task's own saved folder in remote storage is still the one its
+    // conversation belongs to, so the turn goes on there, as a message does. What was not saved is given up as content only, in
+    // this same step: until then it holds the folder.
+    const own = sourceRunIds.size === 1 && freshCandidates.every(candidate => candidate.remote)
+      ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run }) : null;
+    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) givenUp = last.run;
+    else readiness = retained && only ? { mode: "reuse_issue_workspace", retryIntentId: only.intent, sourceRunId: only.run.id,
       workspaceId: retained.id, cwd: retained.cwd }
       : { mode: "fresh_isolated_workspace", retryIntentId: last.intent, sourceRunId: last.run.id,
         retainedSourceIds: [...new Set(freshCandidates.flatMap(candidate => candidate.leaseIds))] };
   }
   for (const { isolatedWriterId } of superseded.values()) {
-    if (isolatedWriterId && !(taskRetry?.sourceRunId === isolatedWriterId && readiness?.mode === "fresh_isolated_workspace"
-      && readiness.sourceRunId === isolatedWriterId && actions.some(action => {
+    // Fork: giving up that writer's files keeps them apart too.
+    if (isolatedWriterId && !(taskRetry?.sourceRunId === isolatedWriterId && (givenUp?.id === isolatedWriterId
+      || readiness?.mode === "fresh_isolated_workspace" && readiness.sourceRunId === isolatedWriterId) && actions.some(action => {
         const recovery = readSystemRecovery(action.evidence);
         return recovery?.sourceRunId === isolatedWriterId && recovery.state === "exhausted";
       }))) return blocked("workspace_repair_required", "The later run's files are not saved yet. Your request is saved.");
@@ -887,6 +895,7 @@ export async function admitExplicitNativeContinuation(input: {
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId! } : {}),
     ...(taskRetry ? { taskRetryRequestId: input.taskRetryRequestId! } : {}), ...(readiness ? { readiness } : {}) };
   if (input.dryRun) return continuation;
+  if (givenUp) await (await import("./fresh-continuation-fallback.js")).fenceSourceWorkspace(db, givenUp);
   for (const stopped of stoppedSessions) {
     if (!stopped.retire()) return blocked("local_cleanup", "The previous provider cleanup changed. Your message is saved.");
     await appendHeartbeatRunEvent(db, {

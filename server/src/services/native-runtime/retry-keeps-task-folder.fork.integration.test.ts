@@ -140,4 +140,33 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect.soft(await t.heard(WORDS), "the first words were heard once").toBe(1);
     await expectSameConversation(first, last, Array.from({ length: turns }, (_turn, n) => n));
   }, 240_000);
+
+  // The server is still trying to save what the failed start left when the person presses. The press waits for that, not longer
+  // than the tries themselves last, and then goes on in the same conversation.
+  boxIt.each([["the save then succeeds", true], ["the save never succeeds", false]] as const)(
+    "goes on in the saved conversation when Retry is pressed while the failed start's files are still being saved and %s", async (_what, saves) => {
+    const first = await firstTurn(), box = folder(first).providerLeaseId;
+    await t.db.execute(sql`update execution_workspaces set metadata = metadata || jsonb_build_object('config', coalesce(metadata->'config', '{}'::jsonb)
+      || ${JSON.stringify({ runtimeProvisionCommand: "echo prepared >> setup.txt" })}::jsonb) where source_issue_id = ${t.issueId}`);
+    const inBox = (params: Record<string, any>) => (params.lease?.providerLeaseId ?? params.providerLeaseId) === box;
+    const upload = (method: string, params: Record<string, any>) => method === "environmentSyncIn" && JSON.stringify(params).includes("runtime-context.json");
+    let uploads = 0;
+    const working = refuse((method, params) => inBox(params) && (method === "environmentSyncOut" || (upload(method, params) && ++uploads <= 2)));
+    await t.say(WORDS);
+    await t.drain();
+    const states = async () => (await t.holds()).map(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state).filter(Boolean);
+    for (let n = 0; n < 6 && !(await states()).length; n++) await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    expect(await states(), "the save is still under way").toContain("scheduled");
+    if (saves) working();
+    await press();
+    const last = await answered(WORDS);
+    await expectSameConversation(first, last, [0, 1]);
+    expect(await t.runs(), "one start after the failed one").toHaveLength(3);
+    // Nothing of the failed start holds the folder any more: the next message starts at once and goes on in it.
+    await t.say(MORE);
+    expect((await t.drain()).at(-1), await seen()).toMatchObject({ status: "succeeded" });
+    await expectSameConversation(first, (await t.runs()).at(-1)!, [0, 1, 2]);
+    expect(await t.heard(MORE)).toBe(1);
+    expect(await t.runs()).toHaveLength(4);
+  }, 240_000);
 });

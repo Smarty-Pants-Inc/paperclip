@@ -288,7 +288,7 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await f.successors(), JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
   });
 
-  it.each([true, false])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s)", async held => {
+  it.each([[true, false], [false, false], [true, true], [false, true]])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s, its box is known: %s)", async (held, place) => {
     const f = await seed();
     if (!held) await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
       evidence: { ...f.source.evidence, executionReconciliation: { state: "complete" } } }).where(eq(issueRecoveryActions.id, f.source.actionId));
@@ -304,12 +304,27 @@ describe("continuing a chat after its saved result was overtaken", () => {
     await db.update(workspaceOperations).set({ status: "failed" }).where(eq(workspaceOperations.heartbeatRunId, f.c));
     await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(jsonb_set(${executionWorkspaces.metadata} - 'remoteWorkspaceUnchangedBaseline',
       '{remoteWorkspace,dirty}', 'true'::jsonb), '{remoteWorkspace,writerRunId}', to_jsonb(${f.c}::text))` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    if (place) {
+      const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.c));
+      const { leaseId, providerLeaseId, remoteCwd } = writer!.profile!.remoteWorkspace as Record<string, string>;
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,location}',
+        ${JSON.stringify({ environmentId: randomUUID(), leaseId, providerLeaseId, remoteCwd })}::jsonb)` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    }
     await f.retry();
     const runs = await f.successors();
     expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-    expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
-    const [old] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
-    expect(old?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+    const [folder] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    if (place) {
+      // The Retry goes on in the task's own folder, from its last save. The later writer's files are given up and stay in their box.
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
+      expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: false, writerRunId: null });
+      expect(folder?.metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({ runId: f.c })]);
+    } else {
+      // Files whose box nobody can name cannot be given up: the folder stays theirs.
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
+      expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+    }
   });
 
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
@@ -334,7 +349,9 @@ describe("continuing a chat after its saved result was overtaken", () => {
         await f.retry();
         const runs = await f.successors();
         expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace" } });
+        // The task's own saved folder holds nothing unsaved, so the Retry goes on there.
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
       } else {
         await f.send("Keep the existing recovery option.");
         const [wake] = await f.wakes();

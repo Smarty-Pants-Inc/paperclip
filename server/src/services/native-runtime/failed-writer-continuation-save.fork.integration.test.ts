@@ -221,17 +221,19 @@ describe("a fresh continuation never hands on a failed native writer's workspace
       const admitted = await admitExplicitNativeContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
         actorType: "user", actorId, reason: "task_retry", commentId: null, successorRunId: randomUUID(),
         taskRetryRequestId: retry.requestId!, dryRun: true, onBlocked: reason => { blocked.push(reason); } });
-      return { mode: admitted?.readiness?.mode ?? null, blocked };
+      return { admitted: Boolean(admitted), mode: admitted?.readiness?.mode ?? null, blocked };
     };
 
-    expect(await admit()).toEqual({ mode: null, blocked: ["workspace_repair_required"] });
+    expect(await admit()).toEqual({ admitted: false, mode: null, blocked: ["workspace_repair_required"] });
     expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
 
-    // Control: once the capture is exhausted (its own window), the Retry may still start fresh, as it does today.
+    // Once nothing saves them any more, the Retry goes on in the task's own folder from its last save, not in another, empty one.
+    // Asking for that changes nothing yet: the files are still the failed run's.
     await db.update(issueRecoveryActions).set({ evidence: { ...save!.evidence, systemRecovery: failSystemRecovery(
       readSystemRecovery(save!.evidence)!, new SystemRecoveryFailure("historical_source_missing", "use_alternative_strategy")) } })
       .where(eq(issueRecoveryActions.id, save!.id));
-    expect((await admit()).mode).toBe("fresh_isolated_workspace");
+    expect(await admit()).toEqual({ admitted: true, mode: null, blocked: [] });
+    expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
   });
 
   it("when the failure path could not end the coordinator either, no continuation hands the files on, before or after its bound", async () => {

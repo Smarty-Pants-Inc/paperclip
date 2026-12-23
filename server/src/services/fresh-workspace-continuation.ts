@@ -248,7 +248,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
 /** Fork: the record of the task's own saved folder in remote storage, if nobody holds it but the ended run that is retried,
  * or the Retry itself when it is prepared a second time.
  * What a person's message does there (go on, wait for a save, or take the last saved files) is right for Retry too. */
-async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string;
+export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string;
   source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "finishedAt" | "controllerLeaseExpiresAt"> }) {
   const { source } = input;
   if (!terminalRunStatuses.includes(source.status) || !source.finishedAt || adapterExecutionControls.has(source.id) ||
