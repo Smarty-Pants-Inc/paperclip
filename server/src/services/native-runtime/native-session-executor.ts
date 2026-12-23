@@ -11106,8 +11106,6 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
 }, root: string): Promise<void> {
-  // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
-  if ((await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted") return;
   const target = input.runnerExecutionTarget;
   const prior = readRunnerdDurableIdentity(root);
   // PRP and lifecycle evidence have different owners. A failed remote read can
@@ -11126,6 +11124,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     runId: prior.runId,
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
   })) return;
+  // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
+  if ((await readLastSavedTurnPin(input.db, input.execution.binding.runId))?.sandbox === "restarted") return;
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
