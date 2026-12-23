@@ -130,13 +130,15 @@ export async function prepareStoppedSandboxForRecovery(db: Db, lease: typeof env
     || (lease.metadata?.remoteExecutionTermination as { state?: string })?.state !== "stopped") return null;
   const { remoteExecutionTermination, sandboxStopAndRetainReceipt } = lease.metadata!;
   return prepareStopAndRetain(db, lease, "released", { priorStop: { remoteExecutionTermination,
-    ...(sandboxStopAndRetainReceipt === undefined ? {} : { sandboxStopAndRetainReceipt }) } });
+    ...(sandboxStopAndRetainReceipt === undefined ? {} : { sandboxStopAndRetainReceipt }) }, openedAt: new Date().toISOString() });
 }
 
 export async function confirmSandboxRecoveryRestart(db: Db, lease: typeof environmentLeases.$inferSelect, options: { attemptId: string }) {
   if (!suspendedSandboxStop(lease)) return lease;
   const [updated] = await db.update(environmentLeases).set({ updatedAt: new Date(),
-    metadata: sql`jsonb_set(${environmentLeases.metadata}, '{sandboxStopAndRetain}', (${environmentLeases.metadata}->'sandboxStopAndRetain') - 'priorStop')`,
+    // Fork: that stop is no receipt any more, but what it said stays known (stop-owed-after-save.fork.ts).
+    metadata: sql`jsonb_set(${environmentLeases.metadata}, '{sandboxStopAndRetain}', ((${environmentLeases.metadata}->'sandboxStopAndRetain') - 'priorStop')
+      || jsonb_build_object('openedAfterStop', ${environmentLeases.metadata}#>'{sandboxStopAndRetain,priorStop,remoteExecutionTermination}'))`,
   }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
   return updated ?? null;
 }
