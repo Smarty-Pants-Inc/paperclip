@@ -156,6 +156,74 @@ for (const width of [393, 1280]) {
   });
 }
 
+// A look at the queue can take longer than the delivery it was made before. The first message then has its answer from the
+// queue it names, the second one from the queue after that. Neither waits.
+test("answered messages stay in their place when an older look at the queue comes after their answers", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const chat = await json(await request.post(f.chatPath, { data: {} }));
+    const says = async (body: string) => json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body, clientRequestId: crypto.randomUUID() } }));
+    await page.goto(f.route);
+    await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 30_000 });
+    const texts = ["First, the invoice.", "Second, the total."];
+    const places = await watchPlaces(page, texts);
+    // The first turn lasts three seconds. Both messages are sent in it, so the server is asked, not the page.
+    await says(`fixture:${Buffer.from(JSON.stringify({ action: "delayed" })).toString("base64url")}`);
+    await expect.poll(async () => JSON.stringify(await json(await request.get(`/api/issues/${chat.id}/comments`))), { timeout: 60_000, intervals: [50] })
+      .toContain("Turn started before feature disable.");
+    for (const text of texts) await says(text);
+    // What the server says while both wait. The page's next look gets this answer, and gets it late.
+    const older = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    expect(older.entries.map((entry: { comment: { body: string } }) => entry.comment.body)).toEqual(texts);
+    let answer = () => {}, looks = 0;
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(/\/api\/issues\/[^/]+\/queued-comments$/, async route => {
+      if (looks++) return route.continue();
+      await answered;
+      await route.fulfill({ json: older });
+    });
+    await expect(log(page).getByText(/Reply generation \d+: Second, the total\./)).toBeVisible({ timeout: 90_000 });
+    expect(looks, "a look was under way").toBeGreaterThan(0);
+    await page.waitForTimeout(1_000);
+    answer();
+    await page.waitForTimeout(3_000);
+    expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
+    await inOrder(page, texts);
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+// An answer to a steered message can leave the message that opened the turn without one. It is queued again then, under a new
+// request that no run has taken, while its first run stands there as done.
+test("a message that is queued again after its run can be discarded", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const chat = await json(await request.post(f.chatPath, { data: {} }));
+    const path = `/api/issues/${chat.id}`;
+    const says = async (body: string) => json(await request.post(`${path}/comments`, { data: { body, clientRequestId: crypto.randomUUID() } }));
+    const opening = await says("First, the invoice.");
+    await expect.poll(async () => JSON.stringify(await json(await request.get(`${path}/comments`))), { timeout: 60_000 }).toMatch(/Reply generation \d+: First, the invoice\./);
+    await says(`fixture:${Buffer.from(JSON.stringify({ action: "hold" })).toString("base64url")}`);
+    await expect.poll(async () => JSON.stringify(await json(await request.get(`${path}/comments`))), { timeout: 60_000 }).toContain("Provider is streaming and ready to stop.");
+    await says("Second, the total.");
+    const queue = await json(await request.get(`${path}/queued-comments`)), [entry] = queue.entries;
+    expect(queue.queueId).toBeTruthy();
+    // The stand-in agent takes no message into a turn, so the server can't make this queue here. It has the form of its own.
+    await page.route(/\/api\/issues\/[^/]+\/queued-comments$/, route => route.request().method() === "GET" ? route.fulfill({ json: { ...queue, entries: [
+      { ...entry, position: 0, comment: { ...entry.comment, id: opening.id, body: opening.body, createdAt: opening.createdAt, updatedAt: opening.updatedAt, clientRequestId: opening.clientRequestId } },
+      { ...entry, position: 1 }] } }) : route.continue());
+    await page.goto(f.route);
+    await expect(log(page).getByText(/Reply generation \d+: First, the invoice\./)).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId(`task-chat-queued-discard-${opening.id}`)).toBeEnabled({ timeout: 10_000 });
+    await page.waitForTimeout(1_000);
+    await expect(page.getByTestId(`task-chat-queued-discard-${opening.id}`)).toBeEnabled();
+  } finally {
+    await f.restore();
+  }
+});
+
 // Between two replies the queue waits for the last run to be settled. The messages are simply next: nothing failed.
 test("no line speaks of a recovery while three messages wait for their turn", async ({ page, request }) => {
   const f = await setup(request);
