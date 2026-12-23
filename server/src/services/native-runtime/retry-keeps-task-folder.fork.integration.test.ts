@@ -1,0 +1,143 @@
+// Fork: Retry on a task that works in a sandbox takes the road of a person's message. The failed start may have left no record of
+// the task's saved folder; that is no reason to give the task another one, where its conversation cannot be opened. Real
+// queue, worker, HTTP route, PostgreSQL, executor and Runner. Only the provider (at its plug-in's RPC edge) and the model are stand-ins.
+import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
+import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { afterEach, beforeEach, expect } from "vitest";
+import { issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+
+const WORDS = "Check April too.", MORE = "And May, please.";
+type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
+type Run = Awaited<ReturnType<Task["runs"]>>[number];
+type Call = (plugin: string, method: string, params: Record<string, any>, ...rest: unknown[]) => Promise<unknown>;
+
+describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let t: Task;
+  beforeEach(async () => { if (!boxSupported) return; t = await refusingSandboxTask(fixture); t.provider.reopenRecordedFolder = true; await t.worksInFolder(); });
+  afterEach(async () => { await t?.close(); });
+
+  const folder = (run: Run) => remoteWorkspaceRunReferenceSchema.parse(run.runnerProfileJson?.remoteWorkspace);
+  const seen = async () => (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${JSON.stringify(run.runnerProfileJson?.remoteWorkspace ?? null)} ${run.error ?? ""}`).join("\n");
+
+  /** One finished turn: its files and its conversation are saved, its box is put to sleep. */
+  async function firstTurn() {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    return first!;
+  }
+
+  /** The provider refuses the calls this names for the first box, until the returned function lets it work again. */
+  function refuse(when: (method: string, params: Record<string, any>) => boolean) {
+    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+    manager.call = async (plugin, method, params, ...rest) => {
+      if (when(method, params)) throw new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" });
+      return call(plugin, method, params, ...rest);
+    };
+    return () => { manager.call = call; };
+  }
+
+  async function press() {
+    const observed = (await t.runs()).at(-1)!, app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] }; next(); });
+    app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http"))),
+      { pluginWorkerManager: t.pluginWorkerManager }));
+    app.use(errorHandler);
+    const response = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: observed.id, idempotencyKey: randomUUID() });
+    expect(response.status, JSON.stringify(response.body)).toBeLessThan(300);
+  }
+
+  /** The server's own periodic work, five minutes later. */
+  async function pass() {
+    await t.heartbeat.drainActiveRunExecutions();
+    await expect.poll(() => advanceStoredTime(t.db, 5 * 60_000).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await Promise.all(await reconcileRetainedWorkspaces(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
+      t.heartbeat.resumeRemoteStopComments, true) ?? []);
+    await t.heartbeat.drainActiveRunExecutions();
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.heartbeat.promoteDueScheduledRetries(new Date());
+    return t.drain();
+  }
+
+  async function answered(words: string) {
+    await t.drain();
+    for (let n = 0; n < 12 && !await t.heard(words); n++) await pass();
+    expect(await t.heard(words), await seen()).toBe(1);
+    return (await t.runs()).at(-1)!;
+  }
+
+  async function expectSameConversation(first: Run, last: Run, before: number[]) {
+    const runs = await seen();
+    expect.soft(last.status, runs).toBe("succeeded");
+    expect.soft(last.nativeSessionId, runs).toBe(first.nativeSessionId);
+    expect.soft(basename(folder(last).remoteCwd), runs).toBe(basename(folder(first).remoteCwd));
+    expect.soft((await t.turns()).map(turn => turn.before), "each turn knew every turn before it").toEqual(before);
+  }
+
+  boxIt.each([
+    ["an upload was refused", (method: string, params: Record<string, any>) => method === "environmentSyncIn" && JSON.stringify(params).includes("runtime-context.json")],
+    ["no box was to be had", (method: string) => method === "environmentAcquireLease" || method === "environmentResumeLease"],
+  ] as const)("goes on in the saved conversation after a start for which %s", async (_what, when) => {
+    const first = await firstTurn(), working = refuse(when);
+    await t.say(WORDS);
+    await t.drain();
+    working();
+    expect((await t.runs())[1]).toMatchObject({ status: "failed" });
+    expect(await t.heard(WORDS)).toBe(0);
+    await press();
+    await expectSameConversation(first, await answered(WORDS), [0, 1]);
+    // And so does the next message.
+    await t.say(MORE);
+    await expectSameConversation(first, await answered(MORE), [0, 1, 2]);
+  }, 240_000);
+
+  // The start before had run the task's set-up command, and its box gave out no file until the server had used up its tries to save them.
+  boxIt.each([["Retry", "its box"], ["a message", "its box"], ["Retry", "every box"], ["a message", "every box"]] as const)(
+    "goes on in the saved conversation with %s once the server has used up its tries to save the files (%s refuses)", async (how, which) => {
+    const first = await firstTurn(), box = folder(first).providerLeaseId;
+    await t.db.execute(sql`update execution_workspaces set metadata = metadata || jsonb_build_object('config', coalesce(metadata->'config', '{}'::jsonb)
+      || ${JSON.stringify({ runtimeProvisionCommand: "echo prepared >> setup.txt" })}::jsonb) where source_issue_id = ${t.issueId}`);
+    const working = refuse((method, params) => (which === "every box" || (params.lease?.providerLeaseId ?? params.providerLeaseId) === box) && (method === "environmentSyncOut" || (method === "environmentSyncIn" && JSON.stringify(params).includes("runtime-context.json"))));
+    await t.say(WORDS);
+    await t.drain();
+    const states = async () => (await t.holds()).map(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state).filter(Boolean);
+    for (let n = 0; n < 16 && !(await states()).includes("exhausted"); n++) await pass();
+    working();
+    // With another box the server may have answered by itself in the meantime. Then nobody needs to press Retry.
+    const answeredBefore = await t.heard(WORDS);
+    if (how === "a message") await t.say(MORE); else if (!answeredBefore) await press();
+    const last = await answered(how === "Retry" ? WORDS : MORE), turns = (await t.turns()).length;
+    expect.soft(await t.heard(WORDS), "the first words were heard once").toBe(1);
+    await expectSameConversation(first, last, Array.from({ length: turns }, (_turn, n) => n));
+  }, 240_000);
+});

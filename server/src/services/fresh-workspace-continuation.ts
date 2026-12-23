@@ -245,6 +245,25 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   return { id: workspace.id, cwd: workspace.cwd };
 }
 
+/** Fork: the record of the task's own saved folder in remote storage, if nobody holds it but the ended run that is retried,
+ * or the Retry itself when it is prepared a second time.
+ * What a person's message does there (go on, wait for a save, or take the last saved files) is right for Retry too. */
+async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string;
+  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "finishedAt" | "controllerLeaseExpiresAt"> }) {
+  const { source } = input;
+  if (!terminalRunStatuses.includes(source.status) || !source.finishedAt || adapterExecutionControls.has(source.id) ||
+      (source.controllerLeaseExpiresAt && source.controllerLeaseExpiresAt > new Date())) return null;
+  const [bound] = await db.select({ workspace: executionWorkspaces, pendingSelection: issues.workspacePendingSelection,
+    otherBinding: sql<boolean>`exists (select 1 from ${issues} other where other.company_id = ${issues.companyId}
+      and other.execution_workspace_id = ${executionWorkspaces.id} and other.id <> ${issues.id})` }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId))).limit(1);
+  if (!bound || bound.pendingSelection || bound.otherBinding) return null;
+  const { workspace } = bound, authority = readRemoteWorkspaceAuthority(workspace.metadata);
+  return authority?.snapshotId && workspace.sourceIssueId === input.issueId && reusableWorkspaceStatuses.includes(workspace.status)
+    && !(workspace.mode === "shared_workspace" && workspace.projectWorkspaceId) && [null, source.id, input.runId].includes(authority.writerRunId) ? authority : null;
+}
+
 /** This chooses a strategy, never establishes termination or effect safety.
  * Admission verifies those independently before it can persist this receipt. */
 export async function canSelectFreshWorkspace(input: {
@@ -463,15 +482,16 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).limit(1);
     if (!source) throw new Error("Fresh retry source changed");
-    // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart: the task goes on in its own
-    // workspace, chosen as for a person's message.
-    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" && source.errorCode === NATIVE_TURN_START_REFUSED) {
+    // Fork: the task goes on in its own workspace, chosen as for a person's message.
+    const asMessage = async () => {
       await db.update(agentWakeupRequests).set({
         payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
       }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),
         sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`));
       return null;
-    }
+    };
+    // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart.
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" && source.errorCode === NATIVE_TURN_START_REFUSED) return asMessage();
     if (intent.strategy !== "fresh_isolated_workspace") {
       // The fresh-continuation fallback already fenced the source's workspace at
       // a new epoch (remote_epoch): the task continues in that same workspace,
@@ -576,6 +596,8 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         });
         return readiness;
       }
+      // Fork: the failed start left no record of the task's saved folder. That is no reason for another one.
+      if (await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source })) return asMessage();
     }
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, source.id),

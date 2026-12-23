@@ -22,7 +22,6 @@ import { retiredOpeningReset } from "../fresh-workspace-continuation.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { preTurnRetrySession } from "./pre-turn-session.js";
 
@@ -130,8 +129,11 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(runs.at(-1)?.status, runs.at(-1)?.error ?? "answer").toBe("succeeded");
     expect(runs.filter(run => run.status === "failed")).toHaveLength(1);
     expect(await t.heard(WORDS)).toBe(1);
-    // Every turn was saved: only the folder stayed behind.
-    if (how === "one press") expect(await newSessionNotes(answered)).toEqual([NATIVE_FRESH_SESSION_MARKER]);
+    // Every turn was saved, and the task keeps its own folder: the conversation goes on.
+    if (how === "one press") {
+      expect(answered.nativeSessionId).toBe(first!.nativeSessionId);
+      expect(await newSessionNotes(answered)).toEqual([]);
+    }
     if (how === "a press beside a message") expect(await t.heard(MORE)).toBe(1);
     else expect(await t.answerCount()).toBe(2);
   }, 120_000);
