@@ -88,6 +88,7 @@ import {
   agentAppearanceSchema,
   setAgentAvatarSchema,
   updatePrimaryAgentListingSchema,
+  updatePrimaryAgentAnswersSchema,
   createAgentSchema,
   createAgentHireSchema,
   updateAgentSchema,
@@ -8082,6 +8083,7 @@ const primaryAgentPreferenceResponse = z.object({
   primaryAgentId: z.string().uuid().nullable(),
   initialized: z.boolean(),
   listed: z.boolean(),
+  answersEnabled: z.boolean().optional(),
 });
 
 for (const method of ["get", "put"] as const) {
@@ -8192,6 +8194,25 @@ registry.registerPath({
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(updatePrimaryAgentListingSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agent/me/answers",
+  tags: ["agents"],
+  summary: "Let my primary agent answer my cards and approvals for me",
+  description: "The person's own switch, for their own row in this company, off by default: enabled true lets their current primary agent answer the cards and approvals that are theirs (addressed to them, or theirs by the card's fresh audience, never as requester or by a stale escalation), in a run that their own message in their own chat with that agent started, and never a card that they or any of their primary agents raised, a card or approval that was not theirs when it was made or whose task, or a task above it, has since changed its user assignee, project, parent, channel or responsible person, or whose links have changed (the server records whose it is when it is made; one with no record is refused), a card marked ownClickRequired, a card that asks the person to consent to a change of another agent or of a skill, a card that suggests tasks, an approval that is not linked to a task, a governed action, a hire, a record review, the tool gateway's formal approval or a budget override. While it is on, that agent may also read the person's Inbox in a run that their own message in their own chat with it started, and only while that run is live (decided at each read, with the reason allow_owner_switch, unless the agent is restricted or the person's inbox agent policy refuses it); outside such a run the read is decided as without the switch, and a grant that allows a read is recorded with its own reason. The switch writes and changes no grant. Only the person, signed in (a browser session, a Cloud workspace session that is not a support login, or the implicit local board's own person), may set it, and only for themself: agents, board keys and assistant connections are refused with 403. A change is recorded as activity primary_agent.answers_updated, naming the person and the new choice. Each answer the agent gives is recorded with the agent and its run as the resolver and the person as resolvedForUserId or decidedForUserId.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(updatePrimaryAgentAnswersSchema),
   },
   responses: {
     200: r.ok(primaryAgentPreferenceResponse),

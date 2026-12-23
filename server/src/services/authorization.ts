@@ -7,7 +7,8 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
+import { agentIsRestricted, INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
+import { requestFromPersonMessage, type PersonMessageRequestActor } from "./person-message-origin.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -177,6 +178,7 @@ export type AuthorizationDecision = {
     | "allow_role_default"
     | "allow_primary_peer_management"
     | "allow_user_inbox_policy"
+    | "allow_owner_switch"
     | "allow_direct_change"
     | "allow_consented_change"
     | "allow_legacy_agent_creator"
@@ -1236,6 +1238,39 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
       eq(companyMemberships.status, "active")))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+}
+
+/**
+ * Whether a person's own switch lets this agent read their Inbox in this request, decided at the read: the switch is on
+ * in this company, the agent is the person's current primary agent here (the person's membership active), the agent is
+ * not restricted, the person's inbox agent policy does not refuse it (`disabled`, or an `allowlist` that leaves the
+ * agent out), and the request comes from a live run of the agent that the person's own message in their own chat with
+ * it started, with nothing else joined (origin A: the same test as the answers, person-message-origin.ts). Outside such
+ * a run the switch gives nothing, and the read is decided as without it.
+ */
+export async function ownerSwitchAllowsInboxRead(
+  db: Db | DbTransaction,
+  companyId: string,
+  userId: string,
+  agentId: string,
+  agentPermissions: unknown,
+  actor: PersonMessageRequestActor,
+): Promise<boolean> {
+  if (agentIsRestricted(companyId, agentPermissions)) return false;
+  // An agent key with no run, or a run of another agent or company, is never origin A: nothing is read for it.
+  if (actor.type !== "agent" || actor.agentId !== agentId || actor.companyId !== companyId || !actor.runId?.trim()) return false;
+  const [preference] = await db.select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
+    .from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
+      eq(userCompanyPreferences.primaryAgentId, agentId)));
+  if (!preference?.enabled) return false;
+  if (!(await primaryAgentOwners(db, companyId, agentId)).some((owner) => owner.userId === userId)) return false;
+  const [policy] = await db.select({ mode: userInboxAgentPolicies.mode, allowedAgentIds: userInboxAgentPolicies.allowedAgentIds })
+    .from(userInboxAgentPolicies)
+    .where(and(eq(userInboxAgentPolicies.companyId, companyId), eq(userInboxAgentPolicies.userId, userId)));
+  if (policy?.mode === "disabled") return false;
+  if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(agentId)) return false;
+  return requestFromPersonMessage(db as Db, { companyId, agentId, personUserId: userId, actor });
 }
 
 /**
@@ -3616,19 +3651,30 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         });
       }
       const readGrant = await findGrant(companyId, "agent", actorAgentId, INBOX_READ_PERMISSION);
-      if (!readGrant) {
-        return deny({ action: input.action, reason: "deny_missing_grant", explanation: "Missing permission: inbox:read." });
-      }
       // Only an explicitly unscoped grant covers every member. Any scope must be exactly { userId } of the
       // requested member; an unknown, blank or extra key never means "no limit" for this key.
-      const readScope = parseInboxReadScope(readGrant.scope);
-      if (readScope.kind === "everyone" || (readScope.kind === "user" && readScope.userId === targetUserId)) {
+      const readScope = readGrant ? parseInboxReadScope(readGrant.scope) : null;
+      if (readGrant && readScope && (readScope.kind === "everyone" || (readScope.kind === "user" && readScope.userId === targetUserId))) {
         return allow({
           action: input.action,
           reason: "allow_explicit_grant",
           explanation: "Allowed by explicit grant inbox:read.",
           grant: { principalType: "agent", principalId: actorAgentId, permissionKey: "inbox:read", scope: readGrant.scope ?? null },
         });
+      }
+      // The person's own switch, only where no grant allows the read (a grant keeps its own reason, switch on or off):
+      // their current primary agent may read their Inbox in a live run that their own chat message started (origin A),
+      // decided at each read. No grant row stands for it. Their inbox agent policy still refuses it, even where a grant
+      // would override it. Outside such a run the read is decided as without the switch.
+      if (await ownerSwitchAllowsInboxRead(db, companyId, targetUserId, actorAgentId, actorAgent.permissions, input.actor)) {
+        return allow({
+          action: input.action,
+          reason: "allow_owner_switch",
+          explanation: "Allowed by the person's own switch: their primary agent may read their Inbox in the turn their own chat message started.",
+        });
+      }
+      if (!readGrant || !readScope) {
+        return deny({ action: input.action, reason: "deny_missing_grant", explanation: "Missing permission: inbox:read." });
       }
       return deny({
         action: input.action,
@@ -4442,7 +4488,13 @@ export function approvalReadConditionForIssues(readable: SQL<boolean>): SQL<bool
   )`;
 }
 
-export async function canActorReadApproval(db: Db | DbTransaction, actor: AuthorizationActor, approvalId: string) {
+/** With `companyId`, the read names that company: an approval of another company is never fetched, and reads as unreadable. */
+export async function canActorReadApproval(db: Db | DbTransaction, actor: AuthorizationActor, approvalId: string, companyId?: string) {
+  if (companyId) {
+    return db.select({ id: approvals.id }).from(approvals)
+      .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId), await approvalReadSqlCondition(db, actor)))
+      .limit(1).then(rows => rows.length > 0);
+  }
   return db.select({ id: approvals.id }).from(approvals)
     .where(and(eq(approvals.id, approvalId), await approvalReadSqlCondition(db, actor)))
     .limit(1).then(rows => rows.length > 0);
