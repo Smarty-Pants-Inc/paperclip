@@ -198,6 +198,11 @@ export default defineConfig({
       PAPERCLIP_BIND: "loopback",
       PAPERCLIP_DEPLOYMENT_MODE: "local_trusted",
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private",
+      // 1Password is set up on this server, as on an install that uses it, but no company the specs create is mapped
+      // to a vault: every 1Password read or link is refused before any call. The token is a marker, never a real one.
+      PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN: "e2e-1password-marker-not-a-token",
+      PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS: "00000000-0000-4000-8000-0000000000e2:e2enocompanymapsthisvault0",
+      PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS: "e2enoitemisservedfromhere0",
     },
   },
   outputDir: "./test-results",

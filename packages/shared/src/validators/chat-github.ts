@@ -57,7 +57,7 @@ export const githubReviewPolicySchema = z
     requiredLabels: shortList,
     excludedLabels: shortList,
     ignoredPaths: shortList,
-    instructions: z.string().max(24000),
+    instructions: z.string().max(60000),
     prompts,
     findingCategories: shortList,
     minimumCommentSeverity: z.enum(["info", "warning", "error"]),

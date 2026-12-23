@@ -175,7 +175,7 @@ export async function stampReadTrackedRun(db: Db, input: { companyId: string; ru
  * before its prompt is built. The PR body lists each field, its source and why.
  */
 export const TASK_OWN_WAKE_FIELDS = new Set([
-  "reason", "addressedInteraction", "nativeStatusRetry", "attachmentOmissions", "externalChatProvider",
+  "reason", "addressedInteraction", "nativeStatusRetry", "runnerLost", "attachmentOmissions", "externalChatProvider",
   "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "dispositionRepair",
   "livenessContinuation", "interactionKind", "interactionStatus", "interactionId", "sourceRunId",
   "externalChatQuestionResponse", "externalInteractionContinuation", "checkboxSelection", "checkedOutByHarness",
@@ -183,6 +183,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
+  "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "questionResponse",
 ]);
 
