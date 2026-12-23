@@ -1,185 +1,100 @@
-// A comment after saved-work recovery reaches the workspace gate while the
-// original native writer is still running. A waiter is not a replacement.
+// A person moves the task on and comments after its native run failed, before that run's own retry is due. The new run
+// reaches the workspace gate while the failed one is still its writer. A waiter is not a replacement.
+// The state is made by the product itself: real queue, board routes, PostgreSQL, object store, executor and Runner, and two
+// servers. The first one ends after its run has failed; the second one gets the comment. Only the provider and the model are
+// stand-ins. Each case then starts from its own copy of that database.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
-import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
-import { nativeRunnerCheckpointWriter } from "../services/native-runtime/native-runner-checkpoint.js";
 import { PROCESS_START_REQUESTED } from "../services/native-process-start-events.js";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import {
-  agents, agentWakeupRequests, companies, createDb, environmentLeases, environments, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
-} from "@paperclipai/db";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { afterEach, beforeAll, expect } from "vitest";
+import { agents, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "./helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
-import { heartbeatService } from "../services/heartbeat.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 
-const AUTHORITY_SCHEMA = "paperclip.remote-workspace.v1";
-const SYNC_SCHEMA = "paperclip.native-workspace-sync/v3";
+describeEmbeddedPostgres("a second run waiting on a busy workspace whose native writer failed and is due for its own retry", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let own: ReturnType<typeof createDb> | undefined, source: URL, ids: { companyId: string; agentId: string; issueId: string; firstRunId: string; endedWriterId: string };
 
-describe("a second run waiting on a busy saved-work workspace while the first native run is live", () => {
-  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let db: ReturnType<typeof createDb>;
-  const app = express();
-  let root: string;
   beforeAll(async () => {
-    root = await mkdtemp(join(tmpdir(), "retry-source-"));
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "83".repeat(32));
-    temporary = await startEmbeddedPostgresTestDatabase("second-run-live-");
-    db = createDb(temporary.connectionString);
-    app.use(express.json());
-    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "local-board" }; next(); });
-    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
-    app.use(errorHandler);
-  }, 60_000);
-  afterAll(async () => {
-    await db?.$client.end({ timeout: 5 });
-    await temporary?.cleanup();
-    if (root) await rm(root, { recursive: true, force: true });
-    vi.unstubAllEnvs();
-  });
+    if (!boxSupported) return;
+    const t = await refusingSandboxTask(fixture);
+    try {
+      const first = await t.otherServer();
+      await t.say("Check March.", {}, first.wakeup);
+      const [ended] = await t.runs();
+      expect(ended!.status, ended!.error ?? "first turn").toBe("succeeded");
 
-  it.each(["parked", "legacy", "native", "turn.started", PROCESS_START_REQUESTED, "provider work", "unproven", "unrelated retry",
+      // The first server's Runner dies in the middle of a turn, and nothing comes out of its sandbox any more.
+      await t.holdNextTurn();
+      const turn = t.say("Please continue with the report.", {}, first.wakeup).catch(() => undefined);
+      await waitForReal(async () => expect(await t.heard("Please continue with the report.")).toBe(1), { timeout: 60_000 });
+      t.provider.refuse = ({ direction }) => direction === "out";
+      t.provider.answers = () => false;
+      for (const box of t.boxes.values()) box.halt();
+      await waitForReal(async () => expect((await t.runs()).at(-1)!.status).toBe("failed"), { timeout: 60_000 });
+      await turn;
+      const writer = (await t.runs()).at(-1)!;
+      const [due] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, writer.id));
+      expect(due).toMatchObject({ phase: "retryable_failure", attempt: 1, recoveryState: "resuming_session",
+        failureDetail: { recoveryMode: "exact_checkpoint_resume" } });
+      // Then that server ends too. What it knew of the session is gone with it.
+      const gone = new Promise(resolve => first.child.once("exit", resolve));
+      first.child.kill("SIGKILL");
+      await gone;
+
+      // A person moves the task on, which frees its execution lock, and comments, both through the real routes.
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "local-board" }; next(); });
+      app.use("/api", issueRoutes(t.db, {} as Parameters<typeof issueRoutes>[1]));
+      app.use(errorHandler);
+      expect((await request(app).patch(`/api/issues/${t.issueId}`).send({ status: "todo" })).status).toBe(200);
+      const commented = await request(app).post(`/api/issues/${t.issueId}/comments`).send({ body: "Now continue with the report." });
+      expect(commented.status).toBe(201);
+      await waitForReal(async () => {
+        expect((await t.drain()).some(r => r.status === "scheduled_retry")).toBe(true);
+      }, { timeout: 30_000 });
+      await waitForReal(async () => expect(Date.now()).toBeGreaterThan(due!.nextAttemptAt!.getTime()), { timeout: 90_000 });
+
+      ids = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, firstRunId: writer.id, endedWriterId: ended!.id };
+      // A copy needs a database that nobody is connected to.
+      source = new URL(fixture.current.temporary.connectionString);
+      const admin = createDb(Object.assign(new URL(source), { pathname: "/postgres" }).toString());
+      await admin.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = ${source.pathname.slice(1)}`);
+      await admin.execute(sql.raw(`create database second_run_state template "${source.pathname.slice(1)}"`));
+      await admin.$client.end({ timeout: 5 });
+    } finally { await t.close(); }
+  }, 280_000);
+
+  afterEach(async () => { await own?.$client.end({ timeout: 5 }); own = undefined; });
+
+  boxIt.each(["parked", "legacy", "native", "turn.started", PROCESS_START_REQUESTED, "provider work", "unproven", "unrelated retry",
     "legacy success", "transient refused", "transient started", "transient cancelled", "reservation", "checkpoint", "other agent",
     "parked after process start", "waiter after process start", "chain parked once", "chain parked twice", "chain refused",
     "chain unrelated", "chain with process start"])("checks the later attempt before refusing the original retry: %s", async variant => {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
-    const environmentId = randomUUID(), workspaceId = randomUUID();
-    const firstRunId = randomUUID(), endedWriterId = randomUUID();
-    const firstLeaseId = randomUUID(), writerLeaseId = randomUUID();
-    const now = new Date();
-    const startedAt = new Date(now.getTime() - 60_000);
-    const finishedAt = new Date(now.getTime() - 30_000);
-    const remoteCwd = `/workspace/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${firstLeaseId}`;
-    const writerCwd = `/workspace/paperclip-workspace/.paperclip-workspaces/${workspaceId}-9-${writerLeaseId}`;
-
-    await db.insert(companies).values({ id: companyId, name: "Busy saved work", issuePrefix: `BS${companyId.slice(0, 6)}`,
-      defaultResponsibleUserId: "local-board", requireBoardApprovalForNewAgents: false });
-    await db.insert(environments).values({ id: environmentId, name: `Sandbox ${environmentId}`, driver: "sandbox", status: "active",
-      config: { provider: "fake" } });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "idle", lifecycleState: "ready",
-      adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "test-model", cwd: process.cwd() },
-      defaultEnvironmentId: environmentId, runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } }, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Write the report", status: "in_progress",
-      assigneeAgentId: agentId, responsibleUserId: "local-board",
-      // The execution lock is free (as after a person moved status); the first
-      // native run is still live in the executor.
-      executionRunId: null, checkoutRunId: null });
-    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId,
-      mode: "shared_workspace", strategyType: "project_primary", name: "Shared task workspace", status: "active",
-      providerType: "cloud_sandbox", metadata: {
-        remoteWorkspace: { schema: AUTHORITY_SCHEMA, epoch: 9, snapshotId: randomUUID(), source: { kind: "empty" },
-          location: { environmentId, leaseId: writerLeaseId, providerLeaseId: `bx_${writerLeaseId.slice(0, 8)}`, remoteCwd: writerCwd },
-          writerRunId: endedWriterId, dirty: true },
-      } });
-    await db.update(issues).set({ executionWorkspaceId: workspaceId, executionWorkspacePreference: "reuse_existing",
-      executionWorkspaceSettings: { mode: "shared_workspace" } }).where(eq(issues.id, issueId));
-
-    // The ended writer whose saved work is still recovering holds the workspace.
-    await db.insert(heartbeatRuns).values({ id: endedWriterId, companyId, agentId, issueId, nativeIssueId: issueId,
-      status: "failed", runtimeMode: "native", invocationSource: "assignment", errorCode: "adapter_failed",
-      contextSnapshot: { issueId }, createdAt: new Date(finishedAt.getTime() - 60_000), startedAt: new Date(finishedAt.getTime() - 50_000),
-      finishedAt, runnerProfileJson: { remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", state: "prepared",
-        workspaceId, leaseId: writerLeaseId, providerLeaseId: `bx_${writerLeaseId.slice(0, 8)}`, remoteCwd: writerCwd, epoch: 9,
-        snapshotId: randomUUID() } } });
-    await db.insert(environmentLeases).values({ id: writerLeaseId, companyId, issueId, environmentId,
-      heartbeatRunId: endedWriterId, executionWorkspaceId: workspaceId, provider: "fake",
-      providerLeaseId: `bx_${writerLeaseId.slice(0, 8)}`, status: "active", leasePolicy: "reuse_by_environment",
-      metadata: { driver: "sandbox", remoteCwd: writerCwd } });
-    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: endedWriterId, phase: "terminal_failure",
-      failureCode: "native_continuation_requires_reconciliation", recoveryState: "blocked", attempt: 1 });
-    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
-      status: "active", ownerType: "system", cause: "native_continuation_requires_reconciliation",
-      fingerprint: `native-workspace:${endedWriterId}`, nextAction: "Recovering saved work…", updatedAt: now,
-      evidence: { runId: endedWriterId, workspaceRestoreFailure: "restore_failed",
-        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [writerLeaseId] },
-        systemRecovery: { sourceRunId: endedWriterId, state: "running", phase: "saving_files", attempts: 1 },
-        workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: endedWriterId, status: "queued",
-          stage: "saving_files", attempt: 1, attemptLimit: 6, retryable: true, requestIds: [] } } });
-
-    // The first native run: live in the executor, owning the task and its remote workspace.
-    const sessionId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: firstRunId, companyId, agentId, issueId, nativeIssueId: issueId,
-      nativeSessionId: sessionId, status: "running", runtimeMode: "native", nativePhase: "observed",
-      invocationSource: "assignment", contextSnapshot: { taskId: issueId }, createdAt: startedAt, startedAt,
-      runnerProfileJson: { sessionCheckpoint: { sessionId: "driver-session", providerSessionId: "provider-session",
-        identity: { runId: firstRunId, companyId, issueId, agentId, sessionId } }, nativeWorkspaceSync: { schema: SYNC_SCHEMA, state: "prepared", descriptorSha256: "a".repeat(64),
-        baselineSha256: "b".repeat(64), finalHostSha256: null, workspaceId, leaseId: firstLeaseId,
-        providerLeaseId: `bx_${firstLeaseId.slice(0, 8)}`, remoteCwd, resourceDisposition: "destroy" } } });
-    await db.insert(environmentLeases).values({ id: firstLeaseId, companyId, issueId, environmentId,
-      heartbeatRunId: firstRunId, executionWorkspaceId: workspaceId, provider: "fake",
-      providerLeaseId: `bx_${firstLeaseId.slice(0, 8)}`, status: "active", leasePolicy: "reuse_by_environment",
-      metadata: { driver: "sandbox", remoteCwd } });
-    const owner = { bootId: randomUUID(), generation: 1, leaseOwner: randomUUID() };
-    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: firstRunId, phase: "observed",
-      controllerBootId: owner.bootId, attempt: 1, controllerGeneration: 1, leaseOwner: owner.leaseOwner,
-      leaseExpiresAt: new Date(now.getTime() + 60_000) });
-    const authority = new DurablePrpControlPlane({ stateDirectory: join(root, firstRunId),
-      identity: { runId: firstRunId, normalizedSessionId: sessionId, runnerInstanceId: randomUUID(),
-        environmentLeaseId: firstLeaseId, turnId: randomUUID(), itemId: randomUUID() },
-      expectedRunnerVersion: "scheduled-resume-fixture", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
-    authority.setCheckpointPersistence(nativeRunnerCheckpointWriter(db, {
-      companyId, issueId, runId: firstRunId, authorityRunId: firstRunId, ...owner,
-    }));
-    try { await authority.flushCheckpoint(); } finally { await authority.stop(); }
-
-    // A person's comment wakes the task through the real route while the first
-    // run is live and the workspace still has the ended writer's saved-work hold.
-    const commented = await request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Please continue with the report." });
-    expect(commented.status).toBe(201);
-    const heartbeat = heartbeatService(db);
-    await heartbeat.drainActiveRunExecutions();
-    // While the saved-work hold is active, the person's wake is saved, not run.
-    await waitForReal(async () => expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
-      .toMatchObject([{ status: "deferred_issue_execution", reason: "issue_commented", runId: null }]), { timeout: 5_000 });
-
-    // Saved-work recovery settles its hold ("Saved work recovered.") while
-    // the first run is still live; the saved wake is then resumed.
-    const [firstWhileRecovered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, firstRunId));
-    expect(firstWhileRecovered?.status).toBe("running");
-    const [holdBefore] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    const { automaticRecovery: _replay, ...holdEvidence } = holdBefore!.evidence;
-    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(), updatedAt: new Date(),
-      nextAction: "Saved work recovered.", resolutionNote: "workspace_recovered_by_sibling_action",
-      evidence: { ...holdEvidence, workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: endedWriterId,
-        status: "recovered", stage: "saving_receipts", attempt: 1, attemptLimit: 6, retryable: false, requestIds: [] } } })
-      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
-    // Once the saved-work hold is settled, the next wake arrives while the
-    // first run is still live and the ended writer still holds its workspace.
-    const commentedAgain = await request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Now continue with the report." });
-    expect(commentedAgain.status).toBe(201);
-    await heartbeat.resumeQueuedRuns();
-    await heartbeat.drainActiveRunExecutions();
-
+    const { companyId, agentId, issueId, firstRunId, endedWriterId } = ids;
+    const name = `second_run_${randomUUID().slice(0, 8)}`;
+    const admin = createDb(Object.assign(new URL(source), { pathname: "/postgres" }).toString());
+    await admin.execute(sql.raw(`create database "${name}" template second_run_state`));
+    await admin.$client.end({ timeout: 5 });
+    const db = own = createDb(Object.assign(new URL(source), { pathname: `/${name}` }).toString());
     const readRuns = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-    await waitForReal(async () => expect((await readRuns()).some(r => r.status === "scheduled_retry")).toBe(true), { timeout: 8_000 });
     const runs = await readRuns();
     const waiting = runs.find(run => run.status === "scheduled_retry")!;
     const waiter = runs.find(run => run.errorCode === "workspace_busy")!;
     expect(waiter).toMatchObject({ status: "cancelled", resultJson: { workspaceBusy: { holderRunId: firstRunId },
       executionRecovery: { kind: "workspace_wait", providerWorkStarted: false } } });
     expect(waiting).toMatchObject({ scheduledRetryReason: "workspace_busy", retryOfRunId: waiter.id, startedAt: null });
-    expect(runs.find(run => run.id === firstRunId)?.status).toBe("running");
-
-    // The first run then fails retryably, with a same-run exact checkpoint resume due.
+    expect(runs.find(run => run.id === firstRunId)?.status).toBe("failed");
     const failedAt = new Date();
-    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: failedAt, errorCode: "native_session_interrupted",
-      error: "native_finalization_missing: session returned no semantic result", nativePhase: "retryable_failure" })
-      .where(eq(heartbeatRuns.id, firstRunId));
-    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt: 1, nextAttemptAt: new Date(failedAt.getTime() - 60_000),
-      recoveryState: "resuming_session", leaseOwner: null, leaseExpiresAt: null, failureCode: "native_session_interrupted",
-      failureDetail: { message: "native_finalization_missing: session returned no semantic result",
-        originalFailureCode: "native_session_interrupted", recoverable: true, recoveryMode: "exact_checkpoint_resume",
-        providerSessionEstablished: true, providerEventsExist: false, checkpointExists: true } })
-      .where(eq(nativeRunFinalizations.runId, firstRunId));
     const claim = () => claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [firstRunId] });
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     if (variant.startsWith("chain ")) {
