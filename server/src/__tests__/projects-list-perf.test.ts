@@ -45,12 +45,6 @@ vi.mock("../services/workspace-runtime-read-model.js", () => ({
     mocks.listCurrentRuntimeServicesForProjectWorkspaces(...args),
 }));
 
-// The route reads the caller's task-read condition for the task counts; these tests have no database.
-vi.mock("../services/authorization.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../services/authorization.js")>(),
-  issueReadSqlCondition: async () => undefined,
-}));
-
 import { errorHandler } from "../middleware/index.js";
 import { projectRoutes } from "../routes/projects.js";
 import { projectService } from "../services/projects.js";

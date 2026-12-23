@@ -533,7 +533,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     const statements: string[] = [];
     (observed.$client as unknown as { options: { debug: unknown } }).options.debug =
       (_connection: number, text: string) => statements.push(text);
-    const call = () => ({ tool: "search_api", callId: randomUUID(), arguments: { query: "costs summary" } });
+    const call = () => ({ tool: "search_api", callId: randomUUID(), arguments: { query: "list issues" } });
     try {
       const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId, apiToolsEnabled: true });
       const first = JSON.stringify(await authority.execute(call()));

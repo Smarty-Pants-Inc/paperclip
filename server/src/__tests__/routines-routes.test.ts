@@ -161,12 +161,6 @@ function registerModuleMocks() {
     accessService: () => mockAccessService,
   }));
 
-  // These routine targets are shared agents. The fork's route tests cover protected targets on PostgreSQL.
-  vi.doMock("../services/authorization.js", async (importActual) => ({
-    ...await importActual<typeof import("../services/authorization.js")>(),
-    authorizationService: () => ({ decidePrimaryAgentControl: async () => null }),
-  }));
-
   vi.doMock("../services/routines.js", () => ({
     routineService: () => mockRoutineService,
   }));
@@ -222,7 +216,6 @@ describe("routine routes", () => {
     vi.doUnmock("@paperclipai/shared/telemetry");
     vi.doUnmock("../telemetry.js");
     vi.doUnmock("../services/access.js");
-    vi.doUnmock("../services/authorization.js");
     vi.doUnmock("../services/index.js");
     vi.doUnmock("../services/activity-log.js");
     vi.doUnmock("../services/routines.js");
