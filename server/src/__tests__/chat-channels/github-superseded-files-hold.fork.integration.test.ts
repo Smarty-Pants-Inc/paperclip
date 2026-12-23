@@ -10,7 +10,7 @@ import { heartbeatService } from "../../services/heartbeat.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { recoverRetainedWorkspace } from "../../services/workspace-recovery.js";
 import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
-import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../../services/fresh-continuation-fallback.js";
+import { continueHeldExecutions, resetBacklogContinuationPacingForTests, settleStoppedFilesHold } from "../../services/fresh-continuation-fallback.js";
 import { registerCancelledWorkspacePreservationWork } from "../../services/native-runtime/native-failed-workspace-recovery.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
@@ -18,7 +18,7 @@ import { issueService } from "../../services/issues.js";
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { issueRoutes } from "../../routes/issues.js";
-import { boardActor, describeEmbeddedPostgres } from "./providers.js";
+import { boardActor, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -162,10 +162,11 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
     };
     const save = async () => recoverRetainedWorkspace({ db, companyId, issueId, runId, actionId: (await filesHold())!.id,
       environmentRuntime: environmentRuntimeService(db) });
-    const boxStops = async () => {
+    const boxStops = async (state: "stopped" | "destroyed" = "stopped") => {
       const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
-      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: { ...lease.metadata,
-        remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } })
+      await db.update(environmentLeases).set({ ...(state === "destroyed" ? { status: "expired", leasePolicy: "reuse_by_environment" } : { status: "released" }),
+        releasedAt: new Date(), cleanupStatus: "success", metadata: { ...lease.metadata,
+          remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state }) } })
         .where(eq(environmentLeases.id, leaseId));
     };
     const cleanup = async () => heartbeat.resumeRemoteStopComments((await h.readHeartbeatRunsById(runId))[0]!);
@@ -182,6 +183,7 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
     return { saveCompletes, db, companyId, issueId, runId, newestId: replacement.id, filesHold, recordFiles, save, boxStops, cleanup, queue, starts,
       withdraw: () => db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, replacement.id)),
       promote: () => heartbeat.resumeDeferredExecutionReceipts({ companyId }),
+      settleFiles: () => settleStoppedFilesHold(db, { companyId, issueId, runId }),
       comment: async (body: string) => {
         const app = express();
         app.use(express.json());
@@ -193,6 +195,16 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
         return posted.body.id as string;
       },
       request: async () => (await wakes()).find(wake => wake.id === replacement.id)!,
+      /** A linked person mentions the bot on the pull request. */
+      mention: async (text: string) => {
+        const known = new Set((await wakes()).map(wake => wake.id));
+        await h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", trigger: "mention",
+          thread: makeThread({ channelId: "paperclipai/paperclip", id: conversation.externalThreadId }).thread,
+          message: makeMessage({ id: String(Math.floor(Math.random() * 1e9)), text: `@${f.endpoint.botUsername} ${text}`, userId: "42", userName: "octocat", mentioned: true }) });
+        await expect.poll(async () => (await wakes()).filter(wake => !known.has(wake.id)), { timeout: 10_000 }).toHaveLength(1);
+        return (await wakes()).find(wake => !known.has(wake.id))!.id;
+      },
+      wake: async (id: string) => (await wakes()).find(wake => wake.id === id)!,
       startedComments: async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)))
         .filter(run => run.startedAt && run.id !== runId).flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []),
       reviewRuns: async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, replacement.id)))
@@ -314,6 +326,57 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
     await issueService(f.db).update(f.issueId, { status: "todo", actorUserId: "owner-user" });
     await f.queue();
     expect((await f.startedComments()).filter(id => id === commentId)).toEqual([commentId]);
+  }, 120_000);
+
+  it("keeps a person's mention that the hold refused, and starts it once after the stop's proof", async () => {
+    const f = await stoppedReview("automatic retry");
+    await f.withdraw();
+    const mention = await f.mention("what do you think of the migration?");
+    await f.recordFiles();
+    await f.save();
+    await f.queue();
+    expect(f.starts).toEqual([]);
+    expect(await f.wake(mention)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await f.boxStops();
+    await f.cleanup();
+    await f.queue();
+    expect(f.starts).toEqual([mention]);
+  }, 120_000);
+
+  it.each(["owns the run", "holds its row"] as const)("control: waits while a finalizer still %s, although the box has stopped", async how => {
+    const f = await stoppedReview("first delivery");
+    await f.recordFiles();
+    await f.save();
+    await f.boxStops();
+    const finalizer = eq(nativeRunFinalizations.runId, f.runId);
+    if (how === "owns the run") {
+      await f.db.update(nativeRunFinalizations).set({ leaseOwner: "controller-2", leaseExpiresAt: new Date(Date.now() + 3_600_000) }).where(finalizer);
+      expect(await f.settleFiles()).toBe(false);
+      await f.queue();
+      expect(f.starts).toEqual([]);
+      await f.db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(finalizer);
+    } else await f.db.transaction(async tx => {
+      await tx.select().from(nativeRunFinalizations).where(finalizer).for("update");
+      expect(await f.settleFiles()).toBe(false);
+    });
+    expect(await f.filesHold()).toMatchObject(refuses);
+    // The finalizer is done. The waiting request goes on by itself; no cleanup has to come again.
+    await f.queue();
+    expect((await f.filesHold())!.evidence.automaticRecovery).not.toMatchObject({ replay: "blocked" });
+    expect(f.starts).toEqual([f.newestId]);
+  }, 120_000);
+
+  it("starts the newest review once when nothing had run in the box yet, and the box was destroyed", async () => {
+    const f = await stoppedReview("first delivery");
+    const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run).toMatchObject({ processPid: null, processGroupId: null, runnerProfileJson: { remoteWorkspace: { state: "prepared", snapshotId: null } } });
+    await f.recordFiles();
+    await f.save();
+    await f.boxStops("destroyed");
+    await f.cleanup();
+    await f.queue();
+    expect(await f.filesHold()).toMatchObject(settled);
+    expect(f.starts).toEqual([f.newestId]);
   }, 120_000);
 
   it("control: a hold that somebody ended as blocked stays, also after the stop's proof", async () => {
