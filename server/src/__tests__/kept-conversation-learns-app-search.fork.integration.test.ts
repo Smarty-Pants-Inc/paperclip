@@ -2,14 +2,17 @@
 // A conversation from before live app discovery knows its apps' tools by names that are no longer listed. Kept across the change, it is
 // told once how it finds them now: also when it crossed several releases ago, and never when it began with live discovery.
 import { randomUUID } from "node:crypto";
+import { inspect } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issues, toolCatalogEntries, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { issueService } from "../services/issues.js";
 import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
 import { SEARCH_TOOL } from "../services/native-runtime/assigned-mcp-tools.js";
 import { nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
 import { settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -138,6 +141,31 @@ describe.skipIf(!support.supported)("a kept conversation is told that its apps' 
     expect(toldOfSearch(third)).toBe(1);
   }, 120_000);
 
+  it("says nothing while one app has no allowed action and the other is off, and tells it when that one is on again", async () => {
+    const { t, first, app } = await fromBefore();
+    const other = await t.connectApp("Other app", null);
+    const access = toolAccessService(t.db);
+    const [action] = await t.db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, app!.connection.id));
+    const profiles = await t.db.select().from(toolProfiles).where(eq(toolProfiles.companyId, t.companyId));
+    await t.db.insert(toolProfileEntries).values(profiles.map(profile => (
+      { companyId: t.companyId, profileId: profile.id, selectorType: "catalog_entry" as const, effect: "exclude" as const, catalogEntryId: action!.id })));
+    await access.updateConnection(other.connection.id, { enabled: false });
+    // Each app alone looks usable by half: the first is connected, and the other's action is allowed.
+    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+    expect((await resolveNativeRuntimeMcpSnapshot({ db: t.db, agent: agent!, runId: first.row.id })).bindingId).toBeTruthy();
+    expect((await access.getEffectiveToolAssignmentsForAgent(t.companyId, t.agentId)).allowedTools.map(tool => tool.connectionId)).toEqual([other.connection.id]);
+    const second = await t.run();
+    expectSameConversation(first, second, t.first);
+    expect(toldOfSearch(second)).toBe(0);
+    await access.updateConnection(other.connection.id, { enabled: true });
+    const third = await t.run();
+    expectSameConversation(second, third, t.first);
+    expect(toldOfSearch(third)).toBe(1);
+    const fourth = await t.run();
+    expectSameConversation(third, fourth, t.first);
+    expect(toldOfSearch(fourth)).toBe(0);
+  }, 120_000);
+
   it("runs that ended before they had saved anything do not hide how the conversation began", async () => {
     const { t, first } = await fromBefore();
     await t.db.insert(heartbeatRuns).values(Array.from({ length: 6 }, (_, i) => ({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId,
@@ -153,8 +181,17 @@ describe.skipIf(!support.supported)("a kept conversation is told that its apps' 
 
   it("a look that fails neither stops the run nor counts: the next turn tells it", async () => {
     const { t, first } = await fromBefore();
-    vi.mocked(resolveNativeRuntimeMcpSnapshot).mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    // What a database or a provider says about a failure can hold a secret. The log gets its class and code, nothing it says.
+    const secret = `key-${randomUUID()}`;
+    const failure = Object.assign(new TypeError(`Failed query: ${secret}`, { cause: Object.assign(new Error(secret), { code: "57014", detail: secret }) }), { params: [secret] });
+    vi.mocked(resolveNativeRuntimeMcpSnapshot).mockRejectedValueOnce(failure);
+    const warn = vi.spyOn(logger, "warn");
     const second = await t.run();
+    const logged = warn.mock.calls.filter(call => String(call[1]).startsWith("could not check whether the conversation knows"));
+    const written = inspect(warn.mock.calls, { depth: 12, showHidden: true });
+    warn.mockRestore();
+    expect(written.includes(secret), "the log holds the secret").toBe(false);
+    expect(logged.map(([fields]) => fields)).toEqual([{ runId: second.row.id, errorClass: "TypeError", errorCode: "57014" }]);
     expectSameConversation(first, second, t.first);
     expect(toldOfSearch(second)).toBe(0);
     const third = await t.run();
