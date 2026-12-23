@@ -403,6 +403,11 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    // The GitHub response sweeps search by pull request or issue number with this
+    // expression. It comes first, so that a statement without it cannot seek here.
+    index("chat_conversations_github_number_idx").on(sql`(substring(${table.externalThreadId} from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)(?::rc:[1-9][0-9]*)?$'))`,
+      table.endpointId)
+      .concurrently(),
     index("chat_conversations_company_active_issue_idx")
       .on(table.companyId, table.issueId, table.endpointId, table.state)
       .where(sql`${table.state} IN ('active', 'waiting')`)

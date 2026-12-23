@@ -12386,6 +12386,27 @@
           "method": "btree",
           "with": {}
         },
+        "chat_conversations_github_number_idx": {
+          "name": "chat_conversations_github_number_idx",
+          "columns": [
+            {
+              "expression": "(substring(\"external_thread_id\" from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)(?::rc:[1-9][0-9]*)?$'))",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_conversations_company_active_issue_idx": {
           "name": "chat_conversations_company_active_issue_idx",
           "columns": [

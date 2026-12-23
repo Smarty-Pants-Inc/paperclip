@@ -18,10 +18,15 @@ import { startEmbeddedPostgresTestDatabase } from "../helpers/embedded-postgres.
 // Fork: the statements that look for GitHub response requests must read the requests they can act on, not every chat
 // action there is. The real server runs as its own process over a seeded database, and its registered workers do the
 // work. What they decided is read back from the rows, and what each statement read from pg_stat_statements.
+// A search for one pull request must reach its conversation by the number, not by every conversation's thread id.
 
 const serverRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const HISTORY = 20_000;
 const OLD_CONVERSATIONS = 400;
+// Conversations with one request each that a status notice settled, as most requests on a server are. Both sweeps
+// still take those, so a search for one pull request starts at the conversations.
+const NOTICE_CONVERSATIONS = 5_000;
+const NUMBER_SEARCH_BUFFER_BOUND = 100;
 // Mean buffers for each call, over every table the statement touches. A walk of the history reads thousands.
 const BUFFER_BOUND = 600;
 // heartbeat_runs_<name>: indexes the schema declares that a serving database has had to drop.
@@ -33,10 +38,15 @@ const OPTIONAL_RUN_INDEXES = ["company_active_status_created_idx", "company_agen
 
 type Request = { name: string; status: string; result: Record<string, unknown>; deliveryId: string; actionId: string };
 
-describe.each([
+const MODES = [
   { database: "the schema as migrated, default plans", dropRunIndexes: false, forceGeneric: false },
   { database: "fewer run indexes, forced generic plans", dropRunIndexes: true, forceGeneric: true },
-])("GitHub response request reads on a real server process: $database", ({ dropRunIndexes, forceGeneric }) => {
+];
+type Seeded = { companyId: string; endpointId: string; resourceId: string };
+
+/** For the enclosing suite: a seeded database of its own, and the real server over it. */
+function serverOverSeededDatabase({ dropRunIndexes, forceGeneric }: (typeof MODES)[number],
+  moreHistory?: (db: ReturnType<typeof createDb>, seeded: Seeded) => Promise<void>) {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let home: string;
@@ -136,6 +146,7 @@ describe.each([
         jsonb_build_object('session', jsonb_build_object('issueId', gen_random_uuid()::text), 'body', repeat('x', 300)),
         jsonb_build_object('final', true)
       from generate_series(1, ${HISTORY}) n`);
+    return { companyId, endpointId, resourceId };
   }
 
   const resultOf = async (request: Request) => {
@@ -144,10 +155,17 @@ describe.each([
   };
   const named = (name: string) => requests.find(request => request.name === name)!;
 
+  /** What each matching statement of the server read, from the database's own counters. */
+  const statements = async (match: ReturnType<typeof sql>) => (await db.execute(sql`
+    select calls::int as calls, ((shared_blks_hit + shared_blks_read) / calls)::int as buffers
+    from pg_stat_statements where dbid = (select oid from pg_database where datname = current_database())
+      and calls > 0 and query not like 'EXPLAIN%' and ${match}`)) as unknown as Array<{ calls: number; buffers: number }>;
+
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("github-response-reads-", { trackPlanning: true });
     db = createDb(database.connectionString);
-    await seed();
+    const seeded = await seed();
+    await moreHistory?.(db, seeded);
     if (dropRunIndexes) for (const index of OPTIONAL_RUN_INDEXES) await db.execute(sql.raw(`drop index if exists heartbeat_runs_${index}`));
     if (forceGeneric) await db.execute(sql.raw("alter database paperclip set plan_cache_mode = force_generic_plan"));
     await db.execute(sql`analyze`);
@@ -211,6 +229,12 @@ describe.each([
     if (home) { execFileSync("chmod", ["-R", "u+w", home]); await rm(home, { recursive: true, force: true }); }
   }, 120_000);
 
+  return { db: () => db, resultOf, named, statements };
+}
+
+describe.each(MODES)("GitHub response request reads on a real server process: $database", (mode) => {
+  const { db, resultOf, named, statements } = serverOverSeededDatabase(mode);
+
   it("acts on the same requests while reading only the ones it can still act on", async () => {
     // The workers start with the server. Wait for the two requests that are due: one settles, one is put off.
     await expect.poll(async () => (await resultOf(named("open, its run ended without a reply"))).result.code,
@@ -218,7 +242,7 @@ describe.each([
     const notice = named("status notice, then a later run");
     await expect.poll(async () => (await resultOf(notice)).result.revisitAttempts, { timeout: 90_000 }).toBe(1);
     // One snapshot of the row: the worker writes the next try and updated_at together, so no test clock is involved.
-    const [putOff] = await db.execute(sql`select status, result - 'terminalWaitKey' as result, updated_at from chat_actions
+    const [putOff] = await db().execute(sql`select status, result - 'terminalWaitKey' as result, updated_at from chat_actions
       where id = ${notice.actionId}`) as unknown as Array<{ status: string; result: Record<string, unknown>; updated_at: string | Date }>;
     expect({ status: putOff!.status, result: putOff!.result }).toEqual({ status: "processed",
       result: { ...notice.result, revisitAttempts: 1, revisitAfter: expect.any(String) } });
@@ -229,10 +253,6 @@ describe.each([
       expect(await resultOf(named(name)), name).toEqual({ status: named(name).status, result: named(name).result });
     }
 
-    const statements = async (match: ReturnType<typeof sql>) => (await db.execute(sql`
-      select calls::int as calls, ((shared_blks_hit + shared_blks_read) / calls)::int as buffers
-      from pg_stat_statements where dbid = (select oid from pg_database where datname = current_database())
-        and calls > 0 and query not like 'EXPLAIN%' and ${match}`)) as unknown as Array<{ calls: number; buffers: number }>;
     const sweeps = await statements(sql`query like '%latest_issue_run%' and query like '%"chat_actions"%'`);
     const lookups = await statements(sql`query like 'select "chat_actions"."id" from "chat_actions" inner join "chat_deliveries"%' and query like '%"chat_deliveries"."created_at" >%'`);
     expect(sweeps.length, "sweep statements seen").toBeGreaterThan(0);
@@ -241,5 +261,49 @@ describe.each([
       for (const row of rows) expect.soft(row.buffers, `${label}: ${row.buffers} buffers a call over ${row.calls} calls`).toBeLessThan(BUFFER_BOUND);
     }
     console.log(`buffers a call: sweep ${sweeps.map(row => `${row.buffers} (${row.calls} calls)`).join(", ")}; lookup ${lookups.map(row => `${row.buffers} (${row.calls} calls)`).join(", ")}`);
+  }, 240_000);
+});
+
+async function statusNoticeHistory(db: ReturnType<typeof createDb>, { companyId, endpointId, resourceId }: Seeded) {
+  await db.execute(sql`with history as (
+      select n, gen_random_uuid() as issue_id, gen_random_uuid() as conversation_id from generate_series(1, ${NOTICE_CONVERSATIONS}) n
+    ), tasks as (
+      insert into issues (id, company_id, title, status) select issue_id, ${companyId}, 'Noticed ' || n, 'done' from history
+    ), conversations as (
+      insert into chat_conversations (id, company_id, endpoint_id, resource_id, issue_id, external_conversation_id,
+        external_thread_id, external_label, state)
+      select conversation_id, ${companyId}, ${endpointId}, ${resourceId}, issue_id, 'noticed-' || n,
+        'github:synthetic/repository:' || (1000 + n), 'noticed', 'completed' from history
+    )
+    insert into chat_deliveries (company_id, endpoint_id, conversation_id, provider_event_id, deduplication_key, event_kind, normalized_event, state)
+    select ${companyId}, ${endpointId}, conversation_id, 'noticed-' || n, 'noticed-' || n, 'message', '{}'::jsonb, 'processed'
+    from history`);
+  await db.execute(sql`insert into chat_actions (company_id, endpoint_id, delivery_id, conversation_id, kind, provider_action_id, status, result)
+    select company_id, endpoint_id, id, conversation_id, 'github_response_comment', 'github_response:' || id, 'processed',
+      jsonb_build_object('final', true, 'statusNotice', true, 'versionAt', (now() - interval '1 hour')::text, 'url', repeat('x', 200))
+    from chat_deliveries where deduplication_key like 'noticed-%'`);
+}
+
+describe.each(MODES)("GitHub response sweeps for one pull request on a real server process: $database", (mode) => {
+  const { db, statements } = serverOverSeededDatabase(mode, statusNoticeHistory);
+
+  it("finds the conversation by the repository and number index", async () => {
+    // Releasing a publication lease wakes both sweeps for that one repository and number. The sweep of unfinished
+    // acknowledgements starts from their own small index; the terminal sweep has to start at the conversation.
+    const byNumber = sql`query ~ 'external_thread_id"[[:space:]]+from \\$[0-9]+\\) = \\$'`;
+    const searches = () => statements(byNumber);
+    const terminal = () => statements(sql`${byNumber} and query like '%latest_issue_run%'`);
+    await expect.poll(async () => (await searches()).length, { timeout: 90_000 }).toBeGreaterThanOrEqual(2);
+    await expect.poll(async () => (await terminal()).length, { timeout: 90_000 }).toBeGreaterThanOrEqual(1);
+    const rows = await searches();
+    for (const row of rows) {
+      expect.soft(row.buffers, `${row.buffers} buffers a call over ${row.calls} calls`).toBeLessThan(NUMBER_SEARCH_BUFFER_BOUND);
+    }
+    console.log(`buffers a call: search by number ${rows.map(row => `${row.buffers} (${row.calls} calls)`).join(", ")}`);
+    // The index's own counter: only a statement with the same expression can seek with it.
+    const calls = (await terminal()).reduce((sum, row) => sum + row.calls, 0);
+    await expect.poll(async () => Number((await db().execute(sql`select idx_scan from pg_stat_user_indexes
+      where indexrelname = 'chat_conversations_github_number_idx'`) as unknown as Array<{ idx_scan: string }>)[0]?.idx_scan ?? 0),
+    { timeout: 30_000 }).toBeGreaterThanOrEqual(calls);
   }, 240_000);
 });
