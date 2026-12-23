@@ -387,6 +387,7 @@ export async function searchCustomerSuccessRuns(
     stdoutExcerpt: string | null;
     logStore: string | null;
     logRef: string | null;
+    logBytes: number | null;
     createdAt: Date;
   };
 
@@ -437,6 +438,7 @@ export async function searchCustomerSuccessRuns(
           stdoutExcerpt: schema.heartbeatRuns.stdoutExcerpt,
           logStore: schema.heartbeatRuns.logStore,
           logRef: schema.heartbeatRuns.logRef,
+          logBytes: schema.heartbeatRuns.logBytes,
           createdAt: schema.heartbeatRuns.createdAt,
         })
         .from(schema.heartbeatRuns)
