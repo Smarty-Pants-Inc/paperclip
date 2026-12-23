@@ -2470,6 +2470,8 @@ impl CodexCommandExecutor {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
+    /// Fork: the saved state this executor read or wrote last. Another one can write the file too.
+    owned_state: std::cell::Cell<Option<crate::atomic_replace::StateDigest>>,
             state: None,
             provider: None,
             event_identity: None,
@@ -2498,6 +2500,7 @@ impl CodexCommandExecutor {
     pub fn with_runner_config(state_dir: impl Into<PathBuf>, config: &DurableRunnerConfig) -> Self {
         let mut executor = Self::new(state_dir);
         executor.delta_coalesce_hold_ms =
+            owned_state: std::cell::Cell::new(None),
             run_event_coalesce_ms(std::env::var(RUN_EVENT_COALESCE_ENV).ok().as_deref());
         executor.event_identity = Some(ProviderEventIdentity::from_config(config));
         executor.opencode_launch_profile = config.opencode_launch_profile.clone();
@@ -2506,7 +2509,10 @@ impl CodexCommandExecutor {
     }
 
     pub fn await_new_run_attach(&self) -> Result<(), DurableRunnerError> {
-        let Ok(mut file) = open_private_regular_file(&self.state_path()) else {
+        let path = self.state_path();
+        let Ok(mut file) =
+            crate::atomic_replace::read_on_its_disk(&path, || open_private_regular_file(&path))
+        else {
             return Ok(());
         };
         let mut input = Vec::new();
@@ -2525,6 +2531,8 @@ impl CodexCommandExecutor {
         };
         if fields.get("awaitingRunAttach") == Some(&Value::Bool(true)) {
             return Ok(());
+        self.owned_state
+            .set(Some(crate::atomic_replace::state_digest(&input)));
         }
         fields.insert("awaitingRunAttach".to_owned(), Value::Bool(true));
         let bytes = serde_json::to_vec(&state).map_err(|error| {
@@ -3212,7 +3220,9 @@ impl CodexCommandExecutor {
 
     fn load_state_without_provider(&mut self) -> Result<(), DurableRunnerError> {
         let path = self.state_path();
-        let mut file = match open_private_regular_file(&path) {
+        let opened =
+            crate::atomic_replace::read_on_its_disk(&path, || open_private_regular_file(&path));
+        let mut file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -3237,6 +3247,8 @@ impl CodexCommandExecutor {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
         state
+        self.owned_state
+            .set(Some(crate::atomic_replace::state_digest(&input)));
             .tool_bridge
             .attach_result_store(self.state_dir.join(RESULT_STORE_DIRECTORY));
         state.tool_bridge.attach_existing_run().map_err(|error| {
@@ -3944,15 +3956,21 @@ impl CodexCommandExecutor {
 
     /// Fork: a disk that goes away and comes back does not end the Runner, see there.
     fn write_state_bytes(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
-        let path = self.state_path();
-        crate::atomic_replace::save_on_a_returning_disk(
-            &path,
-            || fs::read(&path).is_ok_and(|saved| saved == bytes),
-            || self.write_state_bytes_once(bytes),
-        )
+        let own = crate::atomic_replace::OwnContents {
+            before: self.owned_state.get(),
+            saving: crate::atomic_replace::state_digest(bytes),
+        };
+        crate::atomic_replace::save_on_a_returning_disk(&self.state_path(), &own, |ask| {
+            self.write_state_bytes_once(bytes, &own, ask)
+        })
     }
 
-    fn write_state_bytes_once(&self, bytes: &[u8]) -> Result<(), DurableRunnerError> {
+    fn write_state_bytes_once(
+        &self,
+        bytes: &[u8],
+        own: &crate::atomic_replace::OwnContents,
+        ask: bool,
+    ) -> Result<(), DurableRunnerError> {
         fs::create_dir_all(&self.state_dir).map_err(|error| {
             DurableRunnerError::invalid(format!(
                 "failed to create provider state directory: {error}"
@@ -3973,7 +3991,8 @@ impl CodexCommandExecutor {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &path)?;
+            own.rename_replace(&temporary, &path, ask)?;
+            self.owned_state.set(Some(own.saving));
             #[cfg(unix)]
             File::open(&self.state_dir)?.sync_all()?;
             Ok(())

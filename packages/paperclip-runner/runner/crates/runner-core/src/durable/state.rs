@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::atomic_replace::{
+    read_on_its_disk, save_on_a_returning_disk, state_digest, OwnContents, StateDigest,
+};
 use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
 
@@ -1161,12 +1164,6 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
-type StateDigest = [u8; 32];
-
-fn state_digest(bytes: &[u8]) -> StateDigest {
-    Sha256::digest(bytes).into()
-}
-
 fn lock_digest(digest: &Mutex<Option<StateDigest>>) -> MutexGuard<'_, Option<StateDigest>> {
     digest.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1230,7 +1227,8 @@ impl DurableStateStore {
         config: &DurableRunnerConfig,
     ) -> Result<(DurableState, bool), DurableRunnerError> {
         let mut bytes = Vec::new();
-        match open_private_regular_file(&self.path) {
+        // Fork: read_on_its_disk.
+        match read_on_its_disk(&self.path, || open_private_regular_file(&self.path)) {
             Ok(mut file) => {
                 let maximum_state_bytes =
                     config.max_outbox_bytes.saturating_add(STATE_OVERHEAD_BYTES);
@@ -1333,15 +1331,29 @@ impl DurableStateStore {
     }
 
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        let bytes = Self::encode(state)?;
+        let own = OwnContents {
+            before: *lock_digest(&self.owned),
+            saving: state_digest(&bytes),
+        };
         // Fork: a disk that goes away and comes back does not end the Runner, see there.
-        crate::atomic_replace::save_on_a_returning_disk(
-            &self.path,
-            || {
-                (*lock_digest(&self.owned))
-                    .is_some_and(|owned| self.read_if_owned(&owned).is_some())
-            },
-            || self.replace(state, None),
-        )
+        save_on_a_returning_disk(&self.path, &own, |ask| {
+            self.write(&bytes, None, |temporary| {
+                own.rename_replace(temporary, &self.path, ask)
+            })
+        })
+    }
+
+    fn encode(state: &DurableState) -> Result<Vec<u8>, DurableRunnerError> {
+        let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
+            DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
+        })?;
+        if bytes.len() > state.max_outbox_bytes.saturating_add(STATE_OVERHEAD_BYTES) {
+            return Err(DurableRunnerError::invalid(
+                "durable state exceeds its configured storage bound",
+            ));
+        }
+        Ok(bytes)
     }
 
     /// With `only_over`, replaces the saved state only while it still has that
@@ -1351,17 +1363,20 @@ impl DurableStateStore {
         state: &DurableState,
         only_over: Option<&StateDigest>,
     ) -> Result<(), DurableRunnerError> {
-        let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
-            DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
-        })?;
-        if bytes.len() > state.max_outbox_bytes.saturating_add(STATE_OVERHEAD_BYTES) {
-            return Err(DurableRunnerError::invalid(
-                "durable state exceeds its configured storage bound",
-            ));
-        }
+        self.write(&Self::encode(state)?, only_over, |temporary| {
+            crate::atomic_replace::rename_replace_retrying_exdev(temporary, &self.path)
+        })
+    }
+
+    fn write(
+        &self,
+        bytes: &[u8],
+        only_over: Option<&StateDigest>,
+        rename: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), DurableRunnerError> {
         let (temporary, mut file) = create_private_temporary_file(&self.path)?;
         let result = (|| -> Result<(), DurableRunnerError> {
-            file.write_all(&bytes)
+            file.write_all(bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|error| {
                     DurableRunnerError::invalid(format!("failed to commit durable state: {error}"))
@@ -1372,14 +1387,12 @@ impl DurableStateStore {
                     "durable state now belongs to another writer",
                 ));
             }
-            crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &self.path).map_err(
-                |error| {
-                    DurableRunnerError::invalid(format!(
-                        "failed to atomically replace durable state: {error}"
-                    ))
-                },
-            )?;
-            *lock_digest(&self.owned) = Some(state_digest(&bytes));
+            rename(&temporary).map_err(|error| {
+                DurableRunnerError::invalid(format!(
+                    "failed to atomically replace durable state: {error}"
+                ))
+            })?;
+            *lock_digest(&self.owned) = Some(state_digest(bytes));
             #[cfg(unix)]
             if let Some(parent) = self.path.parent() {
                 File::open(parent)
