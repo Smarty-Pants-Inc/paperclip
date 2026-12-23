@@ -4501,6 +4501,11 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
   issueId: string | null;
   blockerIssueId: string;
 };
+type BlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
+  pendingFinalize: boolean;
+  /** Fork: 0 for a `blocks` relation, also when that blocker is a child. 1 for a child only. */
+  edgeKind: number;
+};
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
 };
@@ -4562,7 +4567,7 @@ export type PreloadedBlockerAttentionFacts = {
 };
 
 export type PreloadedBlockerAttentionGraph =
-  | { status: "loaded"; edges: Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> }
+  | { status: "loaded"; edges: BlockerGraphEdgeRow[] }
   | { status: "capped" };
 
 export type ListBlockerAttentionOptions = {
@@ -5096,10 +5101,7 @@ async function listIssueBlockerAttentionMap(
   return (await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options)).attention;
 }
 
-type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
-  pendingFinalize: boolean;
-  /** Fork: 0 for a `blocks` relation, also when that blocker is a child. 1 for a child only. */
-  edgeKind: number;
+type RecursiveBlockerGraphEdgeRow = BlockerGraphEdgeRow & {
   capped: boolean;
 };
 
@@ -5121,7 +5123,7 @@ async function readBlockerGraphSingleQuery(
   companyId: string,
   rootIds: string[],
   existingNodeIds?: ReadonlySet<string>,
-): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
+): Promise<BlockerGraphEdgeRow[] | null> {
   const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
   if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
   const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
