@@ -14,6 +14,7 @@ import { agentInstructionWorkingCopies, agents, authUsers, companyMemberships, c
   projectWorkspaces, recordDatabases, recordRequirements, records, requirements, responsibilities, workspaceOperations } from "@paperclipai/db";
 import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
 import { describeEmbeddedPostgres, nativeRestartFixture, remotePreparedWorkspace, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { startSecondController } from "../../__tests__/helpers/second-controller.fork.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { invokeRunCallHandler, withLiveRunCallAdmission } from "../../http/live-run-call-admission.js";
@@ -64,7 +65,12 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
   });
   let runs = 0;
 
-  async function liveRun() {
+  /** `takeovers`: how often another controller claims the run. Each is ready before the run is made: none loads its code in a wait. */
+  async function liveRun(takeovers = 0) {
+    const controllers = Array.from({ length: takeovers }, () => startSecondController(fixture.current.temporary.connectionString));
+    closing.push(async () => { for (const controller of controllers) await controller.stop(); });
+    await Promise.all(controllers.map(controller => controller.ready));
+    let claims = 0;
     const run = await fixture.seedRun(`WAIT${++runs}`);
     const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
     const { db, runId, issueId } = run;
@@ -126,12 +132,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
         return await leaseEnd() - before;
       } finally { await guard.stop().catch(() => undefined); }
     };
-    const takeOver = async () => {
-      const { stdout } = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"),
-        join(import.meta.dirname, "../../__tests__/helpers/native-restart-claim-process.fork.ts")], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, PEER_DATABASE_URL: temporary.connectionString, PEER_RUN_ID: runId } });
-      return JSON.parse(/^PEER (.*)$/m.exec(stdout)![1]!) as { kind: string; reason?: string; controllerGeneration?: number };
-    };
+    const takeOver = () => controllers[claims++]!.claim(runId);
     const endLease = () => outside.transaction(async tx => {
       await tx.execute(sql`set local lock_timeout = '5s'`);
       await tx.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`clock_timestamp()` }).where(eq(nativeRunFinalizations.runId, runId));
@@ -236,7 +237,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
   }, 60_000);
 
   it("saves nothing more for a call whose run was taken over during the wait, and leaves the workspace to the next owner", async () => {
-    const run = await liveRun(), sandbox = await lateSandbox(), done = await finishedRun(run, sandbox.remoteCwd);
+    const run = await liveRun(1), sandbox = await lateSandbox(), done = await finishedRun(run, sandbox.remoteCwd);
     const answer = run.call(() => attemptNativeWorkspaceFinalization({ db: run.db, runId: done.runId, environmentRuntime: sandbox.runtime }));
     await Promise.race([sandbox.asked, answer]);
     const before = await done.state(run.outside);
@@ -252,7 +253,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
   }, 60_000);
 
   it("makes a takeover wait for the commit of a write made under the workspace lock", async () => {
-    const run = await liveRun(), done = await finishedRun(run);
+    const run = await liveRun(2), done = await finishedRun(run);
     await renewNativeSessionExecutionLease({ ...run, leaseTtlMs: 5_000 });
     const written = deferred(), commit = deferred();
     closing.push(async () => commit.resolve());
@@ -369,7 +370,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
   }, 120_000);
 
   it.each(["taken over", "released here"] as const)("lets a run that the call started go on when the calling run is %s", async end => {
-    const run = await liveRun(), other = await agentWithSlowSetup(run);
+    const run = await liveRun(end === "taken over" ? 1 : 0), other = await agentWithSlowSetup(run);
     const more = deferred();
     closing.push(async () => more.resolve());
     const answer = run.call(async () => { await other.wake(); await more.promise; await run.db.execute(sql`select 1`); });
@@ -535,7 +536,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
   }, 60_000);
 
   it("saves no outcome for a call whose run was taken over while it evaluated", async () => {
-    const run = await liveRun(), item = await recordWithRequirements(run), table = await holdTable(run, "responsibility_permissions");
+    const run = await liveRun(1), item = await recordWithRequirements(run), table = await holdTable(run, "responsibility_permissions");
     const answer = run.call(() => listRecordRequirements(run.db, item.companyId, item.recordId));
     await table.waitedFor(answer);
     await run.endLease();
@@ -584,7 +585,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
   }, 60_000);
 
   it("refuses a read-only transaction of a call whose run was taken over", async () => {
-    const run = await liveRun(), taken = deferred(), begun = deferred();
+    const run = await liveRun(1), taken = deferred(), begun = deferred();
     closing.push(async () => taken.resolve());
     let read = 0;
     const answer = run.call(async () => {
