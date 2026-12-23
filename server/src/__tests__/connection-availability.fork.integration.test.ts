@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { activityLog, agents, completionContracts, createDb, connectionGrantDelegations, connectionGrants, heartbeatRuns, issues, nativeRunFinalizations, toolApplications, toolConnectionInstalls, toolConnections, toolPolicies } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -21,6 +21,14 @@ import { materializeSelectedSkills } from "../services/native-runtime/runtime-co
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres } from "./helpers/tool-gateway-service-harness.js";
+
+// These cases hold the rule from before conversation-keep-rule.fork.ts and its exact-match comparisons, which its switch gives back.
+const keepRuleSwitch = vi.hoisted(() => {
+  const name = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", before = process.env[name];
+  process.env[name] = "off";
+  return { name, before };
+});
+afterAll(() => { if (keepRuleSwitch.before === undefined) delete process.env[keepRuleSwitch.name]; else process.env[keepRuleSwitch.name] = keepRuleSwitch.before; });
 
 const guidance = "Consult the internal returns ledger.\n\n---\n\nKeep the confirmation.";
 const companyKey = "company/c/hiring";

@@ -21,6 +21,19 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE];
 
+export const SIGN_IN_HANDOFF = "The Runner could not resume the saved Pi conversation. Automatic retries stopped. Check the computer connection, then retry the task.";
+// Fork: keep old, unproved ingress failures out of automatic recovery.
+export function systemSignInWait(hold: Pick<typeof issueRecoveryActions.$inferSelect, "cause" | "status" | "ownerType" | "kind" | "evidence">) {
+  return hold.cause === "runner_ingress_startup_failed" && hold.kind === "active_run_watchdog"
+    && hold.status === "active" && hold.ownerType === "system"
+    && (hold.evidence.piSignInWait === "process_exit" || hold.evidence.piSignInWait === "await_remote_stop");
+}
+export function systemSignInWaitCondition() {
+  return and(eq(issueRecoveryActions.cause, "runner_ingress_startup_failed"), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.ownerType, "system"),
+    sql`${issueRecoveryActions.evidence}->>'piSignInWait' in ('process_exit','await_remote_stop')`)!;
+}
+
 /** Only the system wake needs the old task decision. A person's own message or Retry
  * may carry the same session requirement, but has its own admission authority. */
 export function automaticCrashResume(context: Record<string, unknown>) {
@@ -159,6 +172,7 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     or(
       and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES)),
+      systemSignInWaitCondition(),
       // A third attempt can escalate the same interruption after two retryable bootstrap failures.
       and(
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
