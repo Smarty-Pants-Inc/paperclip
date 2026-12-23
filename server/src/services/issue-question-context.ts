@@ -58,7 +58,7 @@ function deferredInteractionExpr(alias: string): string {
   return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
 }
 
-function historicalQuestionExpr(alias: string): string {
+function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string {
   const a = assertSqlAlias(alias);
   return `(${ordinaryQuestionExpr(a)} and (${deferredInteractionExpr(a)} or exists (
     select 1 from issue_comments historical_comment
@@ -75,6 +75,7 @@ function historicalQuestionExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
+      ${byAddresseeOnly ? `and historical_comment.author_user_id = ${a}.addressee_user_id` : ""}
   )))`;
 }
 
@@ -157,6 +158,26 @@ export function activeIssueInteractionCondition(input: {
       )
     )` : undefined,
   )!;
+}
+
+/**
+ * Fork: what stays in a person's own list. A question that names a person waits
+ * for that person, so what somebody else writes on the task does not take it off.
+ * In a chat with an agent the person writes about many things: there their own
+ * next message does not take it off either. It leaves when it is answered,
+ * withdrawn, dismissed or expired. Waiting, completion and closing rules keep
+ * `activeIssueInteractionCondition`.
+ */
+export function listedForPersonCondition() {
+  const card = "issue_thread_interactions";
+  return sql<boolean>`(coalesce(${activeIssueInteractionCondition()}, false) or (
+    ${ordinaryQuestionCondition()}
+    and nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
+    and (${deferredInteractionCondition()}) is not true
+    and ((${sql.raw(historicalQuestionExpr(card, true))}) is not true or exists (
+      select 1 from issues chat where chat.id = ${sql.raw(card)}.issue_id and chat.conversation_agent_id is not null
+    ))
+  ))`;
 }
 
 export async function readTaskQuestionContext(db: Db, input: {
