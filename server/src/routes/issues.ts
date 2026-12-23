@@ -29,7 +29,7 @@ import { listStalledDependencies } from "../services/recovery/blocker-stall-wake
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
-import { messageCredentialOf, withoutSenderCredential } from "../services/message-credential.js";
+import { beforeChatChange, messageCredentialOf, withoutSenderCredential } from "../services/message-credential.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -24489,6 +24489,8 @@ export function issueRoutes(
         body: fileBody,
       });
 
+      // Fork: before the file is there, so that no turn reads it as the person's own (message-credential.ts).
+      if (parsedMeta.data.issueCommentId) await beforeChatChange(db, req.actor, issue, parsedMeta.data.issueCommentId);
       let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
       try {
         attachment = await svc.createAttachment({
@@ -24680,6 +24682,8 @@ export function issueRoutes(
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 
+    // Fork: a file taken from a message changes it too (message-credential.ts).
+    if (attachment.issueCommentId) await beforeChatChange(db, req.actor, issue, attachment.issueCommentId);
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
     const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });

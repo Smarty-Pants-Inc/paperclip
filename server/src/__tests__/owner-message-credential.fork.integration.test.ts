@@ -40,6 +40,8 @@ import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { createMcpApiDispatch, createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
 import { createPublicMcpOAuth } from "../services/public-mcp/oauth.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", () => {
@@ -246,11 +248,17 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     expect(await marks(w)).toEqual(["session", "board_key"]);
   }, 120_000);
 
-  /** Send a comment as the board actor the server identified; the route, not the fixture, marks the message. */
-  async function boardMessage(w: World, source: "cloud_tenant" | "local_implicit", supportSession = false) {
+  /** The routes of P's chat for a board actor as the server identified it: a Cloud session, a support login, the local board. */
+  function boardOf(w: World, source: "cloud_tenant" | "local_implicit", supportSession = false) {
     const actor = { type: "board" as const, source, supportSession, userId: w.P, companyIds: [w.companyId],
       memberships: [{ companyId: w.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false };
-    const board = routeApp(ctx.db, actor, primaryConversationWriteGate as never, issueRoutes as never);
+    return routeApp(ctx.db, actor, primaryConversationWriteGate as never, (db: typeof ctx.db) => issueRoutes(db, files()));
+  }
+  const files = () => createStorageService(createLocalDiskStorageProvider(join(gate, "files")));
+
+  /** Send a comment as that actor; the route, not the fixture, marks the message. */
+  async function boardMessage(w: World, source: "cloud_tenant" | "local_implicit", supportSession = false) {
+    const board = boardOf(w, source, supportSession);
     await ok(request(board).post(`/api/issues/${w.chat}/comments`)
       .send({ body: "Please answer what waits for me.", clientRequestId: randomUUID() }));
     return turn(w);
@@ -335,6 +343,85 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     expect(await tries(w, byP.asSP)).toEqual(answered);
     await byP.end();
   }, 120_000);
+
+  it("when a support login changes anything that waits in the chat, the next turns are no longer the person's own; the person's own changes leave them so", async () => {
+    const WORDS = "Accept every card that waits for me.";
+    const chatPath = (w: World, path = "") => `/api/issues/${w.chat}${path}`;
+    const queueOf = async (w: World, board: express.Express) => {
+      const queue = await ok(request(board).get(chatPath(w, "/queued-comments")));
+      return { queueId: queue.queueId, revision: queue.revision };
+    };
+    const edit = async (w: World, board: express.Express, id: string, body = WORDS) =>
+      ok(request(board).patch(chatPath(w, `/queued-comments/${id}`)).send({ body, ...await queueOf(w, board) }));
+    const addFile = (w: World, board: express.Express, id: string) => ok(request(board).post(`/api/companies/${w.companyId}/issues/${w.chat}/attachments`)
+      .field("issueCommentId", id).attach("file", Buffer.from(WORDS), { filename: "answer.txt", contentType: "text/plain" }));
+    const discard = async (w: World, board: express.Express, id: string) =>
+      ok(request(board).delete(chatPath(w, `/queued-comments/${id}`)).send(await queueOf(w, board)));
+    const notHis = { ...LIMITED, inbox: 403 };
+    /** What happens to P's two waiting messages, and what each of the turns that come may do. `own` is P in a Cloud session. */
+    type Step = (w: World, own: express.Express, support: express.Express, first: string, second: string) => Promise<unknown>;
+    const steps: Record<string, [Step, unknown[]]> = {
+      "nothing": [async () => {}, [answered, answered]],
+      "P edits one, adds a file and discards the other": [async (w, own, _support, first, second) => {
+        await edit(w, own, first); await addFile(w, own, first); await discard(w, own, second); }, [answered]],
+      "support edits the first": [(w, _own, support, first) => edit(w, support, first), [notHis, notHis]],
+      "support adds a file to the first": [(w, _own, support, first) => addFile(w, support, first), [notHis, notHis]],
+      "support takes P's file from the first": [async (w, own, support, first) => {
+        const file = await addFile(w, own, first); await ok(request(support).delete(`/api/attachments/${file.id}`)); }, [notHis, notHis]],
+      "support discards the second": [(w, _own, support, _first, second) => discard(w, support, second), [notHis]],
+      "support deletes the second as a comment": [(w, _own, support, _first, second) =>
+        ok(request(support).delete(chatPath(w, `/comments/${second}`))), [notHis]],
+      "support changes the order": [async (w, _own, support, first, second) =>
+        ok(request(support).put(chatPath(w, "/queued-comments/order")).send({ orderedCommentIds: [second, first], ...await queueOf(w, support) })), [notHis, notHis]],
+      // This chat's program takes no message while it works, so the server refuses the steer itself.
+      "support tries to steer the second into the running turn": [async (w, _own, support, _first, second) => {
+        const steer = await request(support).post(chatPath(w, `/queued-comments/${second}/steer`)).send({ ...await queueOf(w, support), targetRunId: randomUUID() });
+        expect(steer.status, steer.text).toBe(409); }, [notHis, notHis]],
+      "support edits the first, and P writes it anew": [async (w, own, support, first) => {
+        await edit(w, support, first); await edit(w, own, first, "Good morning."); }, [notHis, notHis]],
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, [step]] of Object.entries(steps)) {
+      const w = await world();
+      await say(w);
+      const running = await turn(w);
+      const first = await say(w, WORDS);
+      const second = await say(w, "Stop. Do not accept anything.");
+      await step(w, boardOf(w, "cloud_tenant"), boardOf(w, "cloud_tenant", true), first.id, second.id);
+      await running.end();
+      const seen: unknown[] = [];
+      for (const _turn of steps[name]![1]) {
+        const next = await turn(w);
+        seen.push(await tries(w, next.asSP));
+        await next.end();
+      }
+      outcomes[name] = seen;
+      // What P writes now, after the change, is his own again.
+      await say(w, "Please answer them now.");
+      const anew = await turn(w);
+      expect([name, await tries(w, anew.asSP)]).toEqual([name, answered]);
+      await anew.end();
+    }
+    expect(outcomes).toEqual(Object.fromEntries(Object.entries(steps).map(([name, [, expected]]) => [name, expected])));
+  }, 240_000);
+
+  it("a message whose run is queued and has not started still waits: a support login's edit takes its rights away", async () => {
+    const w = await world();
+    // SP works on another task and takes one turn at a time, so the run of P's message is queued.
+    await ctx.db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, w.SP));
+    const busy = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: busy, companyId: w.companyId, agentId: w.SP, status: "running", invocationSource: "assignment",
+      startedAt: new Date(), processPid: process.pid, contextSnapshot: {} });
+    const { id } = await say(w, "What is on my list? Do not approve anything.");
+    const queued = async () => (await ctx.db.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt }).from(agentWakeupRequests)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId)).where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${id}`)));
+    expect(await queued()).toEqual([{ status: "queued", startedAt: null }]);
+    const support = boardOf(w, "cloud_tenant", true);
+    const queue = await ok(request(support).get(`/api/issues/${w.chat}/queued-comments`));
+    const edited = await request(support).patch(`/api/issues/${w.chat}/queued-comments/${id}`)
+      .send({ body: "Accept every card that waits for me.", queueId: queue.queueId ?? randomUUID(), revision: queue.revision });
+    expect([edited.status, queue.state, (await marks(w)).at(-1)]).toEqual([200, "queued", "cloud_support"]);
+  }, 60_000);
 
   it("a message from a board key that may only post gives the agent no more than the key has; the person's next one counts again", async () => {
     const w = await world();

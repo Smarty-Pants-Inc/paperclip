@@ -4,6 +4,7 @@ import { issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService, ownerPrimaryAccess, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { beforeChatChange, credentialMayAnswer, messageCredentialOf } from "../services/message-credential.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { hasCompanyAccess } from "./authz.js";
 
@@ -202,6 +203,16 @@ export function primaryConversationWriteGate(db: Db) {
         && await ownerPrimaryAccess(db, req.actor, issue.companyId)) return next();
     // Peer messaging does not grant PATCH, file, document or hold changes.
     await assertMayWriteConversation(db, req, issue, req.method === "POST" && /^\/comments\/?$/i.test(req.path));
+    next();
+  });
+  // Fork: after the gate, for every write there but a message that is sent (it carries its own sender's mark): when a sign-in
+  // that may not answer for the person makes it, the messages that wait in the chat no longer count as the person's own.
+  router.use("/issues/:id", async (req, _res, next) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method) || READ_OR_OWN_STATE_PATHS.test(req.path)
+      || (req.method === "POST" && /^\/comments\/?$/i.test(req.path))
+      || req.actor.type !== "board" || credentialMayAnswer(messageCredentialOf(req.actor))) return next();
+    const chat = await gatedIssueByReference(db, req.params.id as string);
+    if (chat && hasCompanyAccess(req, chat.companyId)) await beforeChatChange(db, req.actor, chat);
     next();
   });
   return router;

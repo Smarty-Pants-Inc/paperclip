@@ -33,7 +33,7 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  *
  * Added here:
  * - every message came from the person's own sign-in with authority to answer, by the mark the server saved on it
- *   (message-credential.ts); a message with no mark does not count;
+ *   (message-credential.ts), also when it was edited or given a file while it waited; a message with no mark does not count;
  * - nothing else joined the run: every other wake request with this run's id is the same person's own chat message
  *   in the same chat, written by them;
  * - every message that the run's identity records name is one of those, and none was steered into the live turn;

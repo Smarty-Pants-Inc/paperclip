@@ -312,18 +312,22 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
    */
   async function promotedTurn(w: World, change: {
     carried?: string[]; reason?: string; payload?: Record<string, unknown>; resultJson?: Record<string, unknown>; generation?: number;
+    /** Who wrote the message and whose request the row is, when it is not P. The run acts for P in every case. */
+    writtenBy?: string; requestedBy?: string;
+    /** The run's context names only the row's own message, not the carried ones. */
+    contextOnlyOwn?: boolean;
   } = {}) {
     const runId = randomUUID();
-    const commentId = await otherComment(w, { userId: w.P }, "Also ship the draft.", true);
+    const commentId = await otherComment(w, { userId: change.writtenBy ?? w.P }, "Also ship the draft.", true);
     const wakeCommentIds = [...change.carried ?? [], commentId];
     const context = { issueId: w.pChat, taskId: w.pChat, wakeCommentId: commentId, wakeCommentIds };
     const [wake] = await ctx.db.insert(agentWakeupRequests).values({ companyId: w.companyId, agentId: w.SP, runId, source: "on_demand",
       triggerDetail: "manual", reason: change.reason ?? "issue_execution_promoted", status: "claimed", requestedByActorType: "user",
-      requestedByActorId: w.P, idempotencyKey: `conversation-comment:${commentId}`,
+      requestedByActorId: change.requestedBy ?? w.P, idempotencyKey: `conversation-comment:${commentId}`,
       payload: { issueId: w.pChat, commentId, _paperclipWakeContext: { ...context, source: "issue.comment" }, ...change.payload } }).returning();
     await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.SP, status: "running",
       invocationSource: "on_demand", issueId: w.pChat, startedAt: new Date(), responsibleUserId: w.P, wakeupRequestId: wake!.id,
-      resultJson: change.resultJson ?? null, contextSnapshot: { ...context, wakeReason: "issue_commented",
+      resultJson: change.resultJson ?? null, contextSnapshot: { ...context, ...(change.contextOnlyOwn ? { wakeCommentIds: [commentId] } : {}), wakeReason: "issue_commented",
         conversationSessionGeneration: change.generation ?? 0 } });
     const [identity] = await ctx.db.insert(runIdentityContexts).values({ companyId: w.companyId, runId, revision: 1, responsibleUserId: w.P,
       messageId: commentId, cause: "conversation_message", correlationId: `chat-${runId}`, status: "accepted", acceptedAt: new Date() }).returning();
@@ -428,7 +432,7 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     await finish(w);
   }, 120_000);
 
-  it("Q3: a promoted row of another person's message in P's chat is not P's turn", async () => {
+  it("Q3: another person's waiting message in P's chat starts a turn that acts for that person: the card's own gate refuses it", async () => {
     const w = await world();
     const { r1 } = await firstTurn(w);
     const card = await confirmation(w);
@@ -445,6 +449,21 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     expect(await answer(w, r2, card)).toMatchObject(refusedAs("interaction_human_only"));
     expect(await inbox(w, r2)).toEqual(REFUSED_INBOX);
     await finish(w);
+  }, 120_000);
+
+  it("Q3c: in a turn that acts for P, another person's message, row or carried message is refused by the origin test itself", async () => {
+    const turnOf = async (change: (w: World) => Promise<Parameters<typeof promotedTurn>[1]>) => {
+      const w = await world();
+      const card = await confirmation(w);
+      return outcomeOf(w, card, (await promotedTurn(w, await change(w))).runId);
+    };
+    expect({
+      "K's message in P's row": await turnOf(async w => ({ writtenBy: w.K })),
+      "P's message in K's row": await turnOf(async w => ({ requestedBy: w.K })),
+      "K's earlier message, named by the row alone": await turnOf(async w => ({ contextOnlyOwn: true,
+        carried: [await otherComment(w, { userId: w.K }, "Kim here: ship it.")] })),
+    }).toEqual({ "K's message in P's row": [403, "origin_not_person", 403], "P's message in K's row": [403, "origin_not_person", 403],
+      "K's earlier message, named by the row alone": [403, "origin_mixed", 403] });
   }, 120_000);
 
   it("Q3b: a promoted row of an agent's message in P's chat is not P's turn", async () => {
@@ -483,6 +502,7 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     const w = await world();
     const { r1 } = await firstTurn(w);
     const card = await confirmation(w);
+    // The run's context names K's message too, and refuses it by itself; Q3c shows the test of each message that the row carries.
     // Fixture: K's earlier message and P's in P's row, in order, as the queue writes a merge.
     const k = await otherComment(w, { userId: w.K }, "Kim here: ship it.");
     const m2 = await otherComment(w, { userId: w.P }, "Also ship the draft.", true);

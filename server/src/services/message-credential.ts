@@ -1,9 +1,12 @@
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import type { ClientScopes } from "@paperclipai/shared";
 
 /**
  * The kind of sign-in that sent a message in a person's chat with an agent. The comment routes save it on the message
  * when it is sent (issue_comments.sender_credential), from the request's authenticated actor: no request sets it, and
- * nothing changes it later. A message is written as the person whichever of these sent it, so a check that needs the
+ * nothing raises it later. It is lowered when a sign-in that may not answer changes something in the chat while the
+ * message waits (beforeChatChange). A message is written as the person whichever of these sent it, so a check that needs the
  * person's own word reads this mark by its own rule. A message with no mark (another sender, or one from before the mark
  * existed) is nobody's word.
  */
@@ -76,4 +79,33 @@ const MAY_ANSWER: ReadonlySet<string> = new Set<MessageCredential>([
  */
 export function credentialMayAnswer(credential: string | null | undefined): boolean {
   return Boolean(credential && MAY_ANSWER.has(credential));
+}
+
+/**
+ * Before a sign-in that may not answer (a support login, a connected assistant) changes something in a person's chat other
+ * than by sending a message, every message that still waits there takes that sign-in's mark, and so does the message whose
+ * files it changes. Whatever the change is, an edit, a discard, another order, a steer, a file, the turn that comes no
+ * longer reads just what the person wrote. The person's own change lowers nothing, and nobody's raises a mark.
+ *
+ * Called before the change, in a statement of its own: a turn that starts in between is lowered too, and a change that is
+ * then refused only asks the person to write again. A message waits until a run that its wake started has begun.
+ */
+export async function beforeChatChange(
+  db: Db,
+  actor: Parameters<typeof messageCredentialOf>[0],
+  chat: { id: string; companyId: string; conversationUserId?: string | null },
+  changedMessageId?: string | null,
+): Promise<void> {
+  if (!chat.conversationUserId || actor.type !== "board") return;
+  const credential = messageCredentialOf(actor);
+  if (credentialMayAnswer(credential)) return;
+  const waits = sql`not exists (select 1 from ${agentWakeupRequests} join ${heartbeatRuns}
+      on ${heartbeatRuns.id} = ${agentWakeupRequests.runId} and ${heartbeatRuns.companyId} = ${agentWakeupRequests.companyId}
+    where ${agentWakeupRequests.companyId} = ${chat.companyId} and ${heartbeatRuns.startedAt} is not null
+      and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`;
+  await db.update(issueComments).set({ senderCredential: credential }).where(and(
+    eq(issueComments.companyId, chat.companyId), eq(issueComments.issueId, chat.id),
+    inArray(issueComments.senderCredential, [...MAY_ANSWER]),
+    changedMessageId ? or(eq(issueComments.id, changedMessageId), waits) : waits,
+  ));
 }
