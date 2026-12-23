@@ -7289,7 +7289,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
         forceKill: async () => {
           const handle = this.#handle;
-          if (!handle || this.#evidence.runnerExited || runnerRetained) return;
+          if (!handle || runnerRetained) return;
+          if (this.#evidence.runnerExited) {
+            // A rejected staging upload ends this handle, not the inherited
+            // sandbox identity. Record the owner's retirement decision so the
+            // next controller still verifies the remote stop. Never signal here.
+            const cause = this.#failure?.cause;
+            if (!this.#startupComplete && this.#lostRunnerHandle === handle && cause instanceof Error
+              && this.#failure?.message === `runner_ingress_unavailable: runnerd process failed: ${cause.message}`
+              && /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/.test(cause.message)) {
+              await this.#authorizeRunnerStop();
+            }
+            return;
+          }
           if (!(await this.#authorizeRunnerStop())) return;
           handle.child.kill("SIGKILL");
           // A remote kill dispatches an asynchronous, ownership-fenced RPC.
