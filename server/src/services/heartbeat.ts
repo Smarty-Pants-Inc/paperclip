@@ -51,7 +51,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { ownSaveNeverOpens, readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -3360,6 +3360,11 @@ export function heartbeatService(
           freshWorkspace = retained;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
+        } else if (context.preTurnRetrySession && !context.requireSameSession && !run.nativeSessionId
+          && await ownSaveNeverOpens(db, { companyId: run.companyId, issueId, retry: typeof context.taskRetryRequestId === "string" })) {
+          // Fork: a new folder, because the old one cannot be had again, has no way back to its conversation.
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
         }
       }
       run = {

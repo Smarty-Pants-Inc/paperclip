@@ -254,7 +254,8 @@ export type RemoteWorkspaceRestoreStep = "snapshot_lookup" | "snapshot_download"
 export class RemoteWorkspaceRestoreError extends Error {
   readonly code = REMOTE_WORKSPACE_RESTORE_FAILED_CODE;
 
-  constructor(readonly step: RemoteWorkspaceRestoreStep, readonly retryable: boolean, cause: unknown) {
+  constructor(readonly step: RemoteWorkspaceRestoreStep, readonly retryable: boolean, cause: unknown,
+    /** Fork: the save that could not be opened. */ readonly snapshotId?: string) {
     super(`${REMOTE_WORKSPACE_RESTORE_FAILED_CODE}: step=${step}; ${remoteWorkspaceRestoreFailureDetail(step, cause)}`);
     this.name = "RemoteWorkspaceRestoreError";
     this.cause = cause;
