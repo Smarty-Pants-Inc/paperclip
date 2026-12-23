@@ -1,0 +1,92 @@
+// Fork: a conversation belongs to the folder it ran in, by name. What a failed run left in that folder is given up as content,
+// never as a name: the start that goes on in the saved conversation gets a folder of the same name in another sandbox. The
+// given-up folder keeps its unverified files, so its name is never used again in the sandbox that holds them.
+import path from "node:path";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, type Db, type executionWorkspaces } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA, type ReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
+import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
+
+type Receipt = { schema: string; location: { providerLeaseId: string; remoteCwd: string } };
+type Metadata = Record<string, unknown> | null | undefined;
+
+/** What a start that has a saved conversation asks of its folder. No directory: it gets the folder it would get without this. */
+export type ConversationFolder = { sessionId: string; directory: string | null;
+  reason: "never_given_up" | "no_saved_files" | "migrated" | "no_saved_turn" | "other_workspace" | "not_openable_elsewhere" | "given_up" };
+
+function abandonedFolders(metadata: Metadata): Receipt[] {
+  const receipts = metadata?.remoteWorkspaceAbandonedEpochs;
+  return (Array.isArray(receipts) ? receipts as Array<Partial<Receipt>> : []).filter((receipt): receipt is Receipt =>
+    receipt?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && typeof receipt.location?.providerLeaseId === "string"
+      && typeof receipt.location.remoteCwd === "string");
+}
+
+/** The sandboxes that have, or had, unverified files of this workspace in a folder of this name. Released receipts count too. */
+function sandboxesHolding(metadata: Metadata, directory: string): string[] {
+  return [...new Set(abandonedFolders(metadata).filter(({ location }) => path.posix.basename(location.remoteCwd) === directory)
+    .map(({ location }) => location.providerLeaseId))];
+}
+
+export function folderHoldsAbandonedFiles(metadata: Metadata, providerLeaseId: string | null, directory: string): boolean {
+  return providerLeaseId !== null && sandboxesHolding(metadata, directory).includes(providerLeaseId);
+}
+
+/**
+ * The name of the folder that this saved run's conversation belongs to, or null: a new name and a new conversation, never a
+ * refusal. It says nothing about who may go on in the conversation; that is decided before, when the session is chosen.
+ */
+export async function conversationFolder(db: Db, input: { companyId: string; workspaceId: string; saveRunId: string }): Promise<string | null> {
+  const [saved] = await db.select({
+    workspaceId: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,binding,executionWorkspaceId}'`,
+    root: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,workingDirectory}'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.saveRunId)));
+  if (saved?.workspaceId !== input.workspaceId || !saved.root || !path.posix.isAbsolute(saved.root)) return null;
+  // Only a folder this server named: a migrated workspace's root is its sandbox's own directory.
+  const directory = path.posix.basename(saved.root);
+  return path.posix.basename(path.posix.dirname(saved.root)) === ".paperclip-workspaces" && directory.startsWith(input.workspaceId)
+    && /^(?:-[1-9][0-9]*-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/.test(directory.slice(input.workspaceId.length)) ? directory : null;
+}
+
+/**
+ * For a start that holds this workspace, before it takes a sandbox. Who may go on in the conversation is not asked here: the start
+ * has this session only because the ordinary preparation (prepareHeartbeatSession) gave it to this person, as on any task. The folder
+ * name of the save it will open, and a mark on every sandbox that holds given-up files under that name, so that it gets another.
+ * Reads nothing where no folder of this workspace was ever given up.
+ */
+export async function conversationFolderForStart(db: Db, input: { companyId: string; agentId: string; issueId: string; sessionId: string;
+  run: { id: string; createdAt: Date }; workspace: Pick<typeof executionWorkspaces.$inferSelect, "id" | "metadata" | "providerRef"> }): Promise<ConversationFolder> {
+  const { companyId, issueId, sessionId, run, workspace } = input;
+  const none = (reason: ConversationFolder["reason"]): ConversationFolder => ({ sessionId, directory: null, reason });
+  const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+  if (!authority?.snapshotId) return none("no_saved_files");
+  if (workspace.metadata?.nativeWorkspaceMigration !== undefined) return none("migrated");
+  const current = authority.location?.remoteCwd ?? workspace.providerRef;
+  if (current !== null && !abandonedFolders(workspace.metadata).length) return none("never_given_up");
+  const { findNativeSessionResumeRun } = await import("./native-runtime/native-session-resume.js");
+  const saved = await findNativeSessionResumeRun(db, { companyId, agentId: input.agentId, issueId, normalizedSessionId: sessionId,
+    currentRunId: run.id, beforeCreatedAt: run.createdAt });
+  if (!saved) return none("no_saved_turn");
+  const directory = await conversationFolder(db, { companyId, workspaceId: workspace.id, saveRunId: saved.id });
+  if (!directory) return none("other_workspace");
+  // Also while the conversation works in another sandbox: that one can be lost, and then the old one would be offered again.
+  const holding = sandboxesHolding(workspace.metadata, directory).filter(id => id !== authority.location?.providerLeaseId);
+  if (!holding.length && current !== null && path.posix.basename(current) === directory) return none("never_given_up");
+  // Without a save that another sandbox may open, the same name would turn this start's new conversation into a refused start.
+  const { savedConversationOpensElsewhere } = await import("./native-runtime/native-retired-backup-source.js");
+  if (!await savedConversationOpensElsewhere(db, { companyId, issueId, writerRunId: saved.id, sessionId })) return none("not_openable_elsewhere");
+  if (holding.length) await db.transaction(async tx => {
+    // A lease that is being released is locked by that release, which may wait for this workspace: never wait for it here.
+    const leases = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.executionWorkspaceId, workspace.id),
+      inArray(environmentLeases.providerLeaseId, holding),
+      sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${REPLACE_BEFORE_REUSE_KEY})`)).for("update", { skipLocked: true });
+    if (!leases.length) return;
+    const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id, predecessorRunId: null,
+      recordedAt: new Date().toISOString() };
+    await tx.update(environmentLeases).set({ updatedAt: new Date(),
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
+    }).where(inArray(environmentLeases.id, leases.map(lease => lease.id)));
+  });
+  return { sessionId, directory, reason: "given_up" };
+}

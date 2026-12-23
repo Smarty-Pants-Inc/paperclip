@@ -63,6 +63,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { join } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -73,9 +74,11 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, cwd = process.cwd(), endless = false;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  // An endless turn has begun and written its files, and never says that it ended.
+  if (endless && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -85,6 +88,7 @@ createInterface({ input: child.stdout }).on("line", line => {
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  if (method === "thread/start" || method === "thread/resume") cwd = params.cwd ?? cwd;
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -106,7 +110,12 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
-    log({ event: "turn", thread, text, before });
+    endless = existsSync(shared + "/endless");
+    if (existsSync(shared + "/works")) {
+      appendFileSync(join(cwd, "ledger.txt"), (endless ? "unchecked " : "turn ") + (before + 1) + "\\n");
+      if (endless) appendFileSync(join(cwd, "unchecked.txt"), "written by the turn that was cut\\n");
+    }
+    log({ event: "turn", thread, text, before, ...(endless ? { endless } : {}) });
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
@@ -268,7 +277,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
+    resume?: () => "expired" | "refused" | "unknown" | "mismatch";
+    /** The box it already has that the provider hands out when it is asked for a new one. */
+    handsOut?: string } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -347,6 +358,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
     if (method === "environmentAcquireLease") {
+      if (provider.handsOut) return { providerLeaseId: provider.handsOut, metadata: { remoteCwd: HOME } };
       const providerLeaseId = randomUUID();
       boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
@@ -472,7 +484,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; endless?: boolean }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -481,6 +493,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** From now on each turn writes a line into the task's folder. */
+    worksInFolder: () => writeFile(join(shared, "works"), ""),
+    /** While on, a turn begins, writes its files and then goes on without an end. */
+    endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
