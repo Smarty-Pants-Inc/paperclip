@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agentRuntimeState, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -362,7 +362,7 @@ describe("a task on hold after a failed setup", () => {
     "asks a person, in the list and in the counts, when nobody tries again because $who", async ({ act, undo }) => {
     const f = await fixture();
     await f.failSetup("Please add the April prices.");
-    expect(await f.shown()).toMatchObject({ asks: 0, counted: 0, setupWait: { state: "waiting" } });
+    expect.soft(await f.shown()).toMatchObject({ asks: 0, counted: 0, setupWait: { state: "waiting" } });
     await act(f);
     const left = await f.shown();
     expect.soft(left).toMatchObject({ asks: 1, counted: 1 });
@@ -392,13 +392,11 @@ describe("a task on hold after a failed setup", () => {
   it("still shows the agent's error when another run failed with the same words", async () => {
     const f = await fixture();
     const waiting = await f.failSetup();
-    const [state] = await db.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, f.agentId));
-    expect(state).toMatchObject({ lastRunId: waiting.id, lastError: waiting.error });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(agent).toMatchObject({ status: "error", errorReason: waiting.error });
     expect((await f.shown()).agentErrors).toBe(0);
-    const [other] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", errorCode: "adapter_failed",
-      error: waiting.error, startedAt: new Date(), finishedAt: new Date() }).returning();
-    await db.update(agentRuntimeState).set({ lastRunId: other!.id }).where(eq(agentRuntimeState.agentId, f.agentId));
-    await db.update(agents).set({ status: "error", errorReason: waiting.error }).where(eq(agents.id, f.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", errorCode: "adapter_failed",
+      error: waiting.error, startedAt: new Date(), finishedAt: new Date() });
     expect(await f.shown()).toMatchObject({ asks: 0, agentErrors: 1 });
   }, 120_000);
 
