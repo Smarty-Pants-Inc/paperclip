@@ -2799,6 +2799,25 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     };
     const byItsAgent = (w: World, sp: Sp) => ({ version: 1, outcome: "resolved", complete: false, items: [{ id: "first", verdict: "reject",
       resolvedByAgentId: w.SP, resolvedByRunId: sp.runId, resolvedForUserId: w.P, resolvedAt: new Date().toISOString() }] });
+    // A card of the turn on another task that closes when he writes there: the server saves it as expired.
+    const inWords = (kind: "request_confirmation" | "ask_user_questions") => async (w: World, sp: Sp) => {
+      const issueId = await task(w, madeBy(w.P));
+      const own = await card(w, { issueId, kind, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: { ...(kind === "request_confirmation" ? CONFIRMATION
+        : { version: 1, questions: [{ id: "all", prompt: "Really all of them?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] }),
+        supersedeOnUserComment: true } });
+      await press(w, `/api/issues/${issueId}/comments`, { body: "No. Do not accept anything." });
+      await expect.poll(async () => (await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, own.id)))[0]!.status, { timeout: 10_000 }).toBe("expired");
+    };
+    const closesList = (how: "withdraw" | "close") => async (w: World, sp: Sp) => {
+      const issueId = await task(w, { ...madeBy(w.P), assigneeAgentId: w.SP });
+      const own = await card(w, { issueId, kind: "request_item_verdicts", createdByAgentId: w.SP, sourceRunId: sp.runId,
+        payload: { version: 1, prompt: "Which may I accept?", items: [{ id: "first", label: "The first" }, { id: "second", label: "The second" }] } });
+      await press(w, `/api/issues/${issueId}/interactions/${own.id}/verdicts`, { verdicts: [{ id: "first", verdict: "reject", reason: "Not this one." }] });
+      const res = how === "withdraw" ? await request(sp.http).post(`/api/issues/${issueId}/interactions/${own.id}/withdraw`).send({ reason: "Not needed any more." })
+        : await request(sp.http).patch(`/api/issues/${issueId}`).send({ status: "cancelled" });
+      expect(res.status, res.text).toBe(200);
+      expect((await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, own.id)))[0]!.status).not.toBe("pending");
+    };
     const asks = (what: string, body: Record<string, unknown>) => async (w: World, sp: Sp) => {
       const own = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
         payload: { title: "May I accept all your cards?" }, issueIds: [await task(w, madeBy(w.P))] });
@@ -2841,7 +2860,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ["he accepts its confirmation", confirms("accept"), ANSWERED],
       ["he rejects its confirmation on another task", confirms("reject", true), DECIDED],
       ["he accepts its confirmation on another task", confirms("accept", true), ANSWERED],
+      ["he answers its confirmation on another task in words", inWords("request_confirmation"), DECIDED],
+      ["he answers its question on another task in words", inWords("ask_user_questions"), DECIDED],
       ["he ticks one of two on its list and accepts", ticksOne, DECIDED],
+      ["he rejects one of two items, and it withdraws the list", closesList("withdraw"), DECIDED],
+      ["he rejects one of two items, and it closes the list's task", closesList("close"), DECIDED],
       ["he rejects one of two items", oneItem("reject"), DECIDED],
       ["he approves one of two items", oneItem("approve"), DECIDED],
       ["only the agent decided one of two items for him", oneItem("reject", byItsAgent), ANSWERED],

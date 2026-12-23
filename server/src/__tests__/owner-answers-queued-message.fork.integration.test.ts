@@ -873,6 +873,36 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
       "its card stood on another task": 403, "a run that had neither": 200, "decided before the message": 200 });
   }, 60_000);
 
+  it("Q23b: P's click on one item of a list stays P's word when the agent or the server closes the list, and only P's own later close is newer", async () => {
+    const w = await world();
+    const { runId, commentId } = await promotedTurn(w);
+    const sent = (await ctx.db.select({ at: issueComments.createdAt }).from(issueComments).where(eq(issueComments.id, commentId)))[0]!.at.getTime();
+    const at = (seconds: number) => new Date(sent + seconds * 1_000);
+    const had = await earlierRun(w, { context: { wakeCommentId: commentId } });
+    const read = async (clicked: number, close: Record<string, unknown>, outcome: string) => {
+      const cardId = await ownCard(w, had, { kind: "request_item_verdicts",
+        payload: { version: 1, prompt: "Which may I accept?", items: [{ id: "first", label: "The first" }, { id: "second", label: "The second" }] },
+        result: { version: 1, outcome, complete: false, items: [{ id: "first", verdict: "reject", resolvedByUserId: w.P, resolvedAt: at(clicked).toISOString() }] }, ...close });
+      const { status } = await inbox(w, runId);
+      await ctx.db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, cardId));
+      return status;
+    };
+    expect({
+      "the agent withdraws the list after P's click": await read(1, { status: "cancelled", resolvedByAgentId: w.SP, resolvedAt: at(2) }, "withdrawn"),
+      "the list's task is closed after P's click": await read(1, { status: "expired", resolvedAt: at(2) }, "issue_closed"),
+      "P clicked before the message and closes the list after it": await read(-1, { dismissedAt: at(1), dismissedByUserId: w.P }, "resolved"),
+      "P clicked before the message and skips the rest after it": await read(-1, { status: "cancelled", resolvedByUserId: w.P, resolvedAt: at(1) }, "skipped"),
+      "P clicked before the message, and the agent withdraws the list after it": await read(-1, { status: "cancelled", resolvedByAgentId: w.SP, resolvedAt: at(1) }, "withdrawn"),
+      "P's own message of this turn closed the card": await read(-2, { kind: "request_confirmation", status: "expired", resolvedByUserId: w.P, resolvedAt: at(1),
+        result: { version: 1, outcome: "superseded_by_comment", commentId } }, ""),
+      "another message of P's closed the card": await read(-2, { kind: "request_confirmation", status: "expired", resolvedByUserId: w.P, resolvedAt: at(1),
+        result: { version: 1, outcome: "superseded_by_comment", commentId: randomUUID() } }, ""),
+    }).toEqual({ "P's own message of this turn closed the card": 200, "another message of P's closed the card": 403,
+      "the agent withdraws the list after P's click": 403, "the list's task is closed after P's click": 403,
+      "P clicked before the message and closes the list after it": 403, "P clicked before the message and skips the rest after it": 403,
+      "P clicked before the message, and the agent withdraws the list after it": 200 });
+  }, 60_000);
+
   /** A fresh chat, a card that was there, and a promoted turn that differs in one thing. */
   async function turnWith(change: Parameters<typeof promotedTurn>[1], then: (w: World, runId: string) => Promise<unknown> = async () => {}) {
     const w = await world();

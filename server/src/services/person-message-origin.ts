@@ -234,21 +234,23 @@ async function sessionHadGoal(
  * Whether a card that a turn asked on leaves the person's message of that turn standing. Their decision on the card is their
  * newer word: accepted, rejected or answered, it belongs to that card alone, and a confirmation that they closed was no yes. A
  * question that they skipped or closed says nothing, and neither does a card that expired or that the agent or the server
- * withdrew. A close that is not recorded as one of these leaves nothing standing: so it is with their own click on a card whose
- * document had changed, which the server saves as expired, whichever button it was.
+ * withdrew. A close that is not recorded as one of these leaves nothing standing. A card that expired by something the person did
+ * is their word too: the server saves so their click on a card whose document had changed, and their answer in words on the
+ * card's task. Only when that was a message of this turn itself (`closedByMessage`) is it nothing new.
  * The turn that asked and still runs (`sameTurn`) goes on after a plain yes, and after an answer once it has it (`answerIsHere`):
  * an answer in words can be a No too, and so can what they ticked on a list or decided on one item of a card (`itemDecided`).
  */
 function leavesMessageStanding(card: { kind: string; status: string; dismissedAt: Date | null; resolvedByUserId: string | null;
-  outcome: string | null; answerIsHere: boolean; itemDecided: boolean }, sameTurn: boolean): boolean {
-  if (card.status === "pending" && !card.dismissedAt) return !card.itemDecided;
+  outcome: string | null; answerIsHere: boolean; itemDecided: boolean; closedByMessage: boolean }, sameTurn: boolean): boolean {
+  if (card.itemDecided) return false;
+  if (card.status === "pending" && !card.dismissedAt) return true;
+  if (card.status === "expired" && card.resolvedByUserId) return card.closedByMessage;
   if (card.kind === "ask_user_questions") {
     return card.status === "answered" ? sameTurn && card.answerIsHere : ["pending", "cancelled", "expired"].includes(card.status);
   }
   if (card.dismissedAt) return false;
   if (card.status === "accepted") return sameTurn && (card.kind === "request_confirmation" || card.answerIsHere);
-  if (card.status === "expired") return !(card.outcome === "stale_target" && card.resolvedByUserId);
-  return card.status === "cancelled" && !card.resolvedByUserId && Boolean(card.outcome);
+  return card.status === "expired" || (card.status === "cancelled" && !card.resolvedByUserId && Boolean(card.outcome));
 }
 
 export async function evaluatePersonMessageOrigin(
@@ -420,7 +422,8 @@ export async function evaluatePersonMessageOrigin(
       where item ->> 'resolvedByUserId' = ${input.personUserId} and item ->> 'resolvedForUserId' is null) end)`;
     // Null for a card that is open and that they have not touched, so it is never read as decided.
     const decidedAt = sql`(case when ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.dismissedAt} is null then ${itemAt}
-      else coalesce(greatest(${issueThreadInteractions.resolvedAt}, ${issueThreadInteractions.dismissedAt}), 'infinity') end)`;
+      else coalesce(greatest(${itemAt}, ${issueThreadInteractions.dismissedAt},
+        case when ${itemAt} is null or ${issueThreadInteractions.resolvedByUserId} is not null then ${issueThreadInteractions.resolvedAt} end), 'infinity') end)`;
     const messages = and(inArray(issueComments.id, ids), eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId!));
     const onRecord = and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "approval"),
       sql`${activityLog.entityId} = ${approvals.id}::text`);
@@ -457,6 +460,7 @@ export async function evaluatePersonMessageOrigin(
         outcome: sql<string | null>`${issueThreadInteractions.result} ->> 'outcome'`,
         answerIsHere: sql<boolean>`${issueQuestionResponseDeliveries.id} is not null`,
         itemDecided: sql<boolean>`${itemAt} is not null`,
+        closedByMessage: sql<boolean>`coalesce(${issueThreadInteractions.result} ->> 'commentId' = any(${sql.param(ids)}::text[]), false)`,
       })
       .from(issueThreadInteractions)
       .leftJoin(issueQuestionResponseDeliveries, and(
