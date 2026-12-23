@@ -19,11 +19,14 @@ export class ReusableSandboxResumeError extends Error {
    * the provider, not a refusal of this sandbox, so the bounded retry owns it.
    */
   readonly providerOutage: boolean;
+  // Fork: the existing bounded retry can wait for an outstanding warm save.
+  readonly retryNotBefore?: Date | null;
 
   constructor(input: {
     provider: string;
     providerLeaseId: string;
     cause?: unknown;
+    retryNotBefore?: Date | null;
   }) {
     // Record why the provider refused with closed labels only. The provider
     // message stays on `cause` and off the run record.
@@ -45,6 +48,7 @@ export class ReusableSandboxResumeError extends Error {
     );
     this.name = "ReusableSandboxResumeError";
     this.provider = input.provider;
+    this.retryNotBefore = input.retryNotBefore;
     this.providerLeaseId = input.providerLeaseId;
     // Only the closed status decides: a gateway page's text can also read as a timeout.
     this.providerOutage = failure?.status != null && failure.status >= 500 && failure.status <= 599;

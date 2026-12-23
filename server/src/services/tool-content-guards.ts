@@ -1,5 +1,5 @@
 import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
-import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@paperclipai/shared";
+import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata, ToolRedactedValueSummary } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { deriveLocalEncryptedInstanceSecret, type LocalEncryptedKeyEnv } from "../secrets/local-encrypted-provider.js";
@@ -504,6 +504,57 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
   };
 }
 
+/** A whole value that an invocation's arguments summary masks. The call's events write REDACTED_EVENT_VALUE in its place. */
+export const MASKED_ARGUMENT = "[REDACTED]";
+export const withEventMarkers = (text: string) => text.replaceAll(JSON.stringify(MASKED_ARGUMENT), JSON.stringify(REDACTED_EVENT_VALUE));
+
+/** Marks an arguments summary in which a value registered for the run is masked, whole or in pieces. */
+export const RUN_SECRET_MASKED = "run_secret";
+
+/** In JSON text: a string or a plain value, with its field's name when it has one. The last string of a cut text has no end. */
+const JSON_NAME_AND_VALUE_RE = /("(?:[^"\\]|\\.)*":)?(?:"(?:[^"\\]|\\.)*(?:"|$)|(?<=[:[,])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false))/gs;
+/** The end of a string that was cut, with half of a character that the cut left. */
+const CUT_END_RE = /(?:\\ud[89ab][0-9a-f]{2})?\.\.\.\[truncated\]"?$/i;
+
+/** `text`, JSON text of a call's arguments, with a mask for each name and value that `stored`, another masked text of the
+ * same arguments, does not show. Masks inside a string of `text` stay, and the text around them is looked for. A plain
+ * value is looked for with what stands before and after it, so 47 is not found in 4711. */
+function maskedWhereStoredIs(text: string, stored: string): string {
+  const mask = JSON.stringify(REDACTED_EVENT_VALUE);
+  const shows = (part: string) => part.replace(CUT_END_RE, "").split(REDACTED_EVENT_VALUE).every((piece) => stored.includes(piece));
+  return text.replace(JSON_NAME_AND_VALUE_RE, (token: string, name: string | undefined, plain: string | undefined, offset: number) => {
+    const ends = plain !== undefined && /[,\]}]/.test(text[offset + token.length] ?? "") ? [",", "]", "}"] : [""];
+    const start = plain !== undefined && !name ? text[offset - 1] ?? "" : "";
+    if (ends.some((end) => shows(start + token + end))) return token;
+    return name ? `${shows(name) ? name : `${mask}:`}${mask}` : mask;
+  });
+}
+
+/** What an event may say of the masks in its invocation's text: that there are some, never the names of fields. */
+const EVENT_MASK_FLAGS = new Set(["sensitive_value", "provider_secret", RUN_SECRET_MASKED]);
+
+/** The arguments summary of a call's event: the text of the call's invocation, with what `own`, the event's own masked
+ * summary of the same arguments, hides masked too. So an event shows only what both show. It holds when the event is
+ * written, and when an event is read that was stored before: it can show more than the invocation does, and the row is
+ * not rewritten. The hash and size stay the event's own. Deleted content stays deleted. A row with the run's values
+ * masked was written this way. */
+export function eventArgumentsSummary<T extends ToolRedactedValueSummary | null>(
+  own: T,
+  invocation: ToolRedactedValueSummary | null | undefined,
+): T {
+  if (!own || typeof invocation?.summary !== "string" || own.contentDeletedAt || own.redactedFields?.includes(RUN_SECRET_MASKED)) return own;
+  let text = invocation.summary;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (isPlainObject(parsed)) text = stableSerialize(redactEventPayload(parsed));
+  } catch { /* A text cut at its end is masked as text only. */ }
+  text = withEventMarkers(redactSensitiveText(text));
+  // The flags cover the whole text, so they also tell of a mask past the end of the summary.
+  const masksSomething = Boolean(own.redactedFields?.length) || own.summary.includes(REDACTED_EVENT_VALUE);
+  return { ...own, summary: masksSomething ? maskedWhereStoredIs(text, own.summary) : text,
+    redactedFields: [...new Set([...(own.redactedFields ?? []), ...(invocation.redactedFields ?? []).filter((field) => EVENT_MASK_FLAGS.has(field))])] };
+}
+
 /** The hash and size of a value's withheld 1Password item shape, or null when it holds no withheld item. */
 export function withheldProviderShapeDigest(value: unknown): { sha256: string; sizeBytes: number } | null {
   if (!containsWithheldProviderItem(value)) return null;
@@ -513,6 +564,17 @@ export function withheldProviderShapeDigest(value: unknown): { sha256: string; s
 
 /** Marks a summary whose hash and size describe a withheld 1Password item's shape (written by this release on). */
 export const WITHHELD_SHAPE_DIGEST = "withheld_shape_digest";
+
+/** Marks a stored result whose text was never kept: its connection holds another party's data (call-text-visibility.ts). */
+export const RESULT_TEXT_NOT_KEPT = "result_text_not_kept";
+export const RESULT_TEXT_NOT_KEPT_SUMMARY = "[not kept: this connection holds another party's data, so only the result's hash, size and outcome are saved]";
+/** An approved call of such a connection: the agent that made it gets the result once, from the same call made again (tool-gateway.ts unkeptResults). */
+export const RESULT_TEXT_NOT_KEPT_INSTRUCTIONS = "The approved action already ran. Its result is not stored, because its connection holds another party's data: make the same call once more, with the same arguments, to receive it. The action does not run again. Process the result and answer the user in your own words.";
+
+/** The summary keeps the value's hash, size and redaction notes; its text is replaced. */
+function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T): T {
+  return { ...summary, summary: RESULT_TEXT_NOT_KEPT_SUMMARY, redactedFields: [...new Set([...summary.redactedFields, RESULT_TEXT_NOT_KEPT])] };
+}
 
 /**
  * The identities a stored request written before withheld items got a shape digest can hold for these arguments: the
@@ -545,6 +607,8 @@ export async function validateToolContent(input: {
   maskSummary?: (text: string) => string;
   /** The result handed a secret over: its stored hash and size are a shape digest (`withheld_shape_digest`), not the serialization's. */
   withholdShapeDigest?: boolean;
+  /** The connection holds another party's data: the returned summary keeps no text, only the hash, the size and the notes. */
+  keepNoText?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -643,8 +707,9 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
-      input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary),
+    summary: ((summary) => input.keepNoText ? withoutText(summary) : summary)(
+      ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
+        input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary)),
     findings,
     detectorMetadata,
   };

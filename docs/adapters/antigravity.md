@@ -45,11 +45,11 @@ Google Antigravity plugs into Paperclip's standard control plane: one assignee p
 | **Execution mode** | Standard task vs. read-only **`/plan`** mode | Controls whether the agent can edit workspace files immediately or must produce a Paperclip Plan document for human approval first. |
 | **Execution target** | Self-hosted host (`darwin-arm64`, `linux-x64`) or Paperclip Cloud sandbox | Controls where the pinned `1.5.2` ACP server and workspace execute. |
 
-### Per-turn execution lifecycle
+### Warm session and recovery lifecycle
 
-Google Antigravity runs **per-turn only** (`lifecycleMode: "per_turn"`). Warm session reuse is not supported yet, including on warm plugin environments (Paperclip Computer, Daytona, and Unikraft). Paperclip automatically keeps Antigravity per-turn on warm plugin targets and rejects explicit warm-session configurations up front with *"Google Antigravity runs one turn at a time. Turn off warm sessions for this agent."*
+Google Antigravity can reuse a warm session on a plugin environment that supports it. A follow-up within the warm window (half an hour by default) reuses the live Antigravity session. After the window closes, the next turn starts a new Antigravity process and resumes the saved conversation. Everywhere else, Paperclip keeps Antigravity on one turn at a time, even if a warm session is configured.
 
-Because no live ACP `session/load` resume has been verified against `1.5.2`, the harness capability profile keeps `recovery` set to `unverified`. Interrupted turns recover cleanly through fresh replacement turns or **Retry**.
+Paperclip can resume the saved Antigravity conversation in a new process after an idle close, a Stop, or a crash, so an interrupted turn can continue on the same conversation instead of starting fresh. If the saved conversation cannot be resumed, Paperclip reports the saved state as incompatible and **Retry** starts a replacement conversation in the same workspace.
 
 ### Read-only `/plan` approval workflow
 
@@ -85,6 +85,8 @@ Set `runtimeConfig.quotaFallbackAgentId` on the Antigravity agent to the UUID of
 Paperclip checks the agent when you save and again before reassignment. If Gemini quota is exhausted before dispatch or Google ends a turn with a quota refusal, Paperclip comments on the task, names the new agent and its configured model, and reports Google's reset time if available. The new agent starts a fresh session from the task thread. Paperclip does not switch accounts mid-turn or transfer the previous agent's session or model overrides.
 
 Omit the field or set it to `null` to skip the pre-dispatch usage probe and keep the normal quota hold. If the configured agent is no longer eligible, a task comment explains why the task is waiting. Chats, disabled quota windows, `/swarm` limits, and temporary rate limits do not trigger reassignment. If a person's message or annotation question is still awaiting delivery, or a Retry is pending, Paperclip keeps that request with the original agent.
+
+While the field is set, each turn takes input from one person. If two or more people comment before a turn starts, each other person's comment waits and goes to the agent in its own turn, including when one of them presses **Retry**. Comments from one person still go together. If a run stops before any provider work, an automatic recovery of that run, or the same person's **Retry**, carries that person's undelivered input. Delivery is not guaranteed in every case. If another person's waiting comment starts the next run instead, the stopped person's input is not carried into it and can be left without a turn. This is a known gap with a follow-up. Reply to the task to send it again.
 
 If Google reports no reset time and the task cannot transfer, Paperclip rechecks the quota once. If the account is still empty, the original agent keeps the task and its pending input without another automatic retry. Use **Retry** or reply to the task to recheck. Changing the account also triggers a recheck.
 
@@ -169,7 +171,6 @@ The stored-credential and pack-pin behavior below applies to the standard Paperc
 | **`<Model> is not available to this Google account.`** | The selected model ID is not enabled on the signed-in Google account. | Refresh models on the connection and select a model returned in that account's catalog. |
 | **`This server does not have the current Google Antigravity runtime...`** | The pinned `1.5.2` runtime closure is missing or outdated on a self-hosted server. | Run `paperclipai runtime setup antigravity` on the host (`darwin-arm64` or `linux-x64`) and retry model discovery. |
 | **Transient Google `503` overload during a run** | Temporary provider capacity refusal from Google. | Paperclip automatically retries transient capacity errors and preserves already-accepted completions without duplicate replies. Wait for recovery or use **Retry** if bounded retries exhaust. |
-| **`Google Antigravity runs one turn at a time. Turn off warm sessions for this agent.`** | Agent or environment attempted to force warm session reuse. | Keep the agent in `per_turn` lifecycle mode. |
 | **Hosted redirect URL paste rejected** | Expired attempt, mismatched OAuth `state`, reused code, or another user's attempt. | Start a fresh sign-in attempt in `/apps/connect?source=antigravity` and paste the complete `127.0.0.1` URL from the address bar. |
 
 Inspect full run traces, token usage, model receipts, and error codes directly in the task thread and run inspector.

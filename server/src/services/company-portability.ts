@@ -89,7 +89,7 @@ import { accessService } from "./access.js";
 import { agentService } from "./agents.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import { assetService } from "./assets.js";
-import { isRunnerApiResponseAsset } from "./asset-content-access.js";
+import { isLinkThreadAsset, isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { generateReadme } from "./company-export-readme.js";
 import { renderOrgChartPng, type OrgNode } from "../routes/org-chart-svg.js";
 import { companySkillService } from "./company-skills.js";
@@ -97,6 +97,7 @@ import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
+import { ownerRuleCoversTask } from "./responsibility-privacy.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
@@ -125,6 +126,7 @@ import {
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
+import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -4015,6 +4017,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const allRoutines = allRoutinesRaw.filter((routine) =>
       !managedRoutineIds.has(routine.id) && routine.originKind !== "built_in_agent_bundle"
     );
+    // Fork: the same line whether there is such a thread or not, so that it tells nobody that there is one.
+    if (include.issues) warnings.push("Private threads are left out of every export.");
     if (include.issues && builtInRoutineRows.length > 0) {
       warnings.push(`Skipped ${builtInRoutineRows.length} built-in managed routine${builtInRoutineRows.length === 1 ? "" : "s"} from export.`);
     }
@@ -4049,7 +4053,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
     for (const selector of input.issues ?? []) {
       const issue = await resolveIssueBySelector(selector);
-      if (!issue || issue.companyId !== companyId) {
+      // Fork: the private thread of a person's agent link is in no export. Named here, it is answered as a task that is not there.
+      if (!issue || issue.companyId !== companyId || !ownerRuleCoversTask(issue)) {
         if (builtInRoutineById.has(selector.trim())) {
           warnings.push(`Routine selector "${selector}" is a built-in managed routine and was skipped.`);
           continue;
@@ -4082,6 +4087,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       selectedProjects.set(match.id, match);
       const projectIssues = await issuesSvc.list(companyId, { projectId: match.id });
       for (const issue of projectIssues) {
+        if (!ownerRuleCoversTask(issue)) continue;
         selectedIssues.set(issue.id, issue);
       }
       for (const routine of allRoutines.filter((entry) => entry.projectId === match.id)) {
@@ -4098,6 +4104,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     if (include.issues && selectedIssues.size === 0) {
       const allIssues = await issuesSvc.list(companyId);
       for (const issue of allIssues) {
+        if (!ownerRuleCoversTask(issue)) continue;
         selectedIssues.set(issue.id, issue);
         if (issue.projectId) {
           const parentProject = projectById.get(issue.projectId);
@@ -4172,6 +4179,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const logoAsset = await assetRecords.getById(company.logoAssetId);
         if (!logoAsset) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
+        } else if (await isLinkThreadAsset(db, logoAsset)) {
+          warnings.push("Skipped a private file used as a company logo.");
         } else if (await isRunnerApiResponseAsset(db, logoAsset)) {
           warnings.push("Skipped private API response snapshot used as a company logo.");
         } else {
@@ -4722,7 +4731,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         // Embedded references only pull bytes for assets owned by the
         // exporting company: a crafted URL naming another company's asset id
         // must not leak that asset's bytes into the bundle.
-        if (!asset || asset.companyId !== companyId || await isRunnerApiResponseAsset(db, asset)) {
+        if (!asset || asset.companyId !== companyId || await isRunnerApiResponseAsset(db, asset) || await isLinkThreadAsset(db, asset)) {
           unownedEmbeddedAssetRefCount += 1;
           continue;
         }
@@ -5631,12 +5640,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         renames.push({ id: current.id, data: { name: entry.plannedName } });
       }
       if (renames.length > 0) {
-        if (options?.interactionTransaction) {
-          // The whole import already is one transaction of the caller: a refusal rolls all of it back.
-          for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
-        } else {
-          await agentsLifecycle().updateConfigurations(renames);
-        }
+        await runWithImportRenameAuthority(async () => {
+          if (options?.interactionTransaction) {
+            // The whole import already is one transaction of the caller: a refusal rolls all of it back.
+            for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
+          } else {
+            await agentsLifecycle().updateConfigurations(renames);
+          }
+        });
       }
       if (include.company && sourceManifest.company && mode === "board_full") {
         const updated = await companies.update(targetCompany.id, {

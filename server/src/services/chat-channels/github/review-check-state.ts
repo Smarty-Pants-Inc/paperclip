@@ -1,3 +1,4 @@
+import { githubRetryDecisionPending } from "./retry-decision.fork.js";
 import { createHash } from "node:crypto";
 import { and, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
@@ -8,6 +9,11 @@ import { closedBeforeRun, closedInboundWakeQuery } from "./response-run-state.js
 import { preparedStatement, preparedStatements } from "../../prepared-statements.js";
 
 type PublishedAssessmentShape = "base" | "issue" | "exclude" | "issue_exclude";
+
+// Fork: a previous server in a rolling restart does not signal its decision.
+// Its grace runs from the durable finish time, never from a worker restart.
+const LOSS_GRACE_MS = 10_000;
+const RETRY_CHAIN_LIMIT = 16;
 
 const publishedAssessmentCandidatesStatements = preparedStatements((db, shape: PublishedAssessmentShape) =>
   db
@@ -104,6 +110,8 @@ const runByIdStatement = preparedStatement((db) =>
     .select({
       id: heartbeatRuns.id,
       status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode,
+      finishedAt: heartbeatRuns.finishedAt,
       hasClosedWake: exists(closedInboundWakeQuery(db, {
         companyId: sql.placeholder("companyId"), endpointId: sql.placeholder("endpointId"),
         issueId: sql.placeholder("issueId"), agentId: sql.placeholder("agentId"),
@@ -113,6 +121,61 @@ const runByIdStatement = preparedStatement((db) =>
     .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
     .prepare("github_review_check_run_by_id"),
 );
+
+// The live runs of the review's task that retry an earlier run. Their status
+// list and task expression match `heartbeat_runs_company_live_ctx_issue_idx`.
+const liveRetryAttemptsStatement = preparedStatement((db) =>
+  db
+    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, retryOfRunId: heartbeatRuns.retryOfRunId })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${sql.placeholder("issueId")}`,
+        isNotNull(heartbeatRuns.retryOfRunId),
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(RETRY_CHAIN_LIMIT)
+    .prepare("github_review_check_live_retry_attempts"),
+);
+
+const runRetryOfStatement = preparedStatement((db) =>
+  db
+    .select({ retryOfRunId: heartbeatRuns.retryOfRunId })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+    .prepare("github_review_check_run_retry_of"),
+);
+
+/** A review run that ended without success can have an automatic retry
+ * (`retryOfRunId`, perhaps through earlier retries that also failed), for
+ * example after the run was lost at a server restart. While that retry is
+ * queued, scheduled or running, the review is not over: the check follows the
+ * live attempt, so it stays in progress and the retry's verdict completes it.
+ * A retry runs for the same task, so the task's live runs are read through the
+ * live-task index and each one is traced back to the review's run by id. */
+async function liveRetryOfReviewRun(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  run: { id: string; status: string; errorCode: string | null; finishedAt: Date | null },
+) {
+  if (!["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) return;
+  const lost = run.errorCode === "process_lost" || run.errorCode === "server_shutdown_interrupted";
+  const pending = lost && ((run.finishedAt && run.finishedAt.getTime() + LOSS_GRACE_MS > Date.now())
+    || await githubRetryDecisionPending(db, companyId, issueId));
+  const attempts = await liveRetryAttemptsStatement(db).execute({ companyId, issueId });
+  for (const attempt of attempts) {
+    let parentId = attempt.retryOfRunId;
+    for (let hop = 0; parentId && hop < RETRY_CHAIN_LIMIT; hop++) {
+      if (parentId === run.id) return attempt.status;
+      parentId = (await runRetryOfStatement(db).execute({ runId: parentId, companyId }))[0]?.retryOfRunId ?? null;
+    }
+  }
+  return pending ? "deciding" : undefined;
+}
 
 const deliveryCommentsStatement = preparedStatement((db) =>
   db
@@ -135,7 +198,8 @@ const deliveryCommentsStatement = preparedStatement((db) =>
 
 const wakeCommentRunStatement = preparedStatement((db) =>
   db
-    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode, finishedAt: heartbeatRuns.finishedAt })
     .from(heartbeatRuns)
     .where(
       and(
@@ -260,15 +324,21 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         issueId: review.issueId, agentId: source.endpoint.assignedAgentId,
       }))[0]
     : undefined;
-  let run = boundRun ? { id: boundRun.id, status: boundRun.status } : undefined;
+  let run = boundRun ? { id: boundRun.id, status: boundRun.status,
+    errorCode: boundRun.errorCode, finishedAt: boundRun.finishedAt } : undefined;
   if (review && !run) {
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.
+    // A review the review sweep started again has a request of its own. An
+    // older check of the same head reads that request's run, so it never
+    // binds the first attempt's ended run to the new attempt.
+    const reviewDeliveryId: unknown = review.event?.deliveryId;
+    const sweptAgain = typeof reviewDeliveryId === "string" && reviewDeliveryId.startsWith("review-sweep:");
     const commentIds = [...new Set((await deliveryCommentsStatement(db).execute({
       companyId: action.companyId,
       endpointId: action.endpointId,
-      deliveryId: event.deliveryId,
+      deliveryId: sweptAgain ? reviewDeliveryId : event.deliveryId,
     })).map(link => link.commentId!))];
     if (commentIds.length) {
       [run] = await wakeCommentRunStatement(db).execute({
@@ -278,6 +348,9 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       });
     }
   }
+  // Fork: follow the retry for display only. The worker saves run.id on the
+  // review; only the review tools may bind a new attempt to its own verdict.
+  const retry = review && run ? await liveRetryOfReviewRun(db, action.companyId, review.issueId, run) : undefined;
   // A bound run already supplies the state unless an older closed request might
   // supersede this check. An unadmitted action without a review is always manual.
   const needsDelivery = review ? !boundRun || boundRun.hasClosedWake : action.payload.admitted;
@@ -307,7 +380,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
   const terminal = Boolean(skipped) ||
-    !!run &&
+    !retry && !!run &&
     [
       "succeeded",
       "failed",
@@ -322,7 +395,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         ? run?.status === "succeeded"
           ? "incomplete"
           : "error"
-        : run?.status === "running"
+        : (retry ?? run?.status) === "running"
           ? "running"
           : "queued";
   // Report both queued and running reviews as `in_progress` on GitHub so the
@@ -333,5 +406,6 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     state === "running" || state === "queued"
       ? "in_progress"
       : "completed";
-  return { disposition: "publish" as const, source, review, run, terminal, state, status };
+  return { disposition: "publish" as const, source, review, run, terminal, state, status,
+    retryDecisionPending: retry === "deciding" };
 }

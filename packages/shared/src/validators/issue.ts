@@ -58,7 +58,8 @@ import {
   trustAuthorizationPolicySchema,
 } from "./trust-policy.js";
 import { objectWithoutDefaults } from "./partial.js";
-import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
+// Fork: the stored-only closed stamp for switched-off custom answers.
+import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, normalizeAskUserQuestionsPayloadForStorage, questionSetToAskUserQuestionsPayload } from "../question-set.js";
 import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
@@ -1328,6 +1329,24 @@ export const issueCommentMetadataSchema = z
     bodyFormat: z.literal("plain").optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     chatExplicitSteer: z.object({ runId: z.uuid() }).strict().optional(),
+    /**
+     * Server-only: a message from the person's own primary agent in another company, delivered through their link.
+     * It is an agent's word, never a person's. The server writes it; a comment sent by a client cannot carry it.
+     */
+    primaryAgentLink: z.object({
+      linkId: z.uuid(),
+      messageId: z.uuid(),
+      inReplyToMessageId: z.uuid().nullable(),
+      direction: z.enum(["inbound", "outbound"]),
+      /** Outbound only: where the message stands on this server, kept current by the server. */
+      state: z.enum(["not_confirmed", "delivered", "refused", "cancelled", "undelivered"]).optional(),
+      /** Outbound only: the machine code the message ended with (never text from the other server). */
+      reason: z.string().regex(/^[a-z0-9_]{1,64}$/).nullable().optional(),
+      /** Inbound only: who wrote it, as the link names them. */
+      senderCompanyId: z.uuid().optional(),
+      senderUserId: z.string().min(1).max(200).optional(),
+      senderAgentId: z.string().max(200).nullable().optional(),
+    }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),
     successorRunId: z.string().guid().nullable().optional(),
@@ -1356,7 +1375,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.primaryAgentLink !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1386,7 +1405,8 @@ export const addIssueCommentSchema = z.object({
   onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
-  metadata: issueCommentMetadataSchema.nullable().optional(),
+  metadata: issueCommentMetadataSchema.nullable().optional()
+    .refine(metadata => metadata?.primaryAgentLink === undefined, { message: "Only the server marks a primary agent link message" }),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
@@ -1786,6 +1806,14 @@ const askUserQuestionsPayloadFields = {
   questionSet: paperclipQuestionSetPayloadSchema.optional(),
   /** Stable correlation for draft handoff from a live runtime request. */
   runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The previous build's schema still parses a row that carries it.
+  /** Stored-only stamp written by normalizeAskUserQuestionsPayloadForStorage. */
+  disabledCustomAnswerStamp: z
+    .object({
+      stamp: z.literal(DISABLED_CUSTOM_ANSWER_STORAGE_STAMP),
+      questionIds: z.array(z.string().trim().min(1).max(160)).min(1).max(64),
+    })
+    .optional(),
 };
 
 export const askUserQuestionsPayloadSchema = z
@@ -2529,7 +2557,7 @@ const createAskUserQuestionsPayloadSchema = z.union([
     ...questionSetToAskUserQuestionsPayload(value.questionSet),
     ...value,
   })).pipe(createLegacyAskUserQuestionsPayloadSchema),
-]);
+]).transform(normalizeAskUserQuestionsPayloadForStorage);
 
 export const createIssueThreadInteractionSchema = z.discriminatedUnion("kind", [
   z.object({

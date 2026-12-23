@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
-import { activityLog, agents, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
+import { afterAll, expect, it, vi } from "vitest";
+import { activityLog, agents, agentTaskSessions, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
+import failedWriter from "./fixtures/pi-routing-failed-writer.fork.json" with { type: "json" };
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
@@ -17,6 +18,14 @@ import {
   createToolGatewayDbHarness,
   describeToolGatewayEmbeddedPostgres,
 } from "./helpers/tool-gateway-service-harness.js";
+
+// These cases hold the rule from before conversation-keep-rule.fork.ts and its exact-match comparisons, which its switch gives back.
+const keepRuleSwitch = vi.hoisted(() => {
+  const name = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", before = process.env[name];
+  process.env[name] = "off";
+  return { name, before };
+});
+afterAll(() => { if (keepRuleSwitch.before === undefined) delete process.env[keepRuleSwitch.name]; else process.env[keepRuleSwitch.name] = keepRuleSwitch.before; });
 
 // A kept Pi session resumes under an authorization the saved native context needs (the availability notice that was part of its
 // connection instructions, or the skill versions it held), built by session preparation and checked byte for byte by the native
@@ -37,7 +46,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
   const agentConfig = { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" };
 
   /** A Pi runner agent on a task, its connection "GitHub beta" (which the run's identity cannot use), and a saved run of the task. */
-  async function straddleFixture(savedSkillVersion = "v1") {
+  async function straddleFixture(savedSkillVersion = "v1", routing?: Record<string, unknown>) {
     const db = harness.db;
     const run = await createRunFixture(db);
     await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: agentConfig }).where(eq(agents.id, run.agent.id));
@@ -58,7 +67,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
           workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
         session: { taskSession, taskSessionDecodedParams: ((taskSession as { sessionParamsJson?: unknown } | null)?.sessionParamsJson ?? null) as Record<string, unknown> | null,
           explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
-        config: { runtimeConfig: { ...agentConfig, paperclipConnectionInstructions: standing }, agentIdentity: undefined, issueAssigneeOverrides: null,
+        config: { runtimeConfig: { ...agentConfig, ...(routing && { managedAiRouting: routing }), paperclipConnectionInstructions: standing }, agentIdentity: undefined, issueAssigneeOverrides: null,
           originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined, secretManifest: [],
           runtimeSkillEntries: [skillEntry(input.skillVersion)], routineEnvContext: { env: null },
           ...(input.omit ? { connectionInstructionOmissions: input.omissions ?? omissions } : {}) },
@@ -144,6 +153,33 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     // The native gate, with the authorization preparation built: the saved context is exactly the standing block with the notice.
     expect(resumes(pair, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBe("provider-thread-123");
     expect(resumes(pair, {})).toBeNull();
+  });
+
+  it("an unchanged upgrade follows A's checkpoint when failed B wrote the old gateway fingerprint for skill v2", async () => {
+    const f = await straddleFixture("v1", { kind: "gateway", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1",
+      auth: "bearer", models: [{ id: "gpt-6.1-sol" }] });
+    // B resolved v2, failed before native selection and republished A's id with
+    // B's metadata. These are the original writer's parameters at b820330e.
+    const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id,
+      invocationSource: "on_demand", status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v2" } } }).returning();
+    await createHeartbeatRunState(f.db).upsertTaskSession({ companyId: f.run.company.id, agentId: f.run.agent.id,
+      adapterType: "paperclip_runner", taskKey: f.run.issue.id, sessionDisplayId: "provider-thread-123",
+      sessionParamsJson: { ...failedWriter, sessionId: f.sessionId }, lastRunId: failed!.id, lastError: "Preparation stopped" });
+    try {
+      const [row] = await f.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.lastRunId, failed!.id));
+      const c = await f.prepare({ taskSession: row!, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
+      expect(c.taskResumeSessionId).toBe(f.sessionId);
+      expect(c.skillVersionsReplayed).toEqual([]);
+      const pair = nativePair({ connection: STANDING_TEXT, skill: "v1" }, { connection: STANDING_TEXT, skill: "v2" });
+      const selected = (savedRunId: string) => c.authorizeSavedContext({ saved: pair.savedDigest, current: pair.currentDigest, savedRunId });
+      expect((await selected(failed!.id)).skillVersionsReplayed).toEqual([]);
+      const { skillVersionsReplayed } = await selected(f.saved.id);
+      expect.soft(skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+      expect(resumes(pair, { allowPiSkillVersionChange: skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
+      expect(resumes(pair, {})).toBeNull();
+    } finally {
+      await f.db.delete(agentTaskSessions).where(eq(agentTaskSessions.lastRunId, failed!.id));
+    }
   });
 
   it("a straddle with a skill version: the row holds the new version, the saved native context the old one, and the session resumes", async () => {

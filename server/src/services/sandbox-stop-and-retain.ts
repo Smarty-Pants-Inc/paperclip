@@ -1,9 +1,11 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
+import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
@@ -309,7 +311,7 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
     const updated = await tx.update(environmentLeases).set({
       status: stopped || gone ? "released" : "pending_cleanup", cleanupStatus: stopped || gone ? "success" : "failed",
       failureReason: stopped ? null : gone ? "workspace_source_unavailable" : "sandbox_stop_pending",
-      releasedAt: now, lastUsedAt: now, updatedAt: now,
+      releasedAt: now, lastUsedAt: cleanupLastUsedAt(now), updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' ${removeIntent}) || ${JSON.stringify({
         ...(gone ? { remoteExecutionTermination: receipt } : {}),
         ...(stopped ? { remoteExecutionTermination: receipt, sandboxStopAndRetainReceipt: {
@@ -324,7 +326,13 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
         pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
       })}::jsonb`,
     }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
-    const creationOperationId = updated[0]?.metadata?.creationOperationId;
+    const settled = updated[0];
+    if (stopped && settled?.executionWorkspaceId) {
+      // A confirmed stop can free an ended writer. Recheck the workspace
+      // from the successful update, never from a stale cleanup attempt.
+      await notifyStallGateRelease(tx, settled.companyId, { workspaceId: settled.executionWorkspaceId });
+    }
+    const creationOperationId = settled?.metadata?.creationOperationId;
     if ((stopped || gone) && typeof creationOperationId === "string") await tx.update(sandboxCreationOperations)
       .set({ state: "resolved", updatedAt: now }).where(and(eq(sandboxCreationOperations.id, creationOperationId),
         eq(sandboxCreationOperations.companyId, lease.companyId), eq(sandboxCreationOperations.leaseId, lease.id),

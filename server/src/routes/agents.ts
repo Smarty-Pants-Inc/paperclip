@@ -5,6 +5,7 @@ import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun,
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
+import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
 import { composeConnectionInstructions } from "../services/connection-instructions.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -113,6 +114,7 @@ import {
   deriveAgentUrlKey,
   isUuidLike,
   normalizeIssueIdentifier,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   resetAgentSessionSchema,
   testAdapterEnvironmentSchema,
   qualifyAgentRunnerSchema,
@@ -179,7 +181,7 @@ import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -342,6 +344,7 @@ import { assertEnvironmentSelectionForCompany } from "./environment-selection.js
 import { recoveryService } from "../services/recovery/service.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
+import { agentNameFixed } from "../lib/primary-owner.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -601,6 +604,14 @@ function agentStopOutcome(error: unknown) {
     state: error.status === 409 && code === "native_stop_pending" ? "stop_pending" : runsStopped ? "cleanup_failed" : "not_completed",
     runIds: error.runIds, runs: error.runs, ...(error.cleanup.length ? { cleanup: error.cleanup } : {}), reason,
   };
+}
+
+/** A wake route's caller payload. The quota question holder is bound by the annotation route under the task lock, never by
+ * a caller; an agent's wake also cannot name the comments it delivers. */
+function callerWakePayload(actorType: string, payload: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!payload) return payload;
+  const { quotaQuestionHolderRunId: _holder, ...rest } = payload;
+  return actorType === "agent" ? { ...rest, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined } : rest;
 }
 
 export function agentRoutes(
@@ -942,6 +953,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return canActorReadHeartbeatRun(db, access, req.actor, run, options);
   }
 
+  /** Fork: a run on a link thread holds its words. Only an agent's client keeps files, so only its answer is marked. */
+  async function markPrivateThreadRun(req: Request, res: Response, run: RunReadBinding) {
+    if (req.actor.type !== "agent" || !run.issueId) return;
+    const [task] = await db.select({ originKind: issuesTable.originKind }).from(issuesTable)
+      .where(and(eq(issuesTable.id, run.issueId), eq(issuesTable.companyId, run.companyId)));
+    markPrivateThreadAnswer(req, res, task);
+  }
+
   async function assertRunReadAllowed(
     req: Request,
     res: Response,
@@ -949,7 +968,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     notFoundMessage = "Heartbeat run not found",
     options?: HeartbeatRunReadOptions,
   ) {
-    if (await actorCanReadRun(req, run, options)) return true;
+    if (await actorCanReadRun(req, run, options)) {
+      await markPrivateThreadRun(req, res, run);
+      return true;
+    }
     res.status(404).json({ error: notFoundMessage });
     return false;
   }
@@ -979,6 +1001,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return false;
     }
     if (contentResult.status === "rejected") throw contentResult.reason;
+    await markPrivateThreadRun(req, res, run);
     return true;
   }
 
@@ -1510,9 +1533,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     options?: { restricted?: boolean },
   ) {
-    const [chainOfCommand, accessState] = await Promise.all([
+    const [chainOfCommand, accessState, nameFixed] = await Promise.all([
       svc.getChainOfCommand(agent.id),
       buildAgentAccessState(agent),
+      // The rename check's own answer, for a caller who may read the agent's configuration (every company member):
+      // the UI cannot learn it from the SMARTIES list, which leaves out a person who took their primary agent off it.
+      // It only tells the page whether to offer a rename (the rename itself is checked again), so a failed read leaves
+      // the field out and the page uses the list instead; it never fails the agent read.
+      options?.restricted ? undefined : agentNameFixed(db, agent).catch((error: unknown) => {
+        logger.warn({ err: error, agentId: agent.id }, "agent detail served without nameFixed: its read failed");
+        return undefined;
+      }),
     ]);
 
     const baseAgent = redactAgentRowForResponse(
@@ -1523,6 +1554,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ...baseAgent,
       chainOfCommand,
       access: accessState,
+      ...(nameFixed === undefined ? {} : { nameFixed }),
     };
   }
 
@@ -4430,7 +4462,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ),
       getExperimentalSettings: () => instanceSettings.getExperimental(),
       listReadOnlyRuntimeSkillEntries: companySkills.listReadOnlyRuntimeSkillEntries,
-      listRuntimeSkillEntries: companySkills.listRuntimeSkillEntries,
       withAssignedSkillVersions,
     });
     res.json(payload);
@@ -5136,13 +5167,23 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return true;
   }
 
+  /** Fork: the private threads of a person's agent link among these tasks that this caller may not read. */
+  async function closedLinkThreads(actor: Request["actor"], companyId: string, taskIds: Array<string | null | undefined>): Promise<ReadonlySet<string>> {
+    const ids = [...new Set(taskIds.filter((id): id is string => !!id && isUuidLike(id)))];
+    if (ids.length === 0) return new Set();
+    const threads = await db.select({ id: issuesTable.id, originKind: issuesTable.originKind, originId: issuesTable.originId,
+      responsibleUserId: issuesTable.responsibleUserId, assigneeAgentId: issuesTable.assigneeAgentId }).from(issuesTable)
+      .where(and(eq(issuesTable.companyId, companyId), inArray(issuesTable.id, ids), eq(issuesTable.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND)));
+    return new Set(threads.filter((thread) => !dashboardConversationReadable(actor, thread)).map((thread) => thread.id));
+  }
+
   router.get("/agents/:id/runtime-state", async (req, res) => {
     if (req.actor.type !== "agent") assertBoard(req);
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
-    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent });
+    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => closedLinkThreads(req.actor, agent.companyId, ids) });
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, req.actor.type === "agent" ? {
       ...state, lastError: null, stateJson: redactEventPayload(state.stateJson),
       sessionParamsJson: redactEventPayload(state.sessionParamsJson),
@@ -5155,7 +5196,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
-    const sessions = (await heartbeat.listTaskSessions(id)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
+    const listed = await heartbeat.listTaskSessions(id);
+    const closed = await closedLinkThreads(req.actor, agent.companyId, listed.map((session) => session.taskKey));
+    const sessions = listed.filter((session) => !closed.has(session.taskKey)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
     res.json(
       sessions.map((session) => ({
         ...session,
@@ -5175,7 +5218,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     await assertMayControlPrimaryAgent(req, agent);
 
     const taskKey: string | null = req.body.taskKey ?? null;
-    const state = await heartbeat.resetRuntimeSession(id, { taskKey });
+    const reset = await heartbeat.resetRuntimeSession(id, { taskKey });
+    // Fork: what is left of the agent's last run is not told when that run was on a link thread the caller may not read.
+    const [lastRun] = reset?.lastRunId ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, reset.lastRunId), eq(heartbeatRuns.companyId, agent.companyId))) : [];
+    const state = reset && (await closedLinkThreads(req.actor, agent.companyId, [lastRun?.issueId])).size > 0
+      ? { ...reset, lastRunId: null, lastRunStatus: null, stateJson: {} } : reset;
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -7430,9 +7478,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       source: opts.source,
       triggerDetail: req.body.triggerDetail ?? "manual",
       reason: req.body.reason ?? null,
-      payload: req.actor.type === "agent" && wakePayload
-        ? { ...wakePayload, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined }
-        : wakePayload,
+      payload: callerWakePayload(req.actor.type, wakePayload),
       idempotencyKey: req.body.idempotencyKey ?? null,
       requestedByActorType: req.actor.type === "agent" ? "agent" : "user",
       requestedByActorId: req.actor.type === "agent" ? req.actor.agentId ?? null : req.actor.userId ?? null,
@@ -7577,9 +7623,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       wakeOpts.reason = body.reason;
     }
     if (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)) {
-      wakeOpts.payload = req.actor.type === "agent"
-        ? { ...body.payload, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined }
-        : body.payload as Record<string, unknown>;
+      wakeOpts.payload = callerWakePayload(req.actor.type, body.payload as Record<string, unknown>) ?? undefined;
     }
     if (typeof body.idempotencyKey === "string" && body.idempotencyKey.length > 0) {
       wakeOpts.idempotencyKey = body.idempotencyKey;
