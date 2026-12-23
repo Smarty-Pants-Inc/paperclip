@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
@@ -27,10 +27,11 @@ import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
-const WORDS = "Check April too.";
+/** What the person writes. Each case has words of its own: a late run of an earlier case must not count as this one's. */
+let WORDS = "";
 /** How long the provider's edge holds a transfer before it answers that the provider's own server cannot be reached. */
 const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -46,7 +47,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    WORDS = `Check April too, ledger ${t.issueId.slice(0, 8)}.`;
+    // The cases share a company, a server process and its model. Work that an earlier case left waiting must not start in this one:
+    // it would run on this case's sandboxes and write its turns into this case's list. Its tasks are closed too (a chat can't be): the
+    // server takes up only so many held tasks a minute, and theirs would use this case's places.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    await t.db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(and(eq(issues.companyId, t.companyId), ne(issues.id, t.issueId), isNull(issues.conversationAgentId)));
+    resetBacklogContinuationPacingForTests(t.db);
+  });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
@@ -420,6 +431,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         return call.call(manager, plugin, method, ...args);
       };
     }
+    // The run that answers after the failed one. A later run can follow it, so it isn't always the last.
+    const answering = async () => { const runs = await t.runs(); return runs.slice(runs.findIndex(run => run.id === failed.id) + 1).find(run => run.status === "succeeded"); };
     // Let the file worker run on each side of the interruption's hand-off.
     for (const minute of readFailed ? [60, 65, 70, 75, 80, 85, 90] : [2, 5, 12, 18, 32]) {
       // A rescued folder may return on the same computer. Reads work again after the second start.
@@ -445,10 +458,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       await t.heartbeat.reconcileStrandedAssignedIssues();
       await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
       await t.heartbeat.promoteDueScheduledRetries(now);
-      const runs = await t.drain();
-      if (runs.at(-1)?.status === "succeeded") break;
+      await t.drain();
+      if (await answering()) break;
     }
-    const completed = (await t.runs()).at(-1)!;
+    const completed = await answering() ?? (await t.runs()).at(-1)!;
     if (file) {
       const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
       expect(await readFile(wordPath(completed), "utf8")).toBe("March");
