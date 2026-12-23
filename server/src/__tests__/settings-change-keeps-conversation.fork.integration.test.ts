@@ -439,8 +439,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
         const said281 = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => `${comment.authorUserId ? "person" : "other"}: ${comment.body.replace(/\s+/g, " ").slice(0, 150)}`);
         process.stdout.write(`CS281 ${unsaved} ${label} +${Math.round((Date.now() - said) / 1000)}s task=${task?.status} runs=${(await t.runs()).map(run => `${run.status}/${run.errorCode ?? "-"}/${run.contextSnapshot?.wakeReason ?? "-"}`).join(" > ")}\nCS281   comments ${JSON.stringify(said281)}\n`);
       };
-      let shown = "", tick = 0;
-      while (Date.now() - said < 900_000 && (await t.runs()).at(-1)?.status !== "succeeded") {
+      let shown = "", tick = 0, wrote = 0;
+      while (Date.now() - said < 480_000 && (await t.runs()).at(-1)?.status !== "succeeded") {
         if (Date.now() >= tick) {
           tick = Date.now() + 30_000;
           const steps: Array<[string, () => Promise<unknown>]> = [
@@ -454,11 +454,19 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
           ];
           for (const [name, step] of steps) await step().catch((error: unknown) => process.stdout.write(`CS281 STEP ${name}: ${String(error).slice(0, 160)}\n`));
         }
+        // The person writes once more after two of the server's waits, and once more after that.
+        if (wrote < 2 && Date.now() - said > 15_000 + 120_000 * wrote) {
+          wrote++;
+          await show(`before message ${wrote}`);
+          const more = await t.message(`Once more, please (${wrote}).`).catch((error: unknown) => { process.stdout.write(`CS281 STEP message: ${String(error).slice(0, 200)}\n`); return null; });
+          await show(`after message ${wrote}: ${more?.row.status ?? "no run"}/${more?.row.errorCode ?? "-"}/${more?.turn?.how ?? "no turn"} told=${JSON.stringify(more?.turn?.message ?? "").slice(0, 700)}`);
+        }
         const state = (await t.runs()).map(run => run.status).join();
         if (state !== shown) { shown = state; await show("change"); }
         await new Promise(done => setTimeout(done, 1_000));
       }
       await show("END");
+      for (const turn of t.turns) process.stdout.write(`CS281 ${unsaved} TURN ${turn.how} has One=${turn.message.includes("One.")} goOn=${turn.message.includes("Please go on.")} unsavedLine=${turn.message.includes("could not be saved")} text=${JSON.stringify(turn.message).slice(0, 1200)}\n`);
       if (Date.now() > 0) return;
       expect(next!.row.status, JSON.stringify([next!.row.error, next!.row.errorCode])).toBe("succeeded");
       expect(next!.turn?.how).toBe("opened");
