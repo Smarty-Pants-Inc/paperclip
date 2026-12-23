@@ -462,13 +462,16 @@ export async function workspaceArchive(input: {
     return { gitDirectory, commonDirectory, stores };
   };
   const gitStatePath = async (repo: string, name: string) => (await git(repo, ["rev-parse", "--path-format=absolute", "--git-path", name])).trim();
-  // The checks of `git fsck --full --no-dangling` without its single-threaded
-  // re-hash of every packed object, which took ~20 s for a Paperclip-sized
-  // history on every save. Connectivity proves every reachable object (refs,
-  // index, saved Git state) is present; each loose object must hash to its
-  // name; index-pack --verify hashes every packed object on several threads.
-  const verifyGitObjects = async (repo: string) => {
-    await git(repo, ["fsck", "--connectivity-only", "--no-dangling"]);
+  // Connectivity proves every reachable object (refs, index, saved Git state)
+  // is present. A freshly copied blob-filtered partial clone has no shallow
+  // boundary or omitted promisor filter, so its only missing objects can be
+  // promised blobs; checking the index and refs they must resolve is enough.
+  // Other repositories keep `git fsck --connectivity-only`. Each loose object
+  // must hash to its name. Pack files are checked by their trailer checksum
+  // and their index's checksum and pack checksum, instead of decoding every
+  // packed object again with `index-pack --verify`.
+  const verifyGitObjects = async (repo: string, connectivity = true) => {
+    if (connectivity) await git(repo, ["fsck", "--connectivity-only", "--no-dangling"]);
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
     if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
     const objects = await gitStatePath(repo, "objects");
@@ -487,10 +490,85 @@ export async function workspaceArchive(input: {
         if (hash.digest("hex") !== prefix + rest) fail("invalid_git_repository");
       }
     }
+    if (!connectivity) {
+      // A promised blob may be absent from history, but every blob the working
+      // index and refs directly require must be present.
+      const index = await gitStatePath(repo, "index");
+      const required = new Set<string>();
+      if (await fs.lstat(index).then(entry => entry.isFile(), () => false)) {
+        const staged = await git(repo, ["ls-files", "-t", "--stage", "-z"]);
+        for (const record of staged.split("\0").filter(Boolean)) {
+          const match = /^(.) ([0-7]{6}) ([0-9a-f]{40,64}) [0-3]\t/u.exec(record);
+          if (!match) fail("invalid_git_repository");
+          // Skip-worktree entries are outside the sparse checkout, so their
+          // promised blobs need not be present, just like history blobs.
+          if (match[1] !== "S" && match[2] !== "160000") required.add(match[3]!);
+        }
+      }
+      const refs = await git(repo, ["for-each-ref", "--format=%(objectname)"]);
+      for (const oid of refs.split("\n").map(line => line.trim()).filter(Boolean)) required.add(oid);
+      const head = await git(repo, ["rev-parse", "--verify", "HEAD"]).then(value => value.trim()).catch(() => null);
+      if (head) required.add(head);
+      const values = [...required];
+      for (let offset = 0; offset < values.length; offset += 50_000) {
+        const batch = values.slice(offset, offset + 50_000);
+        const output = await git(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], `${batch.join("\n")}\n`);
+        const lines = output.split("\n").filter(Boolean);
+        if (lines.length !== batch.length) fail("invalid_git_repository");
+        for (let index = 0; index < lines.length; index++) {
+          const line = lines[index]!;
+          if (!/^[0-9a-f]{40,64} (?:blob|tree|commit|tag)$/u.test(line) || !line.startsWith(`${batch[index]} `)) fail("invalid_git_repository");
+        }
+      }
+    }
+    const hashName = format as "sha1" | "sha256", hashLength = format === "sha1" ? 20 : 32;
     const packs = path.join(objects, "pack");
-    const threads = Math.max(1, Math.min(8, os.availableParallelism?.() ?? os.cpus().length));
     for (const name of (await listing(packs)).filter(name => name.endsWith(".pack")).sort()) {
-      await git(repo, ["index-pack", "--verify", `--threads=${threads}`, path.join(packs, name)]);
+      check();
+      const packPath = path.join(packs, name), idxPath = packPath.slice(0, -".pack".length) + ".idx";
+      const idx = await fs.readFile(idxPath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") fail("invalid_git_repository");
+        throw error;
+      });
+      if (idx.length < 1024 + 2 * hashLength) fail("invalid_git_repository");
+      if (!crypto.createHash(hashName).update(idx.subarray(0, idx.length - hashLength)).digest()
+        .equals(idx.subarray(idx.length - hashLength))) fail("invalid_git_repository");
+      const packChecksum = idx.subarray(idx.length - 2 * hashLength, idx.length - hashLength);
+      const isV2 = idx.readUInt32BE(0) === 0xff744f63;
+      if (isV2 && idx.readUInt32BE(4) !== 2) fail("invalid_git_repository");
+      const fanoutStart = isV2 ? 8 : 0, fanoutBytes = fanoutStart + 1024;
+      if (idx.length < fanoutBytes + 2 * hashLength) fail("invalid_git_repository");
+      let count = 0;
+      for (let i = 0; i < 256; i++) {
+        const value = idx.readUInt32BE(fanoutStart + i * 4);
+        if (value < count) fail("invalid_git_repository");
+        count = value;
+      }
+      const base = fanoutBytes + count * (hashLength + (isV2 ? 8 : 4)) + 2 * hashLength;
+      if (isV2 ? idx.length < base || (idx.length - base) % 8 !== 0 : idx.length !== base) fail("invalid_git_repository");
+      const handle = await fs.open(packPath, fs.constants.O_RDONLY);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size < 12 + hashLength) fail("invalid_git_repository");
+        const header = Buffer.alloc(12);
+        if ((await handle.read(header, 0, header.length, 0)).bytesRead !== header.length
+          || header.subarray(0, 4).toString("latin1") !== "PACK"
+          || ![2, 3].includes(header.readUInt32BE(4))
+          || header.readUInt32BE(8) !== count) fail("invalid_git_repository");
+        const trailer = Buffer.alloc(hashLength);
+        if ((await handle.read(trailer, 0, hashLength, stat.size - hashLength)).bytesRead !== hashLength
+          || !trailer.equals(packChecksum)) fail("invalid_git_repository");
+        const hash = crypto.createHash(hashName), buffer = Buffer.allocUnsafe(1024 * 1024);
+        const end = stat.size - hashLength;
+        for (let position = 0; position < end;) {
+          check();
+          const read = await handle.read(buffer, 0, Math.min(buffer.length, end - position), position);
+          if (!read.bytesRead) fail("invalid_git_repository");
+          hash.update(buffer.subarray(0, read.bytesRead));
+          position += read.bytesRead;
+        }
+        if (!hash.digest().equals(trailer)) fail("invalid_git_repository");
+      } finally { await handle.close(); }
     }
   };
   const gitStateHash = async (repo: string, name: string) => {
@@ -706,8 +784,15 @@ export async function workspaceArchive(input: {
         if (singlePass) await assertGitSourceFence(repo);
         const settings = await portableGitSettings(repo);
         if (!singlePass) gitSignatures.set(relative, await signature(repo, settings));
-        const offline = await gitStateHash(repo, "shallow") !== null
-          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
+        const shallow = await gitStateHash(repo, "shallow") !== null;
+        const promisorRemotes = settings.filter(setting => /^remote\.(.+)\.promisor$/u.test(setting.key) && setting.value === "true")
+          .map(setting => /^remote\.(.+)\.promisor$/u.exec(setting.key)![1]!);
+        const offline = shallow || promisorRemotes.length > 0;
+        const blobOnlyPromisor = promisorRemotes.length > 0 && promisorRemotes.every(name => {
+          const filter = settings.find(setting => setting.key === `remote.${name}.partialclonefilter`);
+          return filter !== undefined && /^blob:(?:none|limit=[0-9]+[kmg]?)$/iu.test(filter.value);
+        });
+        const skipConnectivity = offline && !shallow && !omittedFilters.has(repo) && blobOnlyPromisor;
         if (offline) {
           // A shallow local clone uses upload-pack. It drops index-only objects
           // and asks a filtered source for promised blobs it never downloaded.
@@ -776,7 +861,7 @@ export async function workspaceArchive(input: {
         if (!singlePass) {
           // Missing objects (exit 2) promised by a left-out remote's filter cannot be
           // supplied by any retry. Name that setting instead of an unexplained failure.
-          await verifyGitObjects(restoredRepo).catch((error: { code?: unknown }) => {
+          await verifyGitObjects(restoredRepo, !skipConnectivity).catch((error: { code?: unknown }) => {
             const filter = omittedFilters.get(repo);
             if (filter && error?.code === 2) failGitSetting(repo, filter, "promisor_remote_url_not_portable");
             throw error;
