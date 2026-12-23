@@ -7,7 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { executionWorkspaceSnapshots, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -122,6 +122,63 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     // And so does the next message.
     await t.say(MORE);
     await expectSameConversation(first, await answered(MORE), [0, 1, 2]);
+  }, 240_000);
+
+  // A start that never reached the folder says nothing against it. Any other reason for another folder stands, as on a task without a
+  // folder in remote storage: each of these is one fact more on the same failed start.
+  const note = (values: Record<string, unknown>) => (run: Run) => t.db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(values)}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+  const profile = (values: Record<string, unknown>) => (run: Run) => t.db.update(heartbeatRuns).set({
+    runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify(values)}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+  boxIt.each<[string, (run: Run, first: Run) => unknown]>([
+    ["its files need a repair", note({ workspaceRestoreFailure: "restore_failed" })],
+    ["it worked under the older way to save files", profile({ nativeWorkspaceSync: { state: "prepared" } })],
+    ["it worked in another folder", (run, first) => profile({ remoteWorkspace: { ...folder(first), workspaceId: randomUUID() } })(run)],
+    ["another task made the last save", async () => {
+      const [other] = await t.db.insert(issues).values({ companyId: t.companyId, title: "Another task", status: "todo" }).returning();
+      await t.db.update(workspaceOperations).set({ issueId: other!.id }).where(eq(workspaceOperations.companyId, t.companyId));
+    }],
+    ["its box could not be cleaned up", async (run, first) => {
+      const [{ id: _id, ...lease }] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.id)) as [typeof environmentLeases.$inferSelect];
+      await t.db.insert(environmentLeases).values({ ...lease, heartbeatRunId: run.id, providerLeaseId: randomUUID(), cleanupStatus: "failed" });
+    }],
+  ])("takes another folder after a start without a box when %s", async (_what, fact) => {
+    const first = await firstTurn(), working = refuse(method => method === "environmentAcquireLease" || method === "environmentResumeLease");
+    await t.say(WORDS);
+    await t.drain();
+    working();
+    const fallen = (await t.runs())[1]!;
+    expect(fallen).toMatchObject({ status: "failed" });
+    await fact(fallen, first);
+    await press();
+    await t.drain();
+    const last = (await t.runs()).at(-1)!, runs = await seen();
+    expect(last.id, runs).not.toBe(fallen.id);
+    const [task] = await t.db.select({ workspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, t.issueId));
+    expect(task!.workspaceId, runs).not.toBe(folder(first).workspaceId);
+  }, 240_000);
+
+  /** A real provider stops the box when it is released, and says so. The stand-in says nothing, and then nobody can prove that stop. */
+  function releaseStopsBox() {
+    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+    manager.call = (plugin, method, params, ...rest) => call(plugin, method === "environmentReleaseLease" ? "environmentStopLease" : method, params, ...rest);
+  }
+
+  // The save is whole, and still no box takes it. A message can only try again. Retry was the way out, and stays it.
+  boxIt("answers in a new folder when no box takes the saved files, however often", async () => {
+    const first = await firstTurn();
+    releaseStopsBox();
+    t.provider.resume = () => "expired";
+    refuse((method, params) => method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws"));
+    await t.say(WORDS);
+    await t.drain();
+    for (let n = 0; n < 6 && !await t.heard(WORDS); n++) await pass();
+    process.stdout.write(`BEFORE RETRY\n${await seen()}\n`);
+    expect(await t.heard(WORDS), "no start had the files").toBe(0);
+    for (let n = 0; n < 2 && !await t.heard(WORDS); n++) { await press(); await t.drain(); for (let k = 0; k < 6 && !await t.heard(WORDS); k++) await pass(); }
+    process.stdout.write(`AFTER RETRY\n${await seen()}\n`);
+    expect(await t.heard(WORDS), await seen()).toBe(1);
+    expect(folder((await t.runs()).at(-1)!).workspaceId).not.toBe(folder(first).workspaceId);
   }, 240_000);
 
   // The start before had run the task's set-up command, and its box gave out no file until the server had used up its tries to save them.

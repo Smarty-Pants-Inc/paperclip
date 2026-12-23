@@ -121,6 +121,13 @@ export function recoveryGenerationSettled(evidence: Record<string, unknown> | nu
   return Boolean(recovery && recovery.sourceRunId === sourceRunId && ["complete", "exhausted"].includes(recovery.state));
 }
 
+// Fork: moved out of the query below, unchanged, because two queries ask it. The last save of the task's folder is this task's.
+const publishedByTask = sql<boolean>`exists (select 1 from execution_workspace_snapshots s join ${workspaceOperations} o
+  on o.id = s.source_operation_id and o.company_id = s.company_id and o.execution_workspace_id = s.execution_workspace_id
+  where s.company_id = ${issues.companyId} and s.execution_workspace_id = ${executionWorkspaces.id}
+  and s.id::text = ${executionWorkspaces.metadata}#>>'{remoteWorkspace,snapshotId}' and s.status = 'committed'
+  and o.status = 'succeeded' and o.issue_id = ${issues.id})`;
+
 /** R2: a Retry that would otherwise start a fresh attempt keeps the task's own
  * local workspace when that is provably safe, so uncommitted files and Git
  * history stay with the task. Admission has already proven that the source
@@ -156,11 +163,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
     reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
     nativeSync: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'`,
     pendingSelection: issues.workspacePendingSelection,
-    headOwned: sql<boolean>`exists (select 1 from execution_workspace_snapshots s join ${workspaceOperations} o
-      on o.id = s.source_operation_id and o.company_id = s.company_id and o.execution_workspace_id = s.execution_workspace_id
-      where s.company_id = ${issues.companyId} and s.execution_workspace_id = ${executionWorkspaces.id}
-      and s.id::text = ${executionWorkspaces.metadata}#>>'{remoteWorkspace,snapshotId}' and s.status = 'committed'
-      and o.status = 'succeeded' and o.issue_id = ${issues.id})`,
+    headOwned: publishedByTask,
     otherBinding: sql<boolean>`exists (select 1 from ${issues} other where other.company_id = ${issues.companyId}
       and other.execution_workspace_id = ${executionWorkspaces.id} and other.id <> ${issues.id})` }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
@@ -253,12 +256,12 @@ export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string
   const { source } = input;
   if (!terminalRunStatuses.includes(source.status) || !source.finishedAt || adapterExecutionControls.has(source.id) ||
       (source.controllerLeaseExpiresAt && source.controllerLeaseExpiresAt > new Date())) return null;
-  const [bound] = await db.select({ workspace: executionWorkspaces, pendingSelection: issues.workspacePendingSelection,
+  const [bound] = await db.select({ workspace: executionWorkspaces, pendingSelection: issues.workspacePendingSelection, headOwned: publishedByTask,
     otherBinding: sql<boolean>`exists (select 1 from ${issues} other where other.company_id = ${issues.companyId}
       and other.execution_workspace_id = ${executionWorkspaces.id} and other.id <> ${issues.id})` }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId))).limit(1);
-  if (!bound || bound.pendingSelection || bound.otherBinding) return null;
+  if (!bound || bound.pendingSelection || bound.otherBinding || !bound.headOwned) return null;
   const { workspace } = bound, authority = readRemoteWorkspaceAuthority(workspace.metadata);
   if (!authority?.snapshotId || workspace.sourceIssueId !== input.issueId || !reusableWorkspaceStatuses.includes(workspace.status)
     || workspace.mode === "shared_workspace" && workspace.projectWorkspaceId || ![null, source.id, input.runId].includes(authority.writerRunId)) return null;
@@ -266,6 +269,25 @@ export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string
   const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
   if (!await savedWorkspaceStored(db, { companyId: input.companyId, issueId: input.issueId, workspaceId: workspace.id, snapshotId: authority.snapshotId })) return null;
   return { ...authority, workspaceId: workspace.id };
+}
+
+/** Fork: the failed start left no record of the task's folder, and nothing else speaks against that folder: no files of that start under
+ * recovery or in need of a repair, none saved the older way, no sandbox of it that is still in use or could not be cleaned up. */
+async function neverReachedFolder(db: Db, source: typeof heartbeatRuns.$inferSelect, holds: { cause: string | null; evidence: Record<string, unknown> | null }[]) {
+  if (source.runnerProfileJson?.remoteWorkspace != null || source.runnerProfileJson?.nativeWorkspaceSync != null
+    || sourceNeedsWorkspaceRepair(null, source.resultJson)
+    || holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) || sourceNeedsWorkspaceRepair(hold.cause, null))) return false;
+  const [open] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, source.companyId),
+    eq(environmentLeases.heartbeatRunId, source.id), or(isNull(environmentLeases.releasedAt), eq(environmentLeases.cleanupStatus, "failed")))).limit(1);
+  return !open;
+}
+
+/** Fork: whether this Retry was let go to go on in this very folder (explicit-native-continuation.ts), which had its own proofs. */
+async function admittedToOwnFolder(db: Db, input: { companyId: string; issueId: string; retryRequestId: string; workspaceId: string }) {
+  const [admitted] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,taskRetryRequestId}' = ${input.retryRequestId}
+      and ${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,savedFolderId}' = ${input.workspaceId}`)).limit(1);
+  return !!admitted;
 }
 
 /** Fork: the task's own folder has a save, and nobody can open it any more. A conversation goes on only in its folder, so a start that
@@ -612,8 +634,10 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         });
         return readiness;
       }
-      // Fork: the failed start left no record of the task's saved folder. That is no reason for another one.
-      if (await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source })) return asMessage();
+      // Fork: the failed start left no record of the task's saved folder. That is no reason for another one. Every other reason stands.
+      const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source });
+      if (own && (await neverReachedFolder(db, source, holds)
+        || await admittedToOwnFolder(db, { companyId: run.companyId, issueId, retryRequestId: wake.id, workspaceId: own.workspaceId }))) return asMessage();
     }
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, source.id),

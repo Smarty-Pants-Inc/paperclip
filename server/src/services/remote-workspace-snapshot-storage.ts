@@ -67,8 +67,9 @@ async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotR
 }
 const NEVER_OPENS = "remote_workspace_snapshot_(missing|object_missing|object_size_mismatch|object_hash_mismatch|plaintext_hash_mismatch|ciphertext_header_invalid|key_binding_invalid)";
 /** Fork: whether this save can still be had, asked before a turn is promised its files. Only a clear no counts: it is gone from the
- * store, has another size, or a start of this task could not open it since it was made, for a reason that stays. A store that does
- * not answer in time says nothing about it. */
+ * store, has another size, or a start of this task could not open it since it was made, for a reason that stays. So does a person's
+ * Retry that could not open it for any reason, while no start has opened it since: the next Retry has to answer. A store that does not
+ * answer in time says nothing about it. */
 export async function savedWorkspaceStored(db: Db, input: { companyId: string; issueId: string; workspaceId: string; snapshotId: string }): Promise<boolean> {
   const ref = await getWorkspaceSnapshot(db, input).catch(error => {
     if (error instanceof Error && error.message.startsWith("remote_workspace_snapshot_")) return null; // An unreadable record.
@@ -80,7 +81,10 @@ export async function savedWorkspaceStored(db: Db, input: { companyId: string; i
     eq(heartbeatRuns.companyId, input.companyId), or(eq(heartbeatRuns.nativeIssueId, input.issueId),
       and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, input.issueId))),
     eq(heartbeatRuns.errorCode, "remote_workspace_restore_failed"), sql`${heartbeatRuns.createdAt} >= ${executionWorkspaceSnapshots.createdAt}`,
-    sql`${heartbeatRuns.error} ~ ${NEVER_OPENS}`)).limit(1);
+    sql`(${heartbeatRuns.error} ~ ${NEVER_OPENS} or (${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null and not exists (
+      select 1 from workspace_operations opened where opened.company_id = ${heartbeatRuns.companyId} and opened.execution_workspace_id = ${input.workspaceId}
+        and opened.phase = 'remote_workspace_restore' and opened.status = 'succeeded'
+        and opened.metadata->>'snapshotId' = ${input.snapshotId} and opened.finished_at > ${heartbeatRuns.createdAt})))`)).limit(1);
   if (refused) return false;
   const { getStorageService } = await import("../storage/index.js");
   const head = await getStorageService().headObject(ref.companyId, ref.objectKey, { signal: AbortSignal.timeout(5_000) }).catch(() => null);

@@ -914,7 +914,8 @@ export async function admitExplicitNativeContinuation(input: {
       commentBodyHash: createHash("sha256").update(comment.body).digest("hex") } : {}),
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId } : {}),
     ...(queuedRequest ? { queuedCommentRequestId: input.queuedCommentRequestId } : {}), runId: input.successorRunId,
-    previousRunId: previous.id, recordedAt: new Date().toISOString() };
+    previousRunId: previous.id, recordedAt: new Date().toISOString(),
+    ...(lastSaveIn ? { savedFolderId: lastSaveIn } : {}) }; // Fork: the folder this step proved
   if (input.queuedCommentInterruptId) await db.update(agentWakeupRequests).set({
     payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{queuedCommentInterrupt,continuation}', ${JSON.stringify(authorization)}::jsonb)`,
   }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId),
