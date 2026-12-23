@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { LeftOpen } from "./open-steering-acceptance.fork.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 
 /**
@@ -7,9 +8,9 @@ import { postgresErrorCode } from "./transient-lock-contention.js";
  * the preparation goes by the identity that was settled last, as it already does for the run's settings. It ends when
  * the run's session is attached. A call of the agent is never part of it: that call waits until the message is settled.
  */
-const scope = new AsyncLocalStorage<{ runId: string; attached: boolean; leftOpen: string | null } | null>();
+const scope = new AsyncLocalStorage<{ runId: string; attached: boolean; leftOpen: LeftOpen | null } | null>();
 
-export function prepareTakenOverRun<T>(runId: string, leftOpen: string | null, work: () => Promise<T>): Promise<T> {
+export function prepareTakenOverRun<T>(runId: string, leftOpen: LeftOpen | null, work: () => Promise<T>): Promise<T> {
   return scope.run({ runId, attached: false, leftOpen }, work);
 }
 
@@ -19,7 +20,7 @@ export function preparesTakenOverRun(runId: string): boolean {
 }
 
 /** The session is attached: from here on the Runner answers. Returns the acceptance that the run's earlier owner left open. */
-export function takenOverRunAttached(runId: string): string | null {
+export function takenOverRunAttached(runId: string): LeftOpen | null {
   const current = scope.getStore();
   if (current?.runId !== runId) return null;
   current.attached = true;

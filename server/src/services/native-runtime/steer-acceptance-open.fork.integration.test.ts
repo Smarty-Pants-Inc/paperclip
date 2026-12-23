@@ -288,6 +288,64 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect(await delivered()).toEqual({ steered: 1, opened: 0 });
   }, 200_000);
 
+  /** Ben's message has its place in Anna's turn. Its sender looks for files, and has sent nothing until `go`. */
+  async function reservedOnly() {
+    const run = await annasTurn(), holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await holder.execute(sql`begin`);
+    await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+    await writes(ben, WORDS);
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "pending"]]);
+    return { run, binding: { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: run.id },
+      go: async () => { await holder.execute(sql`rollback`); await holder.$client.end(); } };
+  }
+  const becomesBens = async (run: { id: string }) => {
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+    expect((await finish()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+  };
+
+  boxIt("is not taken from a sender that needs longer than the next owner waits", async () => {
+    const { run, binding, go } = await reservedOnly();
+    try {
+      void awaitAcceptanceLeftOpen(t.db, binding, await settleAcceptanceLeftOpen(t.db, run.id), 1_000).catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+    } finally { await go(); }
+    await becomesBens(run);
+  }, 200_000);
+
+  boxIt("is left alone when the same message has been given its place a second time", async () => {
+    const { run, binding, go } = await reservedOnly();
+    const sender = (boot: string) => t.db.execute(sql`update heartbeat_runs set result_json = jsonb_set(result_json, '{automaticSteeringSends,0,ownerBootId}', to_jsonb(${boot}::text)) where id = ${run.id}`);
+    const [{ boot }] = await t.db.execute<{ boot: string }>(sql`select result_json#>>'{automaticSteeringSends,0,ownerBootId}' as boot from heartbeat_runs where id = ${run.id}`) as unknown as [{ boot: string }];
+    try {
+      const first = await settleAcceptanceLeftOpen(t.db, run.id);
+      for (const status of ["rejected", "pending"]) await t.db.update(runIdentityContexts).set({ status }).where(and(eq(runIdentityContexts.runId, run.id), eq(runIdentityContexts.cause, "steering")));
+      await sender(randomUUID());
+      void awaitAcceptanceLeftOpen(t.db, binding, first, 1_000).catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+    } finally { await sender(boot); await go(); }
+    await becomesBens(run);
+  }, 200_000);
+
+  boxIt("does not change whose run it is while the task has gone to another run", async () => {
+    const other = await t.otherServer(), run = await annasTurn(other.wakeup);
+    const held = await holdWrites("heartbeat_run_events", "new.payload->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'");
+    await writes(ben, WORDS, other.wakeup);
+    await expect.poll(held.waiting, { timeout: 30_000 }).toBeGreaterThan(0);
+    await dies(other);
+    await held.end();
+    // The journal has the Runner's answer.
+    const has = (id: string | null) => t.db.update(issues).set({ executionRunId: id }).where(eq(issues.id, t.issueId));
+    await has(null);
+    await settleAcceptanceLeftOpen(t.db, run.id);
+    expect([await steered(), nameOf((await t.runs())[0]!.responsibleUserId)]).toEqual([[["Ben", "pending"]], "Anna"]);
+    await has(run.id);
+    await dialled(() => takesOver(run));
+    await becomesBens(run);
+  }, 200_000);
+
   /** Ben's words are in Anna's running turn, and the Runner has not said so yet. */
   async function openSteer(person = ben) {
     await t.hold("steer");

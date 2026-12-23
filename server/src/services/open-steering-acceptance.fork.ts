@@ -1,18 +1,19 @@
 import { and, desc, eq, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunnerCheckpoints, runIdentityContexts, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, runIdentityContexts, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { decryptNativeRunnerCheckpointParts } from "./native-runtime/native-runner-checkpoint.js";
 import { automaticSteeringSends } from "./native-runtime/native-steering-delivery.js";
-import { reconcileSteeredIdentity, rejectSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
+import { acceptSteeredIdentity, rejectSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 
 /**
  * Fork: a steered message is confirmed by the process that sent it. When that process loses the run, nobody confirms the
  * message any more: the run's next owner settles it from the run's journal. The journal holds each command before it is
  * sent, and its answer.
  */
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Binding = { companyId: string; issueId: string; runId: string; agentId: string };
 type Steer = { state: "not_sent" | "waiting" | "refused" | "unknown" } | { state: "accepted"; turnId: string };
 
@@ -64,23 +65,53 @@ async function journaledSteer(db: Db, { binding, messageId, provider }: OpenAcce
   }
 }
 
-type OpenAcceptance = { binding: Binding; context: RunIdentityContext; messageId: string; provider: string | null };
+type OpenAcceptance = { binding: Binding; context: RunIdentityContext; messageId: string; provider: string | null; mark: LeftOpen };
+/**
+ * One reservation of a message's place, under one owner of the run. The same message can be reserved again, and keeps the id: `version`
+ * is the row's own, which every write to it changes.
+ */
+export type LeftOpen = { id: string; version: string; owner: string };
 
-/** The run's open acceptance; with `id`, only that one. */
-async function openAcceptance(db: Db, runId: string, id?: string): Promise<OpenAcceptance | null> {
-  const [row] = await db.select({ context: runIdentityContexts, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
+const version = sql<string>`run_identity_contexts.xmin::text`;
+const owner = sql<string>`concat_ws(':', ${nativeRunFinalizations.controllerBootId}, ${nativeRunFinalizations.controllerGeneration})`;
+
+/** The run's open acceptance; with `left`, only that one. */
+async function openAcceptance(db: Db, runId: string, left?: LeftOpen): Promise<OpenAcceptance | null> {
+  const [row] = await db.select({ context: runIdentityContexts, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, version, owner,
     provider: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'` })
     .from(runIdentityContexts).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId),
       eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
+    .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .where(and(eq(runIdentityContexts.runId, runId), eq(runIdentityContexts.status, "pending"), eq(heartbeatRuns.status, "running"),
-      id ? eq(runIdentityContexts.id, id) : undefined)).limit(1);
-  if (!row?.context.messageId || !row.issueId || await storedSteeringAcknowledgement(db, row.context)) return null;
+      left ? eq(runIdentityContexts.id, left.id) : undefined)).limit(1);
+  if (!row?.context.messageId || !row.issueId || left && left.version !== row.version || await storedSteeringAcknowledgement(db, row.context)) return null;
   return { binding: { companyId: row.context.companyId, runId, agentId: row.agentId, issueId: row.issueId }, context: row.context,
-    messageId: row.context.messageId, provider: row.provider };
+    messageId: row.context.messageId, provider: row.provider, mark: { id: row.context.id, version: row.version, owner: row.owner } };
+}
+
+/**
+ * Writes the outcome of `open` under the locks of its task and run, if it is still what was read: the same reservation, on a run that
+ * works on, has the task and has the same owner. Whatever came after it belongs to somebody else.
+ */
+async function settle(db: Db, { binding, context, mark }: OpenAcceptance, write: (tx: Tx) => Promise<unknown>): Promise<boolean> {
+  return db.transaction(async tx => {
+    const [task] = await tx.select({ run: issues.executionRunId }).from(issues).where(and(eq(issues.id, binding.issueId),
+      eq(issues.companyId, binding.companyId))).for("no key update");
+    const [run] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+      eq(heartbeatRuns.companyId, binding.companyId))).for("no key update");
+    if (task?.run !== binding.runId || run?.status !== "running") return false;
+    const [now] = await tx.select({ status: runIdentityContexts.status, version }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id)).for("update");
+    const [held] = await tx.select({ owner }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, binding.runId));
+    if (now?.status !== "pending" || now.version !== mark.version || (held?.owner ?? "") !== mark.owner) return false;
+    await write(tx);
+    return true;
+  });
 }
 
 /** The Runner has the message. The receipt is the one its sender would have written: whoever reads it settles the queue. */
-async function confirm(db: Db, { binding, context, messageId }: OpenAcceptance, turnId: string) {
+async function confirm(db: Db, open: OpenAcceptance, turnId: string) {
+  const { binding, context, messageId } = open;
+  if (!await settle(db, open, async () => undefined)) return false;
   const sourceInstanceId = `steering-settlement:${context.id}`;
   const event = { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId: binding.runId, turnId,
     itemId: `${turnId}:steer:${messageId}`, sourceKind: "controller", sourceInstanceId, sourceEventId: context.id, sourceSeq: 1,
@@ -91,7 +122,7 @@ async function confirm(db: Db, { binding, context, messageId }: OpenAcceptance, 
   if (!written) await appendHeartbeatRunEvent(db, { companyId: binding.companyId, runId: binding.runId, agentId: binding.agentId,
     eventType: event.eventType, stream: "system", level: "info", payload: { prpEvent: event },
     nativeSource: { sourceInstanceId, sourceEventId: event.sourceEventId, sourceSeq: 1, protocolSchemaVersion: 1, canonicalPayload: event } });
-  await reconcileSteeredIdentity(db, context);
+  return settle(db, open, tx => acceptSteeredIdentity(tx, context));
 }
 
 /**
@@ -118,16 +149,15 @@ async function attemptOf(db: Db, { binding, messageId }: OpenAcceptance): Promis
 }
 
 /** The message was never sent: it is an ordinary saved message again, and the run stays with its person. Only this attempt is taken back. */
-async function giveBack(db: Db, { binding, context, messageId }: OpenAcceptance, attempt: Attempt) {
-  await db.transaction(async tx => {
-    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)))
-      .for("no key update");
+async function giveBack(db: Db, open: OpenAcceptance, attempt: Attempt) {
+  const { binding, context, messageId } = open;
+  return settle(db, open, async tx => {
     const ofRun = and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId));
     const reservation = sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text`;
     for (const [id, saved] of attempt.reservations) await tx.update(agentWakeupRequests).set({ updatedAt: new Date(),
       payload: sql`${agentWakeupRequests.payload} #- array['queuedSteeringReservations', ${messageId}::text]` }).where(and(eq(agentWakeupRequests.id, id),
       eq(agentWakeupRequests.companyId, binding.companyId), sql`${reservation} = ${JSON.stringify(saved)}::jsonb`));
-    const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(ofRun).for("no key update");
+    const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(ofRun);
     const sends = automaticSteeringSends(run?.result), taken = (send: (typeof sends)[number]) => send.state === "pending" && attempt.sends.includes(send.attemptId);
     if (sends.some(taken)) await tx.update(heartbeatRuns).set({ resultJson: { ...run!.result,
       automaticSteeringSends: sends.map(send => taken(send) ? { ...send, state: "rejected" as const } : send) } }).where(ofRun);
@@ -137,18 +167,17 @@ async function giveBack(db: Db, { binding, context, messageId }: OpenAcceptance,
 
 /**
  * Settles what the journal decides. True: only the Runner can say it, or nobody, or the message has a sender that can still send it.
- * `last`: a sender that is here has had its time.
  */
-async function settleFromJournal(db: Db, open: OpenAcceptance, last = false): Promise<boolean> {
+async function settleFromJournal(db: Db, open: OpenAcceptance): Promise<boolean> {
   const attempt = await attemptOf(db, open);
   const steer = await journaledSteer(db, open);
   if (steer.state === "waiting" || steer.state === "unknown") return true;
-  if (steer.state === "not_sent" && (attempt.routed || !attempt.gone && !last)) return true;
-  if (steer.state === "accepted") await confirm(db, open, steer.turnId);
-  else if (steer.state === "not_sent") await giveBack(db, open, attempt);
-  // The record of the send stays: this turn is not asked twice, and the message is delivered after this run.
-  else await rejectSteeredIdentity(db, open.context);
-  logger.info({ runId: open.binding.runId, messageId: open.messageId, outcome: steer.state },
+  if (steer.state === "not_sent" && (attempt.routed || !attempt.gone)) return true;
+  const settled = steer.state === "accepted" ? await confirm(db, open, steer.turnId)
+    : steer.state === "not_sent" ? await giveBack(db, open, attempt)
+      // The record of the send stays: this turn is not asked twice, and the message is delivered after this run.
+      : await settle(db, open, tx => rejectSteeredIdentity(tx, open.context));
+  if (settled) logger.info({ runId: open.binding.runId, messageId: open.messageId, outcome: steer.state },
     "settled a steered message that the run's earlier owner left unconfirmed");
   return false;
 }
@@ -157,7 +186,7 @@ async function settleFromJournal(db: Db, open: OpenAcceptance, last = false): Pr
 export async function settleFailedAcceptance(db: Db, runId: string): Promise<boolean> {
   const open = await openAcceptance(db, runId);
   if (!open || (await journaledSteer(db, open)).state !== "refused") return false;
-  await rejectSteeredIdentity(db, open.context);
+  if (!await settle(db, open, tx => rejectSteeredIdentity(tx, open.context))) return false;
   logger.info({ runId, messageId: open.messageId }, "a steered message ended with an error of the Runner; the run stays with its person");
   return true;
 }
@@ -167,21 +196,20 @@ export async function settleFailedAcceptance(db: Db, runId: string): Promise<boo
  * of which nobody can say whether the model has it stays open for as long as the run goes on: the model can act on it, so
  * nothing is done in the name of the person before it. It is delivered again after this run.
  */
-export async function settleAcceptanceLeftOpen(db: Db, runId: string): Promise<string | null> {
+export async function settleAcceptanceLeftOpen(db: Db, runId: string): Promise<LeftOpen | null> {
   const open = await openAcceptance(db, runId);
-  return open && await settleFromJournal(db, open) ? open.context.id : null;
+  return open && await settleFromJournal(db, open) ? open.mark : null;
 }
 
 /**
  * After the next owner attached the run's session: an unanswered command was sent to the Runner again, which answers it once.
- * `leftOpen` is the acceptance of the earlier owner. One that is reserved from now on has its own sender.
+ * `leftOpen` is the acceptance of the earlier owner. One that is reserved from now on, of the same message too, has its own sender.
  */
-export async function awaitAcceptanceLeftOpen(db: Db, binding: Binding, leftOpen: string | null, waitMs = RUNNER_ANSWER_MS): Promise<void> {
+export async function awaitAcceptanceLeftOpen(db: Db, binding: Binding, leftOpen: LeftOpen | null, waitMs = RUNNER_ANSWER_MS): Promise<void> {
   for (const end = Date.now() + waitMs; leftOpen;) {
     const open = await openAcceptance(db, binding.runId, leftOpen);
-    const last = Date.now() >= end;
-    if (!open || !await settleFromJournal(db, open, last)) break;
-    if (last) {
+    if (!open || !await settleFromJournal(db, open)) break;
+    if (Date.now() >= end) {
       logger.warn({ runId: binding.runId, messageId: open.messageId }, "a steered message stays unconfirmed after its run changed owners");
       break;
     }
