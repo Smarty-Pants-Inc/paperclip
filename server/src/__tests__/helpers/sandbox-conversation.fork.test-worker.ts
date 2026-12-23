@@ -14,6 +14,8 @@ export type Controller = {
   say(words: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** The person's Stop of the run at work. */
+  stop(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
 };
@@ -88,6 +90,13 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       return settled();
+    },
+    async stop() {
+      const [{ id }] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"))) as [{ id: string }];
+      const run = await heartbeat.cancelRun(id, "Cancelled by a user", { cancellationRequestId: randomUUID(), cancellationRequestedByUserId: owner,
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: owner } });
+      return { id, status: run!.status, errorCode: run!.errorCode };
     },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
   };

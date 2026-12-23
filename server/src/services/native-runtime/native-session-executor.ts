@@ -21664,6 +21664,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
     verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner, cwd: remoteTarget.remoteCwd, packRoot,
       manifest: expectedProviderPackManifest, ...(input.provider ? { provider: input.provider } : {}),
       acceptProvenance: acceptProvenance && input.acceptProvenanceDifferences === true,
+      sandbox: remoteTarget.transport === "sandbox", signal: input.signal,
       ...(seal ? { seal } : {}) });
   const discoverPreinstalledProviderPack = async () => {
     if (!remoteTarget || !remoteCommandRunner) return [];
@@ -21815,6 +21816,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
               packRoot: stagedRemoteProviderPackRoot,
               manifest: expectedProviderPackManifest,
               provider: { kind: "opencode" },
+              sandbox: remoteTarget.transport === "sandbox", signal: input.signal,
               ...(seal ? { seal } : {}),
             });
             return true;
@@ -25623,6 +25625,14 @@ async function createRunnerdBackendWithinSessionClaim(
     : Promise.resolve();
 
   const packProvider = toPackProvider(input.execution.provider);
+  /** A Stop of this start, while its pack is found, checked or staged. */
+  const providerPackStop = () => {
+    const sourceRunId = sessionToolAuthorityEpochs.get(sessionScopeId)?.runId ?? input.execution.binding.runId;
+    const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
+    const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
+    const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+    return sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined;
+  };
   const verifyRemoteProviderPack = async (packRoot: string) => {
     if (providerPackVerified && packRoot === activeRemoteProviderPackRoot) return;
     if (!remoteTarget || !remoteCommandRunner || !expectedProviderPackManifest)
@@ -25630,6 +25640,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const seal = remoteProviderPackSeal(remoteTarget);
     await verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner,
       cwd: remoteTarget.remoteCwd, packRoot, manifest: expectedProviderPackManifest,
+      sandbox: remoteTarget.transport === "sandbox", signal: providerPackStop(),
       ...(packProvider ? { provider: packProvider } : {}), ...(seal ? { seal } : {}) });
     providerPackVerified = true;
   };
@@ -25805,15 +25816,11 @@ async function createRunnerdBackendWithinSessionClaim(
       expectedProviderPackManifest &&
       stagedRemoteProviderPackRoot
     ) {
-      const sourceRunId = sessionToolAuthorityEpochs.get(sessionScopeId)?.runId ?? input.execution.binding.runId;
-      const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
-      const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
-      const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
       const prepared = await prepareRemoteProviderPackOnTarget({
         target: remoteTarget, runner: remoteCommandRunner, configuredProviderPackRoot,
         manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
         trace: input.trace, onLog: input.onLog,
-        signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
+        signal: providerPackStop(),
         acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
           authoritySelectable: providerPackAuthority !== null }),
       });
