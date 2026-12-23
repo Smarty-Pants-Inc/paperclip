@@ -725,7 +725,7 @@
     "packages/shared/src/types/inbox-dismissal.ts": "58fb7013847396ac9971eb5799dd0bf0486e0371",
     "packages/shared/src/types/inbox-mine.ts": "990588299c5c493cb6ab85d878949472c26bb4f4",
     "packages/shared/src/types/index.ts": "d6effb2b70a4621c6bab04554213f04799bc43f8",
-    "packages/shared/src/types/instance.ts": "5eecff6929e41a4aa56e6214f345a34a102e1be4",
+    "packages/shared/src/types/instance.ts": "1772bba265feea0c752c6819c0768c83bfe0acd9",
     "packages/shared/src/types/issue-tree-control.ts": "75489fffd491b8350b05caf57d7796419797d9df",
     "packages/shared/src/types/issue.ts": "5914b93aa32ba23a2d6faef43075b0c3c76e5fa9",
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
