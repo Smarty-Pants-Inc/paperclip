@@ -19423,7 +19423,7 @@ async function executePaperclipNativeSessionAttempt(
       }
       const now = new Date();
       const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
-      const runnerLost = sandboxDiskFullObserved ? null : runnerLoss.evidence();
+      const runnerLost = sandboxDiskFullObserved ? null : runnerLoss.evidence(error);
       if (runnerLost) await input.db.update(heartbeatRuns).set({
         resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeRunnerLost: runnerLost })}::jsonb`,
       }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),

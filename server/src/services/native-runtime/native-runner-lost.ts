@@ -3,7 +3,7 @@
 // on a new Runner, and the next run when that run fails. Otherwise the agent
 // repeats the step that lost the Runner without knowing it.
 
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { RunnerReplacedDiagnostic } from "./native-session-diagnostics.js";
 
@@ -18,11 +18,16 @@ const COMMAND_TOOL_LABEL = "bash";
 /** A declared tool's identifier. Free text (a display title, a command, a path) never matches. */
 const TOOL_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 
+/** How the transport names a Runner whose end nobody could confirm, as when its whole box stops answering. */
+const RUNNER_END_UNCONFIRMED = /^(?:Notification transport failed closed: )?runner_process_termination_unconfirmed(?::|$)/;
+
 export interface NativeRunnerLostEvidence extends RunnerReplacedDiagnostic {
   /** Labels of the tool calls that were open, never their arguments or output. Empty when none was open or nameable. */
   toolCalls: string[];
   /** How many tool calls were open, the ones without a usable name too. */
   openCalls: number;
+  /** The Runner stopped answering and its end was not confirmed, so no new Runner took over in that run. */
+  unconfirmed?: true;
   observedAt: string;
 }
 
@@ -95,10 +100,12 @@ export function createNativeRunnerLossObservation() {
     runnerReplaced(exit: RunnerReplacedDiagnostic): void {
       lost = { ...exit, observedAt: new Date().toISOString() };
     },
-    /** What to record when the turn has failed; null when no Runner was lost during it. */
-    evidence(): NativeRunnerLostEvidence | null {
-      return lost && turnStarted
-        ? { toolCalls: nativeRunnerLostToolCalls({ toolCalls: [...open.values()] }), openCalls: open.size, ...lost } : null;
+    /** What to record when the turn has failed, with the error that ended the run if one did; null when no Runner was lost during it. */
+    evidence(error?: unknown): NativeRunnerLostEvidence | null {
+      const unconfirmed = error instanceof Error && RUNNER_END_UNCONFIRMED.test(error.message);
+      const loss = unconfirmed ? { exitCode: null, signal: null, unconfirmed: true as const, observedAt: new Date().toISOString() } : lost;
+      return loss && turnStarted
+        ? { toolCalls: nativeRunnerLostToolCalls({ toolCalls: [...open.values()] }), openCalls: open.size, ...loss } : null;
     },
   };
 }
@@ -123,6 +130,12 @@ export function nativeRunnerLostTurnMessage(evidence: unknown): string {
   const during = open === 0 ? "" : open === 1 ? `, during ${list ? `the tool call ${list}` : "a tool call without a known name"}`
     : `, while ${open} tool calls were open${list ? `: ${list}` : ""}`;
   const check = `check what ${open === 0 ? "the turn" : open === 1 ? "that tool call" : "each of those tool calls"} left behind`;
+  if (record(evidence).unconfirmed === true) {
+    return `Paperclip lost contact with the runner in the middle of the turn${during}. `
+      + "It could not confirm that the runner ended: the box or its machine may have stopped answering. "
+      + "That turn did not finish, and the last things it wrote may be missing from the saved files. "
+      + `Before you run the same thing again, ${check}.`;
+  }
   return `The runner was lost in the middle of the turn${during}. `
     + "Paperclip went on with the task on a new runner, but that turn did not finish, so its work may be incomplete. "
     + "Two causes are likely: the box ran out of memory, or a command ended the runner itself, for example pkill or killall by name. "
@@ -133,11 +146,15 @@ export function nativeRunnerLostTurnMessage(evidence: unknown): string {
 /**
  * What to tell a run whose agent's last run on this task lost its Runner. It is read from that run, so every way to the
  * next run has it: the automatic retry, a due monitor or a comment that joined it, and the resume of a held task.
+ * A run that ended before its first turn told the agent nothing, so it does not count as the last one: a start often
+ * fails like that while the lost box is still being replaced.
  */
 export async function previousRunnerLoss(db: Pick<Db, "select">, task: { companyId: string; agentId: string; issueId: string }): Promise<string | null> {
   const [previous] = await db.select({ lost: sql<unknown>`${heartbeatRuns.resultJson}->'nativeRunnerLost'` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId),
-      eq(heartbeatRuns.agentId, task.agentId), isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt)))
+      eq(heartbeatRuns.agentId, task.agentId), isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt),
+      or(eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`,
+        isNotNull(sql`${heartbeatRuns.resultJson}->'nativeRunnerLost'`))))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return previous?.lost ? nativeRunnerLostTurnMessage(previous.lost) : null;
 }

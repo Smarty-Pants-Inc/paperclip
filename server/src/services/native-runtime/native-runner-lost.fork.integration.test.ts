@@ -119,7 +119,7 @@ async function ingress(root: string) {
 }
 
 /** The box: a local folder. Its commands run here, and files cross by copy. */
-function box(runnerPort: number): CommandManagedRuntimeRunner {
+function box(runnerPort: number, state: { gone: boolean }): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({
     operations: await Promise.all(operations.map(async ({ operationId, files }) => {
       let bytesTransferred = 0;
@@ -132,6 +132,8 @@ function box(runnerPort: number): CommandManagedRuntimeRunner {
       return { operationId, filesTransferred: files.length, bytesTransferred };
     })) });
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
+    // What the Boat add-on says of any command while the box or its machine does not answer.
+    if (state.gone) throw new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
     const startedAt = new Date().toISOString();
     // Each sandbox has its own ingress port. Give this local one an unused loopback port.
     if (args[2] === "paperclip-runner-launch") args = args.map((value, i) => args[i - 1] === "--listen-port" ? String(runnerPort) : value);
@@ -155,7 +157,7 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
   const environment = nativeRestartFixture();
 
   /** One run whose Runner is killed whenever the provider holds a turn, until the run ends, and what the next run is told. */
-  async function lose(variant: keyof typeof OPEN, reportsLostTurn = false) {
+  async function lose(variant: keyof typeof OPEN, reportsLostTurn = false, boxGone = false) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
     const workspace = join(runtimeRoot, runId), remoteCwd = join(workspace, "box");
@@ -183,8 +185,9 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
       nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind) } }).where(eq(heartbeatRuns.id, runId));
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(workspace, "state"));
     const tunnel = await ingress(workspace);
+    const state = { gone: false };
     const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey: "test-container",
-      environmentId, leaseId, remoteCwd, runner: box(tunnel.runnerPort), effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
+      environmentId, leaseId, remoteCwd, runner: box(tunnel.runnerPort, state), effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
         nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false, independentControlCommands: true,
         incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false },
       sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },
@@ -211,11 +214,12 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
           const [row] = await db.select({ n: count() }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, last)));
           return ended || row!.n === each * (losses + 1);
         }, 60_000).catch(error => { throw new Error(`${String(error)}\n${logs.slice(-20).join("\n")}`); });
+        if (!ended) state.gone = boxGone;
         if (!ended) process.kill(Number(await readFile(join(workspace, "runner.pid"), "utf8")), "SIGKILL");
         losses += ended ? 0 : 1;
       }
       const { result, error } = await running;
-      expect(logs.filter(line => line.includes("the runnerd this recovery replaced ended"))).toHaveLength(losses);
+      expect(logs.filter(line => line.includes("the runnerd this recovery replaced ended"))).toHaveLength(boxGone ? 0 : losses);
       // What the heartbeat records of a run that ended. Its finalizer settles a run that the executor gave a result for.
       await db.update(heartbeatRuns).set({ startedAt: new Date(), ...(result ? { error: result.errorMessage, errorCode: result.errorCode ?? null, resultJson: result.resultJson }
         : { status: "failed", finishedAt: new Date(), error: String(error) }) }).where(eq(heartbeatRuns.id, runId));
@@ -229,8 +233,16 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
       // The next run is the automatic retry when there is one, or one that a due monitor starts or joins.
       const monitor = await wakeFor({ ...retry, source: "issue.monitor", wakeReason: "issue_monitor_due" });
       const task = { title: issue!.title, description: null };
-      return { failed: failed!, retry, losses, turns: (await readFile(join(workspace, "turns.jsonl"), "utf8")).trim().split("\n"),
-        prompts: [...(retry ? [renderPaperclipWakePrompt(await wakeFor(retry))] : []), renderPaperclipWakePrompt(monitor)],
+      const prompts = [...(retry ? [renderPaperclipWakePrompt(await wakeFor(retry))] : []), renderPaperclipWakePrompt(monitor)];
+      // Later runs of the task: one that failed before the agent had a turn, then one whose agent had its turn.
+      const after = async (resultJson: Record<string, unknown> | null) => {
+        const at = new Date();
+        await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issueId, issueId, status: "failed", startedAt: at, finishedAt: at, createdAt: at, resultJson });
+        return renderPaperclipWakePrompt(await wakeFor({ source: "issue.monitor", wakeReason: "issue_monitor_due" }));
+      };
+      const afterFailedStart = await after(null), afterTurn = await after({ firstTurnDispatchCommitted: true });
+      return { failed: failed!, retry, losses, afterFailedStart, afterTurn, turns: (await readFile(join(workspace, "turns.jsonl"), "utf8")).trim().split("\n"),
+        prompts,
         // A conversation that is still open takes that wake as a short turn.
         short: buildNativeContinuationPrompt({ previousRunId: runId, issue: task, previousIssue: task, wakePayload: { ...monitor,
           executionContinuation: { version: 1, companyId, issueId, objective: null, trigger: { reason: "issue_monitor_due", interactionId: null, sourceRunId: null },
@@ -256,9 +268,11 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
   ] as const;
 
   realProcessIt.each(cases)("fails its run, and that run and the next one's prompt name it, without the command: %s", async (variant, during) => {
-    const { failed, retry, losses, prompts, short } = await lose(variant);
+    const { failed, retry, losses, prompts, short, afterFailedStart, afterTurn } = await lose(variant);
     const said = `The runner was lost in the middle of the turn${during}`;
     expect(losses).toBe(1);
+    expect(afterFailedStart).toContain(said);
+    expect(afterTurn).not.toContain("runner was lost");
     expect(failed.status).toBe("failed");
     expect(failed.error).toContain(said);
     expect(retry, "the wake that continues the task").toBeDefined();
@@ -282,6 +296,22 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
     expect(failed.status).toBe("failed");
     expect(prompts).toEqual([expect.stringContaining(`- previous turn failed: ${said}`)]);
     for (const text of [turns[1], JSON.stringify(failed.resultJson), ...prompts, short]) expect(text).not.toMatch(/made-up-tool|blue-heron/);
+  }, 120_000);
+
+  realProcessIt.each(cases)("fails its run when the whole box stops answering, and the next run's prompt says so: %s", async (variant, during) => {
+    const { failed, losses, prompts, short, afterFailedStart, afterTurn } = await lose(variant, false, true);
+    const said = `Paperclip lost contact with the runner in the middle of the turn${during}`;
+    expect(losses).toBe(1);
+    expect(afterFailedStart).toContain(said);
+    expect(afterTurn).not.toContain("lost contact");
+    expect(failed.status).toBe("failed");
+    // The run keeps its own error: other parts of the server read it.
+    expect(failed.error).toContain("runner_process_termination_unconfirmed");
+    expect(prompts).toEqual([expect.stringContaining(`- previous turn failed: ${said}`)]);
+    expect(JSON.parse(short)).toMatchObject({ previousTurnFailed: expect.stringContaining(said) });
+    // No new Runner took over, and nothing says that memory or a command was the cause.
+    for (const text of [...prompts, short]) expect(text).not.toMatch(/on a new runner|pkill|made-up-tool|blue-heron/);
+    expect(JSON.stringify(failed.resultJson)).not.toMatch(/made-up-tool|blue-heron/);
   }, 120_000);
 
   realProcessIt("is not named when the turn fails with its Runner alive", async () => {
