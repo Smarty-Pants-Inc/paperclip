@@ -97,6 +97,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/crash-next-resume")) {
+      renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
+      process.exit(1);
+    }
     if (existsSync(shared + "/hold-next-resume")) {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
@@ -508,6 +512,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
+    /** Pi's own process ends while it opens the saved conversation, once. */
+    crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
