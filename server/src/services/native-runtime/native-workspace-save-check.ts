@@ -241,16 +241,27 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     + "Unrepaired, the save is refused after your turn and the task waits on the board.";
 }
 
-/** The agent alone reads this: it names the files, their owner and their rights. */
+/** The provider's session cuts a refused report's text at 1,024 characters (codex-driver-values.ts boundedText). */
+const REPORT_REFUSAL_MAX_CHARS = 1_024;
+
+/** The agent alone reads this. What to do and how many there are come first: it hears this once, and a long name must not
+ * push them out. Then the files with their owner and rights, each one whole, while there is room. */
 function unreadableFilesFeedback(closed: NonNullable<RemoteWorkspaceSaveCheck["closed"]>): string {
-  const more = closed.count - closed.entries.length;
-  const names = closed.entries.map(entry => `${JSON.stringify(entry.path)} (owner ${entry.uid === 0 ? "root" : `uid ${entry.uid}`}, `
-    + `rights ${entry.mode.toString(8).padStart(4, "0")})`).join(", ") + (more > 0 ? `, and ${more} more` : "");
-  return "Paperclip saves this workspace when your turn ends, and the save cannot read "
-    + `${closed.count === 1 ? "this entry" : "these entries"}: ${names}. Paths here are relative to the workspace root. `
-    + "Make what you still need readable for your own user (chmod or chown, with sudo if you have it), or move it out of the workspace; "
-    + "in a folder of your own you can move or delete an entry without owning it. Delete only what is no longer needed, and do not make "
-    + "a secret readable for others. Then submit the same report again in this turn. "
-    + "You hear this once: if you cannot change it, submit the same report again and it goes through, but the save after your turn "
-    + "is refused, none of the workspace's new files are saved, and the task waits for a person.";
+  const it = closed.count === 1 ? "it" : "them";
+  const say = `The save after your turn cannot read ${closed.count === 1 ? "1 entry" : `${closed.count} entries`} of this workspace. `
+    + `Make ${it} readable for your own user (chmod or chown, with sudo if you have it), or move ${it} out of the workspace; `
+    + "in a folder of your own you can move an entry without owning it. Delete only what is no longer needed, and do not make a secret "
+    + "readable for others. Then submit the same report again in this turn. You hear this once: if you cannot change it, submit the report "
+    + "again and it goes through, but then none of the workspace's new files are saved, and the task waits for a person.";
+  const list = (names: string[]) => {
+    const more = closed.count - names.length;
+    return `${say}${names.length ? ` From the workspace root: ${names.join(", ")}.` : ""}${
+      more ? ` ${more}${names.length ? " more" : ""} not named here: find . ! -readable` : ""}`;
+  };
+  const named: string[] = [];
+  for (const { path, uid, mode } of closed.entries) {
+    const name = `${JSON.stringify(path)} (owner ${uid === 0 ? "root" : `uid ${uid}`}, rights ${mode.toString(8).padStart(4, "0")})`;
+    if (list([...named, name]).length <= REPORT_REFUSAL_MAX_CHARS) named.push(name);
+  }
+  return list(named);
 }

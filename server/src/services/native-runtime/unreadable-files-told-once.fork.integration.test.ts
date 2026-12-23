@@ -138,13 +138,23 @@ suite("files the workspace save cannot read, before the turn ends", () => {
     expect(await box.finish()).toBe("went through");
   }, 60_000);
 
-  it("names at most twenty and counts the rest", async () => {
-    const box = await seed();
-    for (let at = 10; at < 33; at++) await box.close(`data/closed-${at}`);
-    const first = await box.finish();
-    expect(first.match(/closed-/g)).toHaveLength(20);
-    expect(first).toContain(", and 3 more.");
-  }, 60_000);
+  // The provider's session cuts the text at 1,024 characters, and the agent hears it once.
+  it.each([["short", 12, 23], ["long", 90, 23], ["one, too long", 900, 1]])(
+    "says first what to do and how many there are, then names whole files while there is room (names: %s)", async (_kind, length, count) => {
+      const box = await seed();
+      const deep = (at: number) => `data/closed-${at}-`.padEnd(length, "x").replace(/.{200}/g, part => `${part}/`);
+      for (let at = 10; at < 10 + count; at++) await box.close(deep(at));
+      const first = await box.finish();
+      expect(first.length).toBeLessThanOrEqual(1_024);
+      expect(first).toContain(`cannot read ${count === 1 ? "1 entry" : `${count} entries`} of this workspace`);
+      expect(first).toContain("Then submit the same report again in this turn.");
+      expect(first).toContain("it goes through, but then none of the workspace's new files are saved");
+      const named = [...first.matchAll(/"(data[^"]*)" \(owner uid \d+, rights 0000\)/g)].map(([, name]) => name);
+      expect(named).toEqual(Array.from({ length: named.length }, (_, at) => deep(at + 10)));
+      if (count > 1) expect(named.length).toBeGreaterThan(0);
+      expect(first).toContain(` ${count - named.length}${named.length ? " more" : ""} not named here: find . ! -readable`);
+      expect(await box.finish()).toBe("went through");
+    }, 60_000);
 
   it("calls root by name", () => {
     expect(workspaceSaveCheckFeedback({ refusal: "remote_workspace_archive_fs_eacces", repository: null, operation: null, linkedWorktree: false,
