@@ -293,7 +293,8 @@ function lateUsageGrowth(previous: Record<string, unknown>, late: UsageReceiptEn
 
 /** Caller owns the run row. A money-only authoritative revision can correct one
  * existing final charge. Ambiguous usage/source/model evidence remains debt. */
-export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typeof heartbeatRuns.$inferSelect, publications: ActivityPublication[]) {
+export async function reconcileLateRunUsageReceiptInTransaction(tx: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "usageJson">, publications: ActivityPublication[]) {
   const previous = run.usageJson ?? {};
   if (previous.accountingLateReceiptPending !== true || typeof previous.accountingLateReceiptId !== "string") return false;
   // Unchanged attempted debt is excluded from background scans. An explicit

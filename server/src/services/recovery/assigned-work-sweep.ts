@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { pinned } from "../prepared-pins.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
@@ -20,7 +21,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -354,7 +355,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
     const hasAwaitingFirstInputCandidate = issueRows.some(
-      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel",
+      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel"
+        || issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND,
     );
     const pendingContinuationCondition = and(
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
@@ -797,6 +799,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     changed?: SQL },
     cursor: string | null, limit: number) {
     const at = now();
+    // Fork: send one target through the existing prepared point lookup.
+    // Keep the intersection when a caller supplies both filters.
+    if (scope.companyId && !scope.issueId && scope.issueIds?.length === 1 && scope.issueIds[0]
+      && !scope.createdAfter && !scope.changed && !cursor) {
+      scope = { ...scope, issueId: scope.issueIds[0], issueIds: undefined };
+    }
     // Fork: share the indexed live check without admitting taskId-only runs.
     const live = sql`select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
         and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text
@@ -809,7 +817,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
     const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
       ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
-      : issues.id;
+      // Fork: a check of two to five issues by id is one text for each number of them, and holds a pinned slot for each.
+      : scope.companyId && scope.issueIds && scope.issueIds.length <= 5 && !scope.createdAfter && !scope.changed && !cursor
+        ? sql<string>`${pinned("assigned-work.issue-list")} ${issues.id}`
+        : issues.id;
     return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,

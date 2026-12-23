@@ -162,6 +162,7 @@ export type {
 export type {
   InstanceExecutionMode,
   InstanceExperimentalSettings,
+  ModelAnswerName,
   InstanceExperimentalSettingsWithManaged,
   InstanceGeneralSettings,
   InstanceSettings,
@@ -553,6 +554,7 @@ export type {
   ToolAppMetadataPreflightResult,
   FinishToolAppResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolTrustRuleArgumentFilters,
   ToolTrustRuleBatchApprovalConfig,
@@ -1000,6 +1002,7 @@ export type {
   CompanySecretProviderConfig,
   SecretProviderConfigPayload,
   SecretProviderConfigHealthDetails,
+  OnePasswordProviderHealthFacts,
   SecretProviderConfigHealthResponse,
   SecretProviderConfigDiscoveryCandidate,
   SecretProviderConfigDiscoveryPreviewResult,
