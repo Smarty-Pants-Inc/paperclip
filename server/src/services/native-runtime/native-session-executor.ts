@@ -22446,9 +22446,12 @@ const REMOTE_RUNNER_IDENTITY_CHECK_SCRIPT =
 export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'set -eu; if test -L "$2" || { test -e "$2" && test ! -d "$2"; }; then exit 1; fi; ' +
   // Fork: after a crash a sandbox can show one file and hide its neighbour for minutes. Only the state of the run being
-  // put aside ($4) may take the archive's place. Any other run's state there means that the archive is out of sight.
+  // put aside ($4) may take the archive's place. Any other run's state there means that the archive is out of sight. A state
+  // can name earlier runs too, in what it still has to report. If it names more than this one, its own field decides.
+  'names_run() { test "$(grep -Eo "\\"runId\\"[[:space:]]*:[[:space:]]*\\"[^\\"]*\\"" "$1" | tr -d "[:space:]" | sort -u)" = "\\"runId\\":\\"$2\\"" ' +
+  '|| node -e "process.exit(JSON.parse(require(\'node:fs\').readFileSync(process.argv[1])).runId===process.argv[2]?0:1)" "$1" "$2" 2>/dev/null; }; ' +
   'if test -n "${4:-}" && test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3" && ' +
-  '! grep -Eq "\\"runId\\"[[:space:]]*:[[:space:]]*\\"$4\\"" "$1"; then printf runner_archive_out_of_sight; exit 1; fi; ' +
+  '! names_run "$1" "$4"; then printf runner_archive_out_of_sight; exit 1; fi; ' +
   'if test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then umask 077; install -d -m 0700 "$2"; mv -- "$1" "$3"; ' +
   // Fork: what was live here before may be out of sight. The word lets the caller ask about the conversation.
   'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then printf runner_state_archived_before >&2; ' +

@@ -64,7 +64,8 @@ export async function savedFallenStart(db: Pick<Db, "select">, input: {
     || !await startedAfter(db, { companyId, runId: input.goodRunId, otherRunId: saved.runId })
     || !await fellOpeningConversation(db, { ...input, runId: saved.runId, runnerInstanceId: input.runnerInstanceId })) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: saved.runId });
-  if (!journal || journal.predecessor) return null;
+  if (!journal || journal.predecessor || journal.recoveryEvidence.runnerInstanceId !== input.runnerInstanceId
+    || journal.recoveryEvidence.normalizedSessionId !== input.normalizedSessionId) return null;
   const commands = [...journal.records].filter(([part]) => part.startsWith("command:")).map(([, value]) => JSON.parse(value) as { type?: string; status?: string });
   return commands.length === 3 && commands.every(({ type, status }) => type === "run.attach" ? status === "failed"
     : ENDING_ORDERS.includes(type ?? "") && status === "completed") ? journal : null;
