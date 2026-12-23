@@ -72,6 +72,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   /** The server's own periodic work, with every wait it recorded already over. */
   async function pass(due?: Map<string, number>, stopBeforeDelivery = false) {
     const last = (await t.runs()).at(-1)!;
+    // File recovery works in real time and has half an hour. Let it end before the clock moves on, or the task gives it up.
+    await expect.poll(async () => (await t.holds()).filter(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "running").length,
+      { timeout: 30_000 }).toBe(0);
     // A pass can observe a save still running and set the next check relative
     // to its supplied clock. Advance to that deadline, not the previous pass.
     const signIn = last.errorCode === "runner_ingress_startup_failed";
