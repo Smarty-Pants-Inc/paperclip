@@ -520,6 +520,8 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       expect(first.responsibleUserId).toBe(firstUser.id);
       if (provider === "legacy") {
         expect((await api<{ status: string }>("GET", "/issues/" + issueId)).status).toBe("done");
+        // The person wants to look at it first. The next message comes to a task in review.
+        await api("PATCH", "/issues/" + issueId, { status: "in_review" });
         expect(first.nativeSessionId).toBeNull();
         expect(first.sessionIdAfter).toBeTruthy();
       } else {
