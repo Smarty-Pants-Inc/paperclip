@@ -197,13 +197,15 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect(await t.opens()).not.toContain(t.resume);
   }, 90_000);
 
-  realProcessIt.each(["live file", "previous save", "edited message", "unpublished replacement", "published replacement",
+  realProcessIt.each(["silent box during a scheduled check", "live file", "previous save", "edited message", "unpublished replacement", "published replacement",
     "no receipt", "one of two receipts", "cleanup failed", "missing receipt with comment", "missing receipt with Retry"])("a lost transport: %s", async shape => {
     const t = await open(undefined, true);
     const restore = shape === "previous save" ? await saveConversation(t) : null;
     await restore?.();
     const { companyId, agentId, db, issueId, owner } = t;
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
+    // The agent's own scheduled check opened the turn: no message waits, and the box stopped answering in the middle of it.
+    const scheduled = shape.startsWith("silent box");
+    const [comment] = scheduled ? [] : await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
       body: "Check the violet ledger" }).returning();
     await writeFile(t.mode, "accepted-then-failed");
     // A local turn failure also schedules a status repair. On this disposable database
@@ -218,7 +220,7 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       classified = db.transaction(async tx => {
         const [wake] = await tx.select().from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-          sql`${agentWakeupRequests.payload}->>'commentId' = ${comment!.id}`));
+          comment ? sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}` : eq(agentWakeupRequests.reason, "issue_monitor_due")));
         const runId = wake!.runId!;
         expect(runId).toBeTruthy();
         await tx.execute(sql`lock table agent_wakeup_requests in share mode`);
@@ -242,9 +244,12 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       }).then(({ skip }) => skip);
       await Promise.race([ready, classified]);
     };
-    const requested = await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    const requested = await t.heartbeat.wakeup(agentId, comment ? { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment.id, mutation: "comment" },
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" } }
+      : { source: "automation", triggerDetail: "system", reason: "issue_monitor_due", requestedByActorType: "system",
+        requestedByActorId: "issue-monitor", payload: { issueId },
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.monitor", wakeReason: "issue_monitor_due" } });
     const turns = await t.drain();
     await classified;
     const lost = turns.at(-1)!;
@@ -252,7 +257,8 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect(lost).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId,
       resultJson: { firstTurnDispatchCommitted: true } });
     await db.transaction(async tx => {
-      await tx.update(heartbeatRuns).set({ errorCode: code, error: "Notification transport failed closed: runner_process_termination_unconfirmed" })
+      await tx.update(heartbeatRuns).set({ errorCode: code, error: "Notification transport failed closed: runner_process_termination_unconfirmed"
+        + (scheduled ? ": runnerd process supervision failed: runner_remote_process_identity_unavailable" : "") })
         .where(eq(heartbeatRuns.id, lost.id));
       await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: code, recoveryState: "blocked",
         resultId: null, assessmentId: null, decisionId: null,
@@ -264,13 +270,13 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, lost.id)));
     expect(events.map(event => event.kind)).toContain("turn.accepted");
     const deliveries = async () => (await readFile(join(t.root, "deliveries"), "utf8")).trim().split("\n");
-    expect(await deliveries()).toEqual(["0", "1"]);
+    expect(await deliveries()).toEqual(["0", scheduled ? "0" : "1"]);
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
     const [environment] = await db.insert(environments).values({ name: `sandbox-${lost.id}`, driver: "sandbox" }).returning();
     // Project the remote lease in place of the local transport's one lease.
     // Until its own termination receipt arrives, no new writer may start.
     const [lease] = await db.update(environmentLeases).set({ provider: "sandbox", providerLeaseId: randomUUID(),
-      environmentId: environment!.id, status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
+      environmentId: environment!.id, status: scheduled ? "released" : "expired", releasedAt: new Date(), cleanupStatus: "success" })
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, lost.id))).returning();
     const source = { ...lost, errorCode: code };
     if (shape.endsWith("replacement")) {
@@ -389,7 +395,7 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect.soft(continued.status, continued.error ?? "continued").toBe("succeeded");
     // The same thread id does not prove which turn its file includes. Carry
     // the current revision once in the restart, with the interruption notice.
-    expect.soft(await deliveries()).toEqual(["0", "1", shape === "edited message" ? "0" : "1"]);
+    expect.soft(await deliveries()).toEqual(scheduled ? ["0", "0", "0"] : ["0", "1", shape === "edited message" ? "0" : "1"]);
     expect((await readFile(join(t.root, "edited"), "utf8")).trim().split("\n")).toEqual(["0", "0", shape === "edited message" ? "1" : "0"]);
     expect((await readFile(join(t.root, "cut-turn"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 90_000);
