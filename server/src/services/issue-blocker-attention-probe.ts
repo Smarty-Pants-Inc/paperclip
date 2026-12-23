@@ -72,7 +72,7 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
       savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
-  const backedOff: string[] = [];
+  const backedOff: { issueId: string; runId: string }[] = [];
   const saving = rows.filter(row => {
     const recovery = readSystemRecovery(row);
     if (!recovery) return false;
@@ -89,7 +89,7 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       // It neither extends the save budget nor gets the exact-recovery start window.
       if (row.checkKind === "backoff") {
         const due = typeof row.checkAt === "string" && /^\d+$/.test(row.checkAt) ? Number(row.checkAt) : row.checkAt;
-        if (typeof due === "number" && Number.isSafeInteger(due) && due > nowMs) backedOff.push(row.runId);
+        if (typeof due === "number" && Number.isSafeInteger(due) && due > nowMs) backedOff.push(row);
         return false;
       }
       // The save ended. Give only its due continuation the ordinary start window, measured from due time.
@@ -105,16 +105,17 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
 
 /** Fork: the scheduled check continues a task only while the run's failure still owns its Blocked status. A person or another
  * decision can block the task anew meanwhile. That block is not the check's to lift, so it must show. The check asks the same. */
-async function failureOwnedBlocks(db: Db, companyId: string, runIds: string[]) {
+async function failureOwnedBlocks(db: Db, companyId: string, waiting: { issueId: string; runId: string }[]) {
   const { failureOwnsBlock } = await import("./fresh-continuation-eligibility.js");
   const { evidence } = issueRecoveryActions;
   const rows = await db.select({ run: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt },
     issue: { id: issues.id, status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId,
       blockedTransitionAt: issues.blockedTransitionAt }, hold: issueRecoveryActions,
   }).from(issueRecoveryActions).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds),
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, waiting.map(row => row.runId)),
       or(sql`${evidence}->>'runId' = ${heartbeatRuns.id}::text`, sql`${evidence}->>'sourceRunId' = ${heartbeatRuns.id}::text`)))
-    .where(eq(issueRecoveryActions.companyId, companyId));
+    // The tasks' ids let the index on company and source task serve this.
+    .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, waiting.map(row => row.issueId))));
   return rows.filter(row => failureOwnsBlock(rows.filter(other => other.issue.id === row.issue.id && other.run.id === row.run.id)
     .map(other => other.hold), row.issue, row.run)).map(row => row.issue.id);
 }
