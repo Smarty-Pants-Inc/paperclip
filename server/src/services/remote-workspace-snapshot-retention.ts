@@ -10,12 +10,14 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
 import { retainedRecoveryAncestor } from "./recovery-run-ancestry.js";
+import { WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
+const MAX_RESTORES_PER_CHECK = 2;
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReadDb = Pick<Db, "select" | "execute"> | Pick<Tx, "select" | "execute">;
@@ -202,6 +204,8 @@ function withoutPin(metadata: Snapshot["metadata"]) {
 function cleanupErrorCode(error: unknown) {
   const storage = storageFailureDiagnosticsFor(error);
   if (storage) return storage.errorCode;
+  // Our own refusals are a fixed text without a code: name the reason, such as a damaged file or a full disk.
+  if (error instanceof Error && /^remote_workspace_[a-z_]{1,64}$/.test(error.message)) return error.message;
   const code = error instanceof Error
     ? Object.getOwnPropertyDescriptor(error, "code")?.value ?? Object.getOwnPropertyDescriptor(error, "name")?.value
     : undefined;
@@ -235,7 +239,26 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
   return !!receipt;
 }
 
-async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal?: AbortSignal) {
+/** Leaves a transaction that has changed nothing yet: the replacement must restore before it counts. */
+class RestoreFirst extends Error {
+  constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
+}
+/** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
+const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
+
+async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
+  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
+  try {
+    await verifyRetentionSnapshot(storage, save, role, signal);
+    return true;
+  } catch (error) {
+    signal?.throwIfAborted();
+    logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
+    return false;
+  }
+}
+
+async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restored: Map<string, { passed: boolean }>, signal?: AbortSignal) {
   if (unpublished(row)) return true;
   const retired = await explicitlyRetired(tx, row);
   // Older generations can already be tombstones. Walk the ledger, not just
@@ -254,23 +277,18 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal
     )`,
   )).for("share");
   if (!retired && !successors.length) return false;
-  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
-  async function verified(save: Snapshot, role: "candidate" | "successor") {
-    try {
-      await verifyRetentionSnapshot(storage, save, role, signal);
-      return true;
-    } catch (error) {
-      signal?.throwIfAborted();
-      logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
-      return false;
-    }
-  }
   // A missing HEAD can hide historical versions. Never interpret it as
   // evidence that an all-versions delete is harmless.
-  if (!await verified(row, "candidate")) return false;
+  if (!await passes(storage, row, "candidate", signal)) return false;
   if (retired) return true;
   for (const successor of successors) {
-    if (!await explicitlyRetired(tx, successor) && await verified(successor, "successor")) return true;
+    if (await explicitlyRetired(tx, successor)) continue;
+    if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
+      const proof = restored.get(restoreKey(successor));
+      if (!proof) throw new RestoreFirst(successor);
+      if (!proof.passed) continue;
+    }
+    if (await passes(storage, successor, "successor", signal)) return true;
   }
   return false;
 }
@@ -280,6 +298,16 @@ async function restoreCommitted(tx: Tx, row: Snapshot) {
   if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim) return;
   await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata })
     .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+}
+
+/** From when on this save may be deleted. The claim and the retry after an error must agree: a retry time that is
+ * written on a save before this moment would become its deadline, days too early. */
+function deletionDeadline(row: Snapshot, at: Date) {
+  if (row.deleteAfter) return row.deleteAfter;
+  if (row.status === "delete_requested") return at;
+  const unfinished = row.status === "pending" || row.status === "uploaded";
+  return (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
+    ?? new Date((unfinished ? row.createdAt : at).getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
 }
 
 /** Producers wake this owner; pinned history carries no speculative retry. */
@@ -294,12 +322,16 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
+  // A restore can take many seconds, and every save on the server can start a pass. So its answer, a refusal too,
+  // can serve other candidates. Expire answers at page entry; this cache does not schedule a retry.
+  const restored = new Map<string, { passed: boolean; until: number }>();
   async function tick(signal?: AbortSignal) {
     scanning = true;
     const failures = new Map<string, number>();
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
     if (mode === "off") return result;
+    for (const [key, proof] of restored) if (proof.until <= at.getTime()) restored.delete(key);
     if (dryRun && after === null) previewStartedAt = at;
     const wouldClaim: { companyId: string; snapshotId: string }[] = [];
     const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
@@ -365,19 +397,33 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .orderBy(asc(candidates.id))
       .limit(batch + 1);
     result.truncated = rows.length > batch;
+    // The restore runs between two transactions, so that the workspace's next save, which updates the row that
+    // canRelease locks, does not wait for it. Allow one change of replacement. A further
+    // miss defers this candidate, whether we're trying to claim it or rechecking a claim.
+    const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
+      for (let restores = 0; ; restores++) {
+        try { return await db.transaction(work); }
+        catch (error) {
+          if (!(error instanceof RestoreFirst)) throw error;
+          if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
+          restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
+            until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
+        }
+      }
+    };
     for (const candidate of rows.slice(0, batch)) {
       signal?.throwIfAborted(); result.checked++; after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
       const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
       try {
-        const claimed = await db.transaction(async tx => {
+        const claimed = await transact(async tx => {
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
           const pin = await pinned(tx, row);
           if (!dryRun && !(pin && row.status === "committed")
-            && !await canRelease(tx, options.storage, row, signal)) {
+            && !await canRelease(tx, options.storage, row, restored, signal)) {
             await restoreCommitted(tx, row);
             return null;
           }
@@ -393,16 +439,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             }
             return null;
           }
-          const deadline = row.deleteAfter ?? (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
-            ?? new Date((row.status === "pending" || row.status === "uploaded" ? row.createdAt.getTime() : at.getTime()) + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
-          if (row.status !== "delete_requested" && deadline > at) {
-            if (dryRun) return null;
+          const deadline = deletionDeadline(row, at);
+          if (deadline > at) {
+            if (dryRun || row.status === "delete_requested") return null;
             result.scheduled++;
-            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, ...withoutPin(row.metadata),
+            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, lastError: null, ...withoutPin(row.metadata),
               ...(row.status === "committed" ? { status: "superseded" as const } : {}) }).where(scope);
             return null;
           }
-          if (row.status === "delete_requested" && row.deleteAfter && row.deleteAfter > at) return null;
           if (dryRun) {
             wouldClaim.push({ companyId: row.companyId, snapshotId: row.id });
             return null;
@@ -416,7 +460,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         if (!claimed) continue;
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
-        const deleted = await db.transaction(async tx => {
+        const deleted = await transact(async tx => {
           const [current] = await tx.select().from(snapshot).where(scope).for("update");
           if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
           const uploads = Array.isArray(current.metadata?.uploads) ? current.metadata.uploads : [];
@@ -431,7 +475,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, signal)) {
+          if (!await canRelease(tx, options.storage, current, restored, signal)) {
             await restoreCommitted(tx, current);
             return false;
           }
@@ -464,8 +508,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         result.failed++;
         const errorCode = cleanupErrorCode(error);
         failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
-        if (!dryRun) await db.update(executionWorkspaceSnapshots).set({ lastError: "snapshot_cleanup_failed",
-          deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(scope);
+        // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
+        // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
+        if (!dryRun) await db.transaction(async tx => {
+          const [row] = await tx.select().from(snapshot).where(scope).for("update");
+          if (!row || row.status === "deleted") return;
+          await tx.update(snapshot).set({ lastError: "snapshot_cleanup_failed", ...(deletionDeadline(row, at) <= at
+            ? { deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) } : {}) }).where(scope);
+        });
       }
     }
     if (wouldClaim.length) logger.info({ mode, wouldClaim }, "remote workspace snapshot retention preview");
