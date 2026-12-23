@@ -117,6 +117,32 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect.soft(putAside(box), "what the crashed Runner left is kept beside it").toHaveLength(1);
   }, 420_000);
 
+  boxIt("never destroys the sandbox with the turn that was cut, also when its settings change after the next good turn", async () => {
+    const { box } = await crash(), [id] = [...t.boxes.keys()];
+    await t.say(WORDS);
+    const { last, seen } = await next(240_000);
+    expect(last.status, seen).toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
+      .filter(row => row.status === "current").map(row => row.runId), { timeout: 20_000 }).toEqual([last.id]);
+    expect(putAside(box)).toHaveLength(1);
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    await t.say("Now check May.");
+    await t.drain();
+    expect(await t.heard("Now check May.")).toBe(1);
+    expect((await t.turns()).at(-1)!.before, "the conversation goes on").toBe(2);
+    expect([...t.boxes.keys()].filter(other => other !== id), "in another sandbox").toHaveLength(1);
+    // Days later nobody has come back to it.
+    const old = eq(environmentLeases.providerLeaseId, id!);
+    await expect.poll(async () => {
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 72 * 60 * 60_000) }).where(old);
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      return t.running.has(id!);
+    }, { timeout: 60_000, interval: 1_000 }).toBe(false);
+    for (let pass = 0; pass < 3; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(t.boxes.has(id!), "it is stopped, and its disk is there").toBe(true);
+    expect(putAside(box)).toHaveLength(1);
+  }, 420_000);
+
   boxIt.each(["the provider says nothing about a restart", "the sandbox last started before the turn", "the run itself woke the sandbox, says its provider", "the run itself woke the sandbox, says the sandbox", "files are missing after the restart",
     "the provider does not say whether every file is there", "files are still loading after a restart that only the sandbox knows of", "another person writes",
     "a history store is ahead of the save"])("begins a new conversation when %s", async how => {

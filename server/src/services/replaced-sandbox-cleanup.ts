@@ -7,6 +7,7 @@ import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferr
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
+import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 
@@ -137,6 +138,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;
     if (run.runtimeMode !== "native" || !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return true;
   }
+  // The start that gave the sandbox up asked more than this: what it kept is never destroyed later.
+  if (await turnsInSandbox(db, lease) === "only here") return true;
   if (!runs.length || !Number.isFinite(savedAt)) return false;
   // The last turn that each of them recorded, whatever its saved end says.
   const [later] = await db.execute(sql`select 1 from unnest(${sql.param(runs.map(run => run.id))}::uuid[]) held(run_id)
@@ -152,16 +155,21 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
  * there, "only here" when the last turn of one of them is in no save out of this sandbox, else the last save of each. Every run that
  * takes a sandbox over has its own row, and the last save can stand on the row of the run before: all of them count, each for its own
  * conversation. A runner that never got a turn left nothing of a conversation.
+ *
+ * A run that went on from a save after a crash put the files of the turn that was cut aside in the same sandbox (putCrashedSessionAside).
+ * They are in no save, and no later save of the conversation has them either.
  */
 export async function turnsInSandbox(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">): Promise<"none" | "only here" | { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]> {
   if (!lease.provider || !lease.providerLeaseId) return "none";
   const rows = await db.select({ runId: heartbeatRuns.id, mode: heartbeatRuns.runtimeMode, session: heartbeatRuns.nativeSessionId, metadata: environmentLeases.metadata,
+    cutTurnAside: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}->>'sandbox', '') = 'restarted'`,
     lastTurn: sql<string | null>`(select date_trunc('milliseconds', max(turn.created_at)) from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId} and turn.run_id = ${heartbeatRuns.id}
       and (turn.event_type like 'turn.%' or turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])))` })
     .from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
   const turns = new Map<string, number>(), saves = new Map<string, NativeHarnessBackupStamp>();
-  for (const { runId, mode, session, metadata, lastTurn } of rows) {
+  for (const { runId, mode, session, metadata, lastTurn, cutTurnAside } of rows) {
+    if (cutTurnAside) return "only here";
     if (mode !== "native" && !await nativeRunNeverLaunchedRunner(db, runId, lease.companyId)) return "only here";
     if (lastTurn) turns.set(session ?? runId, Math.max(new Date(lastTurn).getTime(), turns.get(session ?? runId) ?? 0));
     const stamp = readNativeHarnessBackupStamp(metadata?.nativeHarnessBackup, lease.providerLeaseId);
