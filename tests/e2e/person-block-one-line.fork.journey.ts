@@ -5,6 +5,8 @@ import { json } from "./agent-chat.shared";
 // A reader sees one line for it, the status change. The mark stays in the activity API.
 const MARK = "issue.blocked_by_person";
 const MARK_TEXT = /issue[ .]blocked[ _]by[ _]person/i;
+// Each list draws both records from one answer. When the status line is there, the mark would be there too.
+const SHOWN = { timeout: 2_000 };
 
 test("a person's block shows one line in the task's history, and its saved mark stays in the API", async ({ page, request }, testInfo) => {
   const company = await json(await request.post("/api/companies", { data: { name: "One line for a block" } }));
@@ -39,18 +41,18 @@ test("a person's block shows one line in the task's history, and its saved mark 
     const history = page.getByRole("region", { name: "Task run ledger" });
     await expect(history.getByText("changed the status from todo to blocked")).toHaveCount(1);
     await page.screenshot({ path: testInfo.outputPath("task-history.png") });
-    await expect.soft(history.getByText(MARK_TEXT), "the task's history").toHaveCount(0);
+    await expect.soft(history.getByText(MARK_TEXT), "the task's history").toHaveCount(0, SHOWN);
 
     await page.goto(`/${company.issuePrefix}/activity?entityType=issue&entityId=${task.id}`);
     const activity = page.getByRole("list", { name: "Audit activity" });
     await expect(activity.getByText("changed status from todo to blocked on")).toHaveCount(1);
     await page.screenshot({ path: testInfo.outputPath("activity-page.png") });
-    await expect.soft(activity.getByText(MARK_TEXT), "the Activity page").toHaveCount(0);
+    await expect.soft(activity.getByText(MARK_TEXT), "the Activity page").toHaveCount(0, SHOWN);
 
     await page.goto(`/${company.issuePrefix}/dashboard`);
     await expect(page.getByText("changed status from todo to blocked on")).toHaveCount(1);
     await page.screenshot({ path: testInfo.outputPath("dashboard.png"), fullPage: true });
-    await expect.soft(page.getByText(MARK_TEXT), "the dashboard's recent activity").toHaveCount(0);
+    await expect.soft(page.getByText(MARK_TEXT), "the dashboard's recent activity").toHaveCount(0, SHOWN);
 
     expect(await saved(), "both records are still in the task's activity API").toEqual([MARK, "issue.updated"]);
   } finally {
