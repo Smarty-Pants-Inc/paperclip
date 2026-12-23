@@ -263,6 +263,7 @@ type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
   systemHeld: boolean;
+  fileHold: boolean;
   makerHeld: boolean;
   providerRunId: string | null;
 };
@@ -325,9 +326,10 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
-      systemHeld: row.systemHeld, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
+      systemHeld: row.systemHeld, fileHold: row.fileHold, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
     });
-    if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
+    // Fork: a resolved save can name the board while a check is pending. It is not an open board action.
+    if (row.status !== "resolved" && HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
   return { recoveryRows, allActiveRecoveryIssueIds, activeRecoveryActionFacts };
 }

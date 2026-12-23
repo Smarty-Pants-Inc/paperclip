@@ -4,6 +4,7 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
+import { leaveChatListToRead } from "../lib/pending-chat-reads";
 import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
@@ -2547,12 +2548,16 @@ function invalidateActivityQueries(
     }
     if (readerId && readerId === currentActor.userId) {
       refreshRecentTaskSummaries(queryClient, companyId, entityId, subtaskParents);
+      // This page's own receipt, not yet answered: the answer updates the chat's row in the list.
+      const listWaitsForAnswer = action === "issue.read_marked" && !!entityId
+        && !!queryClient.getQueryData<Issue[]>(chatListKey)?.some((chat) => chat.id === entityId)
+        && leaveChatListToRead(queryClient, companyId, readerId, entityId);
       for (const queryKey of [
         queryKeys.issues.listMineByMe(companyId),
         queryKeys.issues.listTouchedByMe(companyId),
         queryKeys.issues.listUnreadTouchedByMe(companyId),
         queryKeys.sidebarBadges(companyId),
-        queryKeys.agentChats.list(companyId, readerId),
+        ...(listWaitsForAnswer ? [] : [chatListKey]),
       ]) queryClient.invalidateQueries({ queryKey });
     }
     return;
@@ -2625,6 +2630,14 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
 
+  // The operator's mark of principal agents decides which other people's main agents the list returns. A signed-in
+  // page's live event carries the action and no details, so it cannot tell which key changed: an open sidebar
+  // refetches its list on every experimental settings update, which is rare. A list read still out when the event
+  // lands predates the change and the refetch shares it, so read once more after it settles.
+  if (action === "instance.settings.experimental_updated") {
+    void invalidateAfterInFlightRead(queryClient, ["primary-agent", companyId]);
+  }
+
   if (action?.startsWith("primary_agent.") || action?.startsWith("company_member")) {
     // An agent's detail says whether its name is fixed (someone's primary agent, listed or not); a change of
     // someone's primary, or of a member, can change that for any agent, and the event does not name it.
@@ -2647,7 +2660,9 @@ function invalidateActivityQueries(
     const chatListKey = queryKeys.agentChats.list(companyId, currentActor.userId);
     const knownChat = entityId && queryClient.getQueryData<Issue[]>(chatListKey)?.some(chat => chat.id === entityId);
     const ownChatDelivery = readString(details?.conversationUserId) === (currentActor.userId ?? "local-board");
-    if (knownChat || ownChatDelivery || action === "issue.conversation_opened" && ownActorActivity) {
+    // A run's receipts for its own tool calls. What a call changed has its own activity.
+    const toolReceipt = /^(runner\.|tool_gateway\.(discovery|session_created|call_(allowed|completed|denied|failed))$)/.test(action ?? "");
+    if (!toolReceipt && (knownChat || ownChatDelivery || action === "issue.conversation_opened" && ownActorActivity)) {
       queryClient.invalidateQueries({ queryKey: chatListKey });
       queryClient.invalidateQueries({ queryKey: ["agent-chat", companyId, currentActor.userId] });
     }

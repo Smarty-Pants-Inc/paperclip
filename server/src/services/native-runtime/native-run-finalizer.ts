@@ -1,6 +1,7 @@
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -39,14 +40,17 @@ import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
+import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
+import { PERSON_BLOCK_PRESERVED_REASON, personBlockedTaskDuringRun } from "./person-block.fork.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
+import { nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -114,6 +118,7 @@ import {
   hasMaterializedNativeReviewResponse,
   restoreNativeChatReviewPresentationInTransaction,
 } from "./native-chat-review-presentation.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import {
@@ -324,7 +329,7 @@ async function claimCoordinator(input: {
         recoveryState: null,
         recoveryRequestId: null,
         failureCode: null,
-        failureDetail: null,
+        failureDetail: keptWarmCloseRecord, // Fork: upstream clears it whole.
         nextAttemptAt: null,
         updatedAt: now,
       })
@@ -2045,13 +2050,15 @@ export async function finalizeNativeRun(input: {
         }, authoritativeIssue)
         : Promise.resolve(null),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-        authoritativeIssue.workMode === "planning" && result.reportedWorkDisposition !== "done" &&
+        // Fork: `done` from a run that was started in Plan mode needs its plan reviewed too. An ordinary run's `done` stays as it is.
+        authoritativeIssue.workMode === "planning" && (result.reportedWorkDisposition !== "done" ||
+          record(record(run.runnerProfileJson).nativeExecutionInput).executionMode === "plan") &&
         !isNativePlanWaitResult(result) &&
         !reviewContext
         ? ensureNativePlanReviewCard(input.db, {
             companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
           }).catch((error: unknown) => {
-            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, error }, "Plan review card could not be opened at settle; recovery will retry");
+            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, ...boundedErrorFields(error) }, "Plan review card could not be opened at settle; recovery will retry");
             return null;
           })
         : Promise.resolve(null),
@@ -2078,7 +2085,7 @@ export async function finalizeNativeRun(input: {
         ? readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
         : Promise.resolve(null),
       acceptedOutcome
-        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null })
+        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false })
         : readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState),
       !reviewContext
         ? hasPendingNativeChildCompletion(input.db, childCompletionRecipient)
@@ -2114,7 +2121,8 @@ export async function finalizeNativeRun(input: {
         (!planWait || nativeSha256(planWait.result) !== nativeSha256(result))) {
       throw new Error("native_plan_wait_authority_lost");
     }
-    const { providerFailure, turnFailure, providerExplanation } = unwrapSettled(failureEvidenceSettled);
+    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal } = unwrapSettled(failureEvidenceSettled);
+    const policyRefusal = initialPiRefusal && !reviewContext && !isConversation(authoritativeIssue);
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
@@ -2210,7 +2218,8 @@ export async function finalizeNativeRun(input: {
       hasPendingChildCompletion,
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
-      providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
+      providerPolicyRefused: policyRefusal,
+      providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
@@ -2363,7 +2372,13 @@ export async function finalizeNativeRun(input: {
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
     // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
     const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
-      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
+      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation"
+        // Fork: so does a finished turn's own continuation, as after the tool-call limit.
+        || (terminalState === "succeeded" && effect.kind === "schedule_retry"));
+    // The wait that replaces such a retry keeps the retry's checks at the commit: the owner, and after the tool-call
+    // limit also a child's report or a chat request that arrived since this decision was made.
+    const stoppedRetry = stoppedContinuation && proposedDecision.effects.some(effect => effect.kind === "schedule_retry");
+    const stoppedCapRetry = stoppedRetry && capDecision(proposedDecision.reasonCode);
     const stoppedStatusOverride = nativeRunTurnStopRequested(savedStop)
       && (proposedDecision.toStatus !== authoritativeIssue.status
         || ["done", "in_review"].includes(proposedDecision.statusAction));
@@ -2377,9 +2392,13 @@ export async function finalizeNativeRun(input: {
     // A verified stall notice owns no task transition, even when its result
     // would request review, completion or a different blocker. Keep governance
     // and workspace repair, never schedule more work from the notification.
-    if (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
-        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId)) {
+    // Fork: nor does a run whose task a person blocked while it worked. Their block and its note stay.
+    const personBlock = proposedDecision.statusAction !== "preserve" && !isConversation(authoritativeIssue)
+      && await personBlockedTaskDuringRun(input.db, authoritativeIssue, run);
+    if (personBlock || (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
+        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId))) {
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null,
+        ...(personBlock ? { reasonCode: PERSON_BLOCK_PRESERVED_REASON } : {}),
         effects: proposedDecision.effects.filter(effect => effect.kind === "create_interaction" || effect.kind === "release_checkout" ||
           effect.kind === "release_run_resources" || (effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed")) };
     }
@@ -2463,12 +2482,13 @@ export async function finalizeNativeRun(input: {
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
         requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
-        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
+        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode) || stoppedCapRetry) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
+          || decision.reasonCode === PROVIDER_POLICY_REFUSAL
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
@@ -2476,8 +2496,8 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE
-          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE
-          ? { agentId: run.agentId, reviewContext } : undefined,
+          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE || stoppedRetry
+          ? { agentId: run.agentId, reviewContext, noQueuedChatRequest: stoppedCapRetry } : undefined,
         requireBoardResponseWaitSource:
           decision.reasonCode === "board_response_waiting" || repairBoardResponseWait
             ? boardResponseWait?.source
@@ -2603,8 +2623,12 @@ export async function finalizeNativeRun(input: {
       const turnExplanation = explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED;
       const sandboxDiskFull = !providerFailure && record(run.resultJson).sandboxDiskFull !== undefined
         ? { errorCode: turnExplanation.errorCode, error: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } : null;
+      // Ours: the Runner was lost in the middle of the turn, and the restored turn failed with no provider cause. The
+      // message names the loss and the tool call it cut off; the ordinary code still continues the task.
+      const runnerLost = !providerFailure && record(run.resultJson).nativeRunnerLost !== undefined
+        ? { errorCode: turnExplanation.errorCode, error: nativeRunnerLostTurnMessage(record(run.resultJson).nativeRunnerLost) } : null;
       const explained = projectsFailedStatus
-        ? explainFailedRun(sandboxDiskFull ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
+        ? explainFailedRun(sandboxDiskFull ?? runnerLost ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
         : null;
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}
         else ${nextError} end`;

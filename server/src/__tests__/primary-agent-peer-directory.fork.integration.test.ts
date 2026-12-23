@@ -76,18 +76,29 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
 
   it("a primary agent reads who is whose primary agent; a worker is refused, whoever it acts for", async () => {
     const f = await seed();
-    // Bea's open chat with her primary agent: a person who may read it is given its id; an agent never is.
-    await issueService(db).create(f.companyId, { title: "Chat with Bea-main", assigneeAgentId: f.bea.id, conversationAgentId: f.bea.id,
+    // Bea's open chat with her primary agent: whoever may read it is given its id, a person or a primary agent.
+    const chat = await issueService(db).create(f.companyId, { title: "Chat with Bea-main", assigneeAgentId: f.bea.id, conversationAgentId: f.bea.id,
       conversationUserId: "user-b", conversationState: "waiting", status: "in_review", createdByUserId: "user-b" });
     const listed = await request(app(agentActor(f, f.ann.id, f.annRun.id))).get(`/api/companies/${f.companyId}/primary-agents`);
     expect(listed.status, JSON.stringify(listed.body)).toBe(200);
-    // The caller's own agent and a person with no primary agent are not listed, and no chat id is given.
-    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: f.bea.id, conversationIssueId: null }]);
+    // The caller's own agent and a person with no primary agent are not listed.
+    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: f.bea.id, conversationIssueId: chat.id }]);
     for (const onBehalfOfUserId of ["user-a", "user-b", null]) {
       const refused = await request(app(agentActor(f, f.worker.id, f.workerRun.id, onBehalfOfUserId))).get(`/api/companies/${f.companyId}/primary-agents`);
       expect(refused.status, JSON.stringify(refused.body)).toBe(403);
       expect(refused.body.error).toMatch(/Only a person's primary agent/);
     }
+  });
+
+  it("the list gives a primary agent no id of a chat it may not read, and of no chat that is not there", async () => {
+    const f = await seed();
+    const listOf = async () => (await request(app(agentActor(f, f.ann.id, f.annRun.id))).get(`/api/companies/${f.companyId}/primary-agents`).expect(200)).body;
+    expect(await listOf()).toEqual([expect.objectContaining({ userId: "user-b", conversationIssueId: null })]);
+    const chat = await issueService(db).create(f.companyId, { title: "Chat with Bea-main", assigneeAgentId: f.bea.id, conversationAgentId: f.bea.id,
+      conversationUserId: "user-b", conversationState: "waiting", status: "in_review", createdByUserId: "user-b" });
+    expect(await listOf()).toEqual([expect.objectContaining({ userId: "user-b", conversationIssueId: chat.id })]);
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, chat.id));
+    expect(await listOf()).toEqual([expect.objectContaining({ userId: "user-b", conversationIssueId: null })]);
   });
 
   it("a message to a person's primary agent opens their chat, is saved as the sender's, wakes the agent once, and names neither", async () => {

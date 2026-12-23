@@ -27,6 +27,7 @@ import {
   feedbackVoteValueSchema,
   hidesCompanyPage,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   updateCompanySchema,
 } from "@paperclipai/shared";
 import {
@@ -390,6 +391,11 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     }
   }
 
+  async function assertActiveUserMember(companyId: string, userId: string, message: string) {
+    const membership = await access.getMembership(companyId, "user", userId);
+    if (membership?.status !== "active") throw unprocessable(message);
+  }
+
   /** Every route that archives, restores or deletes a company checks the caller's saved role here. */
   async function assertCompanyLifecycleAccess(
     req: Request,
@@ -539,7 +545,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (req.actor.type !== "agent") {
       assertBoard(req);
     }
-    const company = await svc.getById(companyId);
+    const company = await svc.getById(companyId, { withServiceAccounts: true });
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1355,18 +1361,24 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     // PAP-749 task 1d-lite: ownerless cards route to the default decision owner,
     // so it must be a person who is an active member of this company.
     if (typeof body.defaultDecisionOwnerUserId === "string") {
-      const membership = await access.getMembership(companyId, "user", body.defaultDecisionOwnerUserId);
-      if (membership?.status !== "active") {
-        throw unprocessable("Default decision owner must be an active member of this company");
-      }
+      await assertActiveUserMember(companyId, body.defaultDecisionOwnerUserId, "Default decision owner must be an active member of this company");
     }
     // PAP-749 task 1d: budget hard stops also go to the budget owner, so the
     // same rule applies.
     if (typeof body.budgetOwnerUserId === "string") {
-      const membership = await access.getMembership(companyId, "user", body.budgetOwnerUserId);
-      if (membership?.status !== "active") {
-        throw unprocessable("Budget owner must be an active member of this company");
+      await assertActiveUserMember(companyId, body.budgetOwnerUserId, "Budget owner must be an active member of this company");
+    }
+
+    // Naming service accounts changes who receives cards, so it takes a company
+    // owner or admin, and each account must be an active user member.
+    if (Array.isArray(body.serviceAccountUserIds)) {
+      const decision = await access.decide({ actor: req.actor, action: "attention:route", resource: { type: "company", companyId } });
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      const serviceAccountUserIds = [...new Set(body.serviceAccountUserIds as string[])];
+      for (const userId of serviceAccountUserIds) {
+        await assertActiveUserMember(companyId, userId, "Each service account must be an active user member of this company");
       }
+      body = { ...body, serviceAccountUserIds };
     }
 
     if (req.actor.type !== "agent") {
@@ -1456,6 +1468,42 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       entityId: companyId,
       details: body,
     });
+    res.json(company);
+  });
+
+  /**
+   * Whether each person's primary agent in this company may message that person's primary agents in their
+   * other companies. Only a person who is signed in (a browser session, or the local board in local mode)
+   * and is an active owner of this company or an instance admin may change it. Never an agent, never an API
+   * key, never another member; the general settings update cannot change it either.
+   */
+  router.put("/:companyId/primary-agents-cross-company", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    if (req.actor.type !== "board") {
+      throw forbidden("Only a signed-in owner of this organization or an instance admin can change this setting. Agents never can.", {
+        code: "signed_in_person_required",
+      });
+    }
+    const signedIn = req.actor.source === "session" || req.actor.source === "cloud_tenant" || req.actor.source === "local_implicit";
+    if (!signedIn) {
+      throw forbidden("Sign in to change this setting. An API key cannot change it.", { code: "signed_in_person_required" });
+    }
+    const instanceWide = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true;
+    if (!instanceWide) {
+      assertCompanyAccess(req, companyId);
+      const membership = await access.getMembership(companyId, "user", req.actor.userId ?? "");
+      if (membership?.status !== "active" || membership.membershipRole !== "owner") {
+        throw forbidden("Only an owner of this organization or an instance admin can change this setting.", {
+          code: "company_owner_required",
+        });
+      }
+    }
+    const body = updateCompanyPrimaryAgentsCrossCompanySchema.parse(req.body);
+    const company = await svc.setPrimaryAgentsCrossCompany(companyId, body.enabled, req.actor.userId ?? "local-board");
+    if (!company) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
     res.json(company);
   });
 

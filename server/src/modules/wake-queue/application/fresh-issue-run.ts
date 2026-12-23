@@ -26,6 +26,8 @@ type QueuedRunSeed = {
   runnerProfileJson?: Record<string, unknown>;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
+  /** The server-owned held-input marker; see heldInputAuthorId. */
+  resultJson?: { quotaInputHeld: true };
 };
 
 type SaveWakeReceipt =
@@ -37,6 +39,8 @@ type DeferredCommentCandidate = {
   reason: string | null;
   idempotencyKey: string | null;
   payload: unknown;
+  requestedByActorType?: string | null;
+  requestedByActorId?: string | null;
 };
 
 export type FreshIssueRunStore<Run> = {
@@ -77,6 +81,13 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The run carries this person's input from a run stopped before provider work. It takes no other person's saved
+   * comment (that comment keeps its own turn) and is marked as holding input, so later admission keeps it to one person. */
+  heldInputAuthorId?: string;
+  /** The agent keeps each run's input to one person (a Google Antigravity agent with the quota fallback set). The run
+   * adopts only saved comments by its own person: the held-input author, else the requesting person, else the author of
+   * the first saved comment. Another person's saved comment stays saved for its own turn. */
+  oneAuthorInput?: boolean;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -96,6 +107,7 @@ type FreshIssueRunInput = {
   reconciledRestoreRetryCount: number | null;
   initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
+  authorizeAdoption?(adopted: readonly DeferredCommentCandidate[]): Promise<boolean>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
@@ -166,15 +178,43 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
+    // (the required receipt), else the requesting person, else the author of the first saved comment.
+    const userOf = (wake: DeferredCommentCandidate | undefined) =>
+      wake?.requestedByActorType === "user" ? readNonEmptyString(wake.requestedByActorId) : null;
+    const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput
+      ? userOf(candidates.find(wake => wake.id === requiredReceiptId))
+        ?? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
+        ?? userOf(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) && wake.requestedByActorType === "user"))
+      : null);
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
+        (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
+      // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
+      // own turn. System and agent wakes are unchanged.
+      .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
+    // Validate precisely the receipts that will be consumed, under the same
+    // issue lock and before saving the new run's primary receipt.
+    if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
-    const primary = promotedPrimary ?? await store.saveReceipt(savedId
-      ? { kind: "promote", wakeId: savedId, agentId, payload }
-      : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
+    const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);
+    const canOverlapMilestoneNotify = !promotedPrimary && !savedId && !durableReceipt && !needsLegacyCommentFilter;
+    const [primaryRes, milestoneRes, responsibleUserRes, sessionBeforeRes] = await Promise.allSettled([
+      promotedPrimary ? Promise.resolve(promotedPrimary) : store.saveReceipt(savedId
+        ? { kind: "promote", wakeId: savedId, agentId, payload }
+        : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt }),
+      canOverlapMilestoneNotify ? store.notifyRunMilestones(issue.id) : Promise.resolve(),
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
+    if (primaryRes.status === "rejected") throw primaryRes.reason;
+    const primary = primaryRes.value;
     if (!primary) return undefined;
+    if (milestoneRes.status === "rejected") throw milestoneRes.reason;
+    if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
+    if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
@@ -190,7 +230,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       }
     }
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
-    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
+    if (needsLegacyCommentFilter) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
@@ -210,11 +250,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
     }
 
-    await store.notifyRunMilestones(issue.id);
-    const [responsibleUserId, sessionIdBefore] = await Promise.all([
-      input.resolveResponsibleUserId(),
-      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
-    ]);
+    if (!canOverlapMilestoneNotify) await store.notifyRunMilestones(issue.id);
+    const responsibleUserId = responsibleUserRes.value;
+    const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
@@ -234,6 +272,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",
       } : {}),
+      ...(input.heldInputAuthorId ? { resultJson: { quotaInputHeld: true } as const } : {}),
     });
     await input.recordContinuationDelivery(run.id);
     await store.bindReceipts({

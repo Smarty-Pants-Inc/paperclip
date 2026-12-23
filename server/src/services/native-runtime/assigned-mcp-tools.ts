@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { toolSurelyReads } from "./plan-mode-tools.js";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
@@ -845,6 +846,10 @@ export async function createAssignedMcpTools(input: {
         const descriptor = tools.get(name)?.tool;
         if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
         if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
+        // Fork: a guessed "read" is not enough in Plan mode.
+        if ((input.workMode === "planning" || currentWorkMode === "planning") && !toolSurelyReads(descriptor)) {
+          throw new Error("paperclip_runner_tool_mode_denied: this task is in Plan mode, and nothing says that this connected app's tool only reads. Write the step into the plan; it can be done after the plan is approved.");
+        }
         // Reauthorize through the existing gateway on every call. Discovery is
         // not a grant: revocation, policy, approval, and audit remain server-owned.
         return executeAssignedAction(() => input.gateway.executeTool({

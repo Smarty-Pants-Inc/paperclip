@@ -171,16 +171,18 @@ describeAttentionEmbeddedPostgres("the hold of a run that never reached its comp
 
   it("goes to the board once when the continuation is spent", async () => {
     const f = await neverReached("saved version");
-    // The task used all its automatic continuations of this hour, so the system can only wait.
-    await h.db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId: f.companyId, actorType: "system" as const,
-      actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: f.issueId, details: { outcome: "queued" } })));
+    // The task used all its automatic continuations of this hour, and of the next one, so the system can only wait.
+    const minutes = (count: number) => new Date(Date.now() + count * 60_000);
+    await h.db.insert(activityLog).values([0, 50].flatMap(at => Array.from({ length: 6 }, () => ({ companyId: f.companyId, actorType: "system" as const,
+      actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: f.issueId, details: { outcome: "queued" },
+      createdAt: minutes(at) }))));
     await settleUnrecoverableExecutions(h.db);
     const waiting = await f.hold();
     expect(waiting).toMatchObject({ status: "active", ownerType: "system", evidence: { freshContinuationCheck: { kind: "backoff" } } });
     expect(await f.cards()).toEqual([]);
-    const later = waiting.createdAt.getTime() + 3 * 60 * 60_000;
-    await settleUnrecoverableExecutions(h.db, new Date(later));
-    await settleUnrecoverableExecutions(h.db, new Date(later + 1_000));
+    // Past the 30 minutes, and past the system's own next check.
+    const { nextCheckAt } = waiting.evidence.freshContinuationCheck as { nextCheckAt: number };
+    for (const seconds of [1, 150, 151]) await settleUnrecoverableExecutions(h.db, new Date(nextCheckAt + seconds * 1_000));
     expect(await f.hold()).toMatchObject({ status: "active", ownerType: "board" });
     expect(await f.handOffs()).toEqual(["recovery_time_bound"]);
     expect(await f.cards()).toEqual(["recovery_action"]);
