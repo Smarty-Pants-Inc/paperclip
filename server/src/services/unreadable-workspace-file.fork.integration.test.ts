@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { acceptedRemoteExport, action, db, receiptOnlyRecoveryApp, recoverRunHolds, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
@@ -33,7 +34,8 @@ const rests = { state: "exhausted", attempts: 1, nextAttemptAt: null, failure: {
 describe.skipIf(process.getuid?.() === 0)("a workspace file that the save is not allowed to read", () => {
   useWorkspaceRecoveryFixture(targets);
 
-  async function closed(kind: "file" | "folder") {
+  /** One closed file or folder is left out of the save. More than 300, or a closed `.git`, still refuse it. */
+  async function closed(kind: "file" | "folder" | "files" | "repository") {
     const f = await acceptedRemoteExport();
     // The block that the turn's last failed save writes: the task is blocked by this hold.
     const source = await run(f.runId), held = await action(f.actionId);
@@ -43,20 +45,42 @@ describe.skipIf(process.getuid?.() === 0)("a workspace file that the save is not
       resultId: f.resultId, resultSha256: "result", contractId: source.completionContractId, contractSha256: "contract", identityContextId: null,
       responsibleUserId: null, statusVersion: Number(blocked!.statusVersion), priorDecisionId: null } } }).where(eq(issueRecoveryActions.id, f.actionId));
     const entry = path.join(f.remote, secretName);
+    let entries = [entry];
     if (kind === "folder") { await mkdir(entry); await writeFile(path.join(entry, "inside.txt"), "kept\n"); }
-    else await writeFile(entry, "kept\n");
+    else if (kind === "repository") {
+      execFileSync("git", ["init", "-q", entry]);
+      entries = [path.join(entry, ".git")];
+    } else {
+      if (kind === "files") entries = Array.from({ length: 301 }, (_, at) => `${entry}-${at}`);
+      await Promise.all(entries.map(name => writeFile(name, "kept\n")));
+    }
     // The sandbox's own user owns the file here; without any right it can't open it, as with another user's 0600 file.
-    await chmod(entry, 0);
+    await Promise.all(entries.map(name => chmod(name, 0)));
     const target = targets.get(f.lease.id)!, execute = target.runner!.execute;
     let reads = 0;
     target.runner!.execute = input => { reads++; return execute(input); };
     const retry = async () => (await request(receiptOnlyRecoveryApp()).post(`/api/issues/${f.issueId}/retry`)
       .send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202)).body as { requestId: string };
-    return { ...f, entry, reads: () => reads, retry, state: async () => readSystemRecovery((await action(f.actionId)).evidence),
+    return { ...f, open: () => Promise.all(entries.map(name => chmod(name, 0o700))), rights: async () => (await stat(entries[0]!)).mode & 0o777, reads: () => reads, retry, state: async () => readSystemRecovery((await action(f.actionId)).evidence),
       runs: async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).length };
   }
 
-  it.each(["file", "folder"] as const)("rests after the first try and says why, without the name of the %s", async kind => {
+  it.each(["file", "folder"] as const)("saves all others at the first try and tells of the %s without its name", async kind => {
+    const f = await closed(kind);
+    await writeFile(path.join(f.remote, "open.txt"), "open\n");
+    await recoverRetainedWorkspace(f.input);
+    expect(readWorkspaceRecovery((await action(f.actionId)).evidence)?.status).toBe("recovered");
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(workspace!.metadata?.unreadableFiles).toMatchObject([{ path: secretName, mode: 0 }]);
+    const told = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
+    expect(told.filter(comment => comment.body.includes("left out 1 file or folder"))).toHaveLength(1);
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
+    expect(events.filter(event => event.eventType === "workspace.unreadable_files_left_out")).toMatchObject([{ payload: { count: 1 } }]);
+    expect(JSON.stringify([told, events, await action(f.actionId)])).not.toContain(secretName);
+    expect(await f.rights()).toBe(0);
+  }, 60_000);
+
+  it.each(["files", "repository"] as const)("rests after the first try and says why, without the name of the %s", async kind => {
     const f = await closed(kind);
     await recoverRetainedWorkspace(f.input);
     expect(await f.state()).toMatchObject(rests);
@@ -70,20 +94,20 @@ describe.skipIf(process.getuid?.() === 0)("a workspace file that the save is not
     expect(JSON.stringify(held)).not.toContain(secretName);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId, workspaceRecovery: { canRetry: true } });
     // Nobody opened it.
-    expect((await stat(f.entry)).mode & 0o777).toBe(0);
+    expect(await f.rights()).toBe(0);
   }, 60_000);
 
   it("saves the files on Retry once the file can be read", async () => {
-    const f = await closed("file");
+    const f = await closed("files");
     await recoverRetainedWorkspace(f.input);
-    await chmod(f.entry, 0o600);
+    await f.open();
     await f.retry();
     await recoverRunHolds(f.input);
     expect(readWorkspaceRecovery((await action(f.actionId)).evidence)?.status).toBe("recovered");
   }, 60_000);
 
   it("goes on from the last saved files when Retry finds the file still closed, and keeps the unsaved ones", async () => {
-    const f = await closed("file");
+    const f = await closed("files");
     await recoverRetainedWorkspace(f.input);
     const proceed = () => ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "held_recovery" });
     // Nobody asked yet: the hold waits for a person.
