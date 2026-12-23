@@ -10,7 +10,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { companyMemberships, executionWorkspaceSnapshots, heartbeatRuns, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -76,7 +76,9 @@ export async function savedWorkspaceStored(db: Db, input: { companyId: string; i
   });
   if (!ref) return false;
   const [refused] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(executionWorkspaceSnapshots, scope(input)).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${input.issueId}`,
+    // Not coalesce(): no index serves that, and each half has one.
+    eq(heartbeatRuns.companyId, input.companyId), or(eq(heartbeatRuns.nativeIssueId, input.issueId),
+      and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, input.issueId))),
     eq(heartbeatRuns.errorCode, "remote_workspace_restore_failed"), sql`${heartbeatRuns.createdAt} >= ${executionWorkspaceSnapshots.createdAt}`,
     sql`${heartbeatRuns.error} ~ ${NEVER_OPENS}`)).limit(1);
   if (refused) return false;
