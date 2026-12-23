@@ -1,4 +1,23 @@
--- paperclip:migration-compat online_compatible: nullable columns, columns with a constant default, foreign keys added NOT VALID, one new table that no earlier release reads, and one AFTER UPDATE trigger on issues that only counts there when the user assignee, project, parent, channel or responsible person really changes; the previous release's writes pass through unchanged. lock_timeout bounds the wait for the table locks. Nothing is backfilled: a card, an approval or a message from before this migration has no record and stays the person's own.
+-- paperclip:migration-compat online_compatible: nullable columns, columns with a constant default, foreign keys added NOT VALID, one new table that no earlier release reads, and one AFTER UPDATE trigger on issues that only counts there when the user assignee, project, parent, channel or responsible person really changes; the previous release's writes pass through unchanged. It takes its table locks all together, in short tries, before anything else, and lock_timeout bounds the wait for them after that. Nothing is backfilled: a card, an approval or a message from before this migration has no record and stays the person's own.
+-- Takes every table at once or none. A try waits at most 200 ms for a table and then gives all of them back, so the
+-- running release's requests neither fail in a deadlock with this file nor queue behind it. After 60 seconds the file
+-- goes on without this and waits for each table as usual.
+DO $$
+DECLARE give_up timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+  LOOP
+    BEGIN
+      SET LOCAL lock_timeout = '200ms';
+      LOCK TABLE "issue_comments", "issue_thread_interactions", "approvals", "user_company_preferences" IN ACCESS EXCLUSIVE MODE;
+      LOCK TABLE "issues", "companies", "agents", "heartbeat_runs" IN SHARE ROW EXCLUSIVE MODE;
+      EXIT;
+    EXCEPTION WHEN lock_not_available THEN
+      EXIT WHEN clock_timestamp() >= give_up;
+      PERFORM pg_sleep(0.05 + random() * 0.1);
+    END;
+  END LOOP;
+END $$;
+--> statement-breakpoint
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE "issue_owner_changes" (
 	"issue_id" uuid PRIMARY KEY NOT NULL,
