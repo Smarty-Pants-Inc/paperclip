@@ -81,7 +81,6 @@ import {
   preserveDraftInTab,
   saveDraft,
   clearDraft,
-  isDraftSaved,
   loadDraftAttachments,
   saveDraftAttachments,
   loadDraftSubmission,
@@ -92,7 +91,6 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "../lib/composer-draft";
-import { keepDraftAcrossBack } from "../lib/kept-page-draft.fork";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure, type SendOutcome } from "../lib/pending-send";
 import { useAutoResend } from "../hooks/useDurableSubmit";
@@ -4695,10 +4693,6 @@ function areIssueChatMessageRowPropsEqual(
   return true;
 }
 
-const savedAttachments = (draftKey: string): ComposerAttachmentItem[] => loadDraftAttachments(draftKey).map((item) => ({
-  ...item, size: item.size ?? 0, id: `receipt:${item.attachmentId}`, status: "attached",
-}));
-
 const IssueChatComposer = forwardRef<
   IssueChatComposerHandle,
   IssueChatComposerProps
@@ -4753,8 +4747,6 @@ const IssueChatComposer = forwardRef<
     useState<ComposerDraftSubmission | null>(() =>
       draftKey ? loadDraftSubmission(draftKey) : null,
     );
-  const uncertainSubmissionRef = useRef(uncertainSubmission);
-  uncertainSubmissionRef.current = uncertainSubmission;
   // Attempts this composer resent and saw confirmed; they settle exactly like
   // a receipt that arrives through the thread.
   const [resentSubmissionIds, setResentSubmissionIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -4811,7 +4803,12 @@ const IssueChatComposer = forwardRef<
     ComposerAttachmentItem[]
   >(() =>
     draftKey
-      ? savedAttachments(draftKey)
+      ? loadDraftAttachments(draftKey).map((item) => ({
+          ...item,
+          size: item.size ?? 0,
+          id: `receipt:${item.attachmentId}`,
+          status: "attached",
+        }))
       : [],
   );
   const composerAttachmentsRef = useRef(composerAttachments);
@@ -4898,7 +4895,14 @@ const IssueChatComposer = forwardRef<
   useEffect(() => {
     if (!draftKey || (draftRecovery?.key === draftKey && !draftRecovery.persisted)) return;
     setBody(loadDraft(draftKey));
-    setComposerAttachments(savedAttachments(draftKey));
+    setComposerAttachments(
+      loadDraftAttachments(draftKey).map((item) => ({
+        ...item,
+        size: item.size ?? 0,
+        id: `receipt:${item.attachmentId}`,
+        status: "attached",
+      })),
+    );
   }, [draftKey]);
 
   // A server receipt for this exact request settles a restored submission.
@@ -5027,22 +5031,11 @@ const IssueChatComposer = forwardRef<
 
   useEffect(() => {
     if (!draftKey) return;
-    return keepDraftAcrossBack({
-      save: () => {
-        if (retiredDraftKeyRef.current === draftKey || submittingRef.current) return false;
-        if (draftTimer.current) clearTimeout(draftTimer.current);
-        draftTimer.current = null;
-        saveDraft(draftKey, bodyRef.current);
-        return isDraftSaved(draftKey, bodyRef.current);
-      },
-      isPlain: () => retiredDraftKeyRef.current !== draftKey && !submittingRef.current && !uncertainSubmissionRef.current &&
-        !loadDraftSubmission(draftKey) && composerAttachmentsRef.current.every((item) => item.status === "attached"),
-      readAgain: () => {
-        bodyRef.current = loadDraft(draftKey);
-        setBody(bodyRef.current);
-        setComposerAttachments(savedAttachments(draftKey));
-      },
-    });
+    const flushDraft = () => {
+      if (retiredDraftKeyRef.current !== draftKey && !submittingRef.current) saveDraft(draftKey, bodyRef.current);
+    };
+    window.addEventListener("beforeunload", flushDraft);
+    return () => window.removeEventListener("beforeunload", flushDraft);
   }, [draftKey]);
 
   useEffect(() => {

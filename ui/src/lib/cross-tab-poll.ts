@@ -1,4 +1,5 @@
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { mayKeepPage } from "./kept-page-draft.fork";
 /**
  * Cross-tab shared polling coordination (PAP-12557 / Phase 2 of PAP-12542).
  *
@@ -835,7 +836,11 @@ export class SharedPollingCoordinator {
     // (`broadcastchannel-message`), and the next page of the same company posts as soon as it mounts.
     // So a page leaves the channel when it is hidden, and on a restore it joins again and asks for
     // what it missed, as it does when it mounts.
-    const leave = () => this.disconnect();
+    // A page that holds more than a plain draft stays on it, and the browser gives it up, as it did before.
+    const leave = (event: PageTransitionEvent) => {
+      if (event.persisted && !mayKeepPage()) release();
+      else this.disconnect();
+    };
     const returned = () => {
       if (this.channel) return; // The first `pageshow` follows an ordinary load.
       // Still hidden: this browser belongs to somebody else by now, and the page is being loaded anew (kept-page-owner.ts).

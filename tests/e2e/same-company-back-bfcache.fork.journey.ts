@@ -160,8 +160,8 @@ for (const [before, title] of [["", "an empty field"], ["Older words", "an older
   });
 }
 
-// Whatever is more than a draft is not put back into the older page: a send on its way, a waiting message open for a change, a file
-// that did not arrive. Then the page is loaded anew, as it always was.
+// A page that holds more than a draft is not kept at all, but loaded anew, as it always was: a waiting message open for a change, a
+// file that did not arrive, a send on its way, an open dialog. And a page that is kept reads what a later page has stored meanwhile.
 test("a message still on its way in a later page is still on its way after Back, and arrives once", async ({ page, request }) => {
   const f = await twoChats(request);
   try {
@@ -267,5 +267,83 @@ test("words the browser could not store are still in the field after Back", asyn
     const kept = await field(page).textContent();
     note({ couldNotStore: true, only, kept });
     expect(kept).toBe(only);
+  } finally { await f.restore(); }
+});
+
+test("a message that was cancelled in a later page is not sent by the older one after Back", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    const text = `Never to be sent ${randomUUID()}`, comments = new RegExp(`/api/issues/${f.first.issueId}/comments$`);
+    let sent = 0;
+    const isSend = (method: string, url: string) => method === "POST" && comments.test(new URL(url).pathname);
+    page.on("request", request => { if (isSend(request.method(), request.url())) sent += 1; });
+    await detour(page, f, {
+      older: async () => {
+        await page.route(comments, route => route.request().method() === "POST" ? route.abort("connectionfailed") : route.continue());
+        await field(page).fill(text);
+        await field(page).press("Enter");
+        await expect(page.getByTestId("pending-send-notice").first()).toBeVisible({ timeout: 20_000 }); // This page tries again by itself.
+      },
+      later: async () => {
+        const notice = page.getByTestId("pending-send-notice").first();
+        await expect(notice).toBeVisible({ timeout: 20_000 });
+        await notice.getByRole("button", { name: "Cancel" }).click();
+        await expect(notice).toHaveCount(0);
+        await page.unroute(comments);
+        sent = 0;
+      },
+    });
+    const came = await restored(page);
+    await page.waitForTimeout(5_000);
+    const stored = (await json(await request.get(`/api/issues/${f.first.issueId}/comments`)) as { body: string }[]).filter(comment => comment.body === text).length;
+    const kept = await field(page).textContent();
+    note({ cancelledLater: true, restored: came, sentAfterwards: sent, stored, kept });
+    expect({ sentAfterwards: sent, stored, kept }).toEqual({ sentAfterwards: 0, stored: 0, kept: text });
+  } finally { await f.restore(); }
+});
+
+test("a new task written later survives Back to a page in which that dialog was open", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    const dialog = page.getByRole("dialog"), words = () => dialog.locator('[contenteditable="true"],textarea').last();
+    const openDialog = async () => {
+      await page.getByRole("button", { name: "New task", exact: true }).first().click();
+      await expect(words()).toBeVisible({ timeout: 20_000 });
+    };
+    const later = `A task written later ${randomUUID()}`;
+    await detour(page, f, {
+      older: async () => { await openDialog(); await words().fill("An older task"); await page.waitForTimeout(1_000); },
+      later: async () => { await openDialog(); await expect(words()).toContainText("An older task"); await words().fill(later); await page.waitForTimeout(1_000); },
+    });
+    const came = await restored(page);
+    if (await dialog.isVisible()) await words().pressSequentially("!"); // the older page's dialog is still open, and the person goes on in it
+    await page.waitForTimeout(1_500);
+    await page.goto(f.second.url);
+    await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    await openDialog();
+    const kept = await words().textContent();
+    note({ newTaskOpen: true, restored: came, later, kept });
+    expect(kept, "the task when the dialog is opened again").toContain(later);
+  } finally { await f.restore(); }
+});
+
+test("an answer chosen later is still chosen after Back to a page with the same question", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    const ask = "Who is the note for?";
+    await json(await request.post(`/api/issues/${f.first.issueId}/interactions`, { data: { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "audience", prompt: ask, selectionMode: "single", required: true,
+        options: [{ id: "garden", label: "Garden club" }, { id: "book", label: "Book club" }] }] } } }));
+    const choice = page.getByRole("radio", { name: /Book club/ }).first();
+    await detour(page, f, {
+      older: async () => { await expect(choice).toBeVisible({ timeout: 20_000 }); await expect(choice).not.toBeChecked(); },
+      later: async () => { await choice.click(); await expect(choice).toBeChecked(); await page.waitForTimeout(1_000); },
+    });
+    const came = await restored(page);
+    await expect(choice).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(1_000);
+    const chosen = await choice.isChecked();
+    note({ question: true, restored: came, chosen });
+    expect(chosen, "the answer that was chosen later").toBe(true);
   } finally { await f.restore(); }
 });

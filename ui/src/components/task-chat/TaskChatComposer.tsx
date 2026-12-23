@@ -50,7 +50,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
-import { keepDraftAcrossBack } from "@/lib/kept-page-draft.fork";
+import { KEPT_DRAFT, keepDraftAcrossBack } from "@/lib/kept-page-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
@@ -782,7 +782,8 @@ export function TaskChatComposer({
       isPlain: () => !queuedEditRef.current && !submittingRef.current && !heldSendRef.current && !unsavedConfirmedDraft.current &&
         !uncertainSubmissionRef.current && !loadDraftSubmission(draftKey) &&
         attachmentsRef.current.every((item) => item.status === "attached"),
-      readAgain: () => {
+      readAgain: () => { // As when the chat is opened: a message a later page has sent may still be on its way.
+        setUncertainSubmission(loadDraftSubmission(draftKey));
         bodyRef.current = loadDraft(draftKey);
         setBody(bodyRef.current);
         setAttachments(savedAttachments(draftKey));
@@ -1691,6 +1692,7 @@ export function TaskChatComposer({
   const composerInput = (
     <div
       data-testid="task-chat-composer-input"
+      {...(draftKey && !creation ? { [KEPT_DRAFT]: "" } : {})}
       className={phoneRow ? undefined : "min-h-(--sz-48px)"}
       onScrollEndCapture={phoneRow ? (event) => {
         const field = event.target;

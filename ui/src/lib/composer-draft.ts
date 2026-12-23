@@ -330,15 +330,7 @@ export function isDraftSaved(draftKey: string, value: string): boolean {
   try { return (draftStorage(draftKey).getItem(draftKey) ?? "") === (value.trim() ? value : ""); } catch { return false; }
 }
 
-let givenUp = false;
-/**
- * Fork: this page holds older drafts than the ones stored, and is being loaded anew (kept-page-draft.fork.ts). Until it is gone its
- * fields must write nothing, not even as they are taken apart.
- */
-export function stopSavingDrafts() { givenUp = true; }
-
 export function saveDraft(draftKey: string, value: string, attemptId?: string) {
-  if (givenUp) return;
   try {
     if (draftOwnerChangedSinceRead(draftKey) || !mayWriteDraft(draftKey, attemptId)) return;
     if (value.trim()) {
@@ -635,7 +627,6 @@ export function loadDraftAttachments(
 }
 
 export function saveDraftAttachments(draftKey: string, attachments: unknown, attemptId?: string) {
-  if (givenUp) return;
   try {
     // Only the owning pending request may persist newly uploaded receipts.
     // Generic effects and stale composer cleanups must not rewrite its snapshot.
