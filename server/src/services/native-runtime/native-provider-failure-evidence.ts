@@ -1,9 +1,10 @@
-import { and, asc, desc, eq, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { type ProviderFailure, readProviderFailure } from "@paperclipai/shared";
 import { parseNativeExecutionInput, validatePrpEvent, type PrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { nativeSha256 } from "./canonical.js";
+import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { createNativeProviderFailureObservation, isPiPolicyRefusal, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -187,13 +188,31 @@ export async function lastTurnRefused(db: Db, task: AgentsTask) {
   const ended = and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId),
     eq(heartbeatRuns.agentId, task.agentId), eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt));
   for await (const run of inSteps((offset, limit) => db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
-    nativeSessionId: heartbeatRuns.nativeSessionId, failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'` }).from(heartbeatRuns)
+    nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt, failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'` }).from(heartbeatRuns)
     .where(ended).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).offset(offset).limit(limit))) {
     if (run.status === "succeeded") return null;
     if (isPiPolicyRefusal(readProviderFailure(run.failure))) return run;
     if (await hasOutput(db, run, null)) return null;
   }
   return null;
+}
+
+/**
+ * Fork: where the note below may stand: in the conversation of the refused turn, and in a new one that only goes on with that
+ * turn for the same person (the server's own continuation, or a Retry of it). Another conversation can belong to somebody else.
+ */
+export async function refusedTurnGoesOn(db: Db, task: AgentsTask, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "retryOfRunId" | "responsibleUserId">) {
+  const last = await lastTurnRefused(db, task);
+  if (!last) return () => false;
+  const samePerson = last.responsibleUserId !== null && last.responsibleUserId === run.responsibleUserId;
+  // What the server wrote into this run as the run it goes on from. A run after the refused one did nothing itself (lastTurnRefused).
+  const from = [run.retryOfRunId, run.contextSnapshot?.previousRunId, record(run.contextSnapshot?.explicitUserContinuation).previousRunId]
+    .filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
+  const goesOnFrom = async () => from.length > 0 && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId), eq(heartbeatRuns.agentId, task.agentId), inArray(heartbeatRuns.id, from),
+    gte(heartbeatRuns.createdAt, last.createdAt))).limit(1)).length > 0;
+  const continues = samePerson && (await goesOnFrom() || await isFailedTurnContinuationRun(db, run, task.issueId));
+  return (sessionId: string | null) => continues || (sessionId !== null && sessionId === last.nativeSessionId);
 }
 
 /**

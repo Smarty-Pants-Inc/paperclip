@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, chatConversations, chatEndpoints, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -19,6 +19,7 @@ import { deliverReconciledExecutions } from "../services/execution-recovery-reso
 import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { policyRefusalBlocksAgentComment } from "../services/issue-comment-wakeup.js";
 import { issueService } from "../services/issues.js";
+import { recordPersonScopedRead } from "../services/managed-ai-session-personal-use.js";
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
@@ -622,6 +623,45 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await expectOneConversation(t);
     }, 120_000);
 
+    /** The company's list names an agent whose work may never be handed on, as with tests that try to break in to its own
+     * protection, among those who review. It has entries for other work only. */
+    const onlyOwnModel = (t: Seeded, agentId: string) => instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: {
+      models: LIST as unknown as Extract<Entries, readonly unknown[]>, reviewers: { agents: [agentId] } } } });
+    it.each([["a Claude model at its first refusal, before any work", OPUS, undefined, [OPUS, OPUS]], ["a Claude model at its first refusal, after some work", OPUS, "I begin.", [OPUS, OPUS]],
+      ["an OpenAI model at its first flag, before any work", SOL, undefined, [SOL, SOL]], ["an OpenAI model at its second flag, after some work", SOL, "I begin.", [SOL, SOL, SOL]]] as const)(
+      "the work of an agent that the list names, without an entry for a review, never goes on on another model, and a message that waited does not start it: %s", async (_name, from, speaksFirst, turns) => {
+        const t = await begin(from, [from]);
+        await onlyOwnModel(t, t.agentId);
+        t.gate.speaksFirst = speaksFirst;
+        t.gate.duringTurn = async () => { if (t.turns.length === turns.length) { t.gate.duringTurn = undefined; await writes(t, "Please count the mangoes."); } };
+        await t.run();
+        await drain(t);
+        await t.heartbeat.reconcileStrandedAssignedIssues();
+        await drain(t);
+        await expectHeld(t, [...turns], /names no model after it for a review/);
+        expect(await choice(t)).toBeNull();
+        expect(await lines(t)).toEqual([]);
+        // What the person writes now starts it, on the same model, with the message that waited.
+        t.gate.refuses = undefined;
+        await t.message("Here is another text.");
+        expect(models(t)).toEqual([...turns, from]);
+        expect(t.turns.at(-1)!.message).toContain("Please count the mangoes.");
+      }, 120_000);
+
+    it.each([["a Claude model", OPUS, undefined, [OPUS, OPUS, SONNET]], ["an OpenAI model", SOL, "I begin.", [SOL, SOL, SOL, OPUS]]] as const)(
+      "the same list, and another agent is the named one: the work goes on, with the message that waited (%s)", async (_name, from, speaksFirst, turns) => {
+        const t = await begin(from, [from]);
+        const [named] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Tester", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {} }).returning();
+        await onlyOwnModel(t, named!.id);
+        t.gate.speaksFirst = speaksFirst;
+        t.gate.duringTurn = async () => { if (t.turns.length === turns.length - 1) { t.gate.duringTurn = undefined; await writes(t, "Please count the mangoes."); } };
+        await t.run();
+        await drain(t);
+        expect(models(t)).toEqual(turns);
+        expect(t.turns.at(-1)!.message).toContain("Please count the mangoes.");
+        expect((await task(t)).status).not.toBe("blocked");
+      }, 120_000);
+
     it("a person writes first after the server ended between the decision and the next turn", async () => {
       const t = await refusedAfterCalls();
       await cutOff(t);
@@ -763,6 +803,35 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect(t.turns.at(-1)!.message).not.toContain("had already finished");
     }, 120_000);
 
+    it.each([["the same conversation", "another person", false, true], ["a fresh session", "another person", true, false], ["a fresh session", "the same person", true, false],
+      ["a new conversation, because the first person's turn had read something of their own", "another person", "read", false]] as const)(
+      "the names of the finished calls stay with the conversation of the refused turn: %s, %s", async (_name, who, fresh, told) => {
+        const t = await seed({ bindAgent: false, model: "paperclip/claude-opus-5-5", envKey: "PAPERCLIP_AI_PROVIDER_KEY" }), other = randomUUID();
+        // On a connection that the company shares, only what a turn read as one person ends the conversation for the others.
+        const connection = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "anthropic", method: "api_key", ownership: "shared", name: `Bay ${other}`, agentIds: [], allAgents: true,
+          routing: { kind: "gateway", protocol: "messages", auth: "bearer", baseUrl: "http://127.0.0.1:9/bay", models: [] } }, `key-${other}`);
+        await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "anthropic", method: "api_key", mode: "shared", ...connection } } }).where(eq(agents.id, t.agentId));
+        await listed(t, []);
+        await t.run();
+        t.gate.refuses = () => DECLINED;
+        await t.db.insert(authUsers).values({ id: other, name: "Pearl", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+        t.gate.calls = CALLS;
+        t.gate.speaksFirst = "Both are out.";
+        t.gate.duringTurn = async () => { t.gate.duringTurn = undefined; if (fresh === "read") await recordPersonScopedRead(t.db, { companyId: t.companyId, runId: t.turns.at(-1)!.runId, source: CALLS[0]! }); };
+        await t.run();
+        expect(t.gate.made).toEqual(CALLS);
+        expect(models(t)).toHaveLength(2);
+        if (fresh === true) await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+        t.gate.refuses = undefined;
+        t.gate.calls = undefined;
+        await t.message("Please go on.", who === "another person" ? other : t.owner);
+        const { how, message } = t.turns.at(-1)!;
+        expect(models(t)).toHaveLength(3);
+        expect(how).toBe(fresh ? "opened" : "recovered");
+        for (const name of CALLS) expect(message.includes(name), name).toBe(told);
+      }, 120_000);
+
     it("more names than the line holds: it says where the others stand", async () => {
       const t = await begin(OPUS, [OPUS]);
       t.gate.calls = Array.from({ length: 31 }, (_, index) => `count_mango_${String(index + 1).padStart(2, "0")}`);
@@ -835,6 +904,52 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await settle(t);
       expect(models(t)).toEqual([SOL, SOL, SOL]);
       expect(await cards(t)).toEqual(held);
+    }, 120_000);
+
+    it.each(["in one batch", "one after the other"])("the end of a blocker and the report of a child that is done wait together, %s: a turn of the task has the report", async together => {
+      const { t, peer, other } = await heldWithBlocker(), child = randomUUID(), report = "A violet pond has 789 frogs.";
+      t.gate.refuses = undefined;
+      await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
+      await t.db.insert(issues).values({ id: child, parentId: t.issueId, companyId: t.companyId, title: "Count the frogs", status: "done", assigneeAgentId: peer, responsibleUserId: t.owner });
+      const parent = (await issueService(t.db).getWakeableParentAfterChildCompletion(t.issueId, { issueId: child, summary: report }))!;
+      // As the decisions of the last runs of the blocker and of the child save them.
+      const saves = (reason: string, key: string, payload: Record<string, unknown>) => t.db.transaction(tx => enqueueWake({ tx: tx as unknown as typeof t.db, companyId: t.companyId, issueId: t.issueId,
+        agentId: t.agentId, reason, idempotencyKey: `${reason}:${t.issueId}:${key}`, payload, contextSnapshot: payload }));
+      const dispatch = async () => { await t.heartbeat.dispatchPendingNativeStatusWakeups(); await settle(t); };
+      const ended = await saves("issue_blockers_resolved", other, { resolvedBlockerIssueId: other });
+      if (together !== "in one batch") await dispatch();
+      const decision = randomUUID(), done = await saves("issue_children_completed", `${child}:${decision}`, { completedChildIssueId: child, nativeChildCompletionDecisionId: decision,
+        childIssueIds: parent.childIssueIds, childIssueSummaries: parent.childIssueSummaries, childIssueSummaryTruncated: false, onboardingCompletion: false });
+      await dispatch();
+      expect(models(t), "one turn, for the report").toEqual([SOL, SOL, SOL, SOL]);
+      expect(t.turns.at(-1)!.message).toContain(report);
+      const saved = async (id: string) => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+      expect(await saved(ended)).toMatchObject({ status: "skipped", runId: null });
+      expect((await saved(done)).runId).toBe((await t.runs()).at(-1)!.id);
+      await dispatch();
+      expect(models(t)).toHaveLength(4);
+    }, 120_000);
+
+    it("the server looks for ended blockers again and again: the end of these is settled once, and that of another one is asked anew", async () => {
+      const { t, peer, other, reset } = await heldWithBlocker();
+      const looks = async () => { await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId }); await settle(t); };
+      const skipped = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.reason, "issue_refused_text_stands")))).length;
+      await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
+      for (let pass = 0; pass < 4; pass++) await looks();
+      expect(await skipped()).toBe(1);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(await cards(t)).toContainEqual(expect.stringMatching(/^What this task waited for is done/));
+      // A person began a fresh session. The end that is settled starts nothing, and the next blocker's end does.
+      await reset();
+      t.gate.refuses = undefined;
+      await looks();
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      const next = randomUUID();
+      await t.db.insert(issues).values({ id: next, companyId: t.companyId, title: "Second report", status: "in_progress", assigneeAgentId: peer, responsibleUserId: t.owner });
+      await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: peer, blockedByIssueIds: [next], unblockDescriptor: null });
+      await issueService(t.db).update(next, { status: "done", actorAgentId: peer });
+      await looks();
+      await expectStartedAgain(t);
     }, 120_000);
 
     it("an agent's comment starts the task", async () => {

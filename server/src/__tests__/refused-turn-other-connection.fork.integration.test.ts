@@ -12,6 +12,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
@@ -282,8 +283,9 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/refused the task's text .*, and Claude Opus 5\.5 refused it too/) } });
   }, 120_000);
 
-  const usedUp = async (t: Seeded, turn: "first" | "last", provider: string) => {
-    const source = (await t.runs()).at(turn === "first" ? 0 : -1)!;
+  const usedUp = async (t: Seeded, turn: "first" | "last" | "own", provider: string) => {
+    // "own": the last turn of the agent's own account, here the one that was refused.
+    const source = (await t.runs()).at(turn === "first" ? 0 : turn === "last" ? -1 : 2)!;
     await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, status: "failed", errorCode: "native_provider_usage_limit", runtimeMode: "native", driverKind: "pi_rpc",
       runnerProfileJson: source.runnerProfileJson, contextSnapshot: source.contextSnapshot, startedAt: new Date(), finishedAt: new Date(),
       resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider, phase: "turn", category: "quota_exhausted", message: "Used up.", retryability: "transient",
@@ -303,6 +305,62 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
       expect(t.turns).toHaveLength(before + (limited === "other" ? 1 : 0));
       if (limited === "other") expect(t.turns.at(-1)).toMatchObject({ value: openai.key });
     }, 120_000);
+
+  it.each([["a fresh session", "other"], ["a Retry", "other"], ["a fresh session", "own"], ["a Retry", "own"]] as const)(
+    "%s between the decision and the next turn: that turn opens a new conversation, and for the one after it the limit of the %s account counts as that of the account it runs on", async (how, limited) => {
+      // A Claude model goes to the next one at its first refusal: the person who presses Retry there takes the server's step along.
+      const claudeFirst = how === "a Retry", { t, openai, claude } = await begin(), name = `ends_${randomUUID().replaceAll("-", "")}`;
+      if (claudeFirst) {
+        await t.db.update(agents).set({ adapterConfig: { ...(await t.db.select().from(agents).where(eq(agents.id, t.agentId)))[0]!.adapterConfig, model: OPUS }, runtimeConfig: { aiConnection: claude.binding } }).where(eq(agents.id, t.agentId));
+        await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: SOL, effort: "high", connectionId: openai.id, contextWindow: 200_000 }] } });
+        t.gate.refuses = undefined;
+        await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+        await t.run();
+        t.gate.refuses = launch => model(launch) === OPUS ? "Provider declined this request." : null;
+        t.gate.speaksFirst = undefined;
+      }
+      const start = claudeFirst ? [SOL, OPUS, OPUS] : [SOL, SOL, SOL], [next, account] = claudeFirst ? [SOL, openai] : [OPUS, claude], sessions = (await conversation(t)).length;
+      // The server ends after its decision, before the turn on the other connection has started.
+      await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin raise exception 'the server ended'; end $$`));
+      t.gate.duringTurn = async () => { if (t.turns.length === 3)
+        await t.db.execute(sql.raw(`create trigger ${name} before insert on agent_wakeup_requests for each row when (NEW.requested_by_actor_id like 'native-status-wake-dispatch:%') execute function ${name}()`)); };
+      try { await t.run(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
+      expect(models(t)).toEqual(start);
+      t.gate.duringTurn = undefined;
+      if (how === "a fresh session") await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      else {
+        const click = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "session", observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
+        expect(click.accepted).toBe(true);
+        await t.heartbeat.resumeTaskRetry(t.companyId, click.requestId!);
+      }
+      await t.heartbeat.dispatchPendingNativeStatusWakeups();
+      await t.heartbeat.resumeQueuedRuns();
+      await t.heartbeat.drainActiveRunExecutions();
+      expect(models(t)).toEqual([...start, next]);
+      expect(t.turns.at(-1)).toMatchObject({ how: "opened", value: account.key });
+      expect(await conversation(t)).toHaveLength(sessions + 1);
+      await usedUp(t, limited === "other" ? "last" : "own", (limited === "other") === claudeFirst ? "openai" : "anthropic");
+      await t.message("Please go on.");
+      const waits = (await t.runs()).map(run => run.errorCode).includes("provider_limit_wait");
+      expect({ turns: t.turns.length, waits }).toEqual(limited === "other" ? { turns: 4, waits: true } : { turns: 5, waits: false });
+      if (limited === "own") expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: account.key });
+    }, 120_000);
+
+  it.each(["other", "own"] as const)("another person, for whom a new conversation opens on the agent's own connection, waits only for that one (limited: the %s account)", async limited => {
+    const { t, openai } = await begin(), person = randomUUID();
+    await t.run();
+    expect(models(t).at(-1)).toBe(OPUS);
+    t.gate.refuses = undefined;
+    await t.db.insert(authUsers).values({ id: person, name: "Other", email: `other-${person.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: person, principalType: "user", status: "active", membershipRole: "owner" });
+    await connect(t, "openai", "personal"); // The first person has an account of their own too.
+    await usedUp(t, limited === "other" ? "last" : "first", limited === "other" ? "anthropic" : "openai");
+    const before = t.turns.length;
+    await t.message("Please go on.", person);
+    const waits = (await t.runs()).map(run => run.errorCode).includes("provider_limit_wait");
+    expect({ turns: t.turns.length - before, waits }).toEqual(limited === "other" ? { turns: 1, waits: false } : { turns: 0, waits: true });
+    if (limited === "other") expect(t.turns.at(-1)).toMatchObject({ how: "opened", value: openai.key });
+  }, 120_000);
 
   it("a used-up allowance of the agent's own connection does not hold the task that left it", async () => {
     const { t, claude } = await begin();

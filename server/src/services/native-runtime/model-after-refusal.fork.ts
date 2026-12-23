@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { models as claudeModels } from "@paperclipai/adapter-claude-local";
 import { models as codexModels } from "@paperclipai/adapter-codex-local";
-import { activityLog, agents, chatConversations, connectionGrants, type Db, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { activityLog, agents, chatConversations, connectionGrants, type Db, heartbeatRuns, issueComments, issues, statusDecisions, toolConnections } from "@paperclipai/db";
 import { type AiConnectionBinding, aiConnectionBindingSchema, aiConnectionMetadataSchema, type InstanceGeneralSettings, type ModelAfterRefusalEntry, type ModelAfterRefusalList, type ModelAfterRefusalReviewers, type ProviderFailure, readProviderFailure } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -11,17 +11,15 @@ import { persistActivity, publishActivity, type ActivityPublication } from "../a
 import { isConversation } from "../agent-conversations.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { sameModelRoute } from "../heartbeat/conversation-keep-rule.fork.js";
-import { shouldResetTaskSessionForWake } from "../heartbeat/run-state.js";
 import { isQualifiedPiSessionModel } from "../heartbeat/session-fingerprint-inputs.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { issueContextUsage } from "../issue-context-usage.js";
 import { getModelAnswerNames } from "../model-answer-names.fork.js";
 import { stableHash } from "../tool-catalog-hash.js";
-import { isOpenAiFlagRefusal } from "./native-provider-failure.js";
+import { isOpenAiFlagRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { type PiRefusal, readRefusedRunsBefore } from "./native-provider-failure-evidence.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
-import { savedConversationIs } from "./refused-conversation.fork.js";
 import { applyPiChatModelCorrection } from "./pi-chat-model-retry.js";
 import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
 
@@ -42,7 +40,7 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * it: the list is read by it first and by the asked name second, and a next name that the refusing model answers is passed over.
  *
  * A review of a pull request has entries of its own, because it must not come from the model that wrote the work: it never takes
- * the entries of other work. Without one it stops.
+ * the entries of other work. Without one it stops, and what waited for that turn does not ask the refused text again.
  *
  * An entry can name the AI connection of the next model. Another connection is another account, which otherwise ends a
  * conversation (conversation-keep-rule.fork.ts, no. 3). This step alone keeps it, and only between two connections that the
@@ -157,6 +155,15 @@ async function isReview(db: Db, issue: Issue, { agents: reviewerIds, taskLabel }
   const [thread] = await db.select({ id: chatConversations.id }).from(chatConversations).where(and(eq(chatConversations.companyId, issue.companyId),
     eq(chatConversations.issueId, issue.id), sql`${chatConversations.externalThreadId} like 'github:%' and ${chatConversations.externalThreadId} not like '%:issue:%'`)).limit(1);
   return thread !== undefined;
+}
+
+/** Whether this run's refusal holds a review for a person. A message of a person that comes after it starts the task again. */
+export async function heldAfterRefusedReview(db: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+  const [issue] = await db.select({ issue: issues }).from(issues).innerJoin(statusDecisions, and(eq(statusDecisions.id, issues.lastStatusDecisionId), eq(statusDecisions.companyId, issues.companyId)))
+    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), eq(issues.status, "blocked"),
+      eq(statusDecisions.runId, input.runId), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL)));
+  if (!issue) return false;
+  return isReview(db, issue.issue, reviewersOf((await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[input.companyId]));
 }
 
 type NextModel = { entry: ModelAfterRefusalEntry; model: Asked };
@@ -417,19 +424,18 @@ export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: 
   return { ended: { overrides: ended.overrides } };
 }
 
-/** The agent as this run will use it, asked before the run is prepared: with the connection of the server's choice, while that holds
- * for this agent's saved conversation. After a fresh session, or another model in the agent's settings, it is the agent's own. */
-export async function agentOnServersConnection<A extends typeof agents.$inferSelect>(db: Db, run: Run, agent: A): Promise<A> {
+/**
+ * Whether only the prepared run can tell which account it uses: the task goes on over the server's connection, or the run opens a
+ * new conversation on the agent's own. modelAfterRefusalForRun decides that, once for each start. A question that is asked before
+ * it (the wait for a used-up allowance) must not guess, or the wait and the turn look at two different accounts.
+ */
+export async function accountOpenUntilPrepared(db: Db, run: Run, agent: typeof agents.$inferSelect): Promise<boolean> {
   const issueId = run.issueId ?? run.nativeIssueId ?? parseObject(run.contextSnapshot).issueId;
-  if (typeof issueId !== "string" || !isNativePiAgent(agent)) return agent;
+  if (typeof issueId !== "string" || !isNativePiAgent(agent)) return false;
   const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id)));
-  if (!issue || !hasPiTaskModelChoice(issue.assigneeAdapterOverrides)) return agent;
+  if (!issue || !hasPiTaskModelChoice(issue.assigneeAdapterOverrides)) return false;
   const [choice] = await settingsHistory(db, issue).limit(1);
-  if (!choice?.details || !isServersChoice(choice, issue.assigneeAdapterOverrides) || conversationOf(choice).agentId !== agent.id) return agent;
-  const kept = async () => choice.details!.agentChoice === agentChoiceOf(agent) && !shouldResetTaskSessionForWake(parseObject(run.contextSnapshot))
-    && await savedConversationIs(db, { companyId: agent.companyId, issueId, agentId: agent.id }, conversationOf(choice).sessionId ?? null);
-  return parseObject(run.runnerProfileJson).nativeExecutionInput || await isFailedTurnContinuationRun(db, run, issueId) || await kept()
-    ? withConnection(agent, connectionOf(choice)) : agent;
+  return isServersChoice(choice, issue.assigneeAdapterOverrides) && connectionOf(choice) !== null;
 }
 
 export { withConnection as withServersConnection };

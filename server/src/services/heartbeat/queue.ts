@@ -235,6 +235,8 @@ import {
   isDependencyResolvedWakePayload,
   isOwedDependencyWake,
   dependencyResolvedWakePayloadSql,
+  buildIssueBlockersResolvedWakeStateKey,
+  REFUSED_TEXT_STANDS_REASON,
 } from "../issue-dependency-wakeups.js";
 import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
@@ -5980,10 +5982,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Fork: nor does the end of a blocker. The task is held again, because nothing else would show it.
           if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
               ["blocked", "todo"].includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
-            await holdRefusedTaskAgain(tx as unknown as Db, issue);
-            // With this row a saved intent of the status committer ends too. Without it that intent stays owed.
-            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: "issue_refused_text_stands", payload,
-              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
+            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue);
+            // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
+            // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
+            const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];
+            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: REFUSED_TEXT_STANDS_REASON, payload,
+              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+              idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
+              requestedAt: new Date(), finishedAt: new Date() });
             return { kind: "skipped" as const };
           }
 
@@ -8695,7 +8701,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         // A later child report cannot inherit a summary-free removal run.
-        if (scopeKey && !removal) {
+        // Fork: nor does any later wake join one that was skipped: nothing was delivered that it could stand in.
+        if (scopeKey && !removal && (wakeRun || delivered?.status !== "skipped")) {
           deliveredByIssueScope.set(scopeKey, {
             runId: finalRunId,
             status: wakeRun ? "coalesced" : (delivered?.status ?? "queued"),
