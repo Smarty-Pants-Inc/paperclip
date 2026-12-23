@@ -565,6 +565,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
       });
       await vi.waitFor(() => {
         expect(tickCalls).toHaveLength(3);
+        expect(coordinator.nextWakeAt()).not.toBeNull();
       });
       expect(tickCalls[2]).toEqual({ includeOrphanedCommitted: false });
       const nextWake = coordinator.nextWakeAt();
