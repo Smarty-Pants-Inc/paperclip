@@ -10,8 +10,8 @@ import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.
 import { chatMessageSteers } from "../../agent-chat-delivery.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
-import { giveUpPlace } from "../../open-steering-acceptance.fork.js";
-import { acceptSteeredIdentity, keepsSteeredPlace, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
+import { giveUpPlace, rejectOwnPlace } from "../../open-steering-acceptance.fork.js";
+import { acceptSteeredIdentity, keepsSteeredPlace, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../queued-comment-steering.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
 import { isLowTrustQuarantined } from "../../source-trust.js";
@@ -234,9 +234,7 @@ export async function steerGitHubInboundWake(
       onAcknowledged: async () => { await recoverGitHubSteeredWake(db, action, request); } });
     await consumeSteeredWake(db, action, request, marker, acknowledgement.turnId);
   } catch (error) {
-    if (!steeringDeliveryIsUncertain(error, deliveryAttempted)) {
-      await (deliveryAttempted && placedByCaller(identity) ? rejectSteeredIdentity(db, identity) : giveUpPlace(db, identity));
-    }
+    if (!steeringDeliveryIsUncertain(error, deliveryAttempted)) await rejectOwnPlace(db, identity, deliveryAttempted);
     if (error instanceof NativeSessionSteeringError) return;
     throw error;
   }

@@ -150,13 +150,13 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     return run;
   }
   /** Statements of other sessions that match, held before they write until the test lets them go or ends them. */
-  async function holdWrites(table: string, condition: string) {
+  async function holdWrites(table: string, condition: string, on: "insert" | "update" = "insert") {
     const name = `held_${randomUUID().slice(0, 8)}`, holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
     const key = Math.floor(Math.random() * 1e9), mine = sql.raw(`locktype = 'advisory' and not granted and objid = ${key} and database = (select oid from pg_database where datname = current_database())`);
     await holder.execute(sql.raw(`select pg_advisory_lock(${key})`));
     await holder.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
       if ${condition} then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
-    await holder.execute(sql.raw(`create trigger ${name} before insert on ${table} for each row execute function ${name}()`));
+    await holder.execute(sql.raw(`create trigger ${name} before ${on} on ${table} for each row execute function ${name}()`));
     const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where ${mine}`)).length;
     return { waiting, async end() {
       await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where ${mine}`);
@@ -165,6 +165,15 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       await holder.execute(sql.raw(`drop function ${name}() cascade`));
       await holder.$client.end();
     } };
+  }
+  /** The Runner's answer is there, and its sender can write down neither the receipt nor whose run it is now. */
+  async function holdAnswer() {
+    const receipt = await holdWrites("heartbeat_run_events", "new.payload->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'");
+    const person = await holdWrites("run_identity_contexts", "new.status = 'accepted'", "update");
+    return { async untilAnswered(run: { id: string }) {
+      await expect.poll(async () => await receipt.waiting() + await person.waiting(), { timeout: 30_000 }).toBeGreaterThan(0);
+      await expect.poll(async () => (await steerCommand(run))?.status, { timeout: 15_000 }).toBe("completed");
+    }, async end() { await receipt.end(); await person.end(); } };
   }
 
   boxIt("goes on in the next server's hands when the Runner answers only there", async () => {
@@ -196,9 +205,9 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   boxIt("is confirmed from the journal when the first server had the Runner's answer and died before it wrote that down", async () => {
     const other = await t.otherServer();
     const run = await annasTurn(other.wakeup);
-    const held = await holdWrites("heartbeat_run_events", "new.payload->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'");
+    const held = await holdAnswer();
     await writes(ben, WORDS, other.wakeup);
-    await expect.poll(held.waiting, { timeout: 30_000 }).toBeGreaterThan(0);
+    await held.untilAnswered(run);
     expect(await steered()).toEqual([["Ben", "pending"]]);
     await dies(other);
     await held.end();
@@ -338,9 +347,9 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
 
   boxIt("does not change whose run it is while the task has gone to another run", async () => {
     const other = await t.otherServer(), run = await annasTurn(other.wakeup);
-    const held = await holdWrites("heartbeat_run_events", "new.payload->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'");
+    const held = await holdAnswer();
     await writes(ben, WORDS, other.wakeup);
-    await expect.poll(held.waiting, { timeout: 30_000 }).toBeGreaterThan(0);
+    await held.untilAnswered(run);
     await dies(other);
     await held.end();
     // The journal has the Runner's answer.
@@ -483,8 +492,9 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     const read = async () => readBoardQueuedComments({ executor: t.db, issue: issue!, activeRun: (await t.runs())[0]!, actor });
     await expect.poll(async () => (await read()).queueId, { timeout: 20_000 }).toBeTruthy();
     const { queueId, revision, entries } = await read();
-    return { press: () => createBoardQueuedCommentSteering(t.db)({ issue: issue!, actor, queueId: queueId!, revision, targetRunId: run.id, commentId: entries[0]!.comment.id },
-      { userId: ben, source: "session" } as never).then(() => "steered", error => String(error.code ?? error.details?.code ?? error.message)) };
+    const pressed = [{ issue: issue!, actor, queueId: queueId!, revision, targetRunId: run.id, commentId: entries[0]!.comment.id }, { userId: ben, source: "session" } as never] as const;
+    return { pressed, press: () => createBoardQueuedCommentSteering(t.db)(...pressed)
+      .then(() => "steered", error => String(error.code ?? error.details?.code ?? error.message)) };
   }
   const refusedFor = async (run: { id: string }, title: string) => {
     expect(await asks(run, title).answer).toMatchObject({ status: 409, body: { details: { code: "run_identity_reconciling" } } });
@@ -571,6 +581,72 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       expect(await madeFor()).toEqual([["March", "Anna"]]);
     } finally { await untilPressed(false); }
     await finish();
+  }, 200_000);
+
+  /**
+   * The message has its place and is on record as being sent, and one question of its sender to the database hangs until `answers`.
+   * Everybody else's are answered.
+   */
+  async function hangs(send: () => unknown) {
+    const locker = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await locker.execute(sql`begin`);
+    await locker.execute(sql`lock table issue_attachments in access exclusive mode`);
+    void send();
+    const waiting = async () => await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+      and query like '%issue_attachments%' and query not like 'lock table%'`) as unknown as Array<{ pid: number }>;
+    await expect.poll(async () => (await t.db.execute(sql`select 1 from agent_wakeup_requests where payload->>'issueId' = ${t.issueId} and payload->'queuedSteeringReservations' <> '{}'::jsonb`)).length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(async () => (await waiting()).length, { timeout: 15_000 }).toBe(1);
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    const [{ pid }] = await waiting() as [{ pid: number }];
+    process.kill(pid, "SIGSTOP");
+    await locker.execute(sql`rollback`);
+    await locker.$client.end();
+    return { answers: () => { process.kill(pid, "SIGCONT"); } };
+  }
+
+  boxIt("keeps the place the next owner gave it when its first sender fails later", async () => {
+    const other = await t.otherServer(), run = await annasTurn(other.wakeup);
+    const first = await hangs(() => writes(ben, WORDS, other.wakeup));
+    try {
+      await t.hold("steer");
+      await dialled(() => takesOver(run));
+      await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+    } finally { first.answers(); }
+    // Now the first sender, which has lost the run, learns that it can't send the words.
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+    expect(await steered(), "the place is the next owner's").toEqual([["Ben", "pending"]]);
+    await refusedFor(run, "March");
+    await t.release("steer");
+    await becomesBens(run);
+  }, 200_000);
+
+  boxIt("keeps the place of a second press of Steer when the first one, on a server that lost the run, fails later", async () => {
+    await untilPressed(true);
+    try {
+      const other = await t.otherServer(), run = await annasTurn(other.wakeup);
+      await writes(ben, WORDS);
+      const { pressed } = await bensPage(run);
+      let ended = "waits";
+      const first = await hangs(() => other.press(...pressed).then(() => { ended = "steered"; }, () => { ended = "failed"; }));
+      let second = "not yet";
+      try {
+        await t.hold("steer");
+        await dialled(() => takesOver(run));
+        await expect.poll(async () => (await steered())[0]?.[1], { timeout: 30_000 }).toBe("rejected");
+        // He presses until this server has the Runner and sends it.
+        await expect.poll(async () => {
+          if (second !== "waits") { second = "waits"; void bensPage(run).then(page => page.press()).then(said => { second = said; }); }
+          return (await t.steers()).length;
+        }, { timeout: 45_000, interval: 500 }).toBe(1);
+        expect(await steered()).toEqual([["Ben", "pending"]]);
+      } finally { first.answers(); }
+      await expect.poll(() => ended, { timeout: 30_000 }).toBe("failed");
+      expect(await steered(), "the place is the second press's").toEqual([["Ben", "pending"]]);
+      await t.release("steer");
+      await expect.poll(() => second, { timeout: 15_000 }).toBe("steered");
+      await becomesBens(run);
+    } finally { await untilPressed(false); }
   }, 200_000);
 
   /** The same stand-in model behind Codex's own door. */

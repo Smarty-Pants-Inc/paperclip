@@ -3,6 +3,7 @@
 import { createServer } from "node:http";
 import { createDb, type Db } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { createQueuedCommentQueue } from "../../modules/wake-queue/index.js";
 import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
@@ -37,13 +38,15 @@ registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
 if (crossProcessWorkEnabled()) await joinSplitServers(db, process.env.DATABASE_URL!);
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
+process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
+    if ("press" in message) return void await createQueuedCommentQueue(db, {} as never).steerQueuedComment(...message.press);
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();

@@ -465,13 +465,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
+    const asks = (what: Record<string, unknown>) => new Promise<void>((resolve, reject) => {
+      asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+      child.send({ ask, ...what });
+    });
     return {
       child,
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
-      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
-        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
-        child.send({ ask, wake });
-      }),
+      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => asks({ wake }),
+      /** A person presses Steer on a page of this server. */
+      press: (...press: unknown[]) => asks({ press }),
     };
   }
 

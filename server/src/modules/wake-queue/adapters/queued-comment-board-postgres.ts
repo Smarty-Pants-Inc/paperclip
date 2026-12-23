@@ -25,8 +25,8 @@ import {
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
-import { giveUpPlace } from "../../../services/open-steering-acceptance.fork.js";
-import { acceptSteeredIdentity, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
+import { rejectOwnPlace } from "../../../services/open-steering-acceptance.fork.js";
+import { acceptSteeredIdentity, isStillCallersPlace, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -1027,7 +1027,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
         } : undefined,
       });
     },
-    rejectIdentity: (identity) => rejectSteeredIdentity(db, identity),
+    rejectIdentity: (identity) => rejectOwnPlace(db, identity, true),
     isDeliveryUncertain: steeringDeliveryIsUncertain,
 
     async withLockedTarget<T>(input: SteerQueuedCommentInput, apply: (target: LockedSteeringTarget, tx: IssueQueueTx, wake: IssueQueueWake | null) => Promise<T>) {
@@ -1316,6 +1316,7 @@ export function createAutomaticQueuedCommentSteering(db: Db, settleAttemptId?: s
       const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
       if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
         const run = await lockRun(tx);
+        if (refused.identity && placedByCaller(refused.identity) && !await isStillCallersPlace(tx, refused.identity)) return;
         const result = parseObject(run?.result);
         const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
           automaticSteeringSends: automaticSteeringSends(result).map(saved =>
@@ -1335,11 +1336,6 @@ async function requireSteeredPlace(tx: IssueQueueTx, identity: RunIdentityContex
   }
 }
 
-/** Fork: the provider's refusal is about this call's own send. Without a send, or when the message had its place before, the journal is asked. */
-async function rejectOwnPlace(db: Db, identity: RunIdentityContext, sent: boolean) {
-  await (sent && placedByCaller(identity) ? rejectSteeredIdentity(db, identity) : giveUpPlace(db, identity));
-}
-
 async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentInput, reservation: Record<string, unknown>) {
   await db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(
@@ -1354,7 +1350,8 @@ async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentIn
     const current = parseObject(reservations[input.commentId]);
     if (current.queueId !== reservation.queueId || current.messageDigest !== reservation.messageDigest ||
         current.commentUpdatedAt !== reservation.commentUpdatedAt || current.expectedTurnId !== reservation.expectedTurnId ||
-        current.targetRunId !== reservation.targetRunId) return;
+        // Fork: the next owner's reservation of the same message is its own.
+        current.targetRunId !== reservation.targetRunId || current.ownerId !== reservation.ownerId) return;
     delete reservations[input.commentId];
     await tx.update(agentWakeupRequests).set({ payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: new Date() })
       .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));

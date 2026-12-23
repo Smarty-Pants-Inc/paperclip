@@ -7,6 +7,7 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
+  nativeRunFinalizations,
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
@@ -542,9 +543,35 @@ export class PendingSteeredIdentityError extends HttpError {
   }
 }
 
+/**
+ * Fork: one reservation of a message's place, under one owner of the run. The same message can be reserved again, and keeps the id:
+ * `version` is the row's own, which every write to it changes.
+ */
+export type ReservedPlace = { version: string; owner: string };
+export const placeVersion = sql<string>`run_identity_contexts.xmin::text`;
+export const runOwner = sql<string>`concat_ws(':', ${nativeRunFinalizations.controllerBootId}, ${nativeRunFinalizations.controllerGeneration})`;
+
+/** The caller holds the locks of the task and the run: whether the place is still the one that was reserved, and the run still has its owner. */
+export async function isSamePlace(tx: Pick<Db, "select">, context: Pick<RunIdentityContext, "id" | "runId">, place: ReservedPlace): Promise<boolean> {
+  const [now] = await tx.select({ status: runIdentityContexts.status, version: placeVersion }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id)).for("update");
+  if (now?.status !== "pending" || now.version !== place.version) return false;
+  const [held] = await tx.select({ owner: runOwner }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, context.runId));
+  return (held?.owner ?? "") === place.owner;
+}
+
 /** Fork: the places that this process has just made. A place that was there before can belong to a message that is already on its way. */
-const placedHere = new WeakSet<RunIdentityContext>();
+const placedHere = new WeakMap<RunIdentityContext, ReservedPlace>();
 export const placedByCaller = (context: RunIdentityContext) => placedHere.has(context);
+/** Its run can have gone to the next owner meanwhile, which gave the message its place anew. */
+export async function isStillCallersPlace(tx: Pick<Db, "select">, context: RunIdentityContext): Promise<boolean> {
+  const place = placedHere.get(context);
+  return place !== undefined && isSamePlace(tx, context, place);
+}
+async function rememberPlace(tx: Pick<Db, "select">, context: RunIdentityContext) {
+  const [place] = await tx.select({ version: placeVersion, owner: runOwner }).from(runIdentityContexts)
+    .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, runIdentityContexts.runId)).where(eq(runIdentityContexts.id, context.id));
+  if (place) placedHere.set(context, place);
+}
 
 type IdentityTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReserveSteeredIdentityOptions = {
@@ -617,10 +644,10 @@ export async function reserveSteeredIdentityWithTaskLock(
       .set({ status: "pending" })
       .where(eq(runIdentityContexts.id, context.id));
     const again = { ...context, status: "pending" as const };
-    placedHere.add(again);
+    await rememberPlace(tx, again);
     return again;
   }
-  if (first) placedHere.add(context);
+  if (first) await rememberPlace(tx, context);
   return context;
 }
 

@@ -6,7 +6,8 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { decryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpointHeader } from "./native-runtime/native-runner-checkpoint.js";
 import { automaticSteeringSends } from "./native-runtime/native-steering-delivery.js";
-import { acceptSteeredIdentity, lockIdentityTask, onRecordAsSent, placedByCaller, rejectSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
+import { acceptSteeredIdentity, isSamePlace, isStillCallersPlace, lockIdentityTask, onRecordAsSent, placedByCaller, placeVersion, rejectSteeredIdentity, runOwner,
+  storedSteeringAcknowledgement, type ReservedPlace, type RunIdentityContext } from "./run-identity.js";
 
 /**
  * Fork: a steered message is confirmed by the process that sent it. When that process loses the run, nobody confirms the
@@ -88,18 +89,11 @@ async function journaledSteer(db: Db, { binding, messageId, provider }: OpenAcce
 }
 
 type OpenAcceptance = { binding: Binding; context: RunIdentityContext; messageId: string; provider: string | null; mark: LeftOpen };
-/**
- * One reservation of a message's place, under one owner of the run. The same message can be reserved again, and keeps the id: `version`
- * is the row's own, which every write to it changes.
- */
-export type LeftOpen = { id: string; version: string; owner: string };
-
-const version = sql<string>`run_identity_contexts.xmin::text`;
-const owner = sql<string>`concat_ws(':', ${nativeRunFinalizations.controllerBootId}, ${nativeRunFinalizations.controllerGeneration})`;
+export type LeftOpen = ReservedPlace & { id: string };
 
 /** The run's open acceptance; with `left`, only that one. */
 async function openAcceptance(db: Db, runId: string, left?: LeftOpen): Promise<OpenAcceptance | null> {
-  const [row] = await db.select({ context: runIdentityContexts, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, version, owner,
+  const [row] = await db.select({ context: runIdentityContexts, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, version: placeVersion, owner: runOwner,
     provider: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'` })
     .from(runIdentityContexts).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId),
       eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
@@ -122,9 +116,7 @@ async function settle(db: Db, { binding, context, mark }: OpenAcceptance, write:
     const [run] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.companyId, binding.companyId))).for("no key update");
     if (task?.run !== binding.runId || run?.status !== "running") return false;
-    const [now] = await tx.select({ status: runIdentityContexts.status, version }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id)).for("update");
-    const [held] = await tx.select({ owner }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, binding.runId));
-    if (now?.status !== "pending" || now.version !== mark.version || (held?.owner ?? "") !== mark.owner) return false;
+    if (!await isSamePlace(tx, context, mark)) return false;
     await write(tx);
     return true;
   });
@@ -235,7 +227,22 @@ export async function giveUpPlace(db: Db, context: RunIdentityContext): Promise<
     const commands = run.resultJson?.nativeSteeringCommands;
     if (Array.isArray(commands) && commands.some(command => command?.state === "pending" && command.reserved === true
       && command.input?.commentId === messageId)) return;
+    if (placedByCaller(context) && !await isStillCallersPlace(tx, context)) return;
     await rejectSteeredIdentity(tx, context);
+  });
+}
+
+/**
+ * A call's own send has failed for certain. It ends the reservation that this call made, and no other: the run can have gone to the next
+ * owner, which found the message unsent and sent it itself. Without a send, or when the message had its place before, the journal is asked.
+ */
+export async function rejectOwnPlace(db: Db, context: RunIdentityContext, sent: boolean): Promise<void> {
+  if (!sent || !placedByCaller(context)) return giveUpPlace(db, context);
+  await db.transaction(async tx => {
+    await lockIdentityTask(tx, context.companyId, context.runId);
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, context.runId),
+      eq(heartbeatRuns.companyId, context.companyId))).for("no key update");
+    if (await isStillCallersPlace(tx, context)) await rejectSteeredIdentity(tx, context);
   });
 }
 
