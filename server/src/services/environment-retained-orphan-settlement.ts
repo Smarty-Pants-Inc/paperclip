@@ -7,6 +7,7 @@ import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { hasDurableNativeHarnessStorage } from "./native-runtime/native-harness-backup-storage.js";
 import { brokenOffWithoutRecordSql } from "./native-runtime/broken-off-turn.fork.js";
 import { replacedSandboxUnsaved } from "./replaced-sandbox-cleanup.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
@@ -139,8 +140,10 @@ function localAlwaysHeldSql() {
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
 
-/** Fork: the sandbox still has the only copy of a turn that broke off. It stays until that is recorded, or can't be any more. */
+/** Fork: the sandbox still has the only copy of a turn that broke off. It stays until that is recorded, or can't be any more.
+ * Without an object store there is no record, so nothing waits for one. */
 function brokenOffTurnInSandboxSql() {
+  if (!hasDurableNativeHarnessStorage()) return sql`false`;
   return sql`exists (select 1 from heartbeat_runs broken where broken.id = ${environmentLeases.heartbeatRunId} and ${brokenOffWithoutRecordSql("broken")})`;
 }
 

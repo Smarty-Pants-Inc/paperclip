@@ -46,6 +46,9 @@ type InactiveSource = { root: string; manifestSha256: string; scopeDigest: strin
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
   eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.scopeDigest, binding.scopeDigest));
 
+/** Fork: whether this server keeps saves in an object store at all. */
+export const hasDurableNativeHarnessStorage = () => loadConfig().storageProvider === "s3";
+
 export function durableNativeHarnessStorage(): StorageService | null {
   if (loadConfig().storageProvider === "s3") return getStorageService();
   if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true") fail("durable_storage_required");

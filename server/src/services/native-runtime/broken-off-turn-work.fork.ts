@@ -3,24 +3,26 @@
 // It opens one stopped sandbox at a time, takes the record and stops it again. It never destroys one, never opens one that
 // somebody works in, and holds nobody up: it begins when the task has been quiet for a while.
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
-import { environmentLeases, environments, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { isPendingCleanupInFlight } from "../environment-cleanup-state.js";
 import { resolveEnvironmentExecutionTarget } from "../environment-execution-target.js";
 import type { EnvironmentRuntimeService } from "../environment-runtime.js";
+import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-marker.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { confirmSandboxRecoveryRestart, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, SANDBOX_ALLOCATION_HOLDER_STATUSES,
   settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
-import { BROKEN_OFF_KEY, brokenOffFailure, brokenOffWithoutRecordSql, markBrokenOff, markBrokenOffOwed, owesBrokenOffRecord, recordBrokenOffTurn, type NothingToTake } from "./broken-off-turn.fork.js";
-import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { BROKEN_OFF_KEY, brokenOffFailure, brokenOffWithoutRecordSql, markBrokenOffOwed, markNothingToTake, owesBrokenOffRecord, recordBrokenOffTurn, type NothingToTake } from "./broken-off-turn.fork.js";
+import { hasDurableNativeHarnessStorage } from "./native-harness-backup-storage.js";
 
-/** `quietMs`: so long after the turn broke off the pass begins. `rescueMs`: so long a rescue of its files that is still due goes first: it takes the record along. `claimMs`: so long a claim on a sandbox holds without a sign of life. A test can change these. */
-export const brokenOffTurnPass = { quietMs: 10 * 60_000, rescueMs: 60 * 60_000, busyMs: 5 * 60_000, claimMs: 15 * 60_000 };
+/** `quietMs`: so long after the turn broke off the pass begins. `rescueMs`: so long a rescue of its files that is still due goes first: it takes the record along. `ownSandboxMs`: so long the pass leaves a sandbox alone that the task's next start takes up again; the
+ * turn is safe in it, and a message that came while it is open could end up in another one. `claimMs`: so long a claim on a sandbox holds without a sign of life. A test can change these. */
+export const brokenOffTurnPass = { quietMs: 10 * 60_000, rescueMs: 60 * 60_000, ownSandboxMs: 12 * 24 * 60 * 60_000, ownSandboxLookMs: 6 * 60 * 60_000, busyMs: 5 * 60_000, claimMs: 15 * 60_000 };
 type Entry = { id: string; companyId: string; dueAt: number };
 type Lease = typeof environmentLeases.$inferSelect;
 
@@ -33,6 +35,16 @@ async function sandboxOf(db: Db, companyId: string, runId: string): Promise<Leas
   const [newest] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.provider, own.provider!),
     eq(environmentLeases.providerLeaseId, own.providerLeaseId!))).orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id)).limit(1);
   return newest!;
+}
+
+/** The task's next start would go on in this sandbox: it is one to be used again, for the folder the task has now, and the task has had no other since. */
+async function taskTakesUpAgain(db: Db, lease: Lease, issueId: string): Promise<boolean> {
+  if (!lease.leasePolicy.startsWith("reuse_") || reusableSandboxKeptAfterReplacement(lease)) return false;
+  const [task] = await db.select({ folder: issues.executionWorkspaceId }).from(issues).where(and(eq(issues.companyId, lease.companyId), eq(issues.id, issueId)));
+  if (!task || task.folder !== lease.executionWorkspaceId) return false;
+  const [other] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, issueId),
+    gt(environmentLeases.createdAt, lease.createdAt), isNotNull(environmentLeases.providerLeaseId), ne(environmentLeases.providerLeaseId, lease.providerLeaseId!))).limit(1);
+  return !other;
 }
 
 const stopState = (lease: Lease) => (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state;
@@ -52,12 +64,9 @@ async function whileOpen<T>(db: Db, runtime: EnvironmentRuntimeService, lease: L
     const [working] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, fresh.companyId),
       inArray(heartbeatRuns.status, ["queued", "running"]), or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId)))).limit(1);
     if (holder || working && fresh.leasePolicy.startsWith("reuse_")) return null;
-    const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
-    if (!pending) return null;
-    const [mine] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
-      pendingCleanupAttemptId: token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + brokenOffTurnPass.claimMs })}::jsonb` })
-      .where(eq(environmentLeases.id, fresh.id)).returning();
-    return mine ?? null;
+    // One write to the lease: a second one in the same transaction can wait for a writer that waits for this lease.
+    return prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh, { pendingCleanupAttemptId: token, pendingCleanupInFlight: true,
+      pendingCleanupLeaseExpiresAtMs: Date.now() + brokenOffTurnPass.claimMs });
   });
   if (!claimed) return null;
   const mine = and(eq(environmentLeases.id, claimed.id), eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${token}`);
@@ -93,11 +102,7 @@ async function whileOpen<T>(db: Db, runtime: EnvironmentRuntimeService, lease: L
 export async function takeBrokenOffTurn(db: Db, runtime: EnvironmentRuntimeService, input: { companyId: string; runId: string }): Promise<Date | null> {
   const { companyId, runId } = input, later = (ms: number) => new Date(Date.now() + ms);
   if (!await owesBrokenOffRecord(db, input)) return null;
-  const nothing = async (reason: NothingToTake) => {
-    await markBrokenOff(db, input, { schema: "paperclip.broken-off-turn-mark.v1", state: "nothing_to_take", reason, at: new Date().toISOString() });
-    logger.info({ runId, reason }, "nothing to record of a turn that broke off");
-    return null;
-  };
+  const nothing = async (reason: NothingToTake) => { await markNothingToTake(db, input, reason); return null; };
   const [run] = await db.select({ issueId: heartbeatRuns.nativeIssueId, finishedAt: heartbeatRuns.finishedAt, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   const lease = await sandboxOf(db, companyId, runId);
   if (!run?.issueId || !lease || stopState(lease) === "destroyed") return nothing("sandbox_gone");
@@ -110,13 +115,14 @@ export async function takeBrokenOffTurn(db: Db, runtime: EnvironmentRuntimeServi
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' not in ('complete', 'exhausted')`)).limit(1);
     if (rescue) return later(brokenOffTurnPass.busyMs);
   }
+  if (run.finishedAt!.getTime() + brokenOffTurnPass.ownSandboxMs > Date.now() && await taskTakesUpAgain(db, lease, run.issueId)) return later(brokenOffTurnPass.ownSandboxLookMs);
   // Its stop or its clean-up is still under way, or it is in use.
   if (lease.status !== "released" || stopState(lease) !== "stopped") return later(brokenOffTurnPass.busyMs);
   try {
     const done = await whileOpen(db, runtime, lease, run.issueId, open => recordBrokenOffTurn({ db, ...input, providerLeaseId: lease.providerLeaseId!, ...open }));
     if (!done) return later(brokenOffTurnPass.busyMs);
     if (done.value === "recorded" || done.value === "not_owed" || done.value === "no_store") return null;
-    return await nothing(done.value);
+    return null;
   } catch (error) {
     const [environment] = lease.environmentId ? await db.select().from(environments).where(eq(environments.id, lease.environmentId)) : [];
     const seen = environment ? await runtime.inspectRunLeaseAllocation({ environment: environment as unknown as Environment, lease: lease as EnvironmentLease }).catch(() => undefined) : undefined;
@@ -136,7 +142,7 @@ export function registerBrokenOffTurnWork(db: Db, coordinator: ReturnType<typeof
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as Scope,
     matches: (entry, scope) => !scope || entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
     async load(scope) {
-      if (!durableNativeHarnessStorage() || !await canRecover()) return [];
+      if (!hasDurableNativeHarnessStorage() || !await canRecover()) return [];
       const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, finishedAt: heartbeatRuns.finishedAt,
         nextAt: sql<string | null>`${heartbeatRuns.resultJson}#>>${`{${BROKEN_OFF_KEY},nextAt}`}` }).from(heartbeatRuns)
         .where(and(brokenOffWithoutRecordSql("heartbeat_runs"), scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined, scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined))

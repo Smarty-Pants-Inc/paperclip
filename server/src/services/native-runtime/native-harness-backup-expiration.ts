@@ -333,8 +333,8 @@ export function nativeHarnessBackupExpirationService(
         result.skipped.already_retired = (result.skipped.already_retired ?? 0) + 1;
         continue;
       }
-      // Fork: the only copy of a turn that broke off. It never becomes one too many.
-      if (candidate.status === BROKEN_OFF) continue;
+      // Fork: the only copy of a turn that broke off. It never becomes one too many while its run is there.
+      if (candidate.status === BROKEN_OFF && candidate.survivingRunId) continue;
       if (candidate.survivingRunId && !candidate.sessionId) continue;
       try {
         if (candidate.status === "pending" || candidate.status === "superseded") {

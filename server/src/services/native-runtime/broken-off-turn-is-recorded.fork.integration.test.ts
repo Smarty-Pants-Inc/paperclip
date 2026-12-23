@@ -9,16 +9,21 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, vi } from "vitest";
-import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { BROKEN_OFF_KEY, owesBrokenOffRecord, readBrokenOffTurn } from "./broken-off-turn.fork.js";
+import { BROKEN_OFF_KEY, brokenOffTurnLimit, owesBrokenOffRecord, readBrokenOffTurn } from "./broken-off-turn.fork.js";
+import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
 import { brokenOffTurnPass, takeBrokenOffTurn } from "./broken-off-turn-work.fork.js";
+import { releasableRetainedOrphanCondition, RETAINED_ORPHAN_RELEASED_REASON, settleRetainedOrphanSandbox } from "../environment-retained-orphan-settlement.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { nativeHarnessBackupExpirationService } from "./native-harness-backup-expiration.js";
+import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { LAST_SAVED_TURN_KEY } from "./last-saved-turn-pin.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 
@@ -36,7 +41,8 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   async function onTask(body: () => Promise<void>) {
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
-    Object.assign(brokenOffTurnPass, { quietMs: 0, rescueMs: 0, busyMs: 1_000 });
+    Object.assign(brokenOffTurnPass, { quietMs: 0, rescueMs: 0, busyMs: 1_000, ownSandboxMs: 12 * 24 * 60 * 60_000 });
+    Object.assign(brokenOffTurnLimit, { maxBytes: 4 * 1024 ** 3 });
     resetBacklogContinuationPacingForTests(t.db);
     try { await body(); }
     finally {
@@ -164,6 +170,9 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   const owed = (runId: string) => owesBrokenOffRecord(t.db, { companyId: t.companyId, runId });
   const take = (runId: string) => takeBrokenOffTurn(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }), { companyId: t.companyId, runId });
 
+  /** The turn is nearly as old as the provider keeps its disk: from then on its sandbox is opened even if the task still uses it. */
+  const inItsLastDays = () => { brokenOffTurnPass.ownSandboxMs = 0; };
+
   /** A stopped and saved turn, in the sandbox that the task goes on using. Nothing else starts in the task meanwhile. */
   async function stoppedTurn() {
     const turn = await inItsTurn();
@@ -230,6 +239,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       expect(await ofRun(cut.id)).toEqual([]);
       expect([...t.boxes.values()], "the sandbox is still there").toContain(box);
       t.provider.refuse = () => false;
+      inItsLastDays();
       const [run] = (await t.runs()).filter(row => row.id === cut.id);
       await t.db.update(heartbeatRuns).set({ resultJson: { ...run!.resultJson, [BROKEN_OFF_KEY]: { ...run!.resultJson![BROKEN_OFF_KEY] as object, nextAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, cut.id));
       await serverWorks(async () => (await ofRun(cut.id)).length > 0, 90_000);
@@ -270,6 +280,109 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
     });
   }, 420_000);
 
+  /** Every call to the provider that opens, stops or removes a sandbox from here on. */
+  function touched() {
+    const calls: string[] = [], manager = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: any) => Promise<unknown> }, { call } = manager;
+    manager.call = (plugin, method, params) => {
+      if (["environmentResumeLease", "environmentStopLease", "environmentDestroyLease"].includes(method)) calls.push(method);
+      return call(plugin, method, params);
+    };
+    return calls;
+  }
+
+  boxIt("leaves the sandbox alone that the task goes on in: a message a moment later finds it as it was", async () => {
+    await onTask(async () => {
+      const { first, cut } = await stoppedTurn(), undo = await brokeOff(cut.id), calls = touched();
+      expect(await owed(cut.id)).toBe(true);
+      const next = await take(cut.id);
+      expect(next!.getTime() - Date.now(), "it looks again in hours, not minutes").toBeGreaterThan(60 * 60_000);
+      expect(calls).toEqual([]);
+      expect(await mark(cut.id)).toBeUndefined();
+      await undo();
+      await t.say(NEXT);
+      const last = (await t.drain()).at(-1)!;
+      expect(last.status, await seen()).toBe("succeeded");
+      expect(last.nativeSessionId).toBe(first.nativeSessionId);
+      expect([...t.boxes.keys()]).toHaveLength(1);
+      expect((await t.turns()).at(-1)!.before, "it knows the turn that was cut").toBe(2);
+    });
+  }, 420_000);
+
+  boxIt("is recorded although a new conversation went on in the same sandbox", async () => {
+    await onTask(async () => {
+      const { first, cut } = await stoppedTurn(), live = (await t.histories())[0]!;
+      await t.say(NEXT, { forceFreshSession: true });
+      const last = (await t.drain()).at(-1)!;
+      expect(last.status, await seen()).toBe("succeeded");
+      expect(last.nativeSessionId, "another conversation").not.toBe(first.nativeSessionId);
+      expect([...t.boxes.keys()], "in the same sandbox").toHaveLength(1);
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      // The server stops a sandbox that was left running for the next turn, once that time is over: a day at the most.
+      expect((await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 25 * 60 * 60_000))).stopping).toBe(1);
+      await brokeOff(cut.id);
+      expect(await owed(cut.id), "the save of another conversation doesn't hold it").toBe(true);
+      inItsLastDays();
+      await serverWorks(async () => (await ofRun(cut.id)).length > 0, 90_000);
+      await expectRecord(first, cut.id, live);
+    });
+  }, 420_000);
+
+  boxIt("is not fetched when it is too large, and not tried again", async () => {
+    await onTask(async () => {
+      const { cut, box } = await inItsTurn();
+      await end("a newer commit overtakes its review", cut.id, box);
+      brokenOffTurnLimit.maxBytes = 1_000;
+      const before = t.transfers.length;
+      await serverWorks(async () => (await mark(cut.id)) !== undefined, 90_000);
+      expect(await mark(cut.id), await seen()).toMatchObject({ state: "nothing_to_take", reason: "too_large" });
+      expect(t.transfers.slice(before).filter(transfer => transfer.direction === "out" && /sessions\/|checkpoint/u.test(transfer.from)), "nothing of it was fetched").toEqual([]);
+      expect(await ofRun(cut.id)).toEqual([]);
+      const calls = touched();
+      expect(await take(cut.id)).toBeNull();
+      expect(calls).toEqual([]);
+    });
+  }, 420_000);
+
+  boxIt("keeps its sandbox from removal while a record is owed, and not a moment longer", async () => {
+    await onTask(async () => {
+      const { cut } = await stoppedTurn();
+      // The task has moved to another folder. From then on nothing goes on in this sandbox, and the server may remove it.
+      const [{ id: _old, ...folder }] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, t.issueId)) as [typeof executionWorkspaces.$inferSelect];
+      const [other] = await t.db.insert(executionWorkspaces).values({ ...folder, name: "Another folder", metadata: {} }).returning();
+      await t.db.update(issues).set({ executionWorkspaceId: other!.id }).where(eq(issues.id, t.issueId));
+      const removable = () => t.db.select({ recordId: environmentLeases.id, companyId: environmentLeases.companyId, runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
+        .where(and(eq(environmentLeases.issueId, t.issueId), releasableRetainedOrphanCondition()));
+      const [listed] = await removable();
+      expect(listed, await seen()).toMatchObject({ runId: cut.id });
+      await brokeOff(cut.id);
+      expect(await removable(), "its turn is in no save").toEqual([]);
+      // A server without an object store records nothing, so it keeps nothing for it.
+      vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+      try { expect(await removable()).toHaveLength(1); } finally { vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3"); }
+      expect(await removable()).toEqual([]);
+      const remove = () => settleRetainedOrphanSandbox(t.db, listed as never, { now: new Date(), proof: { reason: "test" } as never });
+      expect(await remove()).toEqual({ settled: false, reason: "broken_off_turn_not_recorded" });
+      // Nothing could be taken: then nothing is owed.
+      const result = async (value: unknown) => { await t.db.update(heartbeatRuns).set({ resultJson: value as never }).where(eq(heartbeatRuns.id, cut.id)); };
+      const before = (await t.runs()).find(run => run.id === cut.id)!.resultJson;
+      await result({ ...before, [BROKEN_OFF_KEY]: { state: "nothing_to_take", reason: "no_conversation" } });
+      expect(await removable()).toHaveLength(1);
+      // A turn older than the provider keeps its disk is owed no more either.
+      await result(before);
+      const { finishedAt } = (await t.runs()).find(run => run.id === cut.id)!;
+      await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 15 * 24 * 60 * 60_000) }).where(eq(heartbeatRuns.id, cut.id));
+      expect(await owed(cut.id)).toBe(false);
+      await t.db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, cut.id));
+      expect(await removable()).toEqual([]);
+      expect(await take(cut.id)).toBeNull();
+      expect((await ofRun(cut.id)).map(row => row.status), await seen()).toEqual([RECORD]);
+      expect(await removable(), "now it is recorded").toHaveLength(1);
+      expect(await remove(), "and handed to its removal").toMatchObject({ settled: true });
+      const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, listed!.recordId));
+      expect(lease).toMatchObject({ status: "pending_cleanup", failureReason: RETAINED_ORPHAN_RELEASED_REASON });
+    });
+  }, 420_000);
+
   boxIt("leaves a sandbox alone while somebody works in it", async () => {
     await onTask(async () => {
       const { cut, box } = await stoppedTurn();
@@ -277,15 +390,11 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       void t.say(NEXT).catch(() => undefined);
       await expect.poll(() => t.heard(NEXT), { timeout: 60_000 }).toBe(1);
       await brokeOff(cut.id);
+      inItsLastDays();
       expect(await owed(cut.id), await seen()).toBe(true);
-      let opened = 0;
-      const manager = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: any) => Promise<unknown> }, { call } = manager;
-      manager.call = (plugin, method, params) => {
-        if (["environmentResumeLease", "environmentStopLease", "environmentDestroyLease"].includes(method)) opened++;
-        return call(plugin, method, params);
-      };
+      const calls = touched();
       expect(await take(cut.id), "it looks again later").toBeInstanceOf(Date);
-      expect(opened, "it is neither opened nor stopped").toBe(0);
+      expect(calls, "it is neither opened nor stopped").toEqual([]);
       expect(box.runners(), "its Runner goes on").toBe(1);
       expect(await ofRun(cut.id)).toEqual([]);
     });
@@ -294,6 +403,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   boxIt("holds nobody up: a message goes on in the same conversation while the sandbox is open for the record", async () => {
     await onTask(async () => {
       const { first, cut } = await stoppedTurn(), undo = await brokeOff(cut.id);
+      inItsLastDays();
       let letGo!: () => void, reached = false;
       const gate = new Promise<void>(resolve => { letGo = resolve; });
       t.provider.refuse = async ({ direction, from }) => {
@@ -346,6 +456,13 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
         expect(await readBrokenOffTurn(t.db, { companyId: randomUUID(), runId: cut.id, target: join(target, "r") })).toBeNull();
         expect(await readdir(target)).toEqual([]);
       } finally { await rm(target, { recursive: true, force: true }); }
+      // The report of what is no longer needed leaves the record out for as long as its run is there.
+      const [record] = await ofRun(cut.id), mine = eq(nativeHarnessBackups.id, record!.id);
+      await t.db.update(nativeHarnessBackups).set({ createdAt: new Date(0), updatedAt: new Date(0) }).where(mine);
+      const report = async () => (await nativeHarnessBackupExpirationService(t.db, { storage: durableNativeHarnessStorage()!, duty: "backups" }).tickCheckpoints({ dryRun: true })).candidates;
+      const kept = await report();
+      await t.db.update(nativeHarnessBackups).set({ runId: randomUUID() }).where(mine);
+      expect(await report() - kept, "its company and its run are gone").toBe(1);
     });
   }, 420_000);
 

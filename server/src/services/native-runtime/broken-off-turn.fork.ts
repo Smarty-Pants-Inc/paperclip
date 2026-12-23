@@ -11,9 +11,10 @@ import { pipeline } from "node:stream/promises";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { logger } from "../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
-import { restoreNativeHarnessArchive } from "./native-harness-backup-archive.js";
+import { MAX_NATIVE_HARNESS_BYTES, MAX_NATIVE_HARNESS_ENTRIES, restoreNativeHarnessArchive } from "./native-harness-backup-archive.js";
 import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, receiveObject, reference, unwrapNativeHarnessObjectKey } from "./native-harness-object.js";
 import { LAST_SAVED_TURN_KEY } from "./last-saved-turn-pin.fork.js";
 import { nativeSessionScopeDigest, syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
@@ -25,7 +26,9 @@ export const BROKEN_OFF = "broken_off";
 export const BROKEN_OFF_KEY = "brokenOffTurn";
 /** The provider keeps the disk of a stopped sandbox for 14 days. */
 export const BROKEN_OFF_KEPT_DAYS = 14;
-export type NothingToTake = "sandbox_gone" | "no_conversation" | "conversation_went_on" | "too_late";
+export type NothingToTake = "sandbox_gone" | "no_conversation" | "conversation_went_on" | "too_large";
+/** What the store takes in one piece. A session folder beyond that is not fetched at all, and not tried again. A test can change these. */
+export const brokenOffTurnLimit = { maxBytes: MAX_NATIVE_HARNESS_BYTES, maxFiles: MAX_NATIVE_HARNESS_ENTRIES - 100 };
 export type BrokenOffMark = { schema: "paperclip.broken-off-turn-mark.v1"; at: string }
   & ({ state: "owed"; tries: number; nextAt: string; reason: string } | { state: "nothing_to_take"; reason: NothingToTake });
 
@@ -50,6 +53,7 @@ export function brokenOffWithoutRecordSql(run: string): SQL {
       where later.company_id = ${r}.company_id and later.issue_id = ${r}.native_issue_id and later.status in ('current', 'superseded')
         and after.native_session_id = ${r}.native_session_id and after.created_at > ${r}.created_at
         and not exists (select 1 from heartbeat_runs back where back.company_id = ${r}.company_id and back.native_issue_id = ${r}.native_issue_id
+          and back.created_at > ${r}.created_at and back.created_at <= after.created_at
           and back.runner_profile_json#>${`{${LAST_SAVED_TURN_KEY},missingRunIds}`} @> to_jsonb(array[${r}.id::text]))))`;
 }
 
@@ -65,10 +69,18 @@ export async function markBrokenOff(db: Db, input: { companyId: string; runId: s
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
 }
 
+/** Written once, with its reason. It is not looked for again, and its sandbox is not kept for it. */
+export async function markNothingToTake(db: Db, input: { companyId: string; runId: string }, reason: NothingToTake) {
+  await markBrokenOff(db, input, { schema: "paperclip.broken-off-turn-mark.v1", state: "nothing_to_take", reason, at: new Date().toISOString() });
+  logger.info({ runId: input.runId, reason }, "nothing to record of a turn that broke off");
+}
+
 const RUNNER_ROOT = [".paperclip-runtime", "paperclip-runner", "sessions"];
 /** The session folder of the turn, where its Runner left it or where a start that went back behind it put it. */
 const FIND = 'cd "$1" 2>/dev/null || exit 0; for folder in "$2" "$2".crashed-before-*; do state="$folder/runner/runner-state.json"; '
-  + 'if test -d "$folder" && test ! -L "$folder" && test -f "$state" && test ! -L "$state"; then printf "%s " "$folder"; base64 < "$state" | tr -d "\\n"; echo; fi; done';
+  + 'if test -d "$folder" && test ! -L "$folder" && test -f "$state" && test ! -L "$state"; then printf "%s " "$folder"; '
+  // Its size without the home, in KB, and how many files. A sandbox that can't say it leaves that to the store.
+  + 'printf "%s %s " "$(du -sk --exclude=pi-home "$folder/runner" 2>/dev/null | cut -f1 | grep -E "^[0-9]+$" || echo 0)" "$(find "$folder/runner" -name pi-home -prune -o -print 2>/dev/null | wc -l | tr -d "[:space:]")"; base64 < "$state" | tr -d "\\n"; echo; fi; done';
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 async function fileSum(path: string) {
@@ -97,18 +109,24 @@ export async function recordBrokenOffTurn(input: { db: Db; companyId: string; ru
     const seen = await runner.execute({ command: "sh", args: ["-c", FIND, "paperclip-broken-off-turn", sessions, session], bypassSession: true, timeoutMs: 30_000 });
     if (seen.exitCode !== 0 || seen.timedOut) throw new Error("broken_off_turn_unreadable");
     return seen.stdout.split("\n").filter(Boolean).map(line => {
-      const at = line.indexOf(" "), bytes = Buffer.from(line.slice(at + 1), "base64");
+      const [folder = "", kilobytes = "0", files = "0", encoded = ""] = line.split(" "), bytes = Buffer.from(encoded, "base64");
       let state: Record<string, unknown> = {};
       try { state = JSON.parse(bytes.toString("utf8")) ?? {}; } catch { /* Cut off in the middle of a write: it names nobody. */ }
-      return { folder: line.slice(0, at), sum: sha256(bytes), state };
+      return { folder, bytes: Number(kilobytes) * 1024, files: Number(files), sum: sha256(bytes), state };
     });
   };
   const folders = await look();
   // More than one can name the run: a Runner that was still ending can leave an empty twin where its folder was.
   const named = folders.filter(({ state }) => state.runId === run.id && state.normalizedSessionId === run.nativeSessionId);
-  if (!named.length) return folders.length ? "conversation_went_on" : "no_conversation";
+  if (!named.length) return nothing(folders.length ? "conversation_went_on" : "no_conversation");
+  if (named.some(({ bytes, files }) => bytes > brokenOffTurnLimit.maxBytes || files > brokenOffTurnLimit.maxFiles)) return nothing("too_large");
   for (const found of named) if (await take(found)) return "recorded";
-  return "no_conversation";
+  return nothing("no_conversation");
+
+  async function nothing(reason: NothingToTake) {
+    await markNothingToTake(db, input, reason);
+    return reason;
+  }
 
   async function take(found: (typeof folders)[number]): Promise<boolean> {
     if (!storage || !run) return false;
