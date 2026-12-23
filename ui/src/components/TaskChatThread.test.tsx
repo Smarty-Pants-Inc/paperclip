@@ -7915,8 +7915,9 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
   it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
     const { run, prompt, receipt, props } = exchange();
     render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
-    // Fork: only the dock says Working. An empty turn has no second identity or activity placeholder.
-    expect(container.querySelector('[data-testid="task-chat-status-line"] .task-chat-status-label')?.textContent).toBe("Working");
+    // Fork: a receipt precedes actual work. Only the dock reports the transition.
+    const dockLabel = () => container.querySelector('[data-testid="task-chat-status-line"] .task-chat-status-label')?.textContent;
+    expect(dockLabel()).toBe("Starting");
     expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-runner-turn"] [data-testid="task-chat-runner-identity-row"]')).toBeNull();
@@ -7925,6 +7926,8 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     const progress = assistantEntry(run.startedAt, "Inspecting storage.", "progress");
     nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
     render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
+    expect(dockLabel()).toBe("Working");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
     const activity = Array.from(container.querySelectorAll('[data-conversation-text="progress"]'))
       .find(element => element.textContent === progress.text);
     expect(activity?.className).toContain("px-1");
