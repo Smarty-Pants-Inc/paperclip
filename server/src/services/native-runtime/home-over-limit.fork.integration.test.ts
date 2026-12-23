@@ -157,11 +157,11 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     await turn("Please go on.");
     await sameConversation();
     expect(await missing("agent/settings.json", "web/src/a.ts", "notes/a.md")).toEqual([]);
-    expect(await heard("Please go on.")).toMatch(/You are in a new sandbox, and these did not come along. The old sandbox is kept, stopped, until \w+ \d+:/);
+    expect(await heard("Please go on.")).toMatch(/You are in a new sandbox, and these did not come along. The old sandbox should still be there, stopped, until \w+ \d+:/);
     expect(await heard("Please go on.")).toContain("- `~/reports/Jane Doe.pdf` (only copy)");
     await turn("And one more.");
     expect(await heard("And one more.")).not.toContain(HOME);
-    expect(await told(), "one line, without a name").toEqual([expect.stringMatching(/so one part of it did not come along. The old sandbox is kept until \w+ \d+\. Ask the agent/)]);
+    expect(await told(), "one line, without a name").toEqual([expect.stringMatching(/so one part of it did not come along. The old sandbox should still be there until \w+ \d+\. Ask the agent/)]);
 
     await settleOrphans();
     expect([existsSync(join(home, "reports/Jane Doe.pdf")), existsSync(join(home, "web/node_modules/one/index.js"))]).toEqual([true, true]);
