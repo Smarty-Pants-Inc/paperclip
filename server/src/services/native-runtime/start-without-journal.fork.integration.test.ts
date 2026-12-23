@@ -7,12 +7,13 @@ import { once } from "node:events";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { runnerGotNoOrder } from "./runner-orders.fork.js";
 
 const WORDS = "Check April too.", NEXT = "Check May as well.";
@@ -81,15 +82,27 @@ describeEmbeddedPostgres("a start whose Runner never got an order", () => {
 
   boxIt.each(["the server's next start", "a message", "a message that came while it was still running"])("costs no conversation: %s goes on with it", async next => {
     const { first, fallen } = await lostStart(next.includes("while") ? () => t.say(NEXT) : undefined);
-    // Without a journal the Runner's own events still count: one of them, and this start may have done some work.
+    // Without a journal the Runner's own reports still count, of whatever kind, and so does a call of the adapter: with one
+    // of them this start may have done some work. What the server wrote down about the launch is no report.
     const source = { companyId: t.companyId, runId: fallen.id }, undo = new Error("undo");
+    const written = await t.db.select({ type: heartbeatRunEvents.eventType, source: heartbeatRunEvents.sourceEventId }).from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, fallen.id));
+    expect(written.map(event => event.type)).toContain(PROCESS_IDENTITY_RECORDED);
+    expect(written.filter(event => event.source)).toEqual([]);
     expect(await runnerGotNoOrder(t.db, source)).toBe(true);
-    await expect(t.db.transaction(async tx => {
-      const db = tx as unknown as typeof t.db;
-      await appendHeartbeatRunEvent(db, { ...source, agentId: t.agentId, eventType: "session.resumed", stream: "system", level: "info" });
-      expect(await runnerGotNoOrder(db, source)).toBe(false);
-      throw undo;
-    })).rejects.toBe(undo);
+    const report = (eventType: string) => ({ eventType, nativeSource: { sourceInstanceId: "runner", sourceEventId: `runner:${eventType}`,
+      sourceSeq: 1, protocolSchemaVersion: 1, canonicalPayload: { eventType } } });
+    const noOrder: Record<string, boolean> = {};
+    for (const event of [{ eventType: PROCESS_START_REQUESTED }, { eventType: "session.resumed" }, { eventType: "adapter.invoke" },
+      report("usage.reported"), report("runner.ready")]) {
+      await expect(t.db.transaction(async tx => {
+        const db = tx as unknown as typeof t.db;
+        await appendHeartbeatRunEvent(db, { ...source, agentId: t.agentId, stream: "system", level: "info", ...event });
+        noOrder[event.eventType] = await runnerGotNoOrder(db, source);
+        throw undo;
+      })).rejects.toBe(undo);
+    }
+    expect(noOrder).toEqual({ [PROCESS_START_REQUESTED]: true, "session.resumed": false, "adapter.invoke": false, "usage.reported": false, "runner.ready": false });
     if (next === "a message") await t.say(NEXT);
     await expect.poll(async () => (await pass(20)).at(-1)!, { timeout: 90_000 }).toMatchObject({ status: "succeeded" });
     const last = (await t.runs()).at(-1)!, [opened] = await t.opens();
