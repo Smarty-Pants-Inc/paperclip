@@ -633,6 +633,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
     },
 
+    async isHeldAfterRefusedReview(input) {
+      const { heldAfterRefusedReview } = await import("../../../services/native-runtime/model-after-refusal.fork.js");
+      return heldAfterRefusedReview(tx as unknown as Db, input);
+    },
+
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
       const [row] = await tx.select({ key: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, candidate.id)));
