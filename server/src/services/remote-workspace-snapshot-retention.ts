@@ -323,7 +323,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
   const { mode = "off", excludedCompanyIds = [] } = options;
   // An unfinished save that names a base is a later build's. This build can't finish it, and its upload can hold the only
-  // copy of a file, so the cleanup never looks at it, whatever became of its operation.
+  // copy of a file, so it is never selected for deletion, whatever became of its operation.
   const allowed = and(excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined,
     or(isNull(snapshot.baseSnapshotId), notInArray(snapshot.status, ["pending", "uploaded"])));
   const dryRun = mode === "dry-run";

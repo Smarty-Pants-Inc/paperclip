@@ -595,11 +595,12 @@ full disk keep their own names.
 **This build does not finish a save of a later build.** After a step back, a run can
 have an unfinished save, pending or uploaded, whose row names a base. This build
 leaves that row and any upload of it as they are, and it keeps the base. The
-reconciler does not close the row. The cleanup never looks at it, also when a newer
-save of the run has retired its operation. The run's next try saves the whole folder
-in a row of its own, with the next generation. If that gives exactly the current save
-again (the same list, archive hash and size), the current save stays, as for every
-run. A later try finds the newest row. What remains:
+reconciler does not close the row. The cleanup never selects it for deletion, also
+when a newer save of the run has retired its operation. The run's next try saves the
+whole folder in a row of its own, with the next generation. If that gives exactly the
+current save again (the same list, archive hash and size), and the store still has
+that save's object at its recorded size, the current save stays, as for every run. A
+later try finds the newest row. What remains:
 
 - If the sandbox is gone too, this build cannot save that run. An upload that was
   completed is still in the store.
@@ -640,8 +641,8 @@ the check, but a crash can leave it behind.
 before it looks for a replacement: at the claim, before the deletion and in a dry
 run. Cleanup cannot verify a save that needs a base yet. It neither deletes a
 published one nor accepts it as a replacement, so that save stays in the store, and
-its base with it. An unfinished one stays too, because cleanup never looks at a
-pending or uploaded save that names a base. A build that writes such saves needs a
+its base with it. An unfinished one stays too: cleanup never selects a pending or
+uploaded save that names a base for deletion. A build that writes such saves needs a
 cleanup that can end them.
 
 The restore runs without a row lock so a new save can publish while it runs.
