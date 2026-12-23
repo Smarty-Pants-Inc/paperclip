@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-o
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
+import { REFUSED_INPUT_ERRORS } from "../setup-wait.fork.js";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
@@ -74,7 +75,7 @@ function toValidDate(value: unknown): Date | null {
  * Fork: a continuation whose run failed in setup, before any provider work,
  * says nothing about the task: a shortage of machines fails every try. It
  * counts only once it is a day old, so a setup that stays broken still reaches
- * a person.
+ * a person. Input that the server refuses to send counts at once: no later try can send it.
  */
 export async function consecutiveFreshContinuationCount(
   db: Db,
@@ -134,7 +135,8 @@ export async function consecutiveFreshContinuationCount(
     sql`not ((${recordedAtSql})::timestamptz > ${new Date(now.getTime() - UNSTARTED_CONTINUATION_PATIENCE_MS).toISOString()}::timestamptz
       and exists (select 1 from ${heartbeatRuns} unstarted where unstarted.company_id = ${companyId}
         and unstarted.id = ${textAsUuid(sql`${issueRecoveryActions.evidence}->>'continuationRunId'`)}
-        and unstarted.status = 'failed' and ${setupFailureBeforeProviderWorkSql("unstarted")}))`,
+        and unstarted.status = 'failed' and ${setupFailureBeforeProviderWorkSql("unstarted")}
+        and coalesce(unstarted.error, '') not in (${sql.join(REFUSED_INPUT_ERRORS.map(code => sql`${code}`), sql`, `)})))`,
   )).limit(limit);
   return rows.length;
 }
