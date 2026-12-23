@@ -267,6 +267,7 @@ import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
 import { hasStoppedCommentDraft } from "@/lib/composer-draft";
+import { keptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -1381,6 +1382,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [queuedEdit, setQueuedEdit] = useState<{
     commentId: string;
     body: string;
+    original?: string;
     revision: string;
     stale?: boolean;
   } | null>(null);
@@ -1399,6 +1401,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [queuedMessageQueue],
   );
+
+  // Fork: an edit that was open when the page was reloaded or left opens again with its text.
+  const keptEditAsked = useRef(false);
+  useEffect(() => {
+    if (keptEditAsked.current || queuedEdit || !draftKey || !onEditQueuedComment) return;
+    const kept = keptQueuedEdit(draftKey, queuedMessageQueue, (id) => commentsById.get(id));
+    if (kept === undefined) return;
+    keptEditAsked.current = true;
+    if (kept) setQueuedEdit(kept);
+  }, [queuedEdit, draftKey, onEditQueuedComment, queuedMessageQueue, commentsById]);
 
   const saveQueuedEdit = useCallback(
     async (commentId: string, body: string) => {
