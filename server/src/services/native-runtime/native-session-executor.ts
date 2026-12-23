@@ -26261,7 +26261,8 @@ async function createRunnerdBackendWithinSessionClaim(
 
   /**
    * Fork: this sandbox stopped in the middle of the last turn, and this run goes on from a save (crashedTurn). Everything its
-   * Runner left is moved as it is, never read and never deleted, so that the save goes beside it. Once for each run: the folder
+   * Runner left is moved as it is, never read and never deleted, so that the save goes beside it. From then on that folder,
+   * `<session>.crashed-before-<run>`, holds the ONLY copy of the turn that was cut. Whoever clears this sandbox loses it. Once for each run: the folder
    * it was moved to says that it was done, and is made empty when an earlier try has moved everything. A later start of this run finds its own Runner's files here, and a provider can run
    * a command a second time after a crash. Neither moves anything.
    */
