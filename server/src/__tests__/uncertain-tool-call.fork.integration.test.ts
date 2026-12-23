@@ -9,7 +9,9 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { credentialDestinations } from "../services/connection-credential-destination.js";
+import { unresolvedRecoveryToolInvocation } from "../services/recovery-effect-receipts.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const FENCED = "recovery_effect_outcome_unresolved";
@@ -304,6 +306,33 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
     await expect(next.call("earlier")).rejects.toMatchObject(fenced);
     await change("user", new Date(finishedAt.getTime() + 2_000));
     await expect(next.call("earlier")).resolves.toMatchObject({ status: "completed" });
+  });
+
+  it("asks once when a person last acted, however many earlier calls are open", async () => {
+    const { companyId, agentId, issueId, connection, run, change } = await task();
+    let previous: string | null = null, toolName = "";
+    const ids: string[] = [];
+    for (let index = 0; index < 20; index += 1) {
+      const earlier = await run(previous);
+      ({ id: previous, toolName } = earlier);
+      const [row] = await db.insert(toolInvocations).values({ companyId, agentId, issueId, runId: earlier.id, connectionId: connection.id, toolName,
+        riskLevel: "write", status: "timed_out", startedAt: new Date(Date.now() - 60_000 + index) }).returning();
+      ids.push(row!.id);
+      await earlier.fail(new Date(Date.now() - 30_000 + index * 1_000));
+    }
+    const next = await run(previous), recorder = recordingDb(db);
+    const ask = async () => {
+      recorder.statements.length = 0;
+      const id = await unresolvedRecoveryToolInvocation(recorder.db, { companyId, issueId, runId: next.id, connectionId: connection.id, toolName, risk: "write" });
+      return { id, acts: recorder.statements.filter(statement => /from "activity_log"/.test(statement)).length, statements: recorder.statements.length };
+    };
+    const [end] = await db.select({ at: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, previous!));
+    expect(await ask()).toEqual({ id: ids.at(-1), acts: 1, statements: 5 });
+    // After all of them but the last one.
+    await change("user", new Date(end!.at!.getTime() - 500));
+    expect(await ask()).toEqual({ id: ids.at(-1), acts: 1, statements: 5 });
+    await change("user", new Date(end!.at!.getTime() + 500));
+    expect(await ask()).toEqual({ id: null, acts: 1, statements: 5 });
   });
 
   it("never holds back a save into a connection we marked as repeatable, the same words included", async () => {

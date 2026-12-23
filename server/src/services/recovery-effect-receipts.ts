@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
+import { and, desc, eq, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolCallEvents, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
@@ -42,18 +42,18 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
       action: RUNNER_API_RELEASED_ACTION, entityType: "heartbeat_run", entityId: source.id, details: { callKey } });
     if (!marks.length || marks.some(mark => mark.action === RUNNER_API_RELEASED_ACTION)) return "rejected";
   }
-  return await personActedOnTaskAfter(db, input, source.finishedAt) ? "superseded" : "fenced";
+  const act = await newestPersonActOnTask(db, input);
+  return act && act > source.finishedAt ? "superseded" : "fenced";
 }
 
-/** A person who comments on or changes the task after a run ended has taken over what that run left open. */
-async function personActedOnTaskAfter(db: Db, input: { companyId: string; issueId: string }, end: Date): Promise<boolean> {
-  const [human] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+/** When a person last commented on or changed the task. One who did so after a run ended has taken over what that run left open. */
+async function newestPersonActOnTask(db: Db, input: { companyId: string; issueId: string }): Promise<Date | null> {
+  const [human] = await db.select({ at: activityLog.createdAt }).from(activityLog).where(and(
     eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
     eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"),
     inArray(activityLog.action, ["issue.updated", "issue.comment_added"]),
-    gt(activityLog.createdAt, end),
-  )).limit(1);
-  return Boolean(human);
+  )).orderBy(desc(activityLog.createdAt)).limit(1);
+  return human?.at ?? null;
 }
 
 // Keep this equal to GITHUB_DURABLE_PUBLICATION_TOOLS plus the repeatable begin_review preflight.
@@ -124,14 +124,15 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
     execution: sql<unknown>`${toolCallEvents.metadata}->'execution'` }).from(toolCallEvents).where(and(
     eq(toolCallEvents.companyId, input.companyId), eq(toolCallEvents.eventType, "call_failed"),
     inArray(toolCallEvents.invocationId, open.map(prior => prior.id))));
-  for (const prior of open) {
+  const uncertain = open.filter(prior => {
     // A row can hold several attempts: each of them must prove it.
     const attempts = failures.filter(failure => failure.invocationId === prior.id);
-    if (attempts.length && attempts.every(attempt => certainlyNotDone(attempt.sent, attempt.execution))) continue;
-    if (prior.finishedAt && await personActedOnTaskAfter(db, input, prior.finishedAt)) continue;
-    return prior.id;
-  }
-  return null;
+    return !attempts.length || !attempts.every(attempt => certainlyNotDone(attempt.sent, attempt.execution));
+  });
+  if (!uncertain.length) return null;
+  // Asked once for all of them, however many there are.
+  const act = await newestPersonActOnTask(db, input);
+  return uncertain.find(prior => !prior.finishedAt || !act || act <= prior.finishedAt)?.id ?? null;
 }
 
 /** Keep the mutation fence across provider/session replacement. Read operations
