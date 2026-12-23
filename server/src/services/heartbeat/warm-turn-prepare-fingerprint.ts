@@ -225,6 +225,15 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       ? sql`(SELECT coalesce(status, '') || ':' || coalesce(driver, '') || ':' || md5(coalesce(config::text, '') || ':' || coalesce(env_vars::text, '') || ':' || coalesce(metadata::text, '')) FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
       : sql`''::text`;
     const bindingAppliesToAgent = sql`(target_type != 'agent' OR target_id = ${params.agentId}::text)`;
+    // A mark changes neither the secret nor its binding. Include the affected policy rows
+    // even on a watermark hit, so the next turn cannot reuse a value approved before the mark.
+    const markedPolicyBindings = sql`(
+      SELECT coalesce(string_agg(b.id::text, ',' ORDER BY b.id), '')
+      FROM company_secret_policy_bindings b
+      JOIN company_secret_binding_approval_requirements m
+        ON m.company_id = b.company_id AND m.secret_id = b.secret_id
+      WHERE b.company_id = ${params.companyId}::uuid AND b.agent_id = ${params.agentId}::uuid
+    )`;
     const heavy = buildHeavyDigestExpressions(params.companyId, params.agentId);
     const priorCompanySecretsWm = params.prior?.watermarks.companySecrets ?? null;
     const priorCompanySecretsDigest = params.prior ? splitSecretsHead(params.prior.fingerprint.secretsRev) : null;
@@ -377,7 +386,8 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHEN ${priorCompanySecretsWm}::text IS NOT NULL AND (SELECT wm FROM company_secrets_wm) = ${priorCompanySecretsWm}::text
             THEN ${priorCompanySecretsDigest}::text
           ELSE (SELECT ${heavy.companySecretsDigestExpr} FROM company_secrets WHERE ${heavy.companySecretsWhere})
-        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || provider || ':' || status || ':' || is_default::text || ':' || coalesce(disabled_at::text, '') || ':' || coalesce(config::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_secret_provider_configs WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
+        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || provider || ':' || status || ':' || is_default::text || ':' || coalesce(disabled_at::text, '') || ':' || coalesce(config::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_secret_provider_configs WHERE company_id = ${params.companyId}::uuid)
+          || '|' || ${markedPolicyBindings} AS secrets_rev,
         (SELECT wm FROM tool_connections_wm) AS tool_connections_wm,
         CASE
           WHEN ${priorToolConnectionsWm}::text IS NOT NULL AND (SELECT wm FROM tool_connections_wm) = ${priorToolConnectionsWm}::text

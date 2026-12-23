@@ -130,7 +130,77 @@ these hold:
   connection does not grant access to its raw key. The check covers these uses
   only: a key that an execution environment, a sandbox provider or a plug-in
   keeps as a company secret is sorted like any other company secret, so mark it
-  if a person should decide each time.
+  if a person should decide each time;
+- for a 1Password secret, the read check below passes for the proposing agent
+  and for the target.
+
+#### 1Password pointers: the read check
+
+A binding request for a linked item on the server's refused list fails with
+`403 access_denied`. It does not create a proposal or an approval card. If the
+item joins that list while the binding waits, the server rejects the waiting
+proposal instead of asking a person. An approval card that was already open
+when the item joined the list stays open. Approving it fails with
+`403 access_denied`, so a person can only reject it.
+
+For other 1Password pointers, automatic approval requires a matching connection
+for both the proposing agent in its run and the target without a run. A request
+to bind to oneself needs only the first check. A waiting request checks both
+agents again without a run. Failure sends the request to a person. A pointer
+that nobody has sorted still needs a card. Sorting it can allow a **new**
+request; it does not approve the original one.
+
+A matching connection is enabled and active, and so is its application. Its
+default shared grant must use the provider's account token, and the grant's
+audience must admit the person the gateway would count for the run:
+
+- In a run that a person asked for, that person counts. A scheduled routine's
+  run counts the routine's responsible user.
+- A run that nobody asked for, such as a scheduled heartbeat, carries the
+  company's default responsible user, but nobody counts. If such a run gives
+  another agent a task, the receiving run also counts nobody while it inherits
+  that default identity. A grant that is limited to some people does not admit
+  these runs, even if the default user is one of them. A check without a run
+  counts nobody either.
+- The person a run carries, the default user included, must be an active
+  company member and not a viewer. Otherwise the check fails, whatever the
+  audience, because the server also refuses that run's own request to open a
+  tool session.
+
+The tool access policy must allow a current field or item action
+(`onepassword_resolve_secret` or `onepassword_get_item`). Ask first is not an
+allow. A preview does not consume a rate limit. A delivery check does.
+
+This checks policy, not service availability. It does not check connection
+health or the size of an item result. The caller does not yet supply the size
+information needed to exclude oversized item reads. An allow does not prove
+that the provider will return a value.
+
+The server records each binding the policy applies (agent, path, secret and
+request). Removing it, changing its secret or approving that path in person
+removes the record. A person can take over the same binding at `latest`. A
+pinned version conflicts with an approval for `latest` (`409`). The policy
+never overwrites an occupied path. A person's binding is outside this check.
+An agent can hold one secret at two paths. An on-demand read takes an `access.`
+path before an `env.` path. If the policy bound that path and the agent also has
+one from a person, the read prefers the person's path and its version, unless
+the policy's version comes first. `latest` comes before every pinned version,
+even if both are the same version, and a higher pin comes before a lower one.
+When the policy's version comes first, the person's is the fallback: the read
+uses it only if the policy's value is withheld, and the access record then shows
+both reads. The agent's list shows the version of the preferred path, not of the
+fallback.
+
+At run preparation and on-demand reads, a recorded binding must still pass
+the check. A new secret-level mark for a person also stops delivery, including
+on the next prepared turn of the same task. These checks do not retract a
+value already delivered to an open run. Item-level marks are not covered.
+
+On refusal, the resolver omits that binding's value. The run continues. The
+wake and access record identify the omission (`connection_withholds` or
+`secret_marked_for_person`). This does not clear a variable inherited from
+the host. An on-demand refusal returns `403` with the same code. Other errors,
+including provider unavailability after an allow, can still fail a launch.
 
 The target gets the version the proposer itself uses: that of the binding the
 request named by `sourceConfigPath`, or else the one version all of the
@@ -161,17 +231,20 @@ a timer session, also counts. If it stays open, the request waits the full
 A request belongs to the task its run has checked out: the one the run switched
 to, if it holds another besides its own. The server keeps that task and the
 person the run acted for with the request, and checks authority again under both
-in the transaction that applies the binding. It does not matter that the run has
-ended by then, or that somebody else wrote to it and it acts for them now. If the
-proposer or that person loses permission, the server rejects the request with a
-reason. After a wait it checks that task, the task the run was started for and that
-person; another task the run held is checked only when it asks. Completing or
-cancelling that task expires a request that waits for its target, and one with a
-card on the task. Deleting it expires only a request that waits. A pending
-request with no card on a task, or whose task was deleted, can still be decided
-in the company's settings. If the task the run was started for has been deleted,
-a person decides. If only the policy changes (for example the company turned to `approval`, the secret was marked as
-holding another party's data, or the secret became a connection's credential),
+in the transaction that applies the binding. For a 1Password secret it asks the
+read check there too. It does not matter that the run has ended by then, or that
+somebody else wrote to it and it acts for them now. If the proposer or that
+person loses permission, or the linked item joins the refused list, the server
+rejects the request with a reason. After a wait it checks that task, the task
+the run was started for and that person; another task the run held is checked
+only when it asks. Completing or cancelling that task expires a request that
+waits for its target, and one with a card on the task. Deleting it expires only
+a request that waits. A pending request with no card on a task, or whose task
+was deleted, can still be decided in the company's settings. If the task the run
+was started for has been deleted, a person decides. If only the policy changes
+(for example the company turned to `approval`, the secret was marked as holding
+another party's data, the secret became a connection's credential, or a
+1Password secret no longer passes the read check),
 it gets a person's card, and the card keeps the hold (`approvalWaitsFor:
 "target_conversations"`): approval from the board or a plug-in is refused with `409`
 (`secret_binding_target_busy`), and writes nothing, until the target's kept
@@ -201,8 +274,9 @@ in these cases. Under `approval`, a request is refused in the same way when a ta
 has low trust, or when that person is not an active member or is a viewer.
 
 Under `approval`, and for the other requests above that do not qualify (for example
-a marked secret, a secret not sorted yet, a connection's own credential, or a
-person's own main agent as the target), the proposal
+a marked secret, a secret not sorted yet, a connection's own credential, a
+1Password secret that fails the read check, or a person's own main agent as the
+target), the proposal
 stays `pending` until a person decides. A proposal of a new secret value (kind
 `secret`) always waits for a person.
 

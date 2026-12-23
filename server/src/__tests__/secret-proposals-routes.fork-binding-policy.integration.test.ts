@@ -1709,8 +1709,11 @@ describe("agent secret binding policy", () => {
       expect(await readPolicy(fixture)).toEqual(policy);
       expect(await policyChanges(fixture)).toBe(1);
 
-      const bound = await propose(fixture, { secretId, targetAgentId: fixture.reportId, configPath: "env.LINKED_KEY" });
-      expect(bound.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic", interactionId: null });
+      // Sorted is not enough for a 1Password field: this company has no 1Password connection that gives it to the two
+      // agents, so a person decides (onepassword-read-check.integration.test.ts has one that is applied).
+      const asked = await propose(fixture, { secretId, targetAgentId: fixture.reportId, configPath: "env.LINKED_KEY" });
+      expect(asked.body).toMatchObject({ status: "pending", resolvedByPolicy: null, interactionId: expect.any(String) });
+      expect(await agentEnv(fixture.reportId)).toEqual({});
     });
   });
 

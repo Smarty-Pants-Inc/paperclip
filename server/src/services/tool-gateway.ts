@@ -374,6 +374,12 @@ export function isConnectionGrantAudienceAllowed(
     (actingUserId !== null && memberUserIds.includes(actingUserId))
   );
 }
+
+/** Whom a run's identity acts for at a connection: nobody, when it only carries the company's default person. */
+export function runIdentityActingUserId(identity: { cause: string; responsibleUserId: string | null }): string | null {
+  return identity.cause === "company_default" ? null : identity.responsibleUserId;
+}
+
 // When a human approves a parked write, the server carries it out on their
 // behalf with no interactive caller left to raise `timeoutMs`. Remote write
 // providers (e.g. Zapier Google Sheets `add_row`) routinely take longer than
@@ -3430,10 +3436,7 @@ export function createToolGatewayService(
         }, { readScope: "identity" });
         return {
           identityContextId: captured.context?.id,
-          responsibleUserId:
-            captured.context?.cause === "company_default"
-              ? null
-              : captured.context?.responsibleUserId,
+          responsibleUserId: captured.context ? runIdentityActingUserId(captured.context) : undefined,
         };
       },
     );

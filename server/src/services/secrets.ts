@@ -7,12 +7,13 @@ import {
   getUserSecretDefinitionCoverageSummary,
   listUserSecretDefinitionsWithCoverage,
 } from "./user-secret-coverage.js";
-import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   companies,
   companySecretBindings,
+  companySecretPolicyBindings,
   companySecretProviderConfigs,
   companySecrets,
   companySecretVersions,
@@ -112,6 +113,7 @@ import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { requestHeldNativeConfigurationEndForTargets, type HeldNativeConfigurationTarget } from "./native-runtime/held-native-turn.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
 import { runtimeSecretBindingConfiguration } from "./runtime-secret-binding-configuration.js";
+import { isPolicyMadeBinding, isSecretMarkedForPerson, prunePolicyMadeBindings } from "./policy-made-bindings.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
 // `local_encrypted` secret can ever name a Codex account-home directory. A
 // create or a rotate that writes a new `local_encrypted` value runs inside
@@ -140,6 +142,7 @@ function latestDate(a: Date | null, b: Date | null): Date | null {
 
 const ENV_KEY_RE = ENV_VAR_NAME_RE;
 const AGENT_ACCESS_CONFIG_PATH_PREFIX = "access.";
+
 // System consumer id for a durable orphan-sandbox teardown. The cleanup sweep
 // resolves the recorded connection secret under this id so the audit trail
 // marks the read as an orphan-sandbox teardown, not a normal environment read.
@@ -867,7 +870,8 @@ type SecretResolutionErrorCode =
   | "version_missing"
   | "version_inactive"
   | "provider_error"
-  | OnePasswordSafeCode;
+  | OnePasswordSafeCode
+  | WithheldDeliveryCode;
 
 // The 1Password provider's fixed safe codes. They are written to the access records instead of `provider_error`.
 const ONEPASSWORD_SAFE_CODES: ReadonlySet<string> = new Set<OnePasswordSafeCode>([
@@ -886,6 +890,42 @@ function onePasswordHttpError(error: unknown): unknown {
     return new HttpError(error.status, error.message, { code: error.code, provider: ONEPASSWORD_PROVIDER_ID });
   }
   return error;
+}
+
+/**
+ * A value withheld from one delivery through a binding the company's policy
+ * applied with no person. The run is not stopped: the binding's value is
+ * omitted and the run is told which and why.
+ * - `connection_withholds`: the 1Password connection does not give that field
+ *   to that agent in that run (the read check).
+ * - `secret_marked_for_person`: a company admin marked the secret as needing a
+ *   person after the policy applied the binding.
+ */
+export type WithheldDeliveryCode = "connection_withholds" | "secret_marked_for_person";
+
+export type WithheldRuntimeSecret = {
+  configPath: string;
+  envKey: string | null;
+  code: WithheldDeliveryCode;
+  reason: string;
+};
+
+/** The code of a withheld delivery, or null for any other error (which still fails as before). */
+export function withheldDeliveryCode(error: unknown): WithheldDeliveryCode | null {
+  if (!(error instanceof HttpError)) return null;
+  const code = asRecord(error.details)?.code;
+  return code === "connection_withholds" || code === "secret_marked_for_person" ? code : null;
+}
+
+function withheldRuntimeSecret(error: unknown, configPath: string): WithheldRuntimeSecret | null {
+  const code = withheldDeliveryCode(error);
+  if (!code) return null;
+  return {
+    configPath,
+    envKey: configPath.startsWith("env.") ? configPath.slice("env.".length) : null,
+    code,
+    reason: (error as HttpError).message,
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1017,6 +1057,8 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
       case "version_missing":
       case "version_inactive":
       case "provider_error":
+      case "connection_withholds":
+      case "secret_marked_for_person":
         return details.code;
     }
     if (error.message === "Secret is not active") return "secret_inactive";
@@ -1279,6 +1321,26 @@ function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEn
 }
 
 const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
+
+/**
+ * Resolves one runtime value; a delivery withheld by the checks of a
+ * policy-made binding is noted instead of failing the launch. Any other error
+ * fails as before.
+ */
+async function resolveOrWithhold<T>(
+  configPath: string,
+  withheld: WithheldRuntimeSecret[],
+  resolve: () => Promise<T>,
+): Promise<T | null> {
+  try {
+    return await resolve();
+  } catch (error) {
+    const entry = withheldRuntimeSecret(error, configPath);
+    if (!entry) throw error;
+    withheld.push(entry);
+    return null;
+  }
+}
 
 export function secretService(db: Db | DbTransaction) {
   if (db && typeof db === "object") {
@@ -1585,7 +1647,7 @@ function createSecretService(db: Db | DbTransaction) {
     secretLoaded?: boolean;
     version?: typeof companySecretVersions.$inferSelect | null;
     versionLoaded?: boolean;
-    binding?: typeof companySecretBindings.$inferSelect | null;
+    binding?: (typeof companySecretBindings.$inferSelect & { policyMade?: boolean }) | null;
     bindingLoaded?: boolean;
     accessEventBatch?: SecretAccessEventInsert[];
   };
@@ -2184,6 +2246,52 @@ function createSecretService(db: Db | DbTransaction) {
     };
   }
 
+  /**
+   * A delivery to an agent through a binding the company's policy applied with
+   * no person is checked at each delivery, before any call to the provider:
+   * the secret must not be marked for a person, and a 1Password pointer must
+   * pass the read check for the receiving agent in that run. A refusal
+   * withholds this one value; the caller decides
+   * whether that stops anything. A binding a person approved is not checked.
+   */
+  async function assertPolicyMadeDeliveryAllowed(
+    companyId: string,
+    secret: typeof companySecrets.$inferSelect,
+    bindingContext: SecretBindingContext | undefined,
+    accessContext: SecretConsumerContext | undefined,
+    /** Whether the batch read found the binding policy-made; undefined when it was not read with the binding. */
+    preloadedPolicyMade?: boolean,
+  ) {
+    // The policy binds only company-scope secrets.
+    if (secret.scope !== "company") return;
+    const consumer = bindingContext ?? (accessContext?.consumerType === "agent" ? accessContext : undefined);
+    if (consumer?.consumerType !== "agent" || !consumer.configPath) return;
+    const agentId = consumer.consumerId;
+    if (!isUuidLike(agentId)) return;
+    if (preloadedPolicyMade === false) return;
+    if (preloadedPolicyMade === undefined
+      && !(await isPolicyMadeBinding(db, { companyId, agentId, configPath: consumer.configPath, secretId: secret.id }))) return;
+    if (await isSecretMarkedForPerson(db, { companyId, secretId: secret.id })) {
+      throw new HttpError(403, "A company admin marked this secret as needing a person, so a binding the policy made no longer delivers it", {
+        code: "secret_marked_for_person",
+        configPath: consumer.configPath,
+      });
+    }
+    if (secret.provider !== ONEPASSWORD_PROVIDER_ID) return;
+    // Loaded when first needed: the read check uses the tool access decision, which loads much more than secrets do.
+    const { onePasswordReadCheckService } = await import("./onepassword-read-check.js");
+    const outcome = await onePasswordReadCheckService(db as Db).checkSecretForAgent({
+      companyId,
+      agentId,
+      runId: consumer.heartbeatRunId ?? null,
+      secret,
+      mode: "delivery",
+    });
+    if (!outcome.allowed) {
+      throw new HttpError(403, outcome.reason, { code: outcome.code, configPath: consumer.configPath });
+    }
+  }
+
   async function resolveSecretValueInternal(
     companyId: string,
     secretId: string,
@@ -2282,6 +2390,8 @@ function createSecretService(db: Db | DbTransaction) {
         bindingContext,
         preloadedBindingForCheck,
       );
+      await assertPolicyMadeDeliveryAllowed(companyId, secret, bindingContext, accessContext,
+        bindingContext && trustPreloaded && preloaded?.bindingLoaded ? Boolean(preloaded.binding?.policyMade) : undefined);
       if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
       const versionRow = joinedVersionLoaded
         ? joinedVersion
@@ -2524,7 +2634,40 @@ function createSecretService(db: Db | DbTransaction) {
     ).value;
   }
 
+  /**
+   * An on-demand read by key. When the path read is one the policy made and
+   * its value is withheld, a path of the same secret that the agent holds
+   * without the policy still gives it, at that path's own version. The access
+   * record shows both reads.
+   */
   async function resolveSecretValueForAgentAccess(
+    companyId: string,
+    secretId: string,
+    version: number | "latest",
+    context: AgentSecretReadContext,
+  ): Promise<{ value: string; version: number }> {
+    try {
+      return await resolveSecretValueAtAgentPath(companyId, secretId, version, context);
+    } catch (error) {
+      if (!withheldDeliveryCode(error)) throw error;
+      const own = newestOwnBinding(await selectBindingsWithPolicy().where(and(
+        eq(companySecretBindings.companyId, companyId),
+        eq(companySecretBindings.secretId, secretId),
+        eq(companySecretBindings.targetType, "agent"),
+        eq(companySecretBindings.targetId, context.agentId),
+        or(
+          like(companySecretBindings.configPath, "env.%"),
+          like(companySecretBindings.configPath, `${AGENT_ACCESS_CONFIG_PATH_PREFIX}%`),
+        ),
+      )));
+      if (!own) throw error;
+      return resolveSecretValueAtAgentPath(companyId, secretId, own.versionSelector === "latest" ? "latest" : Number(own.versionSelector), {
+        ...context, configPath: own.configPath, bindingId: own.id,
+      });
+    }
+  }
+
+  async function resolveSecretValueAtAgentPath(
     companyId: string,
     secretId: string,
     version: number | "latest",
@@ -2691,6 +2834,31 @@ function createSecretService(db: Db | DbTransaction) {
     }
   }
 
+  /** Which of two bindings of one secret comes first: `latest` before every pin, even one on the same version. */
+  const bindingVersionRank = (binding: { versionSelector: string }) =>
+    binding.versionSelector === "latest" ? Number.POSITIVE_INFINITY : Number(binding.versionSelector);
+
+  /** Of an agent's bindings of one secret, the one that comes first among those the policy did not make. */
+  function newestOwnBinding<T extends { versionSelector: string; policyMade: boolean }>(bindings: T[]): T | null {
+    return bindings.reduce<T | null>((newest, binding) =>
+      binding.policyMade || (newest && bindingVersionRank(newest) >= bindingVersionRank(binding)) ? newest : binding, null);
+  }
+
+  // Match the complete binding in a join. In a single-table projection
+  // Drizzle drops the column qualifiers a correlated subquery needs here.
+  function selectBindingsWithPolicy() {
+    return db.select({
+      ...getTableColumns(companySecretBindings),
+      policyMade: sql<boolean>`${companySecretPolicyBindings.id} is not null`,
+    }).from(companySecretBindings).leftJoin(companySecretPolicyBindings, and(
+      eq(companySecretBindings.targetType, "agent"),
+      eq(companySecretPolicyBindings.companyId, companySecretBindings.companyId),
+      eq(companySecretBindings.targetId, sql`${companySecretPolicyBindings.agentId}::text`),
+      eq(companySecretPolicyBindings.configPath, companySecretBindings.configPath),
+      eq(companySecretPolicyBindings.secretId, companySecretBindings.secretId),
+    ));
+  }
+
   async function listAgentSecretAccess(
     companyId: string,
     context: Omit<AgentSecretReadContext, "configPath" | "bindingId" | "registerForRedaction">,
@@ -2734,7 +2902,7 @@ function createSecretService(db: Db | DbTransaction) {
         })
       : [];
     const [directBindings, runtimeBindings] = await Promise.all([
-      db.select().from(companySecretBindings).where(and(
+      selectBindingsWithPolicy().where(and(
         eq(companySecretBindings.companyId, companyId),
         eq(companySecretBindings.targetType, "agent"),
         eq(companySecretBindings.targetId, context.agentId),
@@ -2744,7 +2912,7 @@ function createSecretService(db: Db | DbTransaction) {
         ),
       )),
       manifestBindingIds.length > 0
-        ? db.select().from(companySecretBindings).where(and(
+        ? selectBindingsWithPolicy().where(and(
             eq(companySecretBindings.companyId, companyId),
             inArray(companySecretBindings.id, manifestBindingIds),
           ))
@@ -2774,7 +2942,16 @@ function createSecretService(db: Db | DbTransaction) {
       const secret = secretsById.get(secretId);
       if (!secret) return [];
       const accessBinding = secretBindings.find((binding) => binding.configPath.startsWith(AGENT_ACCESS_CONFIG_PATH_PREFIX));
-      const selectedBinding = accessBinding ?? secretBindings[0];
+      // A key names a secret, not a path. Beside a path the policy made, the
+      // agent's own path counts, with its own version and audit identity,
+      // unless the policy's version comes first: then it is only the fallback
+      // when the policy's value is withheld (resolveSecretValueForAgentAccess).
+      // The list shows the preferred path, never the fallback.
+      const preferred = accessBinding ?? secretBindings[0];
+      const own = preferred.policyMade
+        ? newestOwnBinding(secretBindings.filter((binding) => binding.targetType === "agent" && binding.targetId === context.agentId))
+        : null;
+      const selectedBinding = own && bindingVersionRank(own) >= bindingVersionRank(preferred) ? own : preferred;
       const hasEnv = secretBindings.some((binding) => binding.configPath.startsWith("env."));
       const hasApi = Boolean(accessBinding);
       const versionSelector: SecretVersionSelector = selectedBinding.versionSelector === "latest"
@@ -5137,9 +5314,7 @@ function createSecretService(db: Db | DbTransaction) {
         ? db.select().from(companySecrets).where(inArray(companySecrets.id, validSecretIds))
         : Promise.resolve([]),
       input.loadBindings && input.context && validSecretIds.length > 0 && secretConfigPaths.length > 0
-        ? db
-            .select()
-            .from(companySecretBindings)
+        ? selectBindingsWithPolicy()
             .where(and(
               eq(companySecretBindings.companyId, input.companyId),
               eq(companySecretBindings.targetType, input.context.consumerType),
@@ -6873,21 +7048,24 @@ function createSecretService(db: Db | DbTransaction) {
               ),
             );
         }
-        if (normalizedRefs.length === 0) return;
-        await tx.insert(companySecretBindings).values(
-          normalizedRefs.map((ref) => ({
-            companyId,
-            secretId: ref.secretId,
-            targetType: target.targetType,
-            targetId: target.targetId,
-            configPath: ref.configPath,
-            versionSelector: String(ref.versionSelector),
-            required: ref.required,
-            label: ref.label,
-            projectionClass: ref.projectionClass,
-            projectionAllowlistKey: ref.projectionAllowlistKey,
-          })),
-        );
+        if (normalizedRefs.length > 0) {
+          await tx.insert(companySecretBindings).values(
+            normalizedRefs.map((ref) => ({
+              companyId,
+              secretId: ref.secretId,
+              targetType: target.targetType,
+              targetId: target.targetId,
+              configPath: ref.configPath,
+              versionSelector: String(ref.versionSelector),
+              required: ref.required,
+              label: ref.label,
+              projectionClass: ref.projectionClass,
+              projectionAllowlistKey: ref.projectionAllowlistKey,
+            })),
+          );
+        }
+        // A binding the policy made that is now removed or points elsewhere is no longer the policy's.
+        await prunePolicyMadeBindings(tx, target);
       });
       return normalizedRefs;
     },
@@ -6994,21 +7172,23 @@ function createSecretService(db: Db | DbTransaction) {
               notLike(companySecretBindings.configPath, "env.%"),
             ),
           );
-        if (normalizedRefs.length === 0) return;
-        await executor.insert(companySecretBindings).values(
-          normalizedRefs.map((ref) => ({
-            companyId: ref.companyId,
-            secretId: ref.secretId,
-            targetType: target.targetType,
-            targetId: target.targetId,
-            configPath: ref.configPath,
-            versionSelector: String(ref.versionSelector),
-            required: ref.required,
-            label: ref.label,
-            projectionClass: ref.projectionClass,
-            projectionAllowlistKey: ref.projectionAllowlistKey,
-          })),
-        );
+        if (normalizedRefs.length > 0) {
+          await executor.insert(companySecretBindings).values(
+            normalizedRefs.map((ref) => ({
+              companyId: ref.companyId,
+              secretId: ref.secretId,
+              targetType: target.targetType,
+              targetId: target.targetId,
+              configPath: ref.configPath,
+              versionSelector: String(ref.versionSelector),
+              required: ref.required,
+              label: ref.label,
+              projectionClass: ref.projectionClass,
+              projectionAllowlistKey: ref.projectionAllowlistKey,
+            })),
+          );
+        }
+        await prunePolicyMadeBindings(executor, target);
       };
 
       if (options?.db) {
@@ -7154,20 +7334,22 @@ function createSecretService(db: Db | DbTransaction) {
               like(companySecretBindings.configPath, `${pathPrefix}.%`),
             ),
           );
-        if (refs.length === 0) return;
-        await targetDb.insert(companySecretBindings).values(
-          refs.map((ref) => ({
-            companyId,
-            secretId: ref.secretId,
-            targetType: target.targetType,
-            targetId: target.targetId,
-            configPath: ref.configPath,
-            versionSelector: String(ref.versionSelector),
-            required: true,
-            projectionClass: ref.projectionClass,
-            projectionAllowlistKey: ref.projectionAllowlistKey,
-          })),
+        if (refs.length > 0) {
+          await targetDb.insert(companySecretBindings).values(
+            refs.map((ref) => ({
+              companyId,
+              secretId: ref.secretId,
+              targetType: target.targetType,
+              targetId: target.targetId,
+              configPath: ref.configPath,
+              versionSelector: String(ref.versionSelector),
+              required: true,
+              projectionClass: ref.projectionClass,
+              projectionAllowlistKey: ref.projectionAllowlistKey,
+            })),
           );
+        }
+        await prunePolicyMadeBindings(targetDb, target);
       };
 
       const writeUserDeclarations = async (targetDb: SecretBindingDb) => {
@@ -7261,12 +7443,13 @@ function createSecretService(db: Db | DbTransaction) {
       companyId: string,
       envValue: unknown,
       context?: Omit<SecretBindingContext, "configPath">,
-    ): Promise<{ env: Record<string, string>; secretKeys: Set<string>; manifest: RuntimeSecretManifestEntry[] }> => {
+    ): Promise<{ env: Record<string, string>; secretKeys: Set<string>; manifest: RuntimeSecretManifestEntry[]; withheld?: WithheldRuntimeSecret[] }> => {
       const record = asRecord(envValue);
       if (!record) return { env: {} as Record<string, string>, secretKeys: new Set<string>(), manifest: [] };
       const resolved: Record<string, string> = {};
       const secretKeys = new Set<string>();
       const manifest: RuntimeSecretManifestEntry[] = [];
+      const withheld: WithheldRuntimeSecret[] = [];
 
       const entries = Object.entries(record);
       const preloadSecretRefs: Array<{ secretId: string; version: SecretVersionSelector; configPath: string }> = [];
@@ -7326,7 +7509,7 @@ function createSecretService(db: Db | DbTransaction) {
             const preloadedVersion = preloadedSecret && resolvedVersion !== null
               ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
               : null;
-            const secretResolution = await resolveSecretValueInternal(
+            const secretResolution = await resolveOrWithhold(configPath, withheld, () => resolveSecretValueInternal(
               companyId,
               binding.secretId,
               binding.version,
@@ -7350,7 +7533,8 @@ function createSecretService(db: Db | DbTransaction) {
                     accessEventBatch,
                   }
                 : { accessEventBatch },
-            );
+            ));
+            if (!secretResolution) continue;
             if (secretResolution.manifestEntry.provider !== "local_encrypted") {
               remoteWaitOccurred = true;
             }
@@ -7417,7 +7601,7 @@ function createSecretService(db: Db | DbTransaction) {
       } finally {
         await flushAccessEventBatch(accessEventBatch);
       }
-      return { env: resolved, secretKeys, manifest };
+      return { env: resolved, secretKeys, manifest, withheld };
     },
 
     collectMissingRuntimeBindings: async (
@@ -7477,7 +7661,7 @@ function createSecretService(db: Db | DbTransaction) {
       adapterConfig: Record<string, unknown>,
       context?: Omit<SecretBindingContext, "configPath">,
       opts?: ResolveAdapterConfigForRuntimeOptions,
-    ): Promise<{ config: Record<string, unknown>; secretKeys: Set<string>; manifest: RuntimeSecretManifestEntry[] }> => {
+    ): Promise<{ config: Record<string, unknown>; secretKeys: Set<string>; manifest: RuntimeSecretManifestEntry[]; withheld?: WithheldRuntimeSecret[] }> => {
       const ownerScoped = opts?.userSecretMediation === "owner_scoped";
       if (ownerScoped && Array.isArray(context?.allowedBindingIds)) {
         throw unprocessable(
@@ -7488,6 +7672,7 @@ function createSecretService(db: Db | DbTransaction) {
       const resolved = { ...adapterConfig };
       const secretKeys = new Set<string>();
       const manifest: RuntimeSecretManifestEntry[] = [];
+      const withheld: WithheldRuntimeSecret[] = [];
       const hasEnv = Object.prototype.hasOwnProperty.call(adapterConfig, "env");
       const envRecord = hasEnv ? asRecord(adapterConfig.env) : null;
       const envEntries = envRecord ? Object.entries(envRecord) : [];
@@ -7565,7 +7750,7 @@ function createSecretService(db: Db | DbTransaction) {
                 const preloadedVersion = preloadedSecret && resolvedVersion !== null
                   ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
                   : null;
-                const secretResolution = await resolveSecretValueInternal(
+                const secretResolution = await resolveOrWithhold(configPath, withheld, () => resolveSecretValueInternal(
                   companyId,
                   binding.secretId,
                   binding.version,
@@ -7593,7 +7778,8 @@ function createSecretService(db: Db | DbTransaction) {
                         accessEventBatch,
                       }
                     : { accessEventBatch },
-                );
+                ));
+                if (!secretResolution) continue;
                 if (secretResolution.manifestEntry.provider !== "local_encrypted") {
                   remoteWaitOccurred = true;
                 }
@@ -7745,7 +7931,7 @@ function createSecretService(db: Db | DbTransaction) {
           const preloadedVersion = preloadedSecret && resolvedVersion !== null
             ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
             : null;
-          const secretResolution = await resolveSecretValueInternal(
+          const secretResolution = await resolveOrWithhold(key, withheld, () => resolveSecretValueInternal(
             companyId,
             binding.secretId,
             binding.version,
@@ -7773,7 +7959,12 @@ function createSecretService(db: Db | DbTransaction) {
                   accessEventBatch,
                 }
               : { accessEventBatch },
-          );
+          ));
+          if (!secretResolution) {
+            // Withheld: omit this binding's value.
+            delete resolved[key];
+            continue;
+          }
           if (secretResolution.manifestEntry.provider !== "local_encrypted") {
             remoteWaitOccurred = true;
           }
@@ -7784,7 +7975,7 @@ function createSecretService(db: Db | DbTransaction) {
       } finally {
         await flushAccessEventBatch(accessEventBatch);
       }
-      return { config: resolved, secretKeys, manifest };
+      return { config: resolved, secretKeys, manifest, withheld };
     },
   };
 }

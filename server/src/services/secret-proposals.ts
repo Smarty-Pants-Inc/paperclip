@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -29,11 +30,16 @@ import type {
   SecretVersionSelector,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { ONEPASSWORD_PROVIDER_ID, ONEPASSWORD_REFUSALS } from "../secrets/onepassword-provider.js";
+import { parseOnePasswordReference } from "../secrets/onepassword/reference.js";
+import { readOnePasswordProviderSettings } from "../secrets/onepassword/settings.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { agentService } from "./agents.js";
 import { bindingAuthority, CLOSED_BINDING_REASON, tasksHeldByRun } from "./secret-binding-authority.js";
 import { collectSecretRefs } from "./agent-secret-bindings.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { isOnePasswordPointer, onePasswordReadCheckService } from "./onepassword-read-check.js";
+import { forgetPolicyMadeBinding, recordPolicyMadeBinding } from "./policy-made-bindings.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { normalizeSecretKey, secretService } from "./secrets.js";
 
@@ -161,10 +167,31 @@ const targetRunEndedSinceCheck = sql<boolean>`exists (
      and "target_run"."agent_id" = "company_secret_proposals"."target_id"
      and "target_run"."finished_at" > "company_secret_proposals"."updated_at")`;
 
+/** What the policy reads of the secret a binding names. */
+const policySecretColumns = {
+  status: companySecrets.status,
+  scope: companySecrets.scope,
+  provider: companySecrets.provider,
+  externalRef: companySecrets.externalRef,
+};
+type PolicySecret = { status: string; scope: string; provider: string; externalRef: string | null };
+
 type PolicyDecision =
   | { kind: "card" }
   | { kind: "wait"; keptConversations: number; unfinishedRuns: number; sourceConfigPath: string | null; versionSelector: SecretVersionSelector }
   | { kind: "apply"; sourceConfigPath: string | null; versionSelector: SecretVersionSelector };
+
+/**
+ * The refusal of a linked item that the operator does not serve; it may have
+ * been put on that list since it was linked. It comes before any path to a
+ * card, for a request and when a waiting one is settled, whatever the policy.
+ * A provider that is not available is not itself an entry on the list.
+ */
+function refusedItem(secret: PolicySecret): HttpError | null {
+  const ids = isOnePasswordPointer(secret) ? parseOnePasswordReference(secret.externalRef) : null;
+  if (!ids || !readOnePasswordProviderSettings().deniedItemIds.has(ids.itemId.toLowerCase())) return null;
+  return forbidden(ONEPASSWORD_REFUSALS.refusedItem, { code: "access_denied", provider: ONEPASSWORD_PROVIDER_ID });
+}
 
 /**
  * The proposer's own binding a request named by sourceConfigPath: its config
@@ -587,13 +614,13 @@ export function createSecretProposalsService(db: Db) {
     const created = await createWithinQuota(
       { companyId: context.companyId, agentId: run.agentId, runId: run.id, issueId: originIssueId },
       async (txDb) => {
-        let liveSecret: { status: string; scope: string } | null = null;
+        let liveSecret: PolicySecret | null = null;
         if (resolvedSecretId) {
           // Hold the secret against a concurrent delete: the delete marks it
           // deleted first, then settles the proposals that reference it. The
           // same share lock orders this request after a company admin's
           // concurrent mark of the secret (updateBindingPolicy).
-          liveSecret = await txDb.select({ status: companySecrets.status, scope: companySecrets.scope }).from(companySecrets)
+          liveSecret = await txDb.select(policySecretColumns).from(companySecrets)
             .where(and(eq(companySecrets.id, resolvedSecretId), eq(companySecrets.companyId, context.companyId)))
             .for("share").then((rows) => rows[0] ?? null);
           if (!liveSecret || liveSecret.status === "deleted") throw notFound("Secret not found");
@@ -619,10 +646,13 @@ export function createSecretProposalsService(db: Db) {
           issueId: requestedOnIssueId, userId: run.responsibleUserId,
         }, false);
         if (authority === "closed") throw conflict(CLOSED_BINDING_REASON);
+        const refusal = liveSecret && refusedItem(liveSecret);
+        if (refusal) throw refusal;
         const decision: PolicyDecision = authority === "automatic" && resolvedSecretId && liveSecret
           ? await policyDecision(txDb, {
               companyId: context.companyId,
               proposerAgentId: run.agentId,
+              proposerRunId: run.id,
               targetAgentId,
               secretId: resolvedSecretId,
               secret: liveSecret,
@@ -703,6 +733,10 @@ export function createSecretProposalsService(db: Db) {
    * share lock to the end of the transaction, so a concurrent change waits and
    * what is read is what applies.
    *
+   * For a 1Password pointer, the read check must pass too: the proposer, in its
+   * run, and the target, with no run (one check when they are the same agent),
+   * must pass the shared account audience and tool access checks.
+   *
    * A target that holds a kept conversation waits instead: applying would start
    * each of them over at its next run, so the binding stays pending and applies
    * when the target has none left (settleWaitingBindings). Everything else gets
@@ -711,9 +745,11 @@ export function createSecretProposalsService(db: Db) {
   async function policyDecision(txDb: Db, input: {
     companyId: string;
     proposerAgentId: string;
+    /** The proposer's run when it asks; null when a waiting binding is settled. */
+    proposerRunId: string | null;
     targetAgentId: string;
     secretId: string;
-    secret: { status: string; scope: string };
+    secret: PolicySecret;
     ownSource: OwnSource | null;
   }): Promise<PolicyDecision> {
     if (input.secret.scope !== "company" || input.secret.status !== "active") return { kind: "card" };
@@ -754,11 +790,43 @@ export function createSecretProposalsService(db: Db) {
     }
     const version = await bindingVersion(txDb, input);
     if (!version || await isPersonsPrimaryAgent(txDb, input.companyId, input.targetAgentId)) return { kind: "card" };
+    if (!(await readCheckPasses(txDb, input))) return { kind: "card" };
     const hold = await targetConversationHold(txDb, input.companyId, input.targetAgentId);
     if (hold.total > 0) {
       return { kind: "wait", keptConversations: hold.sessions, unfinishedRuns: hold.runs, ...version };
     }
     return { kind: "apply", ...version };
+  }
+
+  /**
+   * The read check for a binding of a 1Password pointer, as a preview that
+   * counts against no limit. Any other secret passes. The proposer is decided
+   * in its run when it asks, and with no run when a waiting binding is settled;
+   * a target that is another agent is always decided with no run, since the
+   * binding applies in every run of it.
+   */
+  async function readCheckPasses(txDb: Db, input: {
+    companyId: string;
+    proposerAgentId: string;
+    proposerRunId: string | null;
+    targetAgentId: string;
+    secret: PolicySecret;
+  }) {
+    if (!isOnePasswordPointer(input.secret)) return true;
+    const readCheck = onePasswordReadCheckService(txDb);
+    const checks = [{ agentId: input.proposerAgentId, runId: input.proposerRunId }];
+    if (input.targetAgentId !== input.proposerAgentId) checks.push({ agentId: input.targetAgentId, runId: null });
+    for (const agent of checks) {
+      const outcome = await readCheck.checkSecretForAgent({
+        companyId: input.companyId,
+        agentId: agent.agentId,
+        runId: agent.runId,
+        secret: input.secret,
+        mode: "preview",
+      });
+      if (!outcome.allowed) return false;
+    }
+    return true;
   }
 
   /**
@@ -855,6 +923,14 @@ export function createSecretProposalsService(db: Db) {
       versionSelector: source.versionSelector,
     };
     await applyBindingApproval(txDb, proposal, liveSecret, approver, publications);
+    // The record of who made the binding, for the checks at each delivery and for a cut-over.
+    await recordPolicyMadeBinding(txDb, {
+      companyId: proposal.companyId,
+      agentId: proposal.targetId,
+      configPath: proposal.configPath!,
+      secretId: liveSecret.id,
+      proposalId: proposal.id,
+    });
     return markApproved(txDb, proposal, {
       approver,
       appliedBindingConfigPath: proposal.configPath,
@@ -870,10 +946,12 @@ export function createSecretProposalsService(db: Db) {
    * waiting (and stamps the check) while it has some; gives it a person's card
    * when the policy no longer allows it (the policy turned to approval, the
    * secret was marked or sorted as client data or became a connection's or
-   * grant's own credential, the target became a person's own main agent, or
-   * the source the request named is gone or names another secret or version); and
-   * rejects it with the reason if the proposer loses authority or the
-   * write fails. Closure expires it just as it expires a linked card.
+   * grant's own credential, a 1Password pointer no longer passes the read
+   * check, the target became a person's own main agent, or the source the
+   * request named is gone or names another secret or version); and rejects it
+   * with the reason if the proposer loses authority, the operator no longer
+   * serves the linked item, or the write fails. Closure expires it just as it
+   * expires a linked card.
    */
   async function settleWaitingBinding(companyId: string, proposalId: string, requestedOnIssueId: string | null): Promise<SettleOutcome> {
     const publications: ActivityPublication[] = [];
@@ -899,7 +977,7 @@ export function createSecretProposalsService(db: Db) {
       // Only a secret of the proposal's own company: an id that names another
       // company's secret reads as no secret, and the request is rejected
       // without reading, showing or applying anything of that secret.
-      const live = await txDb.select({ status: companySecrets.status, scope: companySecrets.scope, name: companySecrets.name })
+      const live = await txDb.select({ ...policySecretColumns, name: companySecrets.name })
         .from(companySecrets)
         .where(and(eq(companySecrets.id, proposal.secretId), eq(companySecrets.companyId, companyId)))
         .for("share").then((rows) => rows[0] ?? null);
@@ -915,9 +993,12 @@ export function createSecretProposalsService(db: Db) {
       }
       if (authority === "closed") return finish("expired", CLOSED_BINDING_REASON);
       if (!live) return finish("rejected", "The binding could not be applied: its secret is not a secret of this company");
+      const refusal = refusedItem(live);
+      if (refusal) return finish("rejected", refusal.message);
       const decision: PolicyDecision = authority === "approval" ? { kind: "card" } : await policyDecision(txDb, {
         companyId,
         proposerAgentId: proposal.proposedByAgentId,
+        proposerRunId: null,
         targetAgentId: proposal.targetId,
         secretId: proposal.secretId,
         secret: live,
@@ -1226,6 +1307,20 @@ export function createSecretProposalsService(db: Db) {
     return record.type === "plain" && record.value === "";
   }
 
+  /**
+   * Whether a config value stands in the way of this binding. A person may
+   * approve the binding that is already there, as one the policy made: it then
+   * becomes theirs. The policy never writes over a value, not even the same
+   * binding, which a person may have approved. A saved reference also holds the
+   * defaults a save fills in, and its keys come back in another order.
+   */
+  function isPathTaken(existing: unknown, binding: Record<string, unknown>, approver: BindingApprover) {
+    if (isBlankConfigValue(existing)) return false;
+    if (approver.kind !== "user") return true;
+    const savedDefaults = { projectionClass: "unclassified", projectionAllowlistKey: null };
+    return !isDeepStrictEqual({ ...savedDefaults, ...asRecord(existing) }, { ...savedDefaults, ...binding });
+  }
+
   async function applyBindingApproval(
     txDb: Db,
     proposal: Proposal,
@@ -1267,13 +1362,13 @@ export function createSecretProposalsService(db: Db) {
     if (namespace === "env") {
       const env = { ...asRecord(adapterConfig.env) };
       const existing = env[key];
-      if (!isBlankConfigValue(existing) && JSON.stringify(existing) !== JSON.stringify(binding)) {
+      if (isPathTaken(existing, binding, approver)) {
         throw conflict(`Agent config path already exists: ${proposal.configPath}`);
       }
       adapterConfig.env = { ...env, [key]: binding };
     } else {
       const existing = adapterConfig[proposal.configPath];
-      if (!isBlankConfigValue(existing) && JSON.stringify(existing) !== JSON.stringify(binding)) {
+      if (isPathTaken(existing, binding, approver)) {
         throw conflict(`Agent config path already exists: ${proposal.configPath}`);
       }
       adapterConfig[proposal.configPath] = binding;
@@ -1396,6 +1491,8 @@ export function createSecretProposalsService(db: Db) {
         throw conflict("Binding proposal secret is not active");
       }
       await applyBindingApproval(txDb, proposal, liveSecret, { kind: "user", userId: input.resolvedByUserId });
+      // A person approved this agent's binding at this path: it is not the policy's any more.
+      await forgetPolicyMadeBinding(txDb, { companyId, agentId: proposal.targetId!, configPath: proposal.configPath! });
       return markApproved(txDb, proposal, {
         approver: { kind: "user", userId: input.resolvedByUserId },
         appliedBindingConfigPath: proposal.configPath,
