@@ -3,14 +3,13 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, type Db } fro
 import { parseObject } from "../adapters/utils.js";
 import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
-import { WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/domain/wake-context.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
 /** The server ended this run before any provider work and gave its request back: it waits for a run of its own again. */
 export async function isUnstartedAttempt(tx: Db, run: Run): Promise<boolean> {
   const recovery = parseObject(run.resultJson?.executionRecovery);
-  return run.errorCode === WORKSPACE_BUSY_RETRY_REASON
+  return run.errorCode === "workspace_busy"
     ? recovery.kind === "workspace_wait" && recovery.providerWorkStarted === false
     : isAgentDirectoryPreparationWait(run)
       || (run.errorCode === "execution_reconciliation_required" && await isPreDispatchExecutionWaitVerified(tx, run));
