@@ -224,10 +224,13 @@ export interface TaskChatWorkHistory {
   withoutAnswer?: boolean;
   /** Text-free work marks for one settled segment until its full history is available. */
   compact?: {
-    source: NativeRunReasoningSource;
+    /** Absent when the run wrote no thought to read. */
+    source?: NativeRunReasoningSource;
     marks: readonly RunWorkMark[];
     startMs: number;
     endMs: number;
+    /** A run that did not succeed: its open page leaves its work unfolded, and labels and words follow that. */
+    failed?: boolean;
   };
 }
 

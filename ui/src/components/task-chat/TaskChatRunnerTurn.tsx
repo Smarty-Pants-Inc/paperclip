@@ -498,7 +498,11 @@ function RunnerTurnContent({
   // work from the same disclosure as an answered run's.
   // Once the person opens it, the read work stays under this fold (the read settled: no message), so
   // that one click shows the work and the fold closes again, as an answered run's does.
-  const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
+  // The compact read holds a reply's notes but none of its tools or thoughts: the marks stand in for those.
+  const workRead = timelineRows.some(row => row.kind === "activity_phase" && row.items.some(item => item.kind === "tool" ||
+    item.kind === "thinking" || item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution"));
+  // Once a failed reply's work is read it is drawn unfolded, as on the open page.
+  const failedWorkDisclosure = terminal && (failed && !workRead || workHistory?.withoutAnswer === true) && !personStopped &&
     !carriesTaskCards && Boolean(workHistory?.label) &&
     (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
   // A reader who has scrolled away from the end of a running reply keeps its work rows drawn: folding them
@@ -514,7 +518,12 @@ function RunnerTurnContent({
   if (foldWanted && !keepWorkDrawn) foldState.current.folded = true;
   const completedDisclosure = finalAnswered && !keepWorkDrawn;
   const workDisclosure = foldWanted && !keepWorkDrawn;
-  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
+  const noteTimes = timelineRows.flatMap(row => row.kind === "activity_phase" && row.interstitial ? [taskChatAuthoredAt(row.interstitial) ?? 0] : []);
+  const compactRows = useTaskChatCompactWork(workHistory, terminal && !workRead && (completedDisclosure || failed && workDisclosure), noteTimes);
+  // A failed reply's compact folds, and folds with no thought between them, open together.
+  const sharedExpansion = !failed && compactRows?.some(row => row.kind === "thinking") ? undefined
+    : { expanded: workHistoryExpanded, onExpandedChange: setWorkHistoryExpanded };
+  const wordsOnly = (row: (typeof timelineRows)[number]) => Boolean(compactRows) && row.kind === "activity_phase" && !row.items.length;
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
@@ -522,8 +531,8 @@ function RunnerTurnContent({
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
     row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
-      expanded={personStopped ? stoppedWorkExpanded : compactWorkDisclosure ? workHistoryExpanded : undefined}
-      onExpandedChange={personStopped ? setStoppedWorkExpanded : compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
+      expanded={personStopped ? stoppedWorkExpanded : compactWorkDisclosure || failed && workHistory ? workHistoryExpanded : undefined}
+      onExpandedChange={personStopped ? setStoppedWorkExpanded : compactWorkDisclosure || failed && workHistory ? setWorkHistoryExpanded : undefined} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
@@ -542,7 +551,7 @@ function RunnerTurnContent({
       data-thread-anchor={row.id}
     >
       <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-      {disclosureRow && workDisclosure ? <TaskChatRunnerTimeline
+      {disclosureRow && workDisclosure && !wordsOnly(row) ? <TaskChatRunnerTimeline
         turnId={`${turnId}:${row.id}`}
         rows={[row]}
         completed
@@ -597,6 +606,8 @@ function RunnerTurnContent({
       parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row), taskChatAuthoredEventSeq(row)), timeline: true, content: renderRow(row) });
       continue;
     }
+    // A finished reply folds a note away with its work, unless a thought follows it. A failed reply shows each one.
+    if (wordsOnly(row) && !failed && compactRows!.find(next => next.atMs > (taskChatAuthoredAt(row) ?? 0))?.kind !== "thinking") continue;
     // Split at receipt and authored answer boundaries from the first frame.
     // Each tool stays whole, including its result and all later updates.
     const pieces: { interstitial?: TaskChatMessageItem; items: typeof row.items; placement?: AnswerGroupPart["placement"] }[] = [];
@@ -622,7 +633,10 @@ function RunnerTurnContent({
       // In a failed run read in compact form, every fold that can open reads the full history; only
       // the last one carries the work label.
       const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1
-        ? workHistory : failedWorkDisclosure && compactWorkDisclosure && workHistory ? { ...workHistory, label: undefined } : undefined;
+        // With more than one read fold, each is labelled by its own work, not the last one by the whole reply's.
+        ? workHistory && row.items.length && timelineRows.filter(other => other.kind === "activity_phase").length > 1
+          ? { ...workHistory, label: undefined } : workHistory
+        : failedWorkDisclosure && compactWorkDisclosure && workHistory ? { ...workHistory, label: undefined } : undefined;
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
   }
@@ -631,7 +645,7 @@ function RunnerTurnContent({
     parts.splice(index < 0 ? parts.length : index, 0, {
       key: row.id, authoredAtMs: row.atMs, timeline: true,
       placement: placeWorkAt(row.atMs, row.eventSeq),
-      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} />,
+      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} {...sharedExpansion} />,
     });
   }
   // Earlier saved answers remain in this segment when a newer final arrives.
@@ -657,7 +671,7 @@ function RunnerTurnContent({
     });
   }
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length) ||
-    compactWorkDisclosure;
+    compactWorkDisclosure || Boolean(compactRows?.length);
   // A response wake can complete the answer while leaving the conversation open.
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
