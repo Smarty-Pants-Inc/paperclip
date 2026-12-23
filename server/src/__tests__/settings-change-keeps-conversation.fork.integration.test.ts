@@ -439,8 +439,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
         const said281 = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => `${comment.authorUserId ? "person" : "other"}: ${comment.body.replace(/\s+/g, " ").slice(0, 150)}`);
         process.stdout.write(`CS281 ${unsaved} ${label} +${Math.round((Date.now() - said) / 1000)}s task=${task?.status} runs=${(await t.runs()).map(run => `${run.status}/${run.errorCode ?? "-"}/${run.contextSnapshot?.wakeReason ?? "-"}`).join(" > ")}\nCS281   comments ${JSON.stringify(said281)}\n`);
       };
-      let shown = "", tick = 0;
-      while (Date.now() - said < 900_000 && (await t.runs()).at(-1)?.status !== "succeeded") {
+      let shown = "", tick = 0, wrote = 0;
+      while (Date.now() - said < 480_000 && (await t.runs()).at(-1)?.status !== "succeeded") {
         if (Date.now() >= tick) {
           tick = Date.now() + 30_000;
           const steps: Array<[string, () => Promise<unknown>]> = [
@@ -453,6 +453,23 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
             ["queued", () => t.heartbeat.resumeQueuedRuns()],
           ];
           for (const [name, step] of steps) await step().catch((error: unknown) => process.stdout.write(`CS281 STEP ${name}: ${String(error).slice(0, 160)}\n`));
+        }
+        // The person writes once more after two of the server's waits, and once more after that.
+        if (wrote < 2 && Date.now() - said > 120_000 * (wrote + 1)) {
+          wrote++;
+          await show(`before message ${wrote}`);
+          const { default: express } = await import("express"), { default: request } = await import("supertest");
+          const { issueRoutes } = await import("../routes/issues.js"), { errorHandler } = await import("../middleware/index.js");
+          const { createLocalDiskStorageProvider } = await import("../storage/local-disk-provider.js"), { createStorageService } = await import("../storage/service.js");
+          const { mkdtemp } = await import("node:fs/promises"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
+          const app = express(); app.use(express.json());
+          app.use((req, _res, go) => { (req as unknown as { actor: unknown }).actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] }; go(); });
+          app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(await mkdtemp(join(tmpdir(), "cs281-")))), {})); app.use(errorHandler);
+          const failed = (await t.runs()).at(-1)!;
+          const pressed = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
+          await t.heartbeat.resumeQueuedRuns(); await t.heartbeat.drainActiveRunExecutions();
+          const turn = t.turns.at(-1);
+          await show(`after Retry ${wrote}: http ${pressed.status} ${JSON.stringify(pressed.body).slice(0, 220)} last turn=${turn?.how ?? "-"} told=${JSON.stringify(turn?.message ?? "").slice(0, 700)}`);
         }
         const state = (await t.runs()).map(run => run.status).join();
         if (state !== shown) { shown = state; await show("change"); }
