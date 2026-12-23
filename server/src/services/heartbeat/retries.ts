@@ -56,6 +56,7 @@ import {
   asc,
   desc,
   eq,
+  gte,
   inArray,
   ne,
   notInArray,
@@ -550,6 +551,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
       workspaceWait?: StrandedWorkspaceRetry;
+      /** Fork: the caller only found that nothing runs for the task. The retry is off if a newer run has begun meanwhile. */
+      whileLatestRun?: boolean;
     },
   ) {
     if (await refuseCapRetry(db, run)) {
@@ -973,6 +976,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed"
             | "workspace_wait_changed"
+            | "newer_run_exists"
             | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
@@ -1022,6 +1026,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // Fork: that caller read the task without its lock. A person's message can have started the next run since.
+          if (opts?.whileLatestRun && lockIssueId) {
+            const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), ne(heartbeatRuns.id, run.id),
+              or(eq(heartbeatRuns.issueId, lockIssueId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${lockIssueId}`),
+              gte(heartbeatRuns.createdAt, run.createdAt))).limit(1);
+            if (newer) return { outcome: "not_scheduled", errorCode: "newer_run_exists", issueId, details: { newerRunId: newer.id },
+              reason: "A newer run of this task has started, so the older run isn't retried." };
+          }
           if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
               reason: "The task or its shared workspace wait changed before the retry was scheduled." };
