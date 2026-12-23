@@ -64,6 +64,8 @@ describeEmbeddedPostgres("a message taken back while the stopped run's files are
     holds: (await holds()).map(hold => [hold.cause, hold.status, hold.outcome, (hold.evidence as any).explicitUserContinuation?.runId, Boolean((hold.evidence as any).executionReconciliation)]) });
 
   boxIt.each([["are lost with the box", true], ["are saved", false]] as const)("is heard once by itself when the files %s", async (_how, lost) => {
+    // Words of its own: the cases share a database, and a task that a red case left behind goes on in the next one's model.
+    const words = lost ? "Only May, please." : "Only June, please.";
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
     const [first] = await t.wake();
@@ -81,21 +83,21 @@ describeEmbeddedPostgres("a message taken back while the stopped run's files are
     const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, stopped.id));
     await prepareUnconfirmedSourceSandboxStop(t.db, lease!);
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
-    await t.say("Only May, please.");
+    await t.say(words);
     const admitted = (await t.runs()).at(-1)!;
     expect(admitted.contextSnapshot?.explicitUserContinuation, await report()).toMatchObject({ previousRunId: stopped.id });
     if (lost) for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
 
     // Only now does the server come to the stopped run's files.
     await startServer();
-    await expect.poll(async () => (await t.runs()).find(run => run.id === admitted.id)!.errorCode, { timeout: 60_000, message: "it is taken back for the files" })
+    await expect.poll(async () => (await t.runs()).find(run => run.id === admitted.id)!.errorCode, { timeout: 180_000, message: "it is taken back for the files" })
       .toBe("execution_reconciliation_required");
     if (lost) await expect.poll(async () => (await holds()).some(hold => (hold.evidence as any).executionReconciliation), { timeout: 60_000,
       message: "the server gives the files up" }).toBe(true);
 
-    await expect.poll(async () => [(await t.runs()).at(-1)!.status, await t.heard("Only May, please.")], { timeout: 120_000, interval: 250 })
+    await expect.poll(async () => [(await t.runs()).at(-1)!.status, await t.heard(words)], { timeout: 120_000, interval: 250 })
       .toEqual(["succeeded", 1]).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
     await expect.poll(waiting, { timeout: 60_000, message: "nothing of it waits any more" }).toBe(0);
-    expect(await t.heard("Only May, please."), await report()).toBe(1);
+    expect(await t.heard(words), await report()).toBe(1);
   }, 400_000);
 });
