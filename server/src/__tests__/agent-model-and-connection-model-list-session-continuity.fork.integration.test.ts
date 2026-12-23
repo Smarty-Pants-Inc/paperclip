@@ -1,9 +1,7 @@
 // Fork integration test (real embedded Postgres, the real agent PATCH route, the real AI connection
-// runtime and the real session preparation; no provider is started). Two shapes of an edit must keep
-// a bound agent's saved Pi conversations: changing the agent to another qualified Pi model of the
-// same provider, and editing its AI connection's model list while the agent's selected model stays in
-// the list. Controls keep the stock resets: a provider change, a non-Pi model change, and removing
-// the agent's own model from the connection list.
+// runtime and the real session preparation; no provider is started). A qualified Pi model switch
+// preserves conversations. The full-list writer resets once on a catalog edit, then resumes.
+// Provider changes, non-Pi model changes and removal of the selected model still reset.
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import priorSession from "./fixtures/pi-routing-session.fork.json" with { type: "json" };
@@ -25,14 +23,14 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "../services/heartbeat/session-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
-import { attachPaperclipSessionMetadataToSessionParams, SESSION_OMITTED_CATALOG_KEY, stripPaperclipSessionMetadataFromSessionParams } from "../services/heartbeat/workspaces.js";
+import { attachPaperclipSessionMetadataToSessionParams, sessionCatalogDigest, SESSION_OMITTED_CATALOG_KEY, stripPaperclipSessionMetadataFromSessionParams } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 if (!support.supported) console.warn(`Skipping model-switch and connection-model-list continuity tests: ${support.reason ?? "embedded Postgres unavailable"}`);
 
-describePostgres("an agent model change or a connection model-list edit keeps a saved Pi session (fork)", () => {
+describePostgres("a saved Pi session across agent and connection model edits (fork)", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let home: string;
@@ -202,9 +200,40 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     const saved = await prepareSession(f, issueId, { taskSession, sessionId: priorSession.sessionId, save: true,
       runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: routing } });
     expect(saved.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
-    const later = await prepareSession(f, issueId, { taskSession: await readTaskSession(f, issueId),
-      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: expanded } });
+    const published = await readTaskSession(f, issueId);
+    // The earlier reader knows only the full-list form. A catalog-compatible
+    // follow-up must not change that primary fingerprint on an unchanged save.
+    expect.soft(published?.sessionParamsJson?.__paperclipConfigFingerprint).toBe(priorSession.__paperclipConfigFingerprint);
+    expect.soft(published?.sessionParamsJson?.__paperclipConfigCategoryFingerprints).toEqual(priorSession.__paperclipConfigCategoryFingerprints);
+    // Another destination is another account. This row says where it was kept.
+    const moved = await prepareSession(f, issueId, { taskSession: published, runtimeConfig: { provider: "pi_rpc", model,
+      managedAiRouting: { ...routing, baseUrl: "http://127.0.0.1:8/v1" } } });
+    expect(moved.prepared.resetTaskSession).toBe(true);
+    expect(moved.prepared.taskResumeSessionId).toBeNull();
+    const runtimeConfig = { provider: "pi_rpc", model, managedAiRouting: expanded };
+    // A longer list is the same login (conversation-keep-rule.fork.ts).
+    const later = await prepareSession(f, issueId, { taskSession: published, sessionId: priorSession.sessionId, runtimeConfig, save: true });
+    expect(later.prepared.sessionResetReason).toBeNull();
     expect(later.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
+    const again = await prepareSession(f, issueId, { taskSession: await readTaskSession(f, issueId), runtimeConfig });
+    expect(again.prepared.resetTaskSession).toBe(false);
+    expect(again.prepared.taskResumeSessionId).toBe(later.sessionId);
+  });
+
+  it("reads a previously list-free session after an addition, and after removal of the selected model", async () => {
+    const model = "paperclip/model-a";
+    const f = await seedAgentFixture({ provider: "pi_rpc", model });
+    const issueId = f.issueIds[0]!;
+    const routing = { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "http://127.0.0.1:9/v1" };
+    const previous = await prepareSession(f, issueId, { runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: routing }, save: true });
+    const saved = await readTaskSession(f, issueId);
+    const taskSession = { ...saved!, sessionParamsJson: { ...saved!.sessionParamsJson,
+      [SESSION_OMITTED_CATALOG_KEY]: sessionCatalogDigest([{ id: "model-a" }]) } };
+    const read = (ids: string[]) => prepareSession(f, issueId, { taskSession,
+      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: { ...routing, models: ids.map(id => ({ id })) } } });
+    expect((await read(["model-a", "model-b"])).prepared.taskResumeSessionId).toBe(previous.sessionId);
+    // Whether the account still serves the model shows when the turn starts. It does not end the conversation.
+    expect((await read(["model-b"])).prepared.taskResumeSessionId).toBe(previous.sessionId);
   });
 
   it("switches to a gateway-offered task model outside the connection hints without resetting", async () => {
@@ -261,14 +290,19 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
       }, "test-only");
       const binding = { provider: "openai" as const, method: "api_key" as const, mode: "shared" as const, connectionId, grantId };
       await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, f.agentId));
-      const turn = async (beforeCompletion?: () => Promise<void>, saved?: SessionOptions["taskSession"]) => {
+      const turn = async (beforeCompletion?: () => Promise<void>, saved?: SessionOptions["taskSession"], legacy = false) => {
         const runtime = await prepareManagedAiRuntime(db, { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId,
           adapterType: "paperclip_runner", binding, config: { provider: "pi_rpc", model } });
         try {
-          return await prepareSession(f, issueId, { taskSession: saved ?? await readTaskSession(f, issueId), runtimeConfig: runtime.config,
+          // Reconstruct the earlier list-free writer independently of the current writer.
+          const { models, ...routing } = runtime.config.managedAiRouting!;
+          const runtimeConfig = legacy ? { ...runtime.config, managedAiRouting: routing } : runtime.config;
+          const prepared = await prepareSession(f, issueId, { taskSession: saved ?? await readTaskSession(f, issueId), runtimeConfig,
             managedAiRuntime: runtime, aiBinding: binding, issueOverrides, beforeCompletion, save: !!beforeCompletion });
+          return { ...prepared, digest: sessionCatalogDigest(models) };
         } finally { await runtime.cleanup(); }
       };
+      const legacy = await turn(undefined, null, true);
       const initial = await turn(async () => {
         await runAsActorLikePatch(f);
         const response = await request(app).patch(`/api/agents/${f.agentId}`).send({ adapterConfig: { model: nextDefault } });
@@ -279,20 +313,25 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
       });
       const saved = await readTaskSession(f, issueId);
       expect(saved?.sessionDisplayId).toBe(initial.sessionId);
-      const params = saved!.sessionParamsJson!;
+      expect(saved!.sessionParamsJson).not.toHaveProperty(SESSION_OMITTED_CATALOG_KEY);
+      const params = attachPaperclipSessionMetadataToSessionParams({ sessionId: initial.sessionId }, model, {
+        ...legacy.prepared.sessionConfigMetadata, omittedCatalogDigest: legacy.digest,
+      })!;
       expect(params[SESSION_OMITTED_CATALOG_KEY]).toMatch(/^[0-9a-f]{64}$/);
       expect(stripPaperclipSessionMetadataFromSessionParams(params)).not.toHaveProperty(SESSION_OMITTED_CATALOG_KEY);
       const { [SESSION_OMITTED_CATALOG_KEY]: _digest, ...missing } = params;
       for (const sessionParamsJson of [missing, { ...missing, [SESSION_OMITTED_CATALOG_KEY]: "0".repeat(64) }]) {
         const unverified = await turn(undefined, { ...saved!, sessionParamsJson });
-        expect(unverified.prepared.resetTaskSession).toBe(true);
+        // The list cannot be proven unchanged, and need not be: it is not part of the account.
+        expect(unverified.prepared.resetTaskSession).toBe(false);
       }
       const next = await turn();
       expect(next.prepared.configuredModel).toBe(model);
       expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
       expect(next.prepared.taskResumeSessionId).toBe(initial.sessionId);
-      // The new default isn't listed. A subsequent save binds the full list
-      // again and must not carry over the old proof of omission.
+      const prior = await turn(undefined, { ...saved!, sessionParamsJson: params });
+      expect(prior.prepared.taskResumeSessionId).toBe(initial.sessionId);
+      // A new save binds the full list and must not carry over the old proof.
       const published = attachPaperclipSessionMetadataToSessionParams(params, model, next.prepared.sessionConfigMetadata);
       expect(published).not.toHaveProperty(SESSION_OMITTED_CATALOG_KEY);
       expect(published?.__paperclipConfigFingerprint).not.toBe(params.__paperclipConfigFingerprint);
@@ -320,7 +359,7 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     expect(next.prepared.configuredModel).toBe("paperclip/gpt-6.2-sol");
   }, 120_000);
 
-  it.each(["reconnect", "managed sync"])("%s: expanding a plugin catalog keeps the session; removing the selected model resets it", async writer => {
+  it.each(["reconnect", "managed sync"])("%s: neither expanding a plugin catalog nor removing the selected model ends the conversation", async writer => {
     const model = "paperclip/model-a";
     const f = await seedAgentFixture({ provider: "pi_rpc", model });
     const issueId = f.issueIds[0]!;
@@ -363,13 +402,13 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
       const { connectionId, grantId } = await save(["model-a", "model-b"]);
       const binding = { provider: "openai" as const, method: "api_key" as const, mode: "shared" as const, connectionId, grantId };
       await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, f.agentId));
-      const turn = async (initial: boolean) => {
+      const turn = async (saveSession: boolean) => {
         const runtime = await prepareManagedAiRuntime(db, { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId,
           adapterType: "paperclip_runner", binding, config: { provider: "pi_rpc", model }, pluginWorkerManager: manager });
         try {
           const taskSession = await readTaskSession(f, issueId);
-          if (!initial) expect(taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity).toBe(runtime.sessionIdentity);
-          return await prepareSession(f, issueId, { taskSession, runtimeConfig: runtime.config, managedAiRuntime: runtime, aiBinding: binding, save: initial });
+          if (taskSession) expect(taskSession.sessionParamsJson?.paperclipAiCredentialIdentity).toBe(runtime.sessionIdentity);
+          return await prepareSession(f, issueId, { taskSession, runtimeConfig: runtime.config, managedAiRuntime: runtime, aiBinding: binding, save: saveSession });
         } finally { await runtime.cleanup(); }
       };
       const saved = await turn(true);
@@ -378,11 +417,9 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
         const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
         expect(row?.config.ai).toMatchObject({ routing: { models: ids.map(id => ({ id })) } });
         const next = await turn(false);
-        const removed = !ids.includes("model-a");
-        expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(removed);
-        expect(next.prepared.taskResumeSessionId).toBe(removed ? null : saved.sessionId);
-        if (removed) expect(next.prepared.sessionResetReason).toContain("adapter config");
-        else expect(next.prepared.configuredModel).toBe(model);
+        expect(next.prepared.sessionResetReason).toBeNull();
+        expect(next.prepared.configuredModel).toBe(model);
+        expect(next.prepared.taskResumeSessionId).toBe(saved.sessionId);
       }
     } finally { await manager.stopAll(); }
   }, 120_000);

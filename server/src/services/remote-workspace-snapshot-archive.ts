@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 
 /**
  * Bump when the capture policy starts accepting workspaces that an earlier
@@ -6,8 +7,10 @@ import { Worker } from "node:worker_threads";
  * retried once under the new one (workspace-recovery-capture-policy).
  * 2: absolute or escaping symlinks are dropped and recorded instead of refusing the save.
  * 3: named pipes are excluded and recorded like sockets.
+ * 4: a pack without its index, left by a fetch that was cut off, is saved as a plain file instead of refusing the save.
+ *    An empty folder and an empty list of other object stores, left by another agent program, are passed over.
  */
-export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
+export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 4;
 
 /**
  * A portable, streaming workspace archive. This function is intentionally
@@ -49,15 +52,25 @@ export async function workspaceArchive(input: {
    * afterwards; use this only for a disposable copy of a durably saved archive.
    */
   consumeArchive?: boolean;
-}): Promise<{ schema: "paperclip.remote-workspace-archive.v1"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
+  /**
+   * Capture only: write the compressed format (COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, whose layout
+   * remote-workspace-archive-io.ts describes). The list and its digest are the same in both formats.
+   * Nothing in the product passes this yet, and no setting does: every server must read the format first.
+   */
+  compressFiles?: boolean;
+}): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
   const os = await import("node:os");
   const crypto = await import("node:crypto");
   const child = await import("node:child_process");
-  const schema = "paperclip.remote-workspace-archive.v1" as const;
-  const magic = Buffer.from("PCWS1\n");
+  const zlib = await import("node:zlib");
+  const { pipeline } = await import("node:stream/promises");
+  // The list names this schema in both formats; the archive's first bytes tell the formats apart.
+  const schema = "paperclip.remote-workspace-archive.v1" as const, compressedSchema = "paperclip.remote-workspace-archive.v2" as const;
+  const magic = Buffer.from("PCWS1\n"), compressedMagic = Buffer.from("PCWS2\n");
+  const totalBytes = 8, rowBytes = 7, chunkBytes = 1024 * 1024;
   const singlePass = input.singlePass === true || input.kind === "check";
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
@@ -128,7 +141,7 @@ export async function workspaceArchive(input: {
   // or make the check disagree with capture, whose copy holds neither cache.
   const git = (cwd: string, args: string[], stdin?: string, output?: { stdout: string; stderr: string }) => new Promise<string>((resolve, reject) => {
     check();
-    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.threads=1", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
       signal: input.signal, timeout: gitTimeoutMs(), maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
@@ -483,12 +496,14 @@ export async function workspaceArchive(input: {
   // history on every save. Connectivity proves every reachable object (refs,
   // index, saved Git state) is present; each loose object must hash to its
   // name; index-pack --verify hashes every packed object on several threads.
+  // Git reads a pack only through its .idx, and gives a received pack that name
+  // last. A pack without one was left by a fetch that was cut off: no object the
+  // connectivity check found came from it. It stays in the copy as it is, because
+  // nothing here can tell whether another store has what it holds.
   const verifyGitObjects = async (repo: string) => {
     await verifyGitConnectivity(repo);
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
     if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
-    const zlib = await import("node:zlib");
-    const { pipeline } = await import("node:stream/promises");
     const objects = await gitStatePath(repo, "objects");
     const listing = async (directory: string) => fs.readdir(directory)
       .catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return [] as string[]; throw error; });
@@ -507,7 +522,8 @@ export async function workspaceArchive(input: {
     }
     const packs = path.join(objects, "pack");
     const threads = Math.max(1, Math.min(8, os.availableParallelism?.() ?? os.cpus().length));
-    for (const name of (await listing(packs)).filter(name => name.endsWith(".pack")).sort()) {
+    const names = new Set(await listing(packs));
+    for (const name of [...names].filter(name => name.endsWith(".pack") && names.has(`${name.slice(0, -5)}.idx`)).sort()) {
       await git(repo, ["index-pack", "--verify", `--threads=${threads}`, path.join(packs, name)]);
     }
   };
@@ -529,6 +545,8 @@ export async function workspaceArchive(input: {
         if (!relative && (name === "pack" || name === "info" || /^[a-f0-9]{2}$/u.test(name))) { await visit(next); continue; }
         // Alternates are a separate local object store. The ordinary mirror
         // path still dissociates them; this offline path must not drop them.
+        // Another agent program leaves an empty one behind, which names no store.
+        if (relative === "info" && name === "alternates" && stat.isFile() && stat.size === 0n) continue;
         if (relative === "info" && ["alternates", "http-alternates"].includes(name)) failGitFile(repo, next, "alternate_object_store");
         if (relative === "info" && name === "commit-graphs" && stat.isDirectory()) continue;
         const object = /^[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?$/u.test(next)
@@ -536,7 +554,11 @@ export async function workspaceArchive(input: {
         if (object) {
           if (!stat.isFile()) fail("unsafe_git_link");
           files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String) });
-        } else if (!stat.isFile()) failGitFile(repo, next, "not_a_regular_file");
+        } else if (!stat.isFile()) {
+          // The same program leaves an empty folder of this name. Nothing is lost without it.
+          if (name === ".claude-sandbox-noreplace" && stat.isDirectory() && !(await fs.readdir(path.join(objects, next))).length) continue;
+          failGitFile(repo, next, "not_a_regular_file");
+        }
       }
     };
     await visit("");
@@ -832,7 +854,17 @@ export async function workspaceArchive(input: {
         chunk.copy(writeBuf, writeUsed); writeUsed += chunk.length;
       };
       const fileEntries = entries.filter(entry => entry.type === "file");
-      const prefetched = new Map<number, { bytes: number; promise: Promise<{ sha256: string; size: number; mode: number; chunks: Buffer[] }> }>();
+      const compress = input.compressFiles === true, table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
+      // Git's packs and loose objects are compressed already. Each chunk of another file is deflated on its own
+      // and flushed to a byte boundary, so the chunks and one empty last block form a single deflate stream.
+      const deflate = (bytes: Buffer, finishFlush: number) => new Promise<Buffer>((resolve, reject) =>
+        zlib.deflateRaw(bytes, { finishFlush }, (error, packed) => error ? reject(error) : resolve(packed)));
+      const deflates = (entry: Entry) => compress && entry.size! > 0 && !/(?:^|\/)\.git\/objects\//u.test(entry.path);
+      const writeRow = (index: number, deflated: boolean, stored: number) => {
+        if (!compress) return;
+        table.writeUInt8(deflated ? 1 : 0, totalBytes + rowBytes * index); table.writeUIntBE(stored, totalBytes + rowBytes * index + 1, 6);
+      };
+      const prefetched = new Map<number, { bytes: number; promise: Promise<{ sha256: string; size: number; mode: number; chunks: Buffer[]; deflated: boolean }> }>();
       let prefetchCursor = 0, prefetchBytes = 0;
       const fillPrefetch = () => {
         while (prefetchCursor < fileEntries.length && prefetched.size < 16) {
@@ -846,14 +878,16 @@ export async function workspaceArchive(input: {
               buffered += bytes.length; if (buffered > size) failChanged("archive_entry", "size", nextEntry.path);
               chunks.push(Buffer.from(bytes));
             }, !singlePass, nextEntry.path);
-            return { ...observed, chunks };
+            const packed = deflates(nextEntry) ? await deflate(Buffer.concat(chunks), zlib.constants.Z_FINISH) : null;
+            return packed && packed.length < buffered ? { ...observed, chunks: [packed], deflated: true } : { ...observed, chunks, deflated: false };
           })();
           promise.catch(() => undefined);
           prefetched.set(idx, { bytes: size, promise });
         }
       };
       try {
-        await appendWrite(magic); await appendWrite(length); await appendWrite(body);
+        await appendWrite(compress ? compressedMagic : magic); await appendWrite(length); await appendWrite(body);
+        if (compress) await appendWrite(table);
         for (let i = 0; i < fileEntries.length; i++) {
           const entry = fileEntries[i]!;
           if (prefetchCursor < i) prefetchCursor = i;
@@ -866,8 +900,18 @@ export async function workspaceArchive(input: {
             if (observed.mode !== entry.mode) failChanged("archive_entry", "mode", entry.path);
             entry.sha256 = observed.sha256;
             for (const chunk of observed.chunks) await appendWrite(chunk);
+            writeRow(i, observed.deflated, observed.chunks.reduce((sum, chunk) => sum + chunk.length, 0));
           } else {
-            const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), appendWrite, !singlePass, entry.path);
+            // A large file streams. Its first chunk decides whether it is compressed.
+            const kept = { size: 0, deflated: deflates(entry) ? null as boolean | null : false };
+            const append = async (bytes: Buffer) => { kept.size += bytes.length; await appendWrite(bytes); };
+            const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), !compress ? appendWrite : async bytes => {
+              const packed = kept.deflated === false ? bytes : await deflate(bytes, zlib.constants.Z_SYNC_FLUSH);
+              kept.deflated ??= packed.length < bytes.length;
+              await append(kept.deflated ? packed : bytes);
+            }, !singlePass, entry.path);
+            if (kept.deflated) await append(Buffer.from([3, 0]));
+            writeRow(i, kept.deflated === true, kept.size);
             if (observed.size !== entry.size) failChanged("archive_entry", "size", entry.path);
             if (observed.mode !== entry.mode) failChanged("archive_entry", "mode", entry.path);
             entry.sha256 = observed.sha256;
@@ -877,6 +921,10 @@ export async function workspaceArchive(input: {
         body = Buffer.from(JSON.stringify(manifest));
         if (body.length !== length.readUInt32BE(0)) failChanged("manifest_write", "size", ".");
         await writeAllBytes(body, body.length, magic.length + 4);
+        if (compress) {
+          table.writeBigUInt64BE(BigInt(fileEntries.reduce((sum, entry) => sum + entry.size!, 0)), 0);
+          await writeAllBytes(table, table.length, magic.length + 4 + body.length);
+        }
       } finally {
         await Promise.allSettled([...prefetched.values()].map(slot => slot.promise));
         await output.close();
@@ -896,7 +944,7 @@ export async function workspaceArchive(input: {
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
       completed = true;
-      return { schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
+      return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
     } finally {
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });
@@ -910,7 +958,9 @@ export async function workspaceArchive(input: {
   const stagedDirectories: string[] = [];
   try {
     const prefix = Buffer.alloc(magic.length + 4);
-    if ((await archive.read(prefix, 0, prefix.length, 0)).bytesRead !== prefix.length || !prefix.subarray(0, magic.length).equals(magic)) fail("invalid_header");
+    if ((await archive.read(prefix, 0, prefix.length, 0)).bytesRead !== prefix.length) fail("invalid_header");
+    const compressed = prefix.subarray(0, magic.length).equals(compressedMagic);
+    if (!compressed && !prefix.subarray(0, magic.length).equals(magic)) fail("invalid_header");
     check();
     const manifestSize = prefix.readUInt32BE(magic.length);
     if (manifestSize > 64 * 1024 * 1024 || input.maxManifestBytes !== undefined && manifestSize > input.maxManifestBytes) fail("manifest_too_large");
@@ -934,42 +984,93 @@ export async function workspaceArchive(input: {
       if (entry.type !== "symlink" && (!Number.isInteger(entry.mode) || entry.mode! < 0 || entry.mode! > 0o777)) fail("invalid_mode");
       kinds.set(entry.path, entry.type);
     }
-    if (!Number.isSafeInteger(bodySize) || (await archive.stat()).size !== prefix.length + manifestSize + bodySize) fail("size_mismatch");
-    const archiveSize = prefix.length + manifestSize + bodySize;
+    // Where each file is in the archive, how long it is there, and whether it must be inflated.
+    // Each stored file starts where the previous one ends.
+    const files = manifest.entries.filter(entry => entry.type === "file");
+    const table = Buffer.alloc(compressed ? totalBytes + rowBytes * files.length : 0);
+    if (table.length && (await archive.read(table, 0, table.length, prefix.length + manifestSize)).bytesRead !== table.length) fail("truncated");
+    if (compressed && table.readBigUInt64BE(0) !== BigInt(bodySize)) fail("size_mismatch");
+    const bodies = new Map<Entry, { offset: number; size: number; deflated: boolean }>();
+    let archiveSize = prefix.length + manifestSize + table.length;
+    for (const [index, entry] of files.entries()) {
+      const row = totalBytes + rowBytes * index, deflated = compressed && table.readUInt8(row) === 1;
+      const size = compressed ? table.readUIntBE(row + 1, 6) : entry.size!;
+      if (compressed && (table.readUInt8(row) > 1 || (deflated ? !size || !entry.size : size !== entry.size))) fail("invalid_file");
+      bodies.set(entry, { offset: archiveSize, size, deflated });
+      archiveSize += size;
+    }
+    if (!Number.isSafeInteger(bodySize) || !Number.isSafeInteger(archiveSize) || (await archive.stat()).size !== archiveSize) fail("size_mismatch");
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
+    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs
+    // in the sandbox, on the workspace's own) it must leave this much room, or nothing is written.
+    if (compressed && input.consumeArchive !== true) {
+      const disk = await fs.statfs(parent);
+      if (bodySize > disk.bavail * disk.bsize - 256 * 1024 * 1024) fail("no_room_to_expand");
+    }
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
     check();
-    staging = await fs.mkdtemp(path.join(parent, ".workspace-restore-"));
-    // Each file body starts where the previous one ends. A consuming restore
-    // writes the bodies last to first and truncates the archive behind each.
-    const offsets = new Map<Entry, number>();
-    let next = prefix.length + manifestSize;
-    for (const entry of manifest.entries) if (entry.type === "file") { offsets.set(entry, next); next += entry.size!; }
+    // A consuming restore writes the bodies last to first and truncates the archive behind each.
     const consume = input.consumeArchive === true;
     const ordered = consume
-      ? [...manifest.entries.filter(entry => entry.type !== "file"), ...manifest.entries.filter(entry => entry.type === "file").reverse()]
+      ? [...manifest.entries.filter(entry => entry.type !== "file"), ...[...files].reverse()]
       : manifest.entries;
-    const buffer = Buffer.alloc(1024 * 1024);
+    const buffer = Buffer.alloc(chunkBytes);
+    async function* storedBytes(body: { offset: number; size: number }) {
+      for (let done = 0; done < body.size;) {
+        check(); const read = await archive.read(buffer, 0, Math.min(buffer.length, body.size - done), body.offset + done);
+        if (!read.bytesRead) fail("truncated");
+        done += read.bytesRead; yield buffer.subarray(0, read.bytesRead);
+      }
+    }
+    // A compressed file never yields a byte past its listed size. Damaged data, and bytes left behind
+    // the end of the compressed data, are named as every other damaged file is.
+    const inflateFailed = (error: { code?: unknown }): never => {
+      if (error?.code === "ERR_BUFFER_TOO_LARGE") fail("file_size_exceeded");
+      if (/^Z_/u.test(String(error?.code))) fail("file_hash_mismatch");
+      throw error;
+    };
+    async function* inflated(entry: Entry, body: { offset: number; size: number }) {
+      if (Math.max(entry.size!, body.size) <= chunkBytes) {
+        const stored = Buffer.allocUnsafe(body.size); let used = 0;
+        for await (const part of storedBytes(body)) used += part.copy(stored, used);
+        const { buffer: whole, engine } = zlib.inflateRawSync(stored, { maxOutputLength: entry.size!, info: true }) as unknown as
+          { buffer: Buffer; engine: { bytesWritten: number } };
+        if (engine.bytesWritten !== body.size) fail("file_hash_mismatch");
+        yield whole; return;
+      }
+      const inflate = zlib.createInflateRaw({ chunkSize: 256 * 1024 });
+      const settled = pipeline(async function* () { for await (const part of storedBytes(body)) yield Buffer.from(part); }, inflate).catch(() => undefined);
+      let size = 0;
+      try {
+        for await (const part of inflate as AsyncIterable<Buffer>) {
+          size += part.length;
+          if (size > entry.size!) fail("file_size_exceeded");
+          yield part;
+        }
+        if (inflate.bytesWritten !== body.size) fail("file_hash_mismatch");
+      } finally { inflate.destroy(); await settled; }
+    }
+    // Hands over one file's own bytes, and fails unless they are exactly the listed ones.
+    const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>) => {
+      const body = bodies.get(entry)!, digest = crypto.createHash("sha256");
+      try {
+        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); }
+      } catch (error) { inflateFailed(error as { code?: unknown }); }
+      if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+    };
+    // Every compressed file is expanded and checked once before anything is written.
+    for (const entry of files) if (bodies.get(entry)!.deflated) await readBody(entry);
+    staging = await fs.mkdtemp(path.join(parent, ".workspace-restore-"));
     for (const entry of ordered) {
       check(); const target = path.join(staging, entry.path);
       if (entry.type === "directory") { await fs.mkdir(target, { mode: 0o700 }); stagedDirectories.push(target); }
       else if (entry.type === "symlink") await fs.symlink(entry.target!, target);
       else {
-        const output = await fs.open(target, "wx", 0o600), digest = crypto.createHash("sha256");
-        let offset = offsets.get(entry)!;
-        try {
-          let remaining = entry.size!;
-          while (remaining) {
-            check(); const read = await archive.read(buffer, 0, Math.min(buffer.length, remaining), offset);
-            if (!read.bytesRead) fail("truncated");
-            const part = buffer.subarray(0, read.bytesRead); await output.writeFile(part); digest.update(part);
-            offset += read.bytesRead; remaining -= read.bytesRead;
-          }
-          if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
-        } finally { await output.close(); }
+        const output = await fs.open(target, "wx", 0o600);
+        try { await readBody(entry, part => output.writeFile(part)); } finally { await output.close(); }
         await fs.chmod(target, entry.mode!);
-        if (consume) await archive.truncate(offsets.get(entry)!);
+        if (consume) await archive.truncate(bodies.get(entry)!.offset);
       }
     }
     for (const entry of manifest.entries.filter(entry => entry.type === "directory").reverse()) {
@@ -980,7 +1081,7 @@ export async function workspaceArchive(input: {
     const content = consume ? { sha256: "", byteSize: archiveSize } : await hashFile(input.archivePath);
     check();
     await fs.rename(staging, input.targetDir!); staging = undefined;
-    return { schema, manifestDigest: input.expectedManifestDigest!, ...content, entries: manifest.entries.length };
+    return { schema: compressed ? compressedSchema : schema, manifestDigest: input.expectedManifestDigest!, ...content, entries: manifest.entries.length };
   } finally {
     await archive.close();
     if (staging) {
@@ -1106,7 +1207,7 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
   const archive = await fs.open(archivePath, "r");
   try {
     const header = Buffer.alloc(10);
-    if ((await archive.read(header, 0, 10, 0)).bytesRead !== 10 || header.subarray(0, 6).toString() !== "PCWS1\n") {
+    if ((await archive.read(header, 0, 10, 0)).bytesRead !== 10 || !workspaceArchiveFormat(header)) {
       throw new Error("remote_workspace_archive_invalid_header");
     }
     const size = header.readUInt32BE(6);

@@ -99,7 +99,7 @@ try {
   log("A primary agent reads the list", { status: a.status, entries: Array.isArray(a.body) ? a.body.length : null,
     exactlyBeaAndHerPrimaryAgentWithNoChatId: exactList });
   expectStatus("list as a primary agent", a.status, 200);
-  if (a.status === 200) check(exactList, "the list is exactly Bea and her primary agent, with no chat id");
+  if (a.status === 200) check(exactList, "the list is exactly Bea and her primary agent, with no chat id while she has no chat");
   const b = await list(workerKey);
   log("A worker reads the list", { status: b.status });
   expectStatus("list as a worker", b.status, 403);

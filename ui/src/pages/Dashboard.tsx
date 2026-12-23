@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { DashboardListRow } from "../components/DashboardListRow";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -21,6 +22,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { MetricCard } from "../components/MetricCard";
+import { DashboardWorkNow } from "../components/DashboardWorkNow";
 import { EmptyState } from "../components/EmptyState";
 import { StatusIcon } from "../components/StatusIcon";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -163,6 +165,13 @@ export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgen
 }
 
 export function Dashboard() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "dashboard");
+  if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading dashboard…</div>;
+  return <DashboardContent />;
+}
+
+function DashboardContent() {
   const designSandbox = useDesignSandbox();
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();
@@ -622,20 +631,17 @@ export function Dashboard() {
             </div>
           ) : null}
 
-          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
+          {/* Fork: equal rows from `sm` up only; on a phone the first tile's lines would stretch the second row. */}
+          <div className={cn("grid sm:auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}
               icon={Bot}
               value={data.agents.active + data.agents.running + data.agents.paused + data.agents.error}
               label="Agents Enabled"
               to="/agents"
-              description={
-                <span>
-                  {data.agents.running} running{", "}
-                  {data.agents.paused} paused{", "}
-                  {data.agents.error} errors
-                </span>
-              }
+              // Fork: what is being worked on now, on a phone too.
+              descriptionOnPhone
+              description={<DashboardWorkNow summary={data} />}
             />
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}

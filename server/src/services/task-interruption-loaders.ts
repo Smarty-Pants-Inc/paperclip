@@ -185,11 +185,13 @@ export async function loadLatestInterruptionRuns(
     "personStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
+    "finalizationReasonCode" jsonb,
     "providerFailure" jsonb,
     "providerAccountRefusal" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
     "workspaceRestoreRecovery" jsonb,
+    "continuationScheduling" jsonb,
     "failureCause" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
@@ -373,12 +375,15 @@ export async function loadLatestInterruptionRuns(
           'dispatched', coalesce(${rjCol("nativeCancellation")}->'dispatched' = 'true'::jsonb, false),
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
+        'finalizationReasonCode', ${boundedJsonString(rjCol("finalizationReasonCode"), 80)},
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         -- The typed account refusal that ended the run, beside its first failure: the account repair reads it first.
         'providerAccountRefusal', ${rjCol("providerAccountRefusal")},
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
         'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'continuationScheduling', ${boundedJsonString(rjCol("continuationScheduling"), 32)},
+        'failureCause', ${boundedJsonString(rjCol("failureCause"), 80)},
         'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })

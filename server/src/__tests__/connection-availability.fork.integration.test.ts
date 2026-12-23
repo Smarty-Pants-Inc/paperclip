@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { activityLog, agents, completionContracts, createDb, connectionGrantDelegations, connectionGrants, heartbeatRuns, issues, nativeRunFinalizations, toolApplications, toolConnectionInstalls, toolConnections, toolPolicies } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -22,13 +22,31 @@ import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-
 import { toolAccessService } from "../services/tool-access.js";
 import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres } from "./helpers/tool-gateway-service-harness.js";
 
+// These cases hold the rule from before conversation-keep-rule.fork.ts and its exact-match comparisons, which its switch gives back.
+const keepRuleSwitch = vi.hoisted(() => {
+  const name = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", before = process.env[name];
+  process.env[name] = "off";
+  return { name, before };
+});
+afterAll(() => { if (keepRuleSwitch.before === undefined) delete process.env[keepRuleSwitch.name]; else process.env[keepRuleSwitch.name] = keepRuleSwitch.before; });
+
 const guidance = "Consult the internal returns ledger.\n\n---\n\nKeep the confirmation.";
 const companyKey = "company/c/hiring";
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
 describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes in connection availability", () => {
   const harness = createToolGatewayDbHarness();
-  type Options = { legacy?: boolean; skill?: boolean; upgrade?: boolean; delegated?: boolean };
+  type Options = { legacy?: boolean; skill?: boolean; upgrade?: boolean; delegated?: boolean; none?: boolean };
+  async function appSkill(connection: Awaited<ReturnType<typeof createRemoteMcpToolFixture>>["connection"], db: typeof harness.db) {
+    const companyId = connection.companyId;
+    const mcp = mcpSkillsService(db);
+    const uri = "skill://acme/billing/refunds/SKILL.md";
+    const text = "---\nname: refunds\ndescription: Process refunds\n---\n\n# refunds\n\nCheck the ledger.\n";
+    const file = { uri, digest: `sha256:${hash(text)}`, size: Buffer.byteLength(text) };
+    const skill = await mcp.applyEntry(connection, { uri, frontmatter: { name: "refunds", description: "Process refunds" }, resources: [file] });
+    await mcp.approve(companyId, skill!.id, { manifestDigest: skill!.manifestDigest! }, "reviewer");
+    await mcp.cacheFile(skill!, file, Buffer.from(text));
+  }
   async function task(mode: "policy" | "grant", options: Options, db = harness.db) {
     const { company, agent, issue, run } = await createRunFixture(db);
     const companyId = company.id, agentId = agent.id, issueId = issue.id, sessionId = randomUUID();
@@ -48,15 +66,7 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
         .where(eq(connectionGrants.connectionId, connection.id)).returning();
       await db.insert(connectionGrantDelegations).values({ companyId, grantId: grant!.id, agentId, createdByUserId: "reviewer" });
     }
-    if (options.skill) {
-      const mcp = mcpSkillsService(db);
-      const uri = "skill://acme/billing/refunds/SKILL.md";
-      const text = "---\nname: refunds\ndescription: Process refunds\n---\n\n# refunds\n\nCheck the ledger.\n";
-      const file = { uri, digest: `sha256:${hash(text)}`, size: Buffer.byteLength(text) };
-      const skill = await mcp.applyEntry(connection, { uri, frontmatter: { name: "refunds", description: "Process refunds" }, resources: [file] });
-      await mcp.approve(companyId, skill!.id, { manifestDigest: skill!.manifestDigest! }, "reviewer");
-      await mcp.cacheFile(skill!, file, Buffer.from(text));
-    }
+    if (options.skill) await appSkill(connection, db);
     const blockId = randomUUID();
     async function visible(allow: boolean) {
       if (mode === "grant") await db.update(connectionGrants).set({ status: allow ? "active" : "revoked", isDefault: allow })
@@ -104,11 +114,12 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     return { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service, run };
   }
   async function fixture(mode: "policy" | "grant", savedVisible: boolean, options: Options = {}) {
-    const { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection } = await task(mode, options);
+    const { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service } = await task(mode, options);
+    if (options.none) await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
     if (!savedVisible) await visible(false);
     const id = randomUUID();
     const previous = await turn(id, "v1", null);
-    expect(Boolean(previous.standing)).toBe(savedVisible);
+    expect(Boolean(previous.standing)).toBe(savedVisible && !options.none);
     expect(previous.apps).toHaveLength(savedVisible && options.skill ? 1 : 0);
     const profile = { nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local"), nativeExecutionInput: previous.execution,
       sessionCheckpoint: { backendKind: "runner", driverKind: "pi_rpc", sessionId: "provider-thread", providerSessionId: "provider-thread", cursor: "42",
@@ -131,7 +142,20 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       const warm = () => matchesRemoteWarmExecution(previous.execution, current.execution, false, allowPiConnectionNotice);
       return { ...current, rebind, warm, sessionId };
     };
-    return { visible, next, edit, companyId, connection, agentId };
+    async function connect(text: string, target: "company" | "agent", withSkill: boolean) {
+      await db.update(toolApplications).set({ name: "First ledger" }).where(eq(toolApplications.id, connection.applicationId));
+      const added = await createRemoteMcpToolFixture(db, companyId);
+      await db.update(toolConnections).set({ name: "Second ledger" }).where(eq(toolConnections.id, added.connection.id));
+      await service.updateConnection(added.connection.id, { agentInstructions: { enabled: true, text } });
+      await service.finishGalleryAppConnection(companyId, added.connection.id, {
+        enabledCatalogEntryIds: [added.catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
+      });
+      if (target === "company") await db.update(toolConnectionInstalls).set({ targetType: "company", targetId: companyId })
+        .where(eq(toolConnectionInstalls.connectionId, added.connection.id));
+      if (withSkill) await appSkill(added.connection, db);
+      return added.connection;
+    }
+    return { visible, next, edit, companyId, connection, agentId, service, connect };
   }
 
   // Publish the task pointer through the control plane after each accepted turn. A later preparation
@@ -245,6 +269,41 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       else expect(renderPaperclipWakePrompt(current.context.paperclipWake)).not.toMatch(/unavailable/i);
     });
   }
+  // Someone connects another app while the task's conversation waits: an addition, never a reason to start over.
+  for (const target of ["company", "agent"] as const) for (const skill of [false, true]) {
+    it(`keeps the conversation when a new app is connected for the ${target}${skill ? " with an app skill" : ""}`, async () => {
+      const f = await fixture("policy", true);
+      const second = await f.connect("Check the second ledger.", target, skill);
+      const current = await f.next();
+      expect(current.standing?.text).toContain("Check the second ledger.");
+      expect(current.standing?.text).toContain("internal returns ledger");
+      expect(current.apps).toHaveLength(skill ? 1 : 0);
+      expect(current.prepared.resetTaskSession).toBe(false);
+      expect(current.prepared.taskResumeSessionId).toBe(current.sessionId);
+      expect(current.rebind()?.sessionId).toBe("provider-thread");
+      // The addition does not hide an edit of the app the conversation already knew.
+      await f.edit("Use the replacement ledger.");
+      expect((await f.next()).prepared.resetTaskSession).toBe(true);
+      expect(second).toBeTruthy();
+    });
+  }
+  it("keeps the conversation when the first app is connected", async () => {
+    const f = await fixture("policy", true, { none: true });
+    await f.connect("Check the second ledger.", "company", false);
+    const current = await f.next();
+    expect(current.standing?.text).toContain("Check the second ledger.");
+    expect(current.prepared.resetTaskSession).toBe(false);
+    expect(current.rebind()?.sessionId).toBe("provider-thread");
+  });
+  it("still resets when an app is added and the one the conversation knew is edited or replaced", async () => {
+    for (const change of ["edit", "grant"] as const) {
+      const f = await fixture("policy", true);
+      await f.connect("Check the second ledger.", "company", false);
+      if (change === "edit") await f.edit("Use the replacement ledger.");
+      else await f.service.addConnectionInstallation(f.connection.id, { isDefault: true });
+      expect((await f.next()).prepared.resetTaskSession).toBe(true);
+    }
+  });
   it("keeps the conversation across a policy change with guidance alone", async () => {
     const f = await fixture("policy", true);
     await f.visible(false);

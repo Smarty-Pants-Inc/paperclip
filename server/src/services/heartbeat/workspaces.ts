@@ -18,7 +18,9 @@ export { materializeManagedProjectWorkspace } from "../managed-repository-checko
 import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
-import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import { AI_AUTH_ENV_KEYS, managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import type { SavedConversationIdentity } from "./conversation-keep-rule.fork.js";
+import { boundedLines } from "./settings-change-notice.fork.js";
 import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
 import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
@@ -2177,7 +2179,14 @@ const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
 /** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
+/** Fork: the lines of a settings notice a run could not deliver, owed to the next task turn. */
+const SESSION_SETTINGS_NOTICE_OWED_KEY = "__paperclipSettingsNoticeOwed";
+/** Fork: the trust level and model account the conversation ran under (conversation-keep-rule.fork.ts). */
+export const SESSION_CONVERSATION_IDENTITY_KEY = "__paperclipConversationIdentity";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_SETTINGS_NOTICE_OWED_KEY,
+  SESSION_CONVERSATION_IDENTITY_KEY,
   "__paperclipConnectionSources",
   "__paperclipConnectionSourceRunId",
   SESSION_NOTICE_OWED_KEY,
@@ -2217,7 +2226,7 @@ const EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES = [
   "realization",
 ] as const;
 
-type EffectiveRunSessionConfigCategory =
+export type EffectiveRunSessionConfigCategory =
   (typeof EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES)[number];
 
 type EffectiveRunWorkspaceConfigCategory =
@@ -2248,6 +2257,11 @@ export type EffectiveRunSessionConfigMetadata = {
    * by a run that delivers them; a Compact now run saves them as owed, and so does a run that fails (see sessionConfigMetadataOwingNotice).
    */
   noticeCarried?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /** Fork: the settings notice's lines, by the same rule as noticeOwed and noticeCarried. */
+  settingsNoticeOwed?: readonly string[];
+  settingsNoticeCarried?: readonly string[];
+  /** Fork: saved with every Pi session; never part of a fingerprint. */
+  conversationIdentity?: SavedConversationIdentity;
 };
 export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
@@ -2590,7 +2604,20 @@ export function readConfigFingerprintFromSessionParams(
  * therefore says so explicitly, and the next task turn tells the conversation, whichever way the configuration has moved since.
  */
 export function sessionConfigMetadataOwingNotice(metadata: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigMetadata {
-  return { ...metadata, noticeOwed: metadata.noticeCarried };
+  return { ...metadata, noticeOwed: metadata.noticeCarried, settingsNoticeOwed: metadata.settingsNoticeCarried };
+}
+
+export function readSettingsNoticeOwed(sessionParams: Record<string, unknown> | null | undefined): string[] {
+  const raw = sessionParams?.[SESSION_SETTINGS_NOTICE_OWED_KEY];
+  return Array.isArray(raw) ? boundedLines(raw) : [];
+}
+
+/** Fork: the categories in which a saved session differs, when it recorded every one of them under this version. */
+export function knownSessionConfigChanges(stored: ReturnType<typeof readConfigFingerprintFromSessionParams>,
+  next: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigCategory[] | null {
+  if (!stored || stored.version !== next.version
+    || !EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(category => readNonEmptyString(stored.categoryFingerprints[category]) !== null)) return null;
+  return EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.filter(category => stored.categoryFingerprints[category] !== next.categoryFingerprints[category]);
 }
 
 export function readSessionNoticeOwed(
@@ -2964,10 +2991,32 @@ export function buildSessionConfigCategoryValues(input: {
   } satisfies Record<EffectiveRunSessionConfigCategory, unknown>;
 }
 
+// Fork: the managed launcher clears inherited credentials with blank values.
+// Freeze the original writer's keys (8b07c495). Extending the launch list
+// must not rotate sessions or change the fingerprint saved for rollback.
+const LEGACY_FINGERPRINTED_AI_AUTH_PLACEHOLDER_KEYS: ReadonlySet<string> = new Set([
+  "COPILOT_GITHUB_TOKEN",
+  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
+  "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
+  "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+  "HERMES_HOME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GROK_API_KEY",
+  "GROQ_API_KEY", "OPENCODE_API_KEY", "CODEX_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_AUTH_JSON",
+  "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PAPERCLIP_OPENCODE_PROVIDERS", "PAPERCLIP_PI_PROVIDERS",
+  "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "XAI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+]);
+
 export async function buildEffectiveRunSessionConfigMetadata(input: {
   adapterType: string;
   effectiveAdapterConfig: Record<string, unknown>;
   managedAiHome?: string;
+  /** Read compatibility only for sessions written by 6ab380dc. */
+  retainExpandedAuthPlaceholders?: boolean;
   managedInstructions?: { entryFile: string; contentHash: string | null } | null;
   retainManagedInstructionPaths?: boolean;
   agentRuntimeConfig: unknown;
@@ -2996,6 +3045,17 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     ...(input.managedInstructions.contentHash !== null ? { contentHash: input.managedInstructions.contentHash } : {}),
   } : await resolveInstructionsConfigFingerprintMetadata(input.effectiveAdapterConfig);
   const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
+  // Fork: change only the managed session comparison copy, never the runtime env.
+  if (input.managedAiHome) {
+    const env = { ...parseObject(effectiveAdapterConfig.env) };
+    for (const key of AI_AUTH_ENV_KEYS) {
+      if (env[key] !== "" || LEGACY_FINGERPRINTED_AI_AUTH_PLACEHOLDER_KEYS.has(key)) continue;
+      if (input.retainExpandedAuthPlaceholders &&
+          (key === "BOUNDLESS_API_KEY" || key === "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT")) continue;
+      delete env[key];
+    }
+    effectiveAdapterConfig.env = env;
+  }
   // Migration 0443 cleared the stored per_turn creation default from native
   // agents. Fingerprint an unset lifecycle as that stored value so clearing it
   // keeps saved task sessions and their provider history. An explicit change
@@ -3362,6 +3422,10 @@ export function attachPaperclipSessionMetadataToSessionParams(
     delete next.__paperclipConnectionSourceRunId;
     if (configMetadata.connectionSources) next.__paperclipConnectionSources = configMetadata.connectionSources;
     else if (configMetadata.connectionSourceRunId) next.__paperclipConnectionSourceRunId = configMetadata.connectionSourceRunId;
+    delete next[SESSION_SETTINGS_NOTICE_OWED_KEY];
+    if (configMetadata.settingsNoticeOwed?.length) next[SESSION_SETTINGS_NOTICE_OWED_KEY] = [...configMetadata.settingsNoticeOwed];
+    delete next[SESSION_CONVERSATION_IDENTITY_KEY];
+    if (configMetadata.conversationIdentity) next[SESSION_CONVERSATION_IDENTITY_KEY] = configMetadata.conversationIdentity;
     delete next[SESSION_NOTICE_OWED_KEY];
     if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }
@@ -4027,7 +4091,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const referencedOptions: ResolveRunReferencedProjectsOptions = {
       companyId: agent.companyId,
       actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key",
-        runId: readNonEmptyString(context.executionIdentityRunId),
+        runId: readNonEmptyString(context.executionIdentityRunId), linkThreadId: issueId,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
       issues: issueService(db), projects: projectService(db), access: authorizationService(db),
     };

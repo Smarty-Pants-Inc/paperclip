@@ -18,6 +18,8 @@ import { issueReadSqlCondition } from "../services/authorization.js";
 import { canAccessChannel, type HeadlessActorContext } from "../services/headless-common.js";
 import { ensureChannel } from "../services/headless-channel-write-helpers.js";
 import { issueService } from "../services/issues.js";
+import { setIssueTitle } from "../services/issue-title.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { projectService } from "../services/projects.js";
 import { claimTask, releaseTaskClaim } from "../services/headless-task-queue.js";
 import { handoffTask } from "../services/headless-task-workflows.js";
@@ -449,6 +451,75 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     const own = await prepareSecondOnDemandRun(fixture, { responsibleUserId: alice, runtime: a, binding,
       taskSession: first.saved, runState: runState() });
     expect(own.taskResumeSessionId).toBe(first.sessionId);
+  }, 60_000);
+
+  // A public overview shows the task's title, so a replaced title may still be in the conversation. A provisional title is
+  // made from the description, which stays: naming the task takes nothing back.
+  it.each([
+    ["headless PATCH renames it", false], ["board PATCH renames it", false], ["the title tool renames it", false],
+    ["board PATCH renames it (first named through the headless PATCH)", false],
+    ["a secret in it is registered and removed", false], ["board PATCH changes the description", false], ["headless PATCH sends the same title", true],
+    ["board PATCH sends the same title", true], ["the title tool names a provisional task", true],
+    ["board PATCH names a provisional task", true],
+  ] as const)("another member's wake after a public overview was read and %s: continues = %s", async (change, continues) => {
+    fixture = await companyFixture("title");
+    const { companyId, agentId, issueId, alice, bob } = fixture;
+    const provisional = change.includes("provisional"), oldTitle = "Former title Zanzibar", newTitle = "Current title";
+    const admin = `admin-${companyId.slice(0, 8)}`;
+    await db.insert(authUsers).values({ id: admin, name: admin, email: `${admin}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: admin, principalType: "user", status: "active", membershipRole: "owner" });
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated",
+      resolveSession: async req => {
+        const uid = req.header("x-test-user-id");
+        return uid ? { session: { id: `sess-${uid}`, userId: uid }, user: { id: uid, name: uid, email: `${uid}@example.test` } } : null;
+      } }));
+    const headlessFirst = change.includes("first named");
+    if (headlessFirst || change.startsWith("headless")) app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+    if (!change.startsWith("headless")) app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const [channel] = await db.insert(channels).values({ companyId, path: "title-room", visibility: "open",
+      createdByUserId: alice, createdByAgentId: agentId }).returning();
+    await db.update(issues).set({ channelId: channel!.id, scope: "channel", responsibleUserId: alice, title: oldTitle,
+      titleNeedsGeneration: provisional || headlessFirst, description: provisional ? `${oldTitle}, and more` : "First text" })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (headlessFirst) await request(app).patch(`/api/issues/${issueId}`).set("x-test-user-id", admin).send({ title: oldTitle, labels: {} }).expect(200);
+    // Writing the fixture's description counts as a change; the run below is stamped a minute earlier.
+    await db.delete(taskContentWithdrawals).where(eq(taskContentWithdrawals.companyId, companyId));
+
+    const binding = await shared();
+    const a = await prepareRuntime(fixture, alice, binding);
+    runtimes.push(a);
+    const b = await prepareRuntime(fixture, bob, binding);
+    runtimes.push(b);
+    const first = await publishFirstAutomationRun(fixture, a, binding, runState());
+    expect(first.result).toMatchObject({ activeTask: { title: oldTitle } });
+    expect(first.record.personScopedReads).toBe(false);
+    await db.update(issues).set({ executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+
+    const title = change.includes("same title") ? oldTitle : newTitle;
+    if (change.startsWith("a secret")) {
+      await createRunSecretRedactionRegistry(db).register(companyId, first.runId, "Zanzibar");
+    } else if (change.startsWith("the title tool")) {
+      await db.transaction(tx => setIssueTitle(tx as unknown as typeof db, companyId, issueId, { title, onlyIfProvisional: provisional },
+        { actorType: "user", actorId: alice, agentId: null, runId: null }));
+    } else {
+      await request(app).patch(`/api/issues/${issueId}`)
+        .set("x-test-user-id", admin)
+        .send(change.includes("description") ? { description: "Second text" } : change.startsWith("headless") ? { title, labels: { stage: "next" } } : { title }).expect(200);
+    }
+    const [after] = await db.select({ title: issues.title }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (change.startsWith("a secret")) expect(after!.title).not.toContain("Zanzibar");
+    else expect(after!.title).toBe(change.includes("description") ? oldTitle : title);
+
+    const second = await prepareSecondOnDemandRun(fixture, { responsibleUserId: bob, runtime: b, binding,
+      taskSession: first.saved, runState: runState() });
+    // The original writer alone still continues her own conversation.
+    const own = await prepareSecondOnDemandRun(fixture, { responsibleUserId: alice, runtime: a, binding,
+      taskSession: first.saved, runState: runState() });
+    expect({ bob: second.taskResumeSessionId === first.sessionId, alice: own.taskResumeSessionId === first.sessionId })
+      .toEqual({ bob: continues, alice: true });
   }, 60_000);
 
   afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
