@@ -8,6 +8,7 @@ import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lo
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
 import { reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 
 /** Failure reason of a replaced sandbox whose last hold or owner ended after the replacement. */
 export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
@@ -16,7 +17,10 @@ export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
  * Fork: a running sandbox that was replaced while its own run or its held files still needed it. The replacement only
  * marked it, and no run ever resumes a marked sandbox. The warm expiry leaves it out, so this is its only way down.
  * A sandbox marked to be kept is never listed, nor one with an operation in progress, held files or another live lease.
+ * One that its provider put away without a word about a stop is listed as well: the cleanup comes back to it at `until`.
  */
+const putAwayUntilSql = () => sql`(${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},until}`})::timestamptz`;
+
 function replacedSandboxCondition() {
   return and(
     sql`${environmentLeases.status} = 'retained'`,
@@ -141,20 +145,24 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
 
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */
 export async function nextReplacedSandboxCleanupAt(db: Db, waitMs: number, now = Date.now()): Promise<number | null> {
-  const [row] = await db.select({ waiting: sql<boolean | null>`bool_and(${ownRunLiveSql()})` })
+  const later = sql`coalesce(${putAwayUntilSql()} > ${new Date(now).toISOString()}::timestamptz, false)`;
+  const [row] = await db.select({ waiting: sql<boolean | null>`bool_and(${ownRunLiveSql()}) filter (where not ${later})`,
+    putAwayUntil: sql<string | Date | null>`min(${putAwayUntilSql()}) filter (where ${later})` })
     .from(environmentLeases).where(replacedSandboxCondition());
-  return row?.waiting == null ? null : row.waiting ? now + waitMs : now;
+  if (row?.waiting != null) return row.waiting ? now + waitMs : now;
+  return row?.putAwayUntil ? new Date(row.putAwayUntil).getTime() : null;
 }
 
 /** Hand every replaced sandbox that nothing needs any more to the pending cleanup. Its usual checks still decide between
  * a destroy and a stop that keeps an unsaved session. */
 export async function cleanUpReplacedSandboxes(db: Db, now = new Date()): Promise<void> {
-  const due = and(replacedSandboxCondition(), sql`not ${ownRunLiveSql()}`);
+  const due = and(replacedSandboxCondition(), sql`not ${ownRunLiveSql()}`,
+    sql`coalesce(${putAwayUntilSql()} <= ${now.toISOString()}::timestamptz, true)`);
   const leases = await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(due).limit(100);
   for (const lease of leases) await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "pending_cleanup", cleanupStatus: "failed", failureReason: REPLACED_SANDBOX_CLEANUP_REASON, releasedAt: now, updatedAt: now,
-    metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text) || ${JSON.stringify({
+    metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text) || ${JSON.stringify({
       pendingCleanupInFlight: false, pendingCleanupRetryAfterMs: 0, pendingCleanupRetryAttempts: 0, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
   }).where(and(eq(environmentLeases.id, lease.id), due)), { companyId: lease.companyId, runId: lease.runId ?? undefined, leaseId: lease.id });
 }
