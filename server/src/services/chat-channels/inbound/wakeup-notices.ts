@@ -195,6 +195,11 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
         where ${chatActions.kind} = 'inbound_wakeup' and ${chatActions.status} in ('processed', 'failed')
           ${scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``}
       ) select * from settled_wakes`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions;
+    // Fork: each wake's task comes by its key, and the rest is checked on that one row. Joined freely, the plan PostgreSQL
+    // keeps reads every task of the wake's agent for each wake, and the task id out of the wake's payload for each of
+    // them. OFFSET 0 keeps the other conditions out of the lookup.
+    const wakeTask = new Subquery(sql`select * from ${issues} where ${issues.id} = ${payloadIssueId} offset 0`,
+      getTableColumns(issues), getTableName(issues)) as unknown as typeof issues;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     return db
@@ -209,13 +214,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
         owner,
         sql`${owner.id} = case when ${coalescedOwnerId} is null then ${agentWakeupRequests.id} else ${payloadUuid(coalescedOwnerId)} end`,
       )
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.companyId, chatActions.companyId),
-          eq(issues.id, payloadIssueId),
-        ),
-      )
+      .innerJoinLateral(wakeTask as never, eq(issues.companyId, chatActions.companyId))
       .innerJoin(
         chatEndpoints,
         and(

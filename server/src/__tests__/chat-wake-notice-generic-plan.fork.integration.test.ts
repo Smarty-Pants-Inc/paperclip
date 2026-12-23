@@ -208,11 +208,14 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     const scans: string[] = [];
     let blocks = 0;
     let rows = 0;
+    let taskRows = 0;
     const plan = (row!["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0]!.Plan;
     const totalBlocks = Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
     const walk = (node: PlanNode) => {
       rows += Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 1);
       const index = String(node["Index Name"] ?? "");
+      if (node["Relation Name"] === "issues")
+        taskRows += (Number(node["Actual Rows"] ?? 0) + Number(node["Rows Removed by Filter"] ?? 0)) * Number(node["Actual Loops"] ?? 1);
       if (node["Relation Name"] === "chat_actions" || index.startsWith("chat_actions_")) {
         scans.push(`${String(node["Node Type"] ?? "")}:${index}`);
         blocks += Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0);
@@ -220,7 +223,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       for (const child of (node.Plans as PlanNode[] | undefined) ?? []) walk(child);
     };
     walk(plan);
-    return { scans, blocks, totalBlocks, rows };
+    return { scans, blocks, totalBlocks, rows, taskRows };
   }
 
   // Soft, so one run reports every statement that misses its index.
@@ -412,6 +415,33 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       const found = await rows(statement.sql);
       expect(found.length, name).toBeGreaterThan(20);
       expect(found, name).toEqual(await rows(direct));
+    }
+  }, 120_000);
+
+  it("fetches each wake's task by its key when the agent holds many tasks", async () => {
+    const { companyId, endpointId } = await seedBusyEndpoint();
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpointId));
+    // One agent with very many tasks among many with one: by its statistics PostgreSQL expects one task for each agent.
+    await db.$client.unsafe(`with staff as (insert into agents (company_id, name, status, adapter_type)
+        select $1::uuid, 'Few tasks ' || g, 'idle', 'process' from generate_series(1, 2500) g returning id)
+      insert into issues (company_id, title, status, assignee_agent_id) select $1::uuid, 'Few', 'done', staff.id from staff`, [companyId]);
+    await db.$client.unsafe(`insert into issues (company_id, title, status, assignee_agent_id)
+      select $1::uuid, 'Many ' || g, 'done', $2::uuid from generate_series(1, 5000) g`, [companyId, endpoint!.assignedAgentId]);
+    await db.$client.unsafe("analyze issues, agents");
+    const [{ wakes }] = await db.$client.unsafe(`select count(*)::int as wakes from chat_actions where kind = 'inbound_wakeup'`) as unknown as [{ wakes: number }];
+    const notices = candidateNotices();
+    const statements: Record<string, Captured | undefined> = {};
+    const capture = async (name: string, run: () => Promise<unknown>) => {
+      statements[name] = (await captureChatActionSelects(run)).find((statement) => statement.sql.includes("chat_notice_owner"));
+    };
+    await capture("every company", () => notices.loadInboundWakeNoticeScopes());
+    await capture("one company", () => notices.loadInboundWakeNoticeScopes({ companyId }));
+    await capture("a page", () => notices.enqueueInboundWakeupPublications(200));
+    for (const [name, statement] of Object.entries(statements)) {
+      for (const mode of ["force_generic_plan", "force_custom_plan"]) {
+        const { taskRows, scans } = await genericPlanChatActions(statement!, mode);
+        expect.soft(taskRows, `task rows looked at: ${name}, ${mode}: ${scans.join(", ")}`).toBeLessThanOrEqual(wakes);
+      }
     }
   }, 120_000);
 });
