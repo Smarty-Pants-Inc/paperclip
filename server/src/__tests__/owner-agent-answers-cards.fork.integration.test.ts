@@ -2780,10 +2780,25 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       const res = await request(app(w.asP)).post(path).send(body);
       expect(res.status, `${path}: ${res.text}`).toBeLessThan(300);
     };
-    const confirms = (what: string) => async (w: World, sp: Sp) => {
-      const own = await card(w, { issueId: w.pChat, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
-      await press(w, `/api/issues/${w.pChat}/interactions/${own.id}/${what}`);
+    const confirms = (what: string, elsewhere = false) => async (w: World, sp: Sp) => {
+      const own = await card(w, { issueId: elsewhere ? await task(w, madeBy(w.P)) : w.pChat, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
+      await press(w, `/api/issues/${own.issueId}/interactions/${own.id}/${what}`);
     };
+    const ticksOne = async (w: World, sp: Sp) => {
+      const own = await card(w, { issueId: w.pChat, kind: "request_checkbox_confirmation", createdByAgentId: w.SP, sourceRunId: sp.runId,
+        payload: { version: 1, prompt: "Which cards may I accept?", options: [{ id: "first", label: "The first" }, { id: "second", label: "The second" }] } });
+      await press(w, `/api/issues/${w.pChat}/interactions/${own.id}/accept`, { selectedOptionIds: ["first"] });
+    };
+    /** A card with two items; `result`: what is decided on it already (a fixture), else P decides one item on the page and the card stays open. */
+    const oneItem = (verdict: "approve" | "reject", result?: (w: World, sp: Sp) => unknown) => async (w: World, sp: Sp) => {
+      const own = await card(w, { issueId: w.pChat, kind: "request_item_verdicts", createdByAgentId: w.SP, sourceRunId: sp.runId, ...(result ? { result: result(w, sp) } : {}),
+        payload: { version: 1, prompt: "Which cards may I accept?", items: [{ id: "first", label: "The first" }, { id: "second", label: "The second" }],
+          verdicts: ["approve", "reject"], requireReasonOn: [] } });
+      if (!result) await press(w, `/api/issues/${w.pChat}/interactions/${own.id}/verdicts`, { verdicts: [{ id: "first", verdict }] });
+      expect(await status(own.id)).toBe("pending");
+    };
+    const byItsAgent = (w: World, sp: Sp) => ({ version: 1, outcome: "resolved", complete: false, items: [{ id: "first", verdict: "reject",
+      resolvedByAgentId: w.SP, resolvedByRunId: sp.runId, resolvedForUserId: w.P, resolvedAt: new Date().toISOString() }] });
     const asks = (what: string, body: Record<string, unknown>) => async (w: World, sp: Sp) => {
       const own = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
         payload: { title: "May I accept all your cards?" }, issueIds: [await task(w, madeBy(w.P))] });
@@ -2824,6 +2839,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ["he rejects its confirmation", confirms("reject"), DECIDED],
       ["he closes its confirmation", confirms("dismiss"), DECIDED],
       ["he accepts its confirmation", confirms("accept"), ANSWERED],
+      ["he rejects its confirmation on another task", confirms("reject", true), DECIDED],
+      ["he accepts its confirmation on another task", confirms("accept", true), ANSWERED],
+      ["he ticks one of two on its list and accepts", ticksOne, DECIDED],
+      ["he rejects one of two items", oneItem("reject"), DECIDED],
+      ["he approves one of two items", oneItem("approve"), DECIDED],
+      ["only the agent decided one of two items for him", oneItem("reject", byItsAgent), ANSWERED],
       ["he rejects its approval", asks("reject", {}), DECIDED],
       ["he approves its approval with a note", asks("approve", { decisionNote: "Yes, but only the first one." }), DECIDED],
       ["he approves its approval", asks("approve", {}), ANSWERED],

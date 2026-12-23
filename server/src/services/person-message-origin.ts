@@ -236,17 +236,17 @@ async function sessionHadGoal(
  * question that they skipped or closed says nothing, and neither does a card that expired or that the agent or the server
  * withdrew. A close that is not recorded as one of these leaves nothing standing: so it is with their own click on a card whose
  * document had changed, which the server saves as expired, whichever button it was.
- * The turn that asked and still runs (`sameTurn`) goes on after a yes, and after an answer once it has it (`answerIsHere`): an
- * answer in words can be a No too.
+ * The turn that asked and still runs (`sameTurn`) goes on after a plain yes, and after an answer once it has it (`answerIsHere`):
+ * an answer in words can be a No too, and so can what they ticked on a list or decided on one item of a card (`itemDecided`).
  */
 function leavesMessageStanding(card: { kind: string; status: string; dismissedAt: Date | null; resolvedByUserId: string | null;
-  outcome: string | null; answerIsHere: boolean }, sameTurn: boolean): boolean {
-  if (card.status === "pending" && !card.dismissedAt) return true;
+  outcome: string | null; answerIsHere: boolean; itemDecided: boolean }, sameTurn: boolean): boolean {
+  if (card.status === "pending" && !card.dismissedAt) return !card.itemDecided;
   if (card.kind === "ask_user_questions") {
     return card.status === "answered" ? sameTurn && card.answerIsHere : ["pending", "cancelled", "expired"].includes(card.status);
   }
   if (card.dismissedAt) return false;
-  if (sameTurn && card.status === "accepted") return true;
+  if (card.status === "accepted") return sameTurn && (card.kind === "request_confirmation" || card.answerIsHere);
   if (card.status === "expired") return !(card.outcome === "stale_target" && card.resolvedByUserId);
   return card.status === "cancelled" && !card.resolvedByUserId && Boolean(card.outcome);
 }
@@ -413,7 +413,14 @@ export async function evaluatePersonMessageOrigin(
    * they sent it back stays on record when the agent sends it in again, which empties the approval's own fields.
    */
   async function decidedSince(ids: string[]) {
-    const decidedAt = sql`coalesce(greatest(${issueThreadInteractions.resolvedAt}, ${issueThreadInteractions.dismissedAt}), 'infinity')`;
+    // When the person last decided an item of a card with many, which stays open until every item is decided.
+    const itemAt = sql`(case when ${issueThreadInteractions.kind} = 'request_item_verdicts' then (
+      select max((item ->> 'resolvedAt')::timestamptz) from jsonb_array_elements(case when jsonb_typeof(${issueThreadInteractions.result} -> 'items') = 'array'
+        then ${issueThreadInteractions.result} -> 'items' else '[]'::jsonb end) item
+      where item ->> 'resolvedByUserId' = ${input.personUserId} and item ->> 'resolvedForUserId' is null) end)`;
+    // Null for a card that is open and that they have not touched, so it is never read as decided.
+    const decidedAt = sql`(case when ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.dismissedAt} is null then ${itemAt}
+      else coalesce(greatest(${issueThreadInteractions.resolvedAt}, ${issueThreadInteractions.dismissedAt}), 'infinity') end)`;
     const messages = and(inArray(issueComments.id, ids), eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId!));
     const onRecord = and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "approval"),
       sql`${activityLog.entityId} = ${approvals.id}::text`);
@@ -449,6 +456,7 @@ export async function evaluatePersonMessageOrigin(
         resolvedByUserId: issueThreadInteractions.resolvedByUserId,
         outcome: sql<string | null>`${issueThreadInteractions.result} ->> 'outcome'`,
         answerIsHere: sql<boolean>`${issueQuestionResponseDeliveries.id} is not null`,
+        itemDecided: sql<boolean>`${itemAt} is not null`,
       })
       .from(issueThreadInteractions)
       .leftJoin(issueQuestionResponseDeliveries, and(
@@ -459,10 +467,9 @@ export async function evaluatePersonMessageOrigin(
       ))
       .where(and(
         eq(issueThreadInteractions.companyId, input.companyId),
-        eq(issueThreadInteractions.issueId, issueId!),
+        // On whatever task it stands: a turn can ask elsewhere than in the chat.
         eq(issueThreadInteractions.createdByAgentId, input.agentId),
         isNotNull(issueThreadInteractions.sourceRunId),
-        or(ne(issueThreadInteractions.status, "pending"), isNotNull(issueThreadInteractions.dismissedAt)),
         gt(decidedAt, db.select({ at: sql`min(${issueComments.createdAt})` }).from(issueComments).where(messages)),
       ));
     const decided = cards.filter((card) => !leavesMessageStanding(card, card.sourceRunId === run!.id));

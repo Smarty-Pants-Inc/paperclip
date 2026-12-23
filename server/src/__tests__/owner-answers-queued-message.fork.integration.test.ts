@@ -846,8 +846,8 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     const rejected = (at: Date) => ({ status: "rejected", resolvedByUserId: w.P, resolvedAt: at, result: { version: 1, outcome: "rejected" } });
     const sentAt = async (id: string) => (await ctx.db.select({ at: issueComments.createdAt }).from(issueComments).where(eq(issueComments.id, id)))[0]!.at.getTime();
     /** Whether the turn may still read P's Inbox after a run with these records asked on a card that P rejected at `at`. */
-    const after = async (records: Parameters<typeof earlierRun>[1], at = new Date()) => {
-      const cardId = await ownCard(w, await earlierRun(w, records), rejected(at));
+    const after = async (records: Parameters<typeof earlierRun>[1], at = new Date(), issueId = w.pChat) => {
+      const cardId = await ownCard(w, await earlierRun(w, records), { ...rejected(at), issueId });
       const { status } = await inbox(w, runId);
       await ctx.db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, cardId));
       return status;
@@ -865,11 +865,12 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     const outcomes: Record<string, number> = {};
     for (const [name, records] of Object.entries(had)) outcomes[name] = await after(records);
     outcomes["the first message's run"] = await after({ context: { wakeCommentId: first } });
+    outcomes["its card stood on another task"] = await after(had["its end gave it back"]!, new Date(), (await confirmation(w)).issueId);
     outcomes["a run that had neither"] = await after({ context: { wakeCommentId: randomUUID() } });
     // Steered in after P had decided on an older card of that turn: the decision is not newer than the message.
     outcomes["decided before the message"] = await after(had["its end gave it back"]!, new Date(await sentAt(second) - 1_000));
     expect(outcomes).toEqual({ ...Object.fromEntries(Object.keys(had).map((name) => [name, 403])), "the first message's run": 403,
-      "a run that had neither": 200, "decided before the message": 200 });
+      "its card stood on another task": 403, "a run that had neither": 200, "decided before the message": 200 });
   }, 60_000);
 
   /** A fresh chat, a card that was there, and a promoted turn that differs in one thing. */
