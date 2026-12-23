@@ -7,7 +7,7 @@ import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferr
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
-import { reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 
 /** Failure reason of a replaced sandbox whose last hold or owner ended after the replacement. */
@@ -40,8 +40,10 @@ const heldByAnotherLeaseSql = () => sql`exists (select 1 from environment_leases
   and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
   and other.status in ('active', 'retained', 'pending_cleanup'))`;
 
-const ownRunLiveSql = () => sql`exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
-  and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`;
+/** Its own run, or the one that tries it once more. */
+const ownRunLiveSql = () => sql`exists (select 1 from heartbeat_runs run where (run.id = ${environmentLeases.heartbeatRunId}
+  and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
+  or (run.id::text = ${reusableSandboxTriedBySql()} and run.status = 'running'))`;
 
 /** Whether a replaced sandbox is in use: its own run is live, again or still, or another lease holds the same sandbox. */
 export const replacedSandboxInUseSql = () => sql`(${ownRunLiveSql()} or ${heldByAnotherLeaseSql()})`;

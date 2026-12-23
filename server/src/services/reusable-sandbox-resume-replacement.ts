@@ -14,7 +14,7 @@ import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-er
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -336,15 +336,16 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
 }
 
 /**
- * Fork: that sandbox holds the only copy of a turn, so it is tried once more before the task goes on without it. Its marker, the
- * stop it still owes and an earlier stop's receipt are taken back in one write, which makes it an ordinary sandbox of the task: a
- * wake that fails marks it again. Never while a cleanup works on it, nor one that is destroyed or has a replacement.
+ * Fork: that sandbox holds the only copy of a turn, so this run tries it once more before the task goes on without it. The mark
+ * stays and names the run: the cleanup leaves the sandbox alone while that run works, and owes it a stop as before when the run
+ * ends without it. The mark goes with the write that hands the sandbox over to the run. Never while a cleanup works on it, nor
+ * one that is destroyed or has a replacement.
  */
-export async function takeBackSandboxAwaitingReplacement(db: Db, lease: EnvironmentLease): Promise<EnvironmentLease | null> {
+export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
   const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
-    metadata: sql`(${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text - ${SANDBOX_STOP_AND_RETAIN_KEY}::text
-      - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
+    metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
+      - ${SANDBOX_STOP_AND_RETAIN_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
       - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
       - 'pendingCleanupRetryCapWarned')`,
   }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
@@ -404,7 +405,7 @@ export async function retireReplacedReusableSandboxLease(input: {
       else '{}'::jsonb end`,
   }).where(and(
     predecessor(lease, input.companyId),
-    reusableSandboxNotKeptAfterReplacementSql(),
+    reusableSandboxFreeForSql(input.heartbeatRunId),
     inArray(environmentLeases.status, ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
