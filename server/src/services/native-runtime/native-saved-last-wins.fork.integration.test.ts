@@ -6,6 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { beforeEach, expect, it } from "vitest";
 import {
   agentTaskSessions, agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+  statusDecisions, workAssessments,
 } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "../../__tests__/helpers/route-test-harness.js";
@@ -19,7 +20,7 @@ import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { issueService } from "../issues.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
-import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { finalizeNativeRun, recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { taskSessionLinkReplaceable } from "./native-task-session-publication.js";
@@ -130,7 +131,8 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
   }
 
   /** The turn runs and ends through the control plane port and the finalizer; a stop and a loss write what heartbeat writes. */
-  async function end(f: Fixture, runId: string, begun: Awaited<ReturnType<typeof start>>, nickname: string, how: End) {
+  async function end(f: Fixture, runId: string, begun: Awaited<ReturnType<typeof start>>, nickname: string, how: End,
+    beforeFinalizing?: () => Promise<unknown>) {
     const db = ctx.db, { companyId, agentId, issueId } = f, row = await readRun(runId), adapterType = "paperclip_runner";
     const runner = row.runnerInstanceId!, { sessionId, execution } = begun, providerSessionId = begun.thread ?? `provider-${sessionId}`;
     const identity = { companyId, agentId, issueId, runId, sessionId };
@@ -166,6 +168,7 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       await port.checkpointSession({ backendKind: "runner", identity, driverKind: execution.session.driverKind, sessionId, providerSessionId,
         activeTurnId: null, pendingRuntimeRequests: [], goal: null, lineage, semanticResult: result, terminal });
       await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(coordinator);
+      await beforeFinalizing?.();
       await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     } else {
       const errorCode = how === "cancelled" ? "operator_interrupted" : "process_lost";
@@ -303,6 +306,38 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     if (sign === "process start") await ctx.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: w, seq: 1, eventType: PROCESS_START_REQUESTED, payload: {} });
     if (sign === "claim") await ctx.db.insert(nativeRunFinalizations).values({ runId: w, companyId: f.companyId, issueId: f.issueId, phase: "observed" });
     expect(await source()).toBeNull();
+  }, 120_000);
+
+  const decidedBy = async (f: Fixture) => (await ctx.db.select({ runId: workAssessments.runId }).from(issues)
+    .innerJoin(statusDecisions, eq(statusDecisions.id, issues.lastStatusDecisionId))
+    .innerJoin(workAssessments, eq(workAssessments.id, statusDecisions.assessmentId)).where(eq(issues.id, f.issueId)))[0]?.runId ?? null;
+  const readCoordinator = async (runId: string) => (await ctx.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
+
+  it.each(["after", "before"] as const)("applies the result of a run made %s the one that decided last, although its finalizing failed once", async made => {
+    const { f, y, w, begun } = await waitingStarted(made);
+    expect(await decidedBy(f)).toBe(y);
+    let failed: { phase: string; failureCode: string | null } | undefined;
+    await end(f, w, begun, "W", "succeeded", async () => {
+      await recordNativeFinalizationFailure({ db: ctx.db, runId: w, error: new Error("native_finalization_interrupted"), projectRunStatus: true });
+      const { phase, failureCode } = await readCoordinator(w);
+      failed = { phase, failureCode };
+      // Its next attempt is due.
+      await ctx.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, w));
+    });
+    expect(failed).toEqual({ phase: "retryable_failure", failureCode: "native_finalization_interrupted" });
+    expect(await readCoordinator(w)).toMatchObject({ phase: "committed" });
+    expect((await readRun(w)).status).toBe("succeeded");
+    expect(await decidedBy(f)).toBe(w);
+  }, 120_000);
+
+  it.each(["after", "before"] as const)("retires the late finalizer of the run that worked first when the deciding run was made %s it", async made => {
+    const { f, y, w, begun } = await waitingStarted(made);
+    await end(f, w, begun, "W", "succeeded");
+    expect(await decidedBy(f)).toBe(w);
+    await ctx.db.update(nativeRunFinalizations).set({ phase: "workspace_finalizing", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, y));
+    await recordNativeFinalizationFailure({ db: ctx.db, runId: y, error: new Error("native_finalization_interrupted"), projectRunStatus: true });
+    expect(await readCoordinator(y)).toMatchObject({ phase: "terminal_failure", failureCode: "native_finalization_superseded" });
+    expect(await decidedBy(f)).toBe(w);
   }, 120_000);
 
   it("keeps the order when the servers' clocks differ by a second", async () => {
