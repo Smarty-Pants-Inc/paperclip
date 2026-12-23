@@ -150,10 +150,10 @@ export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "c
 
 /**
  * Why the fallback gives a Pi provider crash the system holds to the board (native-interruption-continuation.ts hands
- * it over) instead of continuing it: a person's input waits for the task, or retryKeepsSession cannot prove the saved
- * session is still the task's (a person's Retry already kept it, an external chat). Never a fresh session.
+ * it over) instead of continuing it: retryKeepsSession cannot prove the saved session is still the task's (a person's
+ * Retry already kept it, an external chat). Never a fresh session. A person's message that waits is no such reason.
  */
-export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_person_input_waiting", "provider_crash_session_not_kept"] as const;
+export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_session_not_kept"] as const;
 
 export type FreshContinuationResult =
   | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
@@ -1241,13 +1241,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     }
   }
 
-  // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
-  // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
+  // A Pi provider crash the system holds continues only in its own saved session: decided here, under the task lock and
+  // before the delivery, so every carrier gets the same answer.
   const providerCrash = crash && owned.includes(crash);
   if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash)
     return { kind: "person_owned", reason: run.errorCode };
-  if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
-  if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+  if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+  // Fork: a person's message that waits is no reason to give the conversation up. It goes with the start that is recorded here.
+  if (providerCrash) savedInput = undefined;
+  // Fork: a person's Stop reached the run while it fell. It ended as failed, but the Stop is not undone.
+  if (providerCrash && personStopOutcome(run.resultJson) === "confirmed") return { kind: "person_owned", reason: "stopped_on_request" };
   if (providerCrash) {
     const keep = await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
       adapterType: "paperclip_runner", sourceRunId: run.id });
@@ -1255,7 +1258,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       const wait = pending("task_session_publication", recheck);
       if (wait) return wait;
     }
-    if (keep !== true) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
+    if (keep !== true) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
   }
 
   // (c) Hard consecutive non-progressing cap across hours and cadences.
