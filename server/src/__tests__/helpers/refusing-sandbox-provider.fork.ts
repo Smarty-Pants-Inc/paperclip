@@ -62,7 +62,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -70,12 +70,23 @@ const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transc
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+// Pi's own contract: a new process names the turn its predecessor left open as failed, lost on restore.
+let lost = null, endless = false;
+if (existsSync(home + "/provider.json")) {
+  const saved = JSON.parse(readFileSync(home + "/provider.json", "utf8"));
+  lost = saved.activeTurnId;
+  if (lost) writeFileSync(home + "/provider.json", JSON.stringify({ ...saved, activeTurnId: null }));
+}
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  // An endless turn has begun, and never says that it ended.
+  if (endless && frame.method && frame.method !== "turn/started") return;
+  if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
+    error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "The turn was lost when Pi started again." } }];
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -106,6 +117,9 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
+    lost = null;
+    endless = existsSync(shared + "/next-turn-endless");
+    if (endless) renameSync(shared + "/next-turn-endless", shared + "/turn-endless");
     log({ event: "turn", thread, text, before });
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
@@ -163,7 +177,7 @@ function runnersOf(pid: number): number {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | "gone") {
   const files = join(root, "files");
   await mkdir(files, { recursive: true });
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
@@ -182,7 +196,9 @@ createServer(outer => {
   });
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
-    if (!answers()) {
+    const how = answers();
+    if (how === "gone") { outer.destroy(); return; }
+    if (!how) {
       // The connection stands and nothing behind it speaks, as while the Runner still waits for its files.
       sockets.add(outer.on("error", () => outer.destroy()).on("close", () => sockets.delete(outer)).resume());
       return;
@@ -200,7 +216,8 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
+  return { pid, outside, /** Every connection into the box breaks. */
+    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -263,6 +280,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
+    /** While true the provider answers no call and no box can be reached. */
+    outage?: boolean;
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
@@ -272,6 +291,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     reopenRecordedFolder?: boolean;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
     inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
+    /** When a box last started again by itself, by the provider's clock. Every process in it was gone then; its disk stayed. */
+    lastReboot?: () => Date | undefined;
+    /** Since when a box is up by its own account. Without this it is the machine of the test, up for longer than any turn. */
+    upSince?: () => Date;
+    /** What the provider says about its disk since then. */
+    files?: () => "whole" | "loading" | "missing" | undefined;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" | "broken";
     /** Asked before a box is made. True refuses it. */
     create?: () => boolean | Promise<boolean>;
@@ -320,6 +345,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
     if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
+    if (args[0] === "/proc/uptime" && provider.upSince) {
+      return { exitCode: 0, stdout: `${((Date.now() - provider.upSince().getTime()) / 1000).toFixed(2)} 0.00\n`, stderr: "", signal: null, timedOut: false };
+    }
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -357,12 +385,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+    if (provider.outage) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat could not be reached" });
     await writeResult();
     if (method === "environmentAcquireLease") {
       if (await provider.create?.()) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "create refused" });
       const providerLeaseId = randomUUID();
       running.add(providerLeaseId);
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId)));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -399,7 +428,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (method === "environmentInspectLease") {
       const seen = provider.inspect?.() ?? (boxes.has(id) ? "active" : "destroyed");
       if (seen === "unproven") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat lease absence is not proven in the recorded organization" });
-      return { state: seen, providerLeaseId: id };
+      const at = provider.lastReboot?.()?.toISOString();
+      return { state: seen, providerLeaseId: id, ...(at ? { lastReboot: { at, reason: "crash", observedAt: new Date().toISOString() } } : {}),
+        ...(provider.files?.() ? { files: provider.files() } : {}) };
     }
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
@@ -517,6 +548,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The next turn begins and goes on without an end, until its Runner is gone. */
+    endlessNextTurn: () => writeFile(join(shared, "next-turn-endless"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
