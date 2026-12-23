@@ -182,7 +182,8 @@ function carriesAnswerEvidence(input: AppendHeartbeatRunEventInput) {
 async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEventInput[],
   append: (target: Db) => Promise<AppendHeartbeatRunEventResult[]>) {
   if (!inputs.some(carriesAnswerEvidence)) return append(db);
-  return db.transaction(async tx => {
+  // On the run events' own connections, like every other append.
+  return (is(db, PgTransaction) ? db : runEventsDb(db)).transaction(async tx => {
     const receipts = await append(tx as unknown as Db);
     for (const [index, receipt] of receipts.entries()) {
       // Loaded on use: the custody owner's module graph imports this module back (through the native runtime),
