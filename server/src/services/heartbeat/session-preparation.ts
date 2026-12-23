@@ -435,6 +435,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
+  // Fork: the switch "only managed sandboxes" decides where an agent may run, before the environment is chosen. The chosen
+  // environment is compared by its own id, driver and settings, so where it is the same one, a turned switch ends no
+  // conversation: the same inputs, every earlier candidate included, with the switch as it stood before. The writer stays as
+  // it was, so sessions saved by a server before this change, or read by one, match as they did.
+  const switchBefore = (candidate: SessionMetadataInput): SessionMetadataInput => {
+    const environment = parseObjectValue(candidate.environment), policy = parseObjectValue(environment.executionPolicy);
+    return { ...candidate, environment: { ...environment, executionPolicy: { ...policy, managedSandboxOnly: policy.managedSandboxOnly !== true } } };
+  };
+  const mayHaveTurned = storedFingerprintDiffers && (changedSettings === null || changedSettings.includes("environment"));
+  if (mayHaveTurned) compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(switchBefore));
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
@@ -453,6 +463,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
     compatibleCandidateInputs.push(...expandedWriters.map(candidate => ({ ...candidate, previousSkillVersions })));
   }
+  if (mayHaveTurned) compatibleCandidateInputs.push(...expandedWriters.map(switchBefore)); // Fork: that writer, too.
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
