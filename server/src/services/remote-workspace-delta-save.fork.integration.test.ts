@@ -8,7 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
 import { executionWorkspaces, executionWorkspaceSnapshots as snapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
-import { baseListPath, captureAgainstBase, sandboxedTasks } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
+import { baseListPath, captureAgainstBase, sandboxedTasks, UNPUBLISHED } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
 import { readCurrentControllerProcessStamp } from "./controller-process-identity.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
 import { OWNABLE_KINDS } from "./recovery/ownership-registry.js";
@@ -75,6 +75,8 @@ const dropFile = (match: RegExp) => (parts: Parts) => {
   const { index, entry } = fileAt(parts, match);
   parts.rows.splice(index, 1); parts.list.entries.splice(parts.list.entries.indexOf(entry), 1);
 };
+/** How a stored save begins: a mark of seven bytes and the nonce of its encryption. */
+const STORED_HEADER = 7 + 12;
 const objectFile = (name: string) => new RegExp(`/objects/${name.slice(0, 2)}/${name.slice(2)}$`);
 
 describe("a save that leaves out what the workspace's last whole save has", () => {
@@ -329,10 +331,13 @@ describe("a save that leaves out what the workspace's last whole save has", () =
 
   it.each<[string, RegExp, boolean, (work: { base: string; snapshotId: string }) => Promise<unknown>]>([
     ["the base is lost", BASE_INVALID, true, async work => (await object(work.base)).remove()],
+    // The store has nothing of the next range then, and says so in another way than for a lost object.
+    ["the base ends after its header", BASE_INVALID, true, async work => { const base = await object(work.base); await base.write((await base.read()).subarray(0, STORED_HEADER)); }],
     ["the base has no key on record", BASE_INVALID, true, work => db.update(snapshots).set({ key: null }).where(eq(snapshots.id, work.base))],
     // The last byte of a body, not of the list: only a full read can detect this.
     ["the last file in the save is damaged", DELTA_INVALID, true, async work => { const own = await object(work.snapshotId); await own.write(flip(await own.read(), -17)); }],
     ["the save's own list is damaged", DELTA_INVALID, false, async work => { const own = await object(work.snapshotId); await own.write(flip(await own.read(), 100)); }],
+    ["the save's own object ends after its header", DELTA_INVALID, false, async work => { const own = await object(work.snapshotId); await own.write((await own.read()).subarray(0, STORED_HEADER)); }],
     ["the save's own object is lost", DELTA_INVALID, false, async work => (await object(work.snapshotId)).remove()],
   ])("names it and reports workspace_unavailable in Files when %s", async (_, named, listed, spoil) => {
     const work = await smallDelta(), ref = { companyId: work.companyId, workspaceId: (await work.workspace()).id, snapshotId: work.snapshotId };
@@ -412,6 +417,19 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     await expect(fs.stat(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
   }, 180_000);
 
+  /** The cleanup worker at a time of its own, page by page, and what it counted. */
+  async function cleanUp(at: Date, mode: "on" | "dry-run" = "on") {
+    const worker = remoteWorkspaceSnapshotRetentionService(db, { storage: boxes.storage, mode, now: () => at }), total = { pinned: 0, deleted: 0, failed: 0 };
+    for (;;) {
+      const page = await worker.tick();
+      total.pinned += page.pinned; total.deleted += page.deleted; total.failed += page.failed;
+      if (!page.truncated) return total;
+    }
+  }
+  /** Other tests left their saves in the same database, but in stores that are gone. */
+  const onlyOf = (work: { companyId: string }) => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId} and ${snapshots.baseSnapshotId} is not null`)
+    .then(() => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId}`));
+
   describe("left unfinished by a later build", () => {
     /** The stamp of a server process that is gone: a real one that has ended. */
     async function endedServer() {
@@ -425,25 +443,25 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     const reconcile = () => runOwnershipReconciliationPass(db, { state: createOwnershipReportState(),
       kinds: OWNABLE_KINDS.filter(kind => ["remote_snapshot_save", "remote_snapshot_ledger"].includes(kind.id)) });
 
-    it.each([["reserved", "failed"], ["reserved", "running"], ["uploaded", "failed"], ["uploaded", "running"]] as const)(
+    it.each((["reserved", "sent", "uploaded"] as const).flatMap(at => (["failed", "running"] as const).map(status => [at, status] as const)))(
       "stays as it is, and the run saves whole beside it (%s, its operation %s)", async (at, status) => {
       const work = await changed(await wholeSaved());
       const left = await work.run.saveAgainstBase({ leave: { at, ...(status === "running" ? { owner: await endedServer() } : {}) } });
       const row = await save(left), operation = await operationOf(left);
-      expect(row).toMatchObject({ status: at === "reserved" ? "pending" : "uploaded", baseSnapshotId: work.base });
+      expect(row).toMatchObject({ status: at === "uploaded" ? "uploaded" : "pending", baseSnapshotId: work.base });
       expect(operation.status).toBe(status);
+      const upload = at === "reserved" ? null : (row.metadata!.uploads as Array<{ objectKey: string }>)[0]!.objectKey;
       const { snapshotId } = await work.run.save(), published = await save(snapshotId);
       expect(published).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, parentSnapshotId: work.base, sourceRunId: work.run.runId });
       expect(published.generation).toBe(row.generation + 1);
       expect(await save(left)).toEqual(row);
       expect(await operationOf(left)).toEqual(operation);
-      if (row.objectKey) expect(await (await object(left)).exists()).toBe(true);
 
-      // The reconciler closes the abandoned operation. The published save stays the current one, also for a late retry of the same run.
+      // The reconciler closes the abandoned operation and leaves the row. The published save stays the current one, also for a late retry of the same run.
       await reconcile();
       expect(await operationOf(left)).toMatchObject({ status: "failed" });
       if (status === "running") expect((await operationOf(left)).metadata).toMatchObject({ lastFailure: { code: "remote_workspace_save_abandoned" } });
-      expect(await save(left)).toMatchObject({ status: at === "reserved" ? "deleted" : "uploaded", baseSnapshotId: work.base });
+      expect(await save(left)).toEqual(row);
       expect((await work.run.save()).snapshotId).toBe(snapshotId);
       const current = async () => readRemoteWorkspaceAuthority((await work.workspace()).metadata);
       expect(await current()).toMatchObject({ snapshotId, dirty: false, writerRunId: null });
@@ -461,13 +479,19 @@ describe("a save that leaves out what the workspace's last whole save has", () =
       const restored = await tree((await work.start()).root);
       for (const name of ["large.bin", "even.log", "repo/code.ts"]) expect([name, restored[name]]).toEqual([name, work.before[name]]);
       expect(restored["notes.md"]).toBe((await tree(next.root))["notes.md"]);
+
+      // The upload can hold the only copy of a file that the folder has lost since. The cleanup keeps it, and the base with it.
+      const end = new Date(Date.now() + 60 * DAY);
+      await onlyOf(work); await cleanUp(end); await cleanUp(new Date(end.getTime() + 30 * DAY));
+      expect((await save(snapshotId)).status).toBe("deleted");
+      expect(await save(left)).toMatchObject({ status: row.status, baseSnapshotId: work.base });
+      for (const key of [upload, (await save(work.base)).objectKey]) if (key) expect((await boxes.storage.headObject(work.companyId, key)).exists).toBe(true);
     }, 240_000);
 
     it("is finished whole when that build let the base go first, and not from the upload that needs it", async () => {
       const work = await changed(await wholeSaved()), left = await work.run.saveAgainstBase({ leave: { at: "uploaded" } }), { objectKey: upload } = await save(left);
       // How a later build starts a save over as a whole one. Its first upload stays listed for the cleanup.
-      await db.update(snapshots).set({ status: "pending", baseSnapshotId: null, format: WORKSPACE_ARCHIVE_FORMAT, objectKey: null, sha256: null, byteSize: null,
-        key: null, manifestDigest: null }).where(eq(snapshots.id, left));
+      await db.update(snapshots).set({ ...UNPUBLISHED, baseSnapshotId: null }).where(eq(snapshots.id, left));
       const { snapshotId } = await work.run.save(), saved = await save(snapshotId);
       expect(saved).toMatchObject({ id: left, status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
       expect((saved.metadata!.uploads as Array<{ objectKey: string }>).map(attempt => attempt.objectKey)).toEqual([upload, saved.objectKey]);
@@ -483,18 +507,6 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     const refused = (constraint: string) => expect.objectContaining({ cause: expect.objectContaining({ message: constraint }) });
     const later = (at: Date | null, ms: number) => new Date(at!.getTime() + ms);
     const state = async (id: string) => [(await save(id)).status, await (await object(id)).exists()];
-    /** The cleanup worker at a time of its own, page by page, and what it counted. */
-    async function cleanUp(at: Date, mode: "on" | "dry-run" = "on") {
-      const worker = remoteWorkspaceSnapshotRetentionService(db, { storage: boxes.storage, mode, now: () => at }), total = { pinned: 0, deleted: 0, failed: 0 };
-      for (;;) {
-        const page = await worker.tick();
-        total.pinned += page.pinned; total.deleted += page.deleted; total.failed += page.failed;
-        if (!page.truncated) return total;
-      }
-    }
-    /** Other tests left their saves in the same database, but in stores that are gone. */
-    const onlyOf = (work: { companyId: string }) => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId} and ${snapshots.baseSnapshotId} is not null`)
-      .then(() => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId}`));
 
     it.each([true, false])("is not offered to the cleanup in any state of the save that needs it (a newer whole save: %s)", async newer => {
       const work = await wholeSaved(), first = await nextSave(work, "against its base"), due = new Date(Date.now() + DAY), workspaceId = (await work.workspace()).id;

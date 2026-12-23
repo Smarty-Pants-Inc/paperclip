@@ -57,6 +57,10 @@ export async function captureAgainstBase(input: { db: Db; storage: StorageServic
   } finally { await fs.rm(scratch, { recursive: true, force: true }); }
 }
 
+/** What a row says about its upload before one is published. */
+export const UNPUBLISHED = { status: "pending", format: "paperclip.remote-workspace-archive.v1", objectKey: null, sha256: null, byteSize: null, key: null,
+  manifestDigest: null } as const;
+
 /** An archive's list as it is stored. The digest of these bytes is the save's. */
 async function listBytes(archivePath: string) {
   const archive = await fs.open(archivePath, "r");
@@ -82,8 +86,9 @@ export async function saveAgainstBase(input: {
   runId?: string;
   /** Changes the archive before the server gets it. */
   change?: (archivePath: string) => Promise<void>;
-  /** Stop before the end. The operation has failed, or still runs under an owner that is given here. */
-  leave?: { at: "reserved" | "uploaded"; owner?: ControllerProcess };
+  /** Stop before the end: with the save only reserved, with its upload in the store before the row says so ("sent"), or after
+   * that. The operation has failed, or still runs under an owner that is given here. */
+  leave?: { at: "reserved" | "sent" | "uploaded"; owner?: ControllerProcess };
 }): Promise<string> {
   const { db, storage, companyId, workspaceId, runId, leave } = input;
   const row = async (id: string) => (await db.select().from(snapshots).where(eq(snapshots.id, id)))[0]!;
@@ -111,6 +116,8 @@ export async function saveAgainstBase(input: {
       await input.change?.(archivePath);
       const manifestDigest = createHash("sha256").update(await listBytes(archivePath)).digest("hex");
       await uploadWorkspaceSnapshot({ db, storage, snapshotId, companyId, workspaceId, archivePath, manifestDigest });
+      // The row as it was just before the last step of the upload: the attempt is listed, and nothing is published.
+      if (leave?.at === "sent") await db.update(snapshots).set(UNPUBLISHED).where(eq(snapshots.id, snapshotId));
     }
     if (leave) { if (!leave.owner) await fail(); return snapshotId; }
     const saved = await row(snapshotId), next = { ...authority, snapshotId, dirty: false, writerRunId: null };

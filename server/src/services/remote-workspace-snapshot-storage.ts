@@ -912,9 +912,11 @@ export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapsho
   await snapshotKey(reference, name);
   for (let attempt = 1; ; attempt++) {
     try { return await read(); } catch (error) {
-      const missing = (error as { status?: unknown } | null)?.status === 404;
+      const { status, $metadata } = (error ?? {}) as { status?: unknown; $metadata?: { httpStatusCode?: unknown } };
+      const missing = status === 404;
       // A stalled download, cancellation or capacity limit is not evidence of damaged data.
-      const damaged = error instanceof Error && (
+      // S3 answers 416 when an object ends before the range that its row promises.
+      const damaged = $metadata?.httpStatusCode === 416 || error instanceof Error && (
         /^remote_workspace_snapshot_(?:object_size_mismatch|object_hash_mismatch|ciphertext_header_invalid|plaintext_hash_mismatch|range_invalid|range_truncated|key_invalid)$/.test(error.message)
         || /^remote_workspace_archive_(?:manifest_mismatch|manifest_too_large|size_mismatch|truncated|invalid_header|invalid_entry|invalid_parent|invalid_file|invalid_type|invalid_notes)$/.test(error.message)
       );

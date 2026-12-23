@@ -561,12 +561,12 @@ and never another one after that. Migration 0609 refuses a base from another
 workspace, a base that needs a base itself, and the deletion of a base that a save
 which isn't deleted still names.
 
-- **When it is read,** the server downloads both, puts them together in private
-  scratch as one full archive, checks every file against the list, and hands that to
-  the ordinary restore. Putting them together may take at most 15 minutes, not
-  counting the downloads before it. Before it writes, the server checks the free
-  space once, with the same margin as a restore. That reserves nothing. No Git runs
-  on the server for this.
+- **When it is read,** the server gets both, from the store or from its own checked
+  copies. It puts them together in private scratch as one full archive, checks every
+  file against the list, and hands that to the ordinary restore. Putting them together
+  may take at most 15 minutes, not counting the time to get them. Before it writes,
+  the server checks the free space once, with the same margin as a restore. That
+  reserves nothing. No Git runs on the server for this.
 - **Before the restored folder is put in place,** the sandbox counts the Git objects
   of each repository again, unreachable ones included. The save recorded the number
   and one digest of all names.
@@ -594,14 +594,16 @@ full disk keep their own names.
 
 **This build does not finish a save of a later build.** After a step back, a run can
 have an unfinished save, pending or uploaded, whose row names a base. This build
-leaves that row, its upload and its base as they are. The run's next try saves the
-whole folder in a row of its own, with the next generation, and publishes that. A
+leaves that row, its upload and its base as they are, also after the reconciler has
+closed the abandoned operation. The run's next try saves the whole folder in a row of
+its own, with the next generation, and publishes that. If the folder is still the same
+as in the last whole save, that save stays the current one, as for any other run. A
 later try finds the newest row. Two limits remain. If the sandbox is gone too, this
 build cannot save that run, although the later build's upload is still in the store.
-And the abandoned operation keeps the base from the cleanup, also once it is closed.
-That is a few rows after a step back, and a build that writes such saves has to retire
-them. A stopped SSH writer still saves once for each boundary, so its unfinished save
-stays the reason to refuse another.
+And the cleanup keeps such an unfinished save and its base. That is a few rows after a
+step back, and a build that writes such saves has to retire them. A stopped SSH writer
+still saves once for each boundary, so its unfinished save stays the reason to refuse
+another.
 
 If the later build had already let the base go, to start the same save over as a
 whole one, this build finishes that row with a whole archive. It never publishes it
@@ -632,8 +634,9 @@ the check, but a crash can leave it behind.
 before it looks for a replacement: at the claim, before the deletion and in a dry
 run. Cleanup cannot verify a save that needs a base yet. It neither deletes a
 published one nor accepts it as a replacement, so that save stays in the store, and
-its base with it. An unfinished one is treated like any other unfinished upload. A
-build that writes such saves needs a cleanup that can end them.
+its base with it. An unfinished one stays too, because the reconciler does not end it
+and its failed operation still refers to it. A build that writes such saves needs a
+cleanup that can end them.
 
 The restore runs without a row lock so a new save can publish while it runs.
 The locked checks must then find the same replacement and the same bytes. If

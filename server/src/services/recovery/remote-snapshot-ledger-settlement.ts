@@ -14,8 +14,10 @@ const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", 
 
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 
+/** A row that names a base is a later build's save. This build can't finish it, so nothing here may give up its upload. */
 export function retirableRemoteSnapshotLedgerCondition(): SQL {
   return and(sql`${executionWorkspaceSnapshots.status} = 'pending'`, isNull(executionWorkspaceSnapshots.objectKey),
+    isNull(executionWorkspaceSnapshots.baseSnapshotId),
     sql`not exists (select 1 from workspace_operations operation where operation.company_id = ${executionWorkspaceSnapshots.companyId}
       and operation.id = ${executionWorkspaceSnapshots.sourceOperationId} and operation.phase <> 'remote_workspace_snapshot')`,
     sql`not exists (select 1 from execution_workspaces workspace where workspace.company_id = ${executionWorkspaceSnapshots.companyId}
@@ -31,6 +33,7 @@ export async function retireEndedRemoteSnapshotLedgerRow(tx: Db, input: {
     eq(executionWorkspaceSnapshots.companyId, input.companyId), eq(executionWorkspaceSnapshots.id, input.snapshotId)));
   if (!snapshot || snapshot.status !== "pending") return { retired: false, reason: "ledger_no_longer_pending" };
   if (snapshot.objectKey !== null) return { retired: false, reason: "upload_published" };
+  if (snapshot.baseSnapshotId !== null) return { retired: false, reason: "needs_base" };
   if (!snapshot.sourceRunId) return { retired: false, reason: "owner_run_missing" };
   const [operation] = await tx.select().from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, snapshot.companyId), eq(workspaceOperations.id, snapshot.sourceOperationId))).for("update");
@@ -87,7 +90,7 @@ export async function settleAbandonedRemoteSnapshotLedger(db: Db, record: InProg
       now: context.now, proof: context.proof.reason });
     if (!result.retired) {
       return { settled: false, reason: result.reason,
-        ...(["upload_published", "not_a_workspace_save"].includes(result.reason) ? { watch: false } : {}) };
+        ...(["upload_published", "needs_base", "not_a_workspace_save"].includes(result.reason) ? { watch: false } : {}) };
     }
     const activity = await persistActivity(tx, {
       companyId, actorType: "system", actorId: "ownership-reconciler",
