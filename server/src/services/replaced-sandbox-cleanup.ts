@@ -147,6 +147,31 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   return Boolean(later);
 }
 
+/**
+ * What this sandbox has of its conversations, for a start that would otherwise destroy it at once: "none" when no turn was ever sent
+ * there, "only here" when the last turn of one of them is in no save out of this sandbox, else "saved". Every run that takes a
+ * sandbox over has its own row, and the last save can stand on the row of the run before: all of them count, each for its own
+ * conversation. A runner that never got a turn left nothing of a conversation.
+ */
+export async function turnsInSandbox(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">): Promise<"none" | "saved" | "only here"> {
+  if (!lease.provider || !lease.providerLeaseId) return "none";
+  const rows = await db.select({ runId: heartbeatRuns.id, mode: heartbeatRuns.runtimeMode, session: heartbeatRuns.nativeSessionId, metadata: environmentLeases.metadata,
+    lastTurn: sql<string | null>`(select date_trunc('milliseconds', max(turn.created_at)) from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId} and turn.run_id = ${heartbeatRuns.id}
+      and (turn.event_type like 'turn.%' or turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])))` })
+    .from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
+  const turns = new Map<string, number>(), saves = new Map<string, number>();
+  const later = (all: Map<string, number>, session: string, at: number) => { if (!(all.get(session)! >= at)) all.set(session, at); };
+  for (const { runId, mode, session, metadata, lastTurn } of rows) {
+    if (mode !== "native" && !await nativeRunNeverLaunchedRunner(db, runId, lease.companyId)) return "only here";
+    if (lastTurn) later(turns, session ?? runId, new Date(lastTurn).getTime());
+    const stamp = readNativeHarnessBackupStamp(metadata?.nativeHarnessBackup, lease.providerLeaseId);
+    if (stamp && Number.isFinite(Date.parse(stamp.completedAt))) later(saves, stamp.normalizedSessionId, Date.parse(stamp.completedAt));
+  }
+  if (!turns.size) return "none";
+  return [...turns].every(([session, at]) => saves.get(session)! >= at) ? "saved" : "only here";
+}
+
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */
 export async function nextReplacedSandboxCleanupAt(db: Db, waitMs: number, now = Date.now()): Promise<number | null> {
   const later = sql`coalesce(${putAwayUntilSql()} > ${new Date(now).toISOString()}::timestamptz, false)`;

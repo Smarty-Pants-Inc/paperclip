@@ -37,11 +37,11 @@ export async function anotherServerHoldsWarmSession(db: Db, companyId: string, r
  * Fork: whether a box that no longer fits still has to stay, for the warm session in it. Another server's session is left to
  * that server. This server's own is closed first, which saves it; while that can't be done, the box stays as well.
  */
-export async function obsoleteBoxHoldsWarmSession(db: Db, box: Box): Promise<boolean> {
+export async function obsoleteBoxHoldsWarmSession(db: Db, box: Box): Promise<"another server" | "this server" | false> {
   const runId = await lastRunnerOnBox(db, box);
   if (!runId || !box.providerLeaseId || !box.environmentId) return false;
   // Only that server can save the session, and only while the box is there. The next run asks it to.
-  if (await anotherServerHoldsWarmSession(db, box.companyId, runId)) return true;
+  if (await anotherServerHoldsWarmSession(db, box.companyId, runId)) return "another server";
   const { closeWarmNativeSessionsForEnvironment } = await import("./native-session-executor.js");
   const own = await closeWarmNativeSessionsForEnvironment({ environmentId: box.environmentId, providerLeaseId: box.providerLeaseId,
     runId, reason: "sandbox no longer fits its environment", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
@@ -49,7 +49,7 @@ export async function obsoleteBoxHoldsWarmSession(db: Db, box: Box): Promise<boo
       logger.warn({ ...boundedErrorFields(error), leaseId: box.id }, "could not close the warm session of a sandbox that no longer fits");
       return { busy: 0, failed: 1 };
     });
-  return own.busy > 0 || own.failed > 0;
+  return own.busy > 0 || own.failed > 0 ? "this server" : false;
 }
 
 /**
@@ -60,7 +60,7 @@ export async function obsoleteBoxHoldsWarmSession(db: Db, box: Box): Promise<boo
 export async function replacedBoxAwaitsSave(db: Db, box: Box & Pick<EnvironmentLease, "metadata">): Promise<boolean> {
   const marker = box.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { recordedAt?: unknown } | undefined;
   const since = typeof marker?.recordedAt === "string" ? Date.parse(marker.recordedAt) : Number.NaN;
-  return since + WARM_CLOSE_HOLD_MS > Date.now() && await obsoleteBoxHoldsWarmSession(db, box);
+  return since + WARM_CLOSE_HOLD_MS > Date.now() && await obsoleteBoxHoldsWarmSession(db, box) !== false;
 }
 
 /**
