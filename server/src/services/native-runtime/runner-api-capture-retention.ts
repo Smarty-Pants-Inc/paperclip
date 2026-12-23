@@ -7,6 +7,16 @@ import { RUNNER_API_RESPONSE_DEADLINE_MS } from "./runner-api-response-limits.js
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
+/** The storage namespace of a saved response. A retained one (a mutation's response, an app tool's result) lives under `runner-api/keep/`, which the eviction never selects. The key stays under `runner-api/`, so what reads and counts the namespace is unchanged. */
+export const RUNNER_API_KEEP_NAMESPACE = "runner-api/keep";
+/** An app tool's result (source runner.assigned_tool) always records an action that already happened; a call_api response does when the client says so (a request that is not a GET). */
+export function runnerApiCaptureRetained(source: "runner.call_api" | "runner.assigned_tool", options?: { retain?: boolean }): boolean {
+  return source === "runner.assigned_tool" || options?.retain === true;
+}
+export function runnerApiCaptureNamespace(input: { retain?: boolean; caseId?: string }): string {
+  const name = input.retain ? RUNNER_API_KEEP_NAMESPACE : "runner-api";
+  return input.caseId ? `cases/${input.caseId}/${name}` : name;
+}
 export const CAPTURE_EVICTION_MIN_AGE_MS = 60 * 60_000;
 export const RUNNER_API_CAPTURE_EVICTION_PASSES = 2;
 export const RUNNER_API_CAPTURE_RETENTION_ACTOR = "api-response-retention";
@@ -62,6 +72,8 @@ export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, n
       sql`(${assets.objectKey} like ${`${companyId}/runner-api/%`}
         or exists (select 1 from runner_api_response_reservations capture
           where capture.asset_id = ${assets.id} and capture.company_id = ${companyId}))`,
+      // A retained capture (a mutation's response, an app tool's result) is evidence of an action that already happened: never a candidate. It still counts toward usage.
+      sql`${assets.objectKey} not like ${`%/${RUNNER_API_KEEP_NAMESPACE}/%`}`,
       sql`not exists (select 1 from runner_api_response_reservations capture
         join heartbeat_runs run on run.id = capture.run_id
         where capture.asset_id = ${assets.id} and run.status not in (${terminalRunStatusList()}))`,
