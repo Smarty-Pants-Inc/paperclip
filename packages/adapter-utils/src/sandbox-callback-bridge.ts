@@ -2670,9 +2670,10 @@ async function runFileGateway() {
     throw new Error("Timed out waiting for host bridge response.");
   }
 
-  // Fork: an answer that the host allows to be given again for a few seconds (x-paperclip-bridge-reuse-ms). It stays in
-  // this process's memory, for the same request only. The host takes every such answer back by writing another word into
+  // Fork: an answer that the host allows to be given again for a few seconds (x-paperclip-bridge-reuse-ms), on HOLD_PATH
+  // alone. It stays in this process's memory for that time, for the same request only. The host takes every such answer back by writing another word into
   // heldEpochFile: an answer is given again only while the word is still the one from before its question.
+  const HOLD_PATH = "/runtime-tools/github/credentials";
   const heldEpochFile = path.posix.join(queueDir, "held-epoch");
   const MAX_HELD_ANSWERS = 32;
   const held = new Map();
@@ -2755,23 +2756,26 @@ async function runFileGateway() {
         ...encodeSandboxBridgeBody(multipartAttachment ? requestBody : requestBody.toString("utf8"), maxBodyBytes),
         createdAt: new Date().toISOString(),
       };
+      const mayHold = req.method === "POST" && url.pathname === HOLD_PATH;
       const { id: _id, createdAt: _createdAt, ...question } = payload;
-      const heldKey = JSON.stringify(question);
-      const from = clocks(), epoch = await heldEpoch();
-      let answer = holding ? await heldAnswer(heldKey) : null;
-      if (holding && !answer && asking.has(heldKey)) {
-        // The same question is on its way. Take its answer if the host lets it be given again; else ask too.
-        await asking.get(heldKey);
-        answer = await heldAnswer(heldKey);
-      }
-      if (answer) {
-        writeAnswer(res, answer.response);
-        return;
-      }
-      if (!asking.has(heldKey)) {
-        const mine = new Promise(resolve => { answered = resolve; });
-        asking.set(heldKey, mine);
-        void mine.then(() => { if (asking.get(heldKey) === mine) asking.delete(heldKey); });
+      const heldKey = mayHold ? JSON.stringify(question) : "";
+      const from = clocks(), epoch = mayHold ? await heldEpoch() : null;
+      if (mayHold && holding) {
+        let answer = await heldAnswer(heldKey);
+        if (!answer && asking.has(heldKey)) {
+          // The same question is on its way. Take its answer if the host lets it be given again; else ask too.
+          await asking.get(heldKey);
+          answer = await heldAnswer(heldKey);
+        }
+        if (answer) {
+          writeAnswer(res, answer.response);
+          return;
+        }
+        if (!asking.has(heldKey)) {
+          const mine = new Promise(resolve => { answered = resolve; });
+          asking.set(heldKey, mine);
+          void mine.then(() => { if (asking.get(heldKey) === mine) asking.delete(heldKey); });
+        }
       }
       const requestPath = path.posix.join(requestsDir, \`\${requestId}.json\`);
       const tempPath = \`\${requestPath}.tmp\`;
@@ -2806,8 +2810,12 @@ async function runFileGateway() {
       const reuseMs = Number(responseHeaders["x-paperclip-bridge-reuse-ms"] ?? 0);
       if (response.status === 200 && reuseMs > 0 && reuseMs <= 30000 && epoch !== null) {
         holding = true;
-        for (const [key, value] of held) if (!isFresh(value)) held.delete(key);
-        if (held.size < MAX_HELD_ANSWERS) held.set(heldKey, { from, ms: reuseMs, epoch, response });
+        if (held.has(heldKey) || held.size < MAX_HELD_ANSWERS) {
+          const answer = { from, ms: reuseMs, epoch, response };
+          held.set(heldKey, answer);
+          // It leaves the memory with its time, not only at the next question.
+          setTimeout(() => { if (held.get(heldKey) === answer) held.delete(heldKey); }, reuseMs).unref();
+        }
       }
       const bridgeOutcome = responseHeaders["x-paperclip-bridge-outcome"];
       if (bridgeOutcome === "indeterminate") {

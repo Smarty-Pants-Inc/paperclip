@@ -114,24 +114,27 @@ export async function createNativeGitHubAccess(input: {
   };
   // What the run before left in the queue after its end was asked for that run's person. It is refused before the next run begins.
   let queueCleared: Promise<void> = Promise.resolve();
-  // Fork: see `forgetSignIns`. No sandbox gives a sign-in again after `heldUntil`; one asked for in an earlier round is not held.
+  // Fork: see `forgetSignIns`. `mayHold` is true from the first sign-in handed out for holding until the sandbox has confirmed that
+  // it forgot. The time alone does not prove it: a sandbox that slept may have clocks that stood still. One asked for in an earlier
+  // round is not held.
   const holdMs = input.signInHoldMs ?? gitHubSignInHoldMs();
-  let heldUntil = 0, round = 0;
+  let heldUntil = 0, round = 0, mayHold = false;
   let forgetting: Promise<void> | undefined;
   const forgetSignIns = (): Promise<void> => {
     round += 1;
-    if (Date.now() >= heldUntil) return forgetting ?? Promise.resolve();
-    const until = heldUntil;
+    if (!mayHold) return forgetting ?? Promise.resolve();
     return forgetting = (forgetting ?? Promise.resolve()).then(async () => {
-      if (Date.now() >= until) return;
+      if (!mayHold) return;
+      const until = heldUntil;
       const giveUp = new AbortController();
       const forgotten = bridge?.forgetHeldAnswers
         ? await Promise.race([bridge.forgetHeldAnswers().then(() => true, () => false),
           delay(FORGET_TIMEOUT_MS, false, { signal: giveUp.signal, ref: false }).catch(() => false)]).finally(() => giveUp.abort())
         : false;
-      // The sandbox did not answer: the sign-in ends by itself, so wait that out.
-      if (!forgotten && until > Date.now()) await delay(until - Date.now());
-      if (heldUntil === until) heldUntil = 0;
+      // A later round may have handed one out since; that one is still held.
+      if (forgotten) { if (heldUntil === until) mayHold = false; return; }
+      // The sandbox did not answer: the sign-in ends by itself, so wait that out. It is asked again next time.
+      if (until > Date.now()) await delay(until - Date.now());
     });
   };
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
@@ -188,7 +191,8 @@ export async function createNativeGitHubAccess(input: {
         reply(403, { error: "GitHub run ended during credential acquisition" });
         return;
       }
-      if (holdMs > 0 && askedInRound === round && mayBeHeld(result)) {
+      if (holdMs > 0 && bridge?.forgetHeldAnswers && askedInRound === round && mayBeHeld(result)) {
+        mayHold = true;
         // The sandbox counts from its own question, so it has forgotten the sign-in before this time.
         heldUntil = Math.max(heldUntil, Date.now() + holdMs);
         res.setHeader("x-paperclip-bridge-reuse-ms", String(holdMs));

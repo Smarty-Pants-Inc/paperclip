@@ -18,7 +18,7 @@ const own = (token: string): Answer => ({ status: "available", source: "dedicate
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function box(options: { signInHoldMs?: number; answer: (asked: Asked, count: number) => Answer | Promise<Answer>; refuse?: (script: string) => boolean;
+async function box(options: { signInHoldMs?: number; local?: boolean; answer: (asked: Asked, count: number) => Answer | Promise<Answer>; refuse?: (script: string) => boolean;
   before?: (script: string) => Promise<void> | undefined }) {
   const root = await mkdtemp(path.join(tmpdir(), "github-sign-in-hold-")), bin = path.join(root, "real-bin");
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -38,7 +38,7 @@ async function box(options: { signInHoldMs?: number; answer: (asked: Asked, coun
     });
   };
   const access = await createNativeGitHubAccess({ scope, cwd: root, signInHoldMs: options.signInHoldMs,
-    target: { kind: "remote", transport: "sandbox", providerKey: "test", remoteCwd: root, runner: { execute }, streamRunLogs: false },
+    target: options.local ? null : { kind: "remote", transport: "sandbox", providerKey: "test", remoteCwd: root, runner: { execute }, streamRunLogs: false },
     env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` },
     resolveCredentials: async ({ runId, repository }) => {
       asked.push({ runId, ...(repository ? { repository } : {}) });
@@ -162,6 +162,34 @@ describe("a GitHub sign-in held in the sandbox for a moment", () => {
     expect(await b.api()).toBe("run-2");
     expect(await b.api()).toBe("run-2");
     expect(b.asked).toHaveLength(2);
+  }, 60_000);
+
+  it("is taken back by a command also after its time, because the sandbox's clocks may have stood still while it slept", async () => {
+    const b = await box({ signInHoldMs: HOLD_MS, answer: ({ runId }) => own(runId) });
+    const release = b.access.activate({ ...scope, runId: "run-1" });
+    expect(await b.api()).toBe("run-1");
+    await sleep(HOLD_MS + 200);
+    await b.access.forgetSignIns();
+    expect(b.forgets(), "a steered message").toBe(1);
+    await b.access.forgetSignIns();
+    expect(b.forgets(), "confirmed, and nothing was handed out since").toBe(1);
+    expect(await b.api()).toBe("run-1");
+    release();
+    b.access.pause();
+    await sleep(HOLD_MS + 200);
+    b.access.activate({ ...scope, runId: "run-2" });
+    await b.access.queueCleared;
+    expect(b.forgets(), "the next run").toBe(2);
+    expect(await b.api()).toBe("run-2");
+  }, 60_000);
+
+  it("holds nothing where no sandbox could be told, so a steered message does not wait", async () => {
+    const b = await box({ signInHoldMs: 30_000, local: true, answer: (_asked, count) => own(`own-${count}`) });
+    b.access.activate({ ...scope, runId: "run-1" });
+    expect([await b.api(), await b.api()]).toEqual(["own-1", "own-2"]);
+    const from = Date.now();
+    await b.access.forgetSignIns();
+    expect(Date.now() - from).toBeLessThan(1_000);
   }, 60_000);
 
   it("is waited out when the sandbox cannot be told to forget it", async () => {
