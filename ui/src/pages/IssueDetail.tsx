@@ -3099,15 +3099,22 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // it is now. The person pressed on one message, as they saw it: it must still be the next one, with the words that
         // stood on the page, and nothing running. Never send the one behind it, nor other words. An edit after this read
         // changes the revision the request carries, and the server refuses it.
-        const current = conversationMode && expected && runId === null ? await issuesApi.getQueuedComments(issueId) : null;
-        const next = current?.entries[0]?.comment;
-        const witness = current && next?.id === expected!.target.commentId ? queuedInterruptWitness(current, next.id) : expected;
-        const shown = commentsForThread.find(comment => comment.id === expected?.target.commentId);
-        if (current && (witness === expected || next?.body !== shown?.body || witness!.target.revision !== expected!.target.revision ||
-          current.targetRunId)) {
-          storeQueuedCommentQueue(current);
-          await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
-          throw Object.assign(new Error("The waiting message changed."), { body: { code: "queued_comment_revision_conflict" } });
+        let witness = expected;
+        if (conversationMode && expected && runId === null) {
+          // A background read must neither answer this press nor overwrite the hold afterwards.
+          await queryClient.cancelQueries({ queryKey: queryKeys.issues.queuedComments(issueId), exact: true });
+          const current = await issuesApi.getQueuedComments(issueId, { fresh: true });
+          const next = current.entries[0]?.comment;
+          const shown = commentsForThread.find(comment => comment.id === expected.target.commentId);
+          const latest = current.queueId && next?.id === expected.target.commentId ? queuedInterruptWitness(current, next.id) : null;
+          if (current.executionWait || current.targetRunId || current.state !== "deferred" || !latest ||
+            next?.body !== shown?.body || latest.target.revision !== expected.target.revision) {
+            const waiting = storeQueuedCommentQueue(current);
+            await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+            if (current.executionWait) return waiting;
+            throw Object.assign(new Error("The waiting message changed."), { body: { code: "queued_comment_revision_conflict" } });
+          }
+          witness = latest;
         }
         const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));

@@ -70,13 +70,21 @@ export function TaskChatSendCountdown({ messageId, deadline, onCancel }: { messa
 
 /** Fork: nothing runs and the message waits for the person, so the way on is always on screen: after Stop at once, otherwise
  * only when the message has not gone out by itself, as it does within moments between two replies. */
-export function TaskChatSendWaitingMessage({ messageId, busy, atOnce, onSend }: { messageId: string; busy: boolean; atOnce: boolean; onSend: Action }) {
+export function TaskChatSendWaitingMessage({ messageId, busy, atOnce, onSend }: { messageId: string; busy: boolean; atOnce: boolean; onSend?: Action }) {
   const [failed, setFailed] = useState<string | null>(null);
   const [overdue, setOverdue] = useState(false);
+  const offered = Boolean(onSend);
   useEffect(() => {
+    if (!offered) {
+      setOverdue(false);
+      return;
+    }
+    setFailed(null);
     const timer = window.setTimeout(() => setOverdue(true), 8_000);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [offered]);
+  // A newly discovered hold removes the button, not the answer to the press.
+  if (!onSend) return <Failure words={failed} />;
   if (!atOnce && !overdue) return null;
   return <>
     <Failure words={failed} />

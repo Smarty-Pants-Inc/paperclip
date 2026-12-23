@@ -917,14 +917,14 @@ test("only the next message can interrupt, and the others keep waiting in their 
   await shot(page, info, "2-reloaded");
 });
 
-/** The page's live connection, which a case can cut (`deaf`) or make repeat the last event it heard. */
+/** A reconnect makes the page reconcile its queue. Unlike replaying an arbitrary
+ * activity event, this doesn't depend on which event arrived last. */
 async function liveEvents(page: Page) {
-  const live = { deaf: false, repeat: () => {} };
+  const live = { deaf: false, disconnect: async (): Promise<void> => { throw new Error("No live connection"); } };
   await page.routeWebSocket(/\/events\/ws/, socket => {
+    live.disconnect = () => socket.close();
     socket.connectToServer().onMessage(message => {
-      if (live.deaf) return;
-      socket.send(message);
-      if (String(message).includes("activity.logged")) live.repeat = () => socket.send(message);
+      if (!live.deaf) socket.send(message);
     });
   });
   return live;
@@ -949,13 +949,138 @@ async function heldQueueRead(page: Page) {
 const paints = (page: Page, count = 2) => page.evaluate(async frames => {
   for (let frame = 0; frame < frames; frame += 1) await new Promise(done => requestAnimationFrame(done));
 }, count);
+
+const stillWaiting = "Not possible right now. Your message is still waiting.";
+
+/** A hold the page has not read: the agent's daily run limit is reached, and another message arrives from elsewhere. */
+async function holdChat(request: APIRequestContext, issueId: string) {
+  await json(await request.patch(`/api/agents/${chatAgents.at(-1)}`, { data: { runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxDailyRuns: 1 } } } }));
+  await json(await request.post(`/api/issues/${issueId}/comments`, { data: { body: C, clientRequestId: randomUUID() } }));
+  await expect.poll(async () => (await queued(request, issueId)).executionWait?.message ?? "", { timeout: 30_000 }).not.toBe("");
+  return (await queued(request, issueId)).executionWait!.message.split(/(?<=\.)\s/)[0]!;
+}
+
+for (const background of [false, true]) test(`Send now sends nothing when a hold began ${background ? "while an older queue read is still open" : "after the page last read"} @once`, async ({ page, request }, info) => {
+  const live = await liveEvents(page);
+  const read = await heldQueueRead(page);
+  const id = await stopWithTwoWaiting(page, request, info);
+  const turns = turnsHeld();
+  // Let the Stop events drain before counting requests. Reconnect for a known
+  // pre-hold answer, either already on screen or still on its way to the page.
+  live.deaf = true;
+  read.arm();
+  await live.disconnect();
+  await read.taken;
+  if (!background) {
+    const landed = page.waitForResponse("**/queued-comments");
+    read.release();
+    await landed;
+  }
+  const words = await holdChat(request, id);
+  await expect(page.getByText(words)).toHaveCount(0);
+  await expect(lineSendNow(page, A)).toBeVisible();
+  let reads = 0;
+  let sends = 0;
+  page.on("request", sent => {
+    if (sent.method() === "GET" && sent.url().endsWith("/queued-comments")) reads++;
+    if (sent.url().endsWith("/queued-comments/interrupt")) sends++;
+  });
+  const alert = bubble(page, A).getByRole("alert");
+  try {
+    await lineSendNow(page, A).click();
+    // The person needs an answer even while the earlier request cannot finish.
+    await expect.soft(alert).toContainText(stillWaiting);
+    console.log(`HOLD ${JSON.stringify({ background, reads, sends, newReplies: turnsHeld() - turns })}`);
+    expect.soft(reads, "one new read at the press").toBe(1);
+  } finally {
+    if (background) {
+      const landed = page.waitForResponse("**/queued-comments");
+      read.release();
+      await landed;
+    }
+  }
+  await paints(page);
+  await shot(page, info, "held");
+  console.log(`AFTER RELEASE ${JSON.stringify({ background, sends, waiting: await unheard(page, A).count() })}`);
+  expect(sends, "nothing is sent").toBe(0);
+  expect(turnsHeld()).toBe(turns);
+  await expect(page.getByText(words).first()).toBeVisible();
+  await expect(lineSendNow(page, A), "the old read cannot undo the hold").toHaveCount(0);
+  await expect(unheard(page, A)).toHaveCount(1);
+  expect((await queued(request, id)).entries.map(entry => entry.comment.body).slice(0, 2)).toEqual([A, B]);
+  await expect(unheard(page, C)).toHaveCount(1);
+  expect(await drawnOrder(page, [A, B, C])).toEqual([A, B, C]);
+});
+
+for (const { overlap, saving, remove } of [
+  { overlap: "Delete during Save", saving: true, remove: A },
+  { overlap: "Save during Delete", saving: false, remove: A },
+  { overlap: "Save during Delete of the edited message", saving: false, remove: C },
+]) test(`${overlap}: only the first change is sent @once`, async ({ page, request }, info) => {
+  const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
+  if (await bubble(page, C).getByRole("button", { name: "Message actions" }).count()) {
+    await chooseInMenu(page, C, "Edit message");
+  } else {
+    // Same check on the page before the menu.
+    await bubble(page, C).hover();
+    await bubble(page, C).getByRole("button", { name: "Edit message" }).click();
+  }
+  const save = page.getByRole("button", { name: "Save queued message" });
+  await expect(save).toBeVisible();
+  await composer(page).click();
+  await page.keyboard.press("ControlOrMeta+End");
+  await page.keyboard.insertText(" And the names.");
+  const edited = `${C} And the names.`;
+  await expect(composer(page)).toContainText(edited);
+
+  const first = saving ? "PATCH" : "DELETE";
+  const asked: string[] = [];
+  let release!: () => void;
+  const released = new Promise<void>(done => { release = done; });
+  await page.route("**/api/issues/*/queued-comments/*", async route => {
+    const method = route.request().method();
+    asked.push(method);
+    if (method === first) await released;
+    await route.continue();
+  });
+  try {
+    if (saving) await save.click();
+    else expect(await tryDelete(page, remove)).toBe("enabled");
+    await expect.poll(() => asked).toEqual([first]);
+    if (saving) {
+      expect.soft(await tryDelete(page, A)).toBe("disabled");
+    } else {
+      await save.click();
+      await expect.soft(page.getByText(stillWaiting)).toBeVisible();
+      await expect.soft(composer(page)).toContainText(edited);
+    }
+    console.log(`EDIT ${JSON.stringify({ overlap, asked, draft: saving ? undefined : await composer(page).innerText() })}`);
+    await shot(page, info, "overlap");
+    expect(asked).toEqual([first]);
+  } finally {
+    release();
+  }
+  if (!saving) {
+    await expect(bubble(page, remove)).toHaveCount(0);
+    await expect(composer(page)).toContainText(edited);
+    if (remove === C) {
+      expect((await queued(request, id)).entries.map(entry => entry.comment.body)).toEqual([A, B]);
+      await shot(page, info, "kept-draft");
+      return;
+    }
+    await save.click();
+  }
+  await expect(bubble(page, C)).toContainText(edited);
+  expect((await queued(request, id)).entries.map(entry => entry.comment.body)).toEqual(saving ? [A, B, edited] : [B, edited]);
+});
+
 test("a queue read that began before a Move does not put the old order back @once", async ({ page, request }, info) => {
   const live = await liveEvents(page);
   const read = await heldQueueRead(page);
   const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
   await sameOrder(page, request, id, [A, B, C]);
   read.arm();
-  live.repeat();
+  await live.disconnect();
   await read.taken;
   live.deaf = true;
   await moveEarlier(page, C);

@@ -616,8 +616,11 @@ export const issuesApi = {
       options,
     ).then(comments => comments.map(markIssueReadComment));
   },
-  getQueuedComments: async (id: string) => {
-    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`);
+  getQueuedComments: async (id: string, options?: { fresh?: boolean }) => {
+    const path = `/issues/${id}/queued-comments`;
+    // Send now needs its own read. Later refreshes may join it, not the older one.
+    if (options?.fresh) detachInflightGet(path);
+    const queue = await api.get<IssueQueuedCommentQueue>(path, options?.fresh ? { cache: "no-store" } : undefined);
     if (Array.isArray(queue?.entries)) for (const entry of queue.entries) {
       if (entry?.comment) markIssueReadComment(entry.comment);
     }
