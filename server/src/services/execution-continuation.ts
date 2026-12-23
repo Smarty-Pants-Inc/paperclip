@@ -23,6 +23,7 @@ import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
+import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
@@ -813,7 +814,7 @@ export async function buildExecutionContinuation(input: {
       profile: heartbeatRuns.runnerProfileJson, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
       firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
-        eq(heartbeatRuns.nativeSessionId, input.nativeSessionId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+        eq(heartbeatRuns.nativeSessionId, input.nativeSessionId), runOfTaskSql(companyId, issueId, previousRun.createdAt),
         gt(heartbeatRuns.createdAt, previousRun.createdAt), input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
         sql`exists (select 1 from ${heartbeatRunEvents} any_accepted where any_accepted.company_id = ${companyId}
           and any_accepted.run_id = "heartbeat_runs"."id" and any_accepted.event_type in ('turn.accepted', 'turn.started'))`,
@@ -854,28 +855,38 @@ export async function buildExecutionContinuation(input: {
   }
   // Fork: what a new conversation of this agent counts as answered (opening-history-receipt.ts): the last answer that a
   // turn of its own that ended well wrote, and what that turn had shown the agent by then. Another agent's note is no
-  // answer, nor is what this agent wrote in a turn that was cut, or what names no run.
+  // answer, nor is what this agent wrote in a turn that was cut, or what names no run. It asks from the newest answer
+  // back, ten runs at a time, and stops at the first that counts: a task can have hundreds of runs with a large saved
+  // context each, and some callers hold the task's row. So the runs' own columns decide, and only a run that can be the
+  // one has its context opened. After 50 runs it knows of no answer, and nothing then counts as answered.
   const lastAnswer = async (): Promise<{ lastAnswerId?: string; notShownIds?: string[] }> => {
-    const own = messages.filter(message => message.authorType === "agent" && message.authorId === input.agentId && !message.deleted);
-    const runIds = [...new Set(own.flatMap(message => message.createdByRunId && message.createdByRunId !== input.runId ? [message.createdByRunId] : []))];
-    const ownRuns = new Map((runIds.length ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, compaction: sql<unknown>`${heartbeatRuns.contextSnapshot}->'contextCompactionRequestId'`,
-      goalControl: sql<unknown>`${heartbeatRuns.contextSnapshot}->'goalControlRequestId'`, goalHeartbeat: sql<unknown>`${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat'` })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId), inArray(heartbeatRuns.id, runIds),
-        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`)) : []).map(run => [run.id, run]));
-    for (const answer of own.reverse()) {
-      const run = ownRuns.get(answer.createdByRunId ?? "");
-      if (!run) continue;
-      ownRuns.delete(run.id);
-      if (submitsNoTaskOpening({ contextCompactionRequestId: run.compaction, goalControlRequestId: run.goalControl, resumeSessionGoalHeartbeat: run.goalHeartbeat })
-        || await cutInTurn(run)) continue;
-      const [saved] = run.id === input.previousContextRunId && previousRun ? [{ envelope: priorEnvelope, profile: previousRun.profile }]
-        : await db.select({ envelope: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`, profile: heartbeatRuns.runnerProfileJson })
-          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
-      const envelope = object(saved?.envelope), profile = object(saved?.profile);
+    const answers = new Map<string, (typeof messages)[number]>();
+    for (const message of messages.toReversed()) {
+      if (message.authorType === "agent" && message.authorId === input.agentId && !message.deleted && message.createdByRunId
+        && message.createdByRunId !== input.runId && !answers.has(message.createdByRunId)) answers.set(message.createdByRunId, message);
+    }
+    const candidates = [...answers].slice(0, 50);
+    const runs = new Map<string, { id: string; status: string }>();
+    for (const [index, [runId, answer]] of candidates.entries()) {
+      if (index % 10 === 0) {
+        for (const run of await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
+          inArray(heartbeatRuns.id, candidates.slice(index, index + 10).map(([id]) => id)), runOfTaskSql(companyId, issueId)))) runs.set(run.id, run);
+      }
+      const run = runs.get(runId);
+      if (!run || await cutInTurn(run)) continue;
+      const [saved] = runId === input.previousContextRunId && previousRun ? [{ envelope: priorEnvelope, profile: previousRun.profile, taskOpening }]
+        : (await db.select({ envelope: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`, profile: heartbeatRuns.runnerProfileJson,
+          compaction: sql<unknown>`${heartbeatRuns.contextSnapshot}->'contextCompactionRequestId'`, goalControl: sql<unknown>`${heartbeatRuns.contextSnapshot}->'goalControlRequestId'`,
+          goalHeartbeat: sql<unknown>`${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat'` })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))).map(run => ({ ...run,
+          taskOpening: !submitsNoTaskOpening({ contextCompactionRequestId: run.compaction, goalControlRequestId: run.goalControl, resumeSessionGoalHeartbeat: run.goalHeartbeat }) }));
+      if (!saved?.taskOpening) continue;
+      const envelope = object(saved.envelope), profile = object(saved.profile);
       if (!Array.isArray(envelope.messages)) return { lastAnswerId: answer.id };
       const inSnapshot = new Map(envelope.messages.map(object).map(message => [message.id, message.updatedAt]));
       // A run of an older server, or of another runtime, keeps no receipt: what its snapshot holds counts as shown.
-      const { proven, accounted } = wholeDelivery({ profile, envelope, opening: true, cut: false, ...await submittedOpening(run.id) });
+      const { proven, accounted } = wholeDelivery({ profile, envelope, opening: true, cut: false, ...await submittedOpening(runId) });
       const unproven = messages.slice(0, messages.indexOf(answer)).filter(message => byOthers(message) && !message.deleted
         && (accounted ? proven : inSnapshot).get(message.id) !== message.updatedAt);
       const joined = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: input.agentId,
