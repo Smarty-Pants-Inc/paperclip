@@ -34,6 +34,9 @@ type LeaseValues = Partial<typeof environmentLeases.$inferInsert>;
 type LeaseOverrides = Omit<LeaseValues, "issueId" | "heartbeatRunId">;
 type Lease = typeof environmentLeases.$inferSelect;
 type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
+/** When the last turn of a replaced sandbox was saved, against the end of the run that used it. */
+type Save = "a save after the run's end" | "a save at the run's end, to the millisecond" | "a save before the run's end"
+  | "no save" | "a run without an end";
 
 suite("retained orphan sandbox lease reads", () => {
   let db!: ReturnType<typeof createDb>;
@@ -294,6 +297,55 @@ suite("retained orphan sandbox lease reads", () => {
     expect(await listed()).toEqual([older.id]);
   });
 
+  /** Marks the lease's sandbox as replaced and to be removed once nothing needs it, with its last turn saved as `save`
+   * says. The run that used it ended between two milliseconds, as the database records it. */
+  async function replaced(lease: Lease, save: Save) {
+    const ended = new Date(Date.now() - HOUR / 2);
+    const finishedAt = save === "a run without an end" ? null : sql`${ended.toISOString()}::timestamptz + interval '400 microseconds'`;
+    await db.update(heartbeatRuns).set({ finishedAt: finishedAt as never }).where(eq(heartbeatRuns.id, lease.heartbeatRunId!));
+    const offset = save === "a save before the run's end" ? -1 : save === "a save at the run's end, to the millisecond" ? 0 : 60_000;
+    const { nativeHarnessBackup: _, ...metadata } = lease.metadata!;
+    await db.update(environmentLeases).set({ metadata: { ...metadata,
+      reusableSandboxKeptAfterReplacement: { disposition: "retire" },
+      ...(save === "no save" ? {} : { nativeHarnessBackup: { schema: "paperclip.native-harness-backup-stamp.v2",
+        normalizedSessionId: "session", runnerInstanceId: "runner", sessionScopeSha256: "a".repeat(64),
+        sourceProviderLeaseId: lease.providerLeaseId, authorizedProviderLeaseId: lease.providerLeaseId,
+        manifestSha256: `sha256:${"b".repeat(64)}`, completedAt: new Date(ended.getTime() + offset).toISOString() } }),
+    } }).where(eq(environmentLeases.id, lease.id));
+    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+    return row!;
+  }
+
+  it.each([
+    ["a save after the run's end", true],
+    ["a save at the run's end, to the millisecond", true],
+    ["a save before the run's end", false],
+    ["no save", false],
+    ["a run without an end", false],
+  ] as const)("15. lists a replaced sandbox only when its last turn is saved: %s", async (save, removable) => {
+    const ids: string[] = [];
+    for (const expiry of EXPIRIES) {
+      const values = { expiresAt: expiresAt(expiry) };
+      ids.push((await replaced(await orphan(values), save)).id);
+      for (const status of ["failed", "released", "retained"] as const) {
+        ids.push((await replaced(await warm(status, values), save)).id);
+      }
+    }
+    expect(await answers()).toEqual({ listed: removable ? ids.sort() : [], due: null });
+    await db.delete(environmentLeases);
+
+    // With an open reference as well: a saved one waits for the retention window to end; an unsaved one is never woken for.
+    for (const expiry of EXPIRIES) {
+      const lease = await replaced(await orphan({ expiresAt: expiresAt(expiry) }), save);
+      await run(lease.issueId!, "queued");
+      expect(await answers()).toEqual({
+        listed: removable && expiry === "past" ? [lease.id] : [],
+        due: removable && expiry === "ahead" ? lease.expiresAt!.getTime() : null,
+      });
+      await db.delete(environmentLeases);
+    }
+  });
+
   async function settleAfter(change: (lease: Lease) => Promise<unknown>, make: () => Promise<Lease>) {
     const lease = await make();
     const record = (await kind.listInProgress!(db, 500, 0)).records.find((entry) => entry.recordId === lease.id)!;
@@ -308,6 +360,7 @@ suite("retained orphan sandbox lease reads", () => {
     .then((heartbeatRunId) => insert({ id: randomUUID(), issueId: lease.issueId!, heartbeatRunId, status: "active",
       leasePolicy: lease.leasePolicy, providerLeaseId: lease.providerLeaseId, cleanupStatus: null, metadata: {} }));
   const orphanAhead = () => orphan({ expiresAt: expiresAt("ahead") });
+  const replacedSaved = async () => replaced(await warm("failed"), "a save after the run's end");
 
   it.each([
     ["an orphan whose sandbox a run takes again", orphanAhead, takenAgain, "provider_resource_shared"],
@@ -322,6 +375,12 @@ suite("retained orphan sandbox lease reads", () => {
     ["an orphan whose task files are set aside", orphanAhead, setAsideFiles, "workspace_preservation_pending"],
     ["a running warm lease whose task files are set aside", () => warm("retained"), setAsideFiles,
       "workspace_preservation_pending"],
+    ["a replaced sandbox whose save proves older than its run's end", replacedSaved,
+      (lease: Lease) => replaced(lease, "a save before the run's end"), "replaced_sandbox_unsaved"],
+    ["a replaced sandbox whose save is gone", replacedSaved,
+      (lease: Lease) => replaced(lease, "no save"), "replaced_sandbox_unsaved"],
+    ["a replaced sandbox whose run turns out to have no end", replacedSaved,
+      (lease: Lease) => replaced(lease, "a run without an end"), "replaced_sandbox_unsaved"],
   ])("14. keeps %s between the listing and the settle", async (_name, make, change, reason) => {
     const { outcome, after, before } = await settleAfter(change, make);
     expect(outcome).toEqual({ settled: false, reason });
@@ -333,6 +392,7 @@ suite("retained orphan sandbox lease reads", () => {
     ["a failed warm lease", () => warm("failed")],
     ["a running warm lease", () => warm("retained")],
     ["a released warm lease", () => warm("released")],
+    ["a replaced sandbox saved after its run's end", replacedSaved],
   ])("14. settles %s nothing changed, so each refusal above is the change's", async (_name, make) => {
     const { outcome } = await settleAfter(async () => {}, make);
     expect(outcome).toEqual({ settled: true, reason: "pid_dead" });
@@ -405,7 +465,7 @@ suite("retained orphan sandbox lease reads", () => {
           expect(statement.generic).toBe(mode === "force_generic_plan");
           expect(statement.indexes).toContain("environment_leases_retained_orphan_candidate_idx");
         }
-        expect(listing.pages).toBeLessThan(CANDIDATES * LISTING_PAGES_PER_CANDIDATE);
+        expect(listing.pages).toBeLessThan(LISTING_PAGE_LIMIT);
         expect(expiry.pages).toBeLessThan(CANDIDATES * EXPIRY_PAGES_PER_CANDIDATE);
       } finally {
         await client.end();
@@ -414,7 +474,8 @@ suite("retained orphan sandbox lease reads", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });
 
-// 301 candidates: once for each row the listing reads about 9 pages a candidate and the next expiry under 2,
-// against 27 for each when every condition opens the metadata again.
-const LISTING_PAGES_PER_CANDIDATE = 15;
+// 301 candidates. With the metadata opened once a row, the listing reads about 2,200 pages after the cases above and
+// 2,800 when this case runs alone. One later condition that reads the column again adds about 900, so the limit sits
+// between the two. With every condition on the column, each statement reads more than 10,000.
+const LISTING_PAGE_LIMIT = 2_900;
 const EXPIRY_PAGES_PER_CANDIDATE = 4;
