@@ -272,6 +272,12 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   retryS3RequestTimeouts(fileClient);
   refreshS3CredentialsOnRejection(fileClient);
 
+  // Neither the SDK nor the two helpers above repeat a request of this client. It shares the first client's credentials,
+  // and so their refresh after a rotation.
+  let singleAttemptClient: S3Client | undefined;
+  const singleAttempt = () => singleAttemptClient ??= new S3Client({ region, endpoint: config.endpoint,
+    forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials });
+
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();
     let keyMarker: string | undefined, versionMarker: string | undefined;
@@ -458,13 +464,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async headObject(input): Promise<HeadObjectResult> {
       const key = buildKey(prefix, input.objectKey);
       try {
-        const output = await sendThroughStorageOutage(() => withS3FailureDiagnostics("head_object", () => client.send(
+        const head = (from: S3Client) => withS3FailureDiagnostics("head_object", () => from.send(
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
           }),
           { abortSignal: input.signal },
-        ), input.signal), input.signal);
+        ), input.signal);
+        const output = await (input.singleAttempt ? head(singleAttempt()) : sendThroughStorageOutage(() => head(client), input.signal));
 
         return {
           exists: true,
@@ -472,6 +479,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
+          ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;
