@@ -84,7 +84,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     const finish = async (lease: EnvironmentLease) => {
       const runId = lease.heartbeatRunId!;
       await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.started", message: "Work started." });
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), nativeSessionId: normalizedSessionId })
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1",
         epoch: 1, source: { kind: "empty" }, snapshotId, dirty: false, writerRunId: null,
