@@ -13,7 +13,7 @@ type Metadata = Record<string, unknown> | null | undefined;
 
 /** What a start that has a saved conversation asks of its folder. No directory: it gets the folder it would get without this. */
 export type ConversationFolder = { sessionId: string; directory: string | null;
-  reason: "never_given_up" | "no_saved_files" | "migrated" | "no_saved_turn" | "other_workspace" | "not_openable_elsewhere" | "given_up" };
+  reason: "never_given_up" | "no_saved_files" | "migrated" | "no_saved_turn" | "other_workspace" | "other_model" | "not_openable_elsewhere" | "given_up" };
 
 function abandonedFolders(metadata: Metadata): Receipt[] {
   const receipts = metadata?.remoteWorkspaceAbandonedEpochs;
@@ -55,7 +55,9 @@ export async function conversationFolder(db: Db, input: { companyId: string; wor
  * Reads nothing where no folder of this workspace was ever given up.
  */
 export async function conversationFolderForStart(db: Db, input: { companyId: string; agentId: string; issueId: string; sessionId: string;
-  run: { id: string; createdAt: Date }; workspace: Pick<typeof executionWorkspaces.$inferSelect, "id" | "metadata" | "providerRef"> }): Promise<ConversationFolder> {
+  run: { id: string; createdAt: Date }; workspace: Pick<typeof executionWorkspaces.$inferSelect, "id" | "metadata" | "providerRef">;
+  /** The model this start will use. */
+  model: string | null }): Promise<ConversationFolder> {
   const { companyId, issueId, sessionId, run, workspace } = input;
   const none = (reason: ConversationFolder["reason"]): ConversationFolder => ({ sessionId, directory: null, reason });
   const authority = readRemoteWorkspaceAuthority(workspace.metadata);
@@ -72,6 +74,11 @@ export async function conversationFolderForStart(db: Db, input: { companyId: str
   // Also while the conversation works in another sandbox: that one can be lost, and then the old one would be offered again.
   const holding = sandboxesHolding(workspace.metadata, directory).filter(id => id !== authority.location?.providerLeaseId);
   if (!holding.length && current !== null && path.posix.basename(current) === directory) return none("never_given_up");
+  // In its own sandbox a conversation goes on with another model, in another one it does not: its save opens only with the model it had.
+  // Under the same name this start would insist on it and end; in a new folder it begins a new conversation and answers.
+  const [before] = await db.select({ model: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,model}'` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, saved.id)));
+  if (before?.model && input.model && before.model !== input.model) return none("other_model");
   // Without a save that another sandbox may open, the same name would turn this start's new conversation into a refused start.
   const { savedConversationOpensElsewhere } = await import("./native-runtime/native-retired-backup-source.js");
   if (!await savedConversationOpensElsewhere(db, { companyId, issueId, writerRunId: saved.id, sessionId })) return none("not_openable_elsewhere");

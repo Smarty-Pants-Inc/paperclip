@@ -1698,7 +1698,7 @@ async function prepareHeartbeatWorkspaceLocked(
       const savedSessionId = input.config.runnerTaskResumeSessionId;
       if (savedSessionId && agent.adapterType === "paperclip_runner" && !runOptions.nativeRestartRecovery) {
         savedConversationFolder = await conversationFolderForStart(db, { companyId: agent.companyId, agentId: agent.id, issueId,
-          sessionId: savedSessionId, run, workspace: persistedExecutionWorkspace });
+          sessionId: savedSessionId, run, workspace: persistedExecutionWorkspace, model: readNonEmptyString(mergedConfig.model) });
       }
     } else persistedExecutionWorkspace =
       pluginPrepared

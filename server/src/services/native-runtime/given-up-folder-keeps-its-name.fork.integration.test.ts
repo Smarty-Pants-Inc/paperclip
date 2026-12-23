@@ -190,6 +190,20 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
   }), 240_000);
 
+  // The person chooses another model while the server's next try waits. A save opens in another box only with the model it had, so a
+  // healthy task that loses its box begins a new conversation there too. What matters: it answers, by itself.
+  boxIt("answers with the newly chosen model when the saved conversation does not fit it", () => onTask(async () => {
+    const { saved, old, before } = await folderGivenUp();
+    await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"model":"example/second"}'::jsonb` }).where(eq(agents.id, t.agentId));
+    await t.say(WORDS);
+    const last = await answered(WORDS), runs = await seen();
+    expect.soft(last.status, runs).toBe("succeeded");
+    expect.soft(last.nativeSessionId, runs).not.toBe(saved.nativeSessionId);
+    expect.soft(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
+    expect.soft(await t.heard(WORDS)).toBe(1);
+    expect(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
+  }), 240_000);
+
   boxIt("begins a new conversation in a folder with a new name after Reset Sessions, and stays in it", () => onTask(async () => {
     const { saved, old, before } = await folderGivenUp();
     await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
