@@ -3,6 +3,7 @@ import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlT
 import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
+import { lastSaveNoticeOwed } from "./last-save-notice.fork.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, ownSavedRemoteWorkspace, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
@@ -15,7 +16,7 @@ import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-com
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
-import { CONTINUED_FROM_LAST_SAVE_NOTICE, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
+import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
   savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
@@ -837,7 +838,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
   if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
-  let givenUp: (typeof freshCandidates)[number]["run"] | null = null;
+  let givenUp: (typeof freshCandidates)[number]["run"] | null = null, lastSaveIn: string | null = null;
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
     // contained and the directory is safe to reuse. Otherwise start the fresh
@@ -859,7 +860,7 @@ export async function admitExplicitNativeContinuation(input: {
     // this same step: until then it holds the folder.
     const own = sourceRunIds.size === 1 && freshCandidates.every(candidate => candidate.remote)
       ? await ownSavedRemoteWorkspace(db, { companyId, issueId, agentId, runId: input.successorRunId, source: last.run }) : null;
-    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) givenUp = last.run;
+    if (own && (own.writerRunId !== last.run.id || await (await import("./fresh-continuation-fallback.js")).heldSourceEpoch(db, last.run))) { givenUp = last.run; lastSaveIn = own.workspaceId; }
     else readiness = retained && only ? { mode: "reuse_issue_workspace", retryIntentId: only.intent, sourceRunId: only.run.id,
       workspaceId: retained.id, cwd: retained.cwd }
       : { mode: "fresh_isolated_workspace", retryIntentId: last.intent, sourceRunId: last.run.id,
@@ -943,12 +944,14 @@ export async function admitExplicitNativeContinuation(input: {
   for (const action of actions) {
     await tx.update(issueRecoveryActions).set({
       status: "resolved", outcome: "cancelled", resolvedAt: new Date(), updatedAt: new Date(),
-      nextAction: unrecoverable && givenUp ? "Continued from the last save. Files changed since then may be missing." // Fork
-        : unrecoverable ? unrecoverableSavedFilesNotice(unrecoverable)
+      // Fork: from the last save is said by the start that has restored it (last-save-notice.fork.ts), not before.
+      nextAction: unrecoverable && !lastSaveIn ? unrecoverableSavedFilesNotice(unrecoverable)
         : "The user started a fresh conversation turn. Prior action outcomes remain recorded.",
       resolutionNote: "The user continued after the prior execution stopped. No action outcomes were inferred.",
       wakePolicy: null, monitorPolicy: null,
       evidence: { ...action.evidence, explicitUserContinuation: authorization,
+        ...(unrecoverable && lastSaveIn && action.id === unrecoverableSource!.id
+          ? lastSaveNoticeOwed({ sourceRunId: String(action.evidence.runId), workspaceId: lastSaveIn, failure: unrecoverable }) : {}),
         ...(freshSources.has(String(action.evidence.runId)) && readSystemRecovery(action.evidence) ? {
           systemRecovery: { ...readSystemRecovery(action.evidence)!,
             revision: readSystemRecovery(action.evidence)!.revision + 1, freshAttemptRunId: input.successorRunId },
@@ -959,10 +962,9 @@ export async function admitExplicitNativeContinuation(input: {
       },
     }).where(eq(issueRecoveryActions.id, action.id));
   }
-  if (unrecoverable) {
+  if (unrecoverable && !lastSaveIn) {
     const { issueService } = await import("./issues.js");
-    // Fork: in the task's own folder the turn begins from the last saved files.
-    await issueService(db).addComment(issueId, givenUp ? CONTINUED_FROM_LAST_SAVE_NOTICE : unrecoverableSavedFilesNotice(unrecoverable), {}, {
+    await issueService(db).addComment(issueId, unrecoverableSavedFilesNotice(unrecoverable), {}, {
       authorType: "system",
       presentation: { ...systemNoticePresentation({ tone: "warning", title: "Some files were not recovered" }),
         detailsDefaultOpen: true },
@@ -970,7 +972,7 @@ export async function admitExplicitNativeContinuation(input: {
         sourceRunId: String(unrecoverableSource!.evidence.runId), successorRunId: input.successorRunId,
         sections: [{ title: "Recovery", rows: [
           { type: "run_link", label: "Stopped run", runId: String(unrecoverableSource!.evidence.runId), title: "Earlier work" },
-          { type: "run_link", label: "Continuing run", runId: input.successorRunId, title: givenUp ? "Last save" : "New workspace" },
+          { type: "run_link", label: "Continuing run", runId: input.successorRunId, title: "New workspace" },
           { type: "key_value", label: "Recovery reason", value: unrecoverable.code },
         ] }] },
     }, tx);

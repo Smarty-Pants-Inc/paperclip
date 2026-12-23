@@ -246,7 +246,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
 }
 
 /** Fork: the record of the task's own saved folder in remote storage, if nobody holds it but the ended run that is retried,
- * or the Retry itself when it is prepared a second time.
+ * or the Retry itself when it is prepared a second time, and if the store still has its save.
  * What a person's message does there (go on, wait for a save, or take the last saved files) is right for Retry too. */
 export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string;
   source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "finishedAt" | "controllerLeaseExpiresAt"> }) {
@@ -260,8 +260,24 @@ export async function ownSavedRemoteWorkspace(db: Db, input: { companyId: string
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId))).limit(1);
   if (!bound || bound.pendingSelection || bound.otherBinding) return null;
   const { workspace } = bound, authority = readRemoteWorkspaceAuthority(workspace.metadata);
-  return authority?.snapshotId && workspace.sourceIssueId === input.issueId && reusableWorkspaceStatuses.includes(workspace.status)
-    && !(workspace.mode === "shared_workspace" && workspace.projectWorkspaceId) && [null, source.id, input.runId].includes(authority.writerRunId) ? authority : null;
+  if (!authority?.snapshotId || workspace.sourceIssueId !== input.issueId || !reusableWorkspaceStatuses.includes(workspace.status)
+    || workspace.mode === "shared_workspace" && workspace.projectWorkspaceId || ![null, source.id, input.runId].includes(authority.writerRunId)) return null;
+  // The conversation's folder can only be had again from its save. If that cannot be opened, the task goes on in a new one, as it always did.
+  const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
+  if (!await savedWorkspaceStored(db, { companyId: input.companyId, issueId: input.issueId, workspaceId: workspace.id, snapshotId: authority.snapshotId })) return null;
+  return { ...authority, workspaceId: workspace.id };
+}
+
+/** Fork: the task's own folder has a save, and nobody can open it any more. A conversation goes on only in its folder, so a start that
+ * gets another one for that reason must not insist on it. */
+export async function ownSaveNeverOpens(db: Db, input: { companyId: string; issueId: string }): Promise<boolean> {
+  const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
+  const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
+  if (!snapshotId) return false;
+  const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
+  return !await savedWorkspaceStored(db, { ...input, workspaceId: bound.id, snapshotId });
 }
 
 /** This chooses a strategy, never establishes termination or effect safety.

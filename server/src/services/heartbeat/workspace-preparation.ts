@@ -28,6 +28,7 @@ import { freshWorkspaceSchema, type PluginFreshWorkspace } from "@paperclipai/pl
 import { pluginRegistryService } from "../plugin-registry.js";
 import { attachPreservedWorkspaceSnapshots } from "../workspace-recovery-snapshot.js";
 import { conversationFolderForStart, type ConversationFolder } from "../kept-workspace-folder.fork.js";
+import { sayWhatFilesTheTurnHas } from "../last-save-notice.fork.js";
 import { describeRetainedPriorWorkspace, materializeFreshWorkspaceSeed } from "../fresh-workspace-seed.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
@@ -2216,6 +2217,9 @@ async function prepareHeartbeatWorkspaceLocked(
     // the issue before dispatch so warm turns reuse the exact same workspace
     // and lease scope instead of silently creating a per-run replacement.
     await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
+    // Fork: the task's files are there now.
+    if (remoteAuthority && issueId && persistedExecutionWorkspace) await sayWhatFilesTheTurnHas(db, { companyId: agent.companyId, issueId,
+      runId: run.id, workspaceId: persistedExecutionWorkspace.id });
     const workspaceRealization = realizationResult.workspaceRealization;
     const executionTarget = realizationResult.executionTarget;
     assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });

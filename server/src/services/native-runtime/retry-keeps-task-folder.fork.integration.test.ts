@@ -7,7 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { executionWorkspaceSnapshots, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -172,8 +172,8 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect(await t.runs()).toHaveLength(4);
   }, 240_000);
 
-  // As after a save that ends for good: its files are lost, and nobody has to try again.
-  boxIt("says before and after Retry that it goes on from the last save, to the person and to the agent, once", async () => {
+  /** As after a save that ends for good: the last start's files are lost, and nobody has to try again. */
+  async function filesLostForGood() {
     const first = await firstTurn(), box = folder(first).providerLeaseId;
     await t.db.execute(sql`update execution_workspaces set metadata = metadata || jsonb_build_object('config', coalesce(metadata->'config', '{}'::jsonb)
       || ${JSON.stringify({ runtimeProvisionCommand: "echo prepared >> setup.txt" })}::jsonb) where source_issue_id = ${t.issueId}`);
@@ -186,7 +186,11 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     const hold = (await saving())!, state = readSystemRecovery(hold.evidence)!;
     const source = { companyId: t.companyId, issueId: t.issueId, runId: state.sourceRunId, actionId: hold.id };
     expect(await updateSystemRecovery(t.db, source, state, failSystemRecovery(state, new SystemRecoveryFailure("historical_source_missing", "use_alternative_strategy")))).toBe(true);
-    const card = (await t.holds()).find(row => row.id === hold.id)!;
+    return { first, card: (await t.holds()).find(row => row.id === hold.id)! };
+  }
+
+  boxIt("says before and after Retry that it goes on from the last save, to the person and to the agent, once", async () => {
+    const { first, card } = await filesLostForGood();
     expect(card.nextAction).toBe("Your agent's latest files couldn't be saved. Press Retry to continue from the last save, without the files changed since then.");
     await press();
     await expectSameConversation(first, await answered(WORDS), [0, 1]);
@@ -195,5 +199,56 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await t.say(MORE);
     await expectSameConversation(first, await answered(MORE), [0, 1, 2]);
     expect((await t.turns()).map(turn => turn.text!.includes("The files changed after the last save were not brought over; do again what you need."))).toEqual([false, true, false]);
+  }, 240_000);
+
+  /** The task's saved files in the store: gone, or no longer the bytes that were saved. */
+  async function spoilSavedFiles(how: "gone" | "damaged") {
+    const saves = await t.db.select({ key: executionWorkspaceSnapshots.objectKey, size: executionWorkspaceSnapshots.byteSize }).from(executionWorkspaceSnapshots)
+      .where(eq(executionWorkspaceSnapshots.companyId, t.companyId));
+    let done = 0;
+    for (const { key, size } of saves) if (key) {
+      const answer = await fetch(`${process.env.PAPERCLIP_STORAGE_S3_ENDPOINT}/maintenance-test/${key}`, how === "gone" ? { method: "DELETE" } : { method: "PUT", body: new Uint8Array(size!) });
+      expect(answer.ok, `${answer.status}`).toBe(true); done++;
+    }
+    expect(done).toBeGreaterThan(0);
+  }
+
+  const notices = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.authorType === "system").map(comment => comment.body);
+  /** The server's own work for an hour, and what looks for tasks that nobody works on. */
+  async function anHour() {
+    await t.drain();
+    for (let n = 0; n < 12 && !await t.heard(WORDS); n++) { await pass(); await t.heartbeat.reconcileStrandedAssignedIssues(); await t.drain(); }
+  }
+
+  // The card was right when it was shown. When the person presses, the store has the saved files no more.
+  boxIt("answers in a new folder and says so when the saved files are gone by the time Retry is pressed", async () => {
+    const { first } = await filesLostForGood();
+    await spoilSavedFiles("gone");
+    await press();
+    await anHour();
+    const last = (await t.runs()).at(-1)!, runs = await seen();
+    expect.soft(await t.heard(WORDS), runs).toBe(1);
+    expect.soft(last.status, runs).toBe("succeeded");
+    expect.soft(last.nativeSessionId, runs).not.toBe(first.nativeSessionId);
+    const said = (await notices()).join("\n");
+    expect.soft(said).toContain("Retry continued this task in a new workspace");
+    expect(said).not.toContain("continuing from the last save");
+  }, 240_000);
+
+  // Nobody can see that before the files are opened. The turn cannot start, and nobody is told that it goes on.
+  boxIt("does not say that it goes on from the last save when that save cannot be opened", async () => {
+    await filesLostForGood();
+    await spoilSavedFiles("damaged");
+    await press();
+    await anHour();
+    expect((await t.runs())[2], await seen()).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
+    expect((await notices()).filter(body => body.includes("continuing from the last save"))).toEqual([]);
+    const asks = (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction);
+    expect(asks, "a card asks the person").toEqual([expect.stringContaining("Press Retry")]);
+    // That Retry does not try the same save again.
+    await press();
+    await anHour();
+    expect.soft(await t.heard(WORDS), await seen()).toBe(1);
+    expect((await notices()).filter(body => body.includes("continuing from the last save"))).toEqual([]);
   }, 240_000);
 });

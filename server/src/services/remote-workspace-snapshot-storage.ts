@@ -10,8 +10,8 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
-import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { companyMemberships, executionWorkspaceSnapshots, heartbeatRuns, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
@@ -64,6 +64,25 @@ function validateReference(ref: WorkspaceSnapshotRef) {
 async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
   if (!head.exists || head.contentLength !== ref.byteSize) failure("object_size_mismatch");
+}
+const NEVER_OPENS = "remote_workspace_snapshot_(missing|object_missing|object_size_mismatch|object_hash_mismatch|plaintext_hash_mismatch|ciphertext_header_invalid|key_binding_invalid)";
+/** Fork: whether this save can still be had, asked before a turn is promised its files. Only a clear no counts: it is gone from the
+ * store, has another size, or a start of this task could not open it since it was made, for a reason that stays. A store that does
+ * not answer in time says nothing about it. */
+export async function savedWorkspaceStored(db: Db, input: { companyId: string; issueId: string; workspaceId: string; snapshotId: string }): Promise<boolean> {
+  const ref = await getWorkspaceSnapshot(db, input).catch(error => {
+    if (error instanceof Error && error.message.startsWith("remote_workspace_snapshot_")) return null; // An unreadable record.
+    throw error;
+  });
+  if (!ref) return false;
+  const [refused] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(executionWorkspaceSnapshots, scope(input)).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${input.issueId}`,
+    eq(heartbeatRuns.errorCode, "remote_workspace_restore_failed"), sql`${heartbeatRuns.createdAt} >= ${executionWorkspaceSnapshots.createdAt}`,
+    sql`${heartbeatRuns.error} ~ ${NEVER_OPENS}`)).limit(1);
+  if (refused) return false;
+  const { getStorageService } = await import("../storage/index.js");
+  const head = await getStorageService().headObject(ref.companyId, ref.objectKey, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+  return head === null || head.exists && (head.contentLength === undefined || head.contentLength === ref.byteSize);
 }
 async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });

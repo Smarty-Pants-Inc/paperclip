@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
   environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, issueQuestionResponseDeliveries, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { getStorageService } from "../storage/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -15,6 +16,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { createHeartbeatRunPreparation, type WakeupOptions } from "./heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "./heartbeat/run-state.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
+import { sayWhatFilesTheTurnHas } from "./last-save-notice.fork.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
@@ -121,6 +123,9 @@ describe("continuing a chat after its saved result was overtaken", () => {
         sourceRunId: id, sourceOperationId: saveId, generation, epoch, status: first && options.advanced ? "superseded" : "committed",
         objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, sha256, byteSize: 100,
         key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+      // The store has it: a Retry is promised the last save only then.
+      if (first || options.advanced) await getStorageService().putFile({ companyId, namespace: "workspace-snapshots", originalFilename: null,
+        objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, contentType: "application/octet-stream", body: Buffer.alloc(100) });
       await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch,
         dirty: false, source: { kind: "empty" }, location: null, snapshotId, writerRunId: null },
         ...(!first && !options.advanced && !options.noBaseline && !pending ? { remoteWorkspaceUnchangedBaseline: {
@@ -353,8 +358,12 @@ describe("continuing a chat after its saved result was overtaken", () => {
         // The task's own saved folder holds nothing unsaved, so the Retry goes on there, and the person reads from where.
         expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
         expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
-        const notices = (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+        const said = async () => (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))
           .filter(comment => comment.metadata?.kind === UNRECOVERED_FILES_NOTICE_KIND);
+        expect(await said(), "not before that start has the folder").toEqual([]);
+        // Two starts can come to that point. It is said once.
+        for (let n = 0; n < 2; n++) await sayWhatFilesTheTurnHas(db as never, { companyId: f.companyId, issueId: f.issueId, runId: runs[0]!.id, workspaceId: f.workspaceId });
+        const notices = await said();
         expect(notices.map(notice => notice.body)).toEqual(["Your agent is continuing from the last save. Files changed since then may be missing."]);
         expect(matchesUnrecoveredFilesNotice(notices[0]!.body, notices[0]!.presentation?.kind)).toBe(true);
         const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.source.actionId));
