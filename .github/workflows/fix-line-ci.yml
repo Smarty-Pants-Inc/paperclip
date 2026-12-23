@@ -695,10 +695,10 @@ jobs:
     needs: [gate, test_selection]
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' && ((needs.test_selection.outputs.plan || needs.gate.outputs.plan) == '' || fromJSON((needs.test_selection.outputs.plan || needs.gate.outputs.plan)).jobs.general_tests.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
-    # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
+    # Hosted server shards average about 1,200 s and reach about 1,600 s on a loaded pool, so a
+    # limit of 30 cancelled a slow one with its files unread. The stalled-file reporter
     # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
