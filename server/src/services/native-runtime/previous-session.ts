@@ -1,7 +1,10 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { nativeHarnessBackups, heartbeatRuns, issues, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
+import type { AuthorizationActor } from "../authorization.js";
 import { witnessedConversation } from "../heartbeat/session-continuity.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { nativeRunKeyScope } from "./native-skill-test-scope.js";
+import { readableRuns } from "./trace-search-tool.js";
 
 export type SessionCaller = { companyId: string; agentId: string; issueId: string; runId: string };
 
@@ -51,15 +54,40 @@ export async function previousSession(db: Db, caller: SessionCaller) {
     byteSize: backup.byteSize, refusal: null };
 }
 
+/** A person other than this one wrote a message that started run `r`. */
+const startedByAnother = (person: SQL) => sql`exists (select 1
+  from jsonb_array_elements_text(case when jsonb_typeof(r.context_snapshot->'wakeCommentIds') = 'array' then r.context_snapshot->'wakeCommentIds' else '[]'::jsonb end
+    || jsonb_build_array(r.context_snapshot->>'wakeCommentId', r.context_snapshot->>'commentId')) started(id)
+  join ${issueComments} m on m.company_id = r.company_id
+    and m.id = case when started.id ~* '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' then started.id::uuid end
+  where m.author_agent_id is null and m.author_user_id is not null and m.author_user_id is distinct from ${person})`;
+
+/** Run `r` acted for this person alone. Its identities are read as the conversation-keep rule reads them (readLastRun): each accepted
+ * steer, the active one, and the one it opened with, which is the last that is no steer. An identity that the run took over from
+ * the run before it, until its own message replaced it, does not count. The person whose secrets it was launched with does. */
+const actedOnlyFor = (person: SQL) => sql`(r.responsible_user_id is not distinct from ${person}
+  and (jsonb_typeof(r.context_snapshot->'paperclipSecretIdentity') is distinct from 'object'
+    or r.context_snapshot#>>'{paperclipSecretIdentity,responsibleUserId}' is not distinct from ${person})
+  and not exists (select 1 from ${runIdentityContexts} x where x.company_id = r.company_id and x.run_id = r.id
+    and ((x.cause = 'steering' and x.status = 'accepted') or x.id = r.active_identity_context_id
+      or x.revision = (select max(opening.revision) from ${runIdentityContexts} opening
+        where opening.company_id = r.company_id and opening.run_id = r.id and opening.cause <> 'steering'))
+    and x.responsible_user_id is distinct from ${person})
+  and not ${startedByAnother(person)})`;
+
 /** Use the admission, not the clock at tool call time or the detached continuity write.
  * A queued run can start after a newer one finished. Missing generations predate the first reset. */
 async function previousConversation(db: Db, caller: SessionCaller) {
   const { companyId, agentId, issueId, runId } = caller;
   const [current] = await db.execute<{
     generation: number; person: string | null; boundary: string | null; cutoff: string;
+    started_by_another: boolean; work_mode: string; scope: unknown;
   }>(sql`
     select i.conversation_session_generation generation, r.responsible_user_id person,
-      b.created_at boundary, coalesce(r.started_at,r.created_at) cutoff
+      b.created_at boundary, coalesce(r.started_at,r.created_at) cutoff,
+      ${startedByAnother(sql`r.responsible_user_id`)} started_by_another, i.work_mode,
+      jsonb_build_object('paperclipAgentJwtScope', r.context_snapshot->'paperclipAgentJwtScope',
+        'paperclipSkillTest', r.context_snapshot->'paperclipSkillTest', 'paperclipIssue', r.context_snapshot->'paperclipIssue') scope
     from ${heartbeatRuns} r join ${issues} i on i.company_id = r.company_id and i.id = r.native_issue_id
     left join ${issueComments} b on b.company_id = i.company_id and b.issue_id = i.id and b.id = i.conversation_boundary_comment_id
     where r.company_id = ${companyId} and r.agent_id = ${agentId} and r.id = ${runId}
@@ -78,6 +106,7 @@ async function previousConversation(db: Db, caller: SessionCaller) {
       and r.agent_id = ${agentId} and ${earlier}
     order by created_at desc, id desc limit 64`, issueId, undefined);
   if (!prior) return null;
+  if (current.started_by_another) return { allowed: false } as const;
   // Native backups are cumulative: check the entire lineage, including steers.
   // A legacy witness has only its own issue-bound row, not a native issue ID.
   const lineage = prior.nativeSessionId
@@ -95,15 +124,19 @@ async function previousConversation(db: Db, caller: SessionCaller) {
        and (${prior.providerId}::text is null or nullif(r.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}','') is null
          or r.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}' = ${prior.providerId})
        and ${earlier} and nullif(r.result_json->>'contentDeletedAt','') is null) allowed,
-      (r.responsible_user_id is not distinct from ${current.person}::text
-       and not exists (select 1 from ${runIdentityContexts} x where x.company_id = r.company_id and x.run_id = r.id
-         and x.responsible_user_id is distinct from ${current.person}::text)) same_person
+      ${actedOnlyFor(sql`${current.person}::text`)} same_person
     from ${heartbeatRuns} r where r.company_id = ${companyId} and ${lineage}
     order by r.created_at desc, r.id desc`);
   if (!rows.some(row => row.id === prior.id) || !rows.every(row => row.same_person && row.allowed &&
     resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy: row.policy } }).kind === "standard")) {
     return { allowed: false } as const;
   }
-  return { allowed: true, ids: rows.map(row => row.id), pi: rows.every(row => row.pi),
+  const ids = rows.map(row => row.id);
+  // The run that asks must be able to read them too. This is the reader's own question (previous-session-tool.ts), so no run is
+  // named that the reader would then refuse.
+  const actor: AuthorizationActor = { type: "agent", agentId, companyId, runId, source: "agent_jwt", onBehalfOfUserId: current.person,
+    keyScope: nativeRunKeyScope({ contextSnapshot: current.scope, issueId, workMode: current.work_mode }) };
+  if ((await readableRuns(db, actor, companyId, ids)).size !== ids.length) return { allowed: false } as const;
+  return { allowed: true, ids, pi: rows.every(row => row.pi),
     providerId: prior.providerId, nativeId: prior.nativeSessionId } as const;
 }
