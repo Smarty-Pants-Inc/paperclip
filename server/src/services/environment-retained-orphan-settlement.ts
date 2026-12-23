@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
@@ -143,8 +143,10 @@ function localAlwaysHeldSql() {
 /** Fork: the sandbox still has the only copy of a turn that broke off. It stays until that is recorded, or can't be any more.
  * Without an object store there is no record, so nothing waits for one. */
 function brokenOffTurnInSandboxSql() {
-  if (!hasDurableNativeHarnessStorage()) return sql`false`;
-  return sql`exists (select 1 from heartbeat_runs broken where broken.id = ${environmentLeases.heartbeatRunId} and ${brokenOffWithoutRecordSql("broken")})`;
+  // Asked for each query: some of these conditions are built once, when their file is loaded, and the settings may not be read by then.
+  const inSandbox: SQLWrapper = { getSQL: () => hasDurableNativeHarnessStorage()
+    ? sql`exists (select 1 from heartbeat_runs broken where broken.id = ${environmentLeases.heartbeatRunId} and ${brokenOffWithoutRecordSql("broken")})` : sql`false` };
+  return sql`${inSandbox}`;
 }
 
 function alwaysHeldSql() {
