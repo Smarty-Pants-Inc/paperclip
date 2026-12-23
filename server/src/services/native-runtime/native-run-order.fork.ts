@@ -5,21 +5,20 @@ import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } fr
 
 /**
  * Date a turn by the Runner's delivery, not when an event arrived here. An interruption can be reported even
- * after another run answered. No closing event is a new delivery. For old records without a usable Runner time,
- * use the run's end or claim only if a delivery exists. A run with no delivery must still return null.
+ * after another run answered. No closing event is a new delivery. A legacy delivery without a usable Runner
+ * time still counts at its receipt. A run with no delivery must still return null.
  */
 export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
   // A waking sandbox's clock can lag or lead. The database bounds each delivery by the run's claim and
-  // the receipt of that delivery, never by a later closing event. Keep the fallback for undated records.
-  return sql<Date | null>`(select coalesce(max(case when stamp.emitted_at is not null then
-      greatest(${lastClaimAt(run)}, least(stamp.emitted_at, turn.created_at)) end), ${run}.finished_at, ${lastClaimAt(run)})
+  // the receipt of that delivery, never by a later closing event. Receipt time is non-null on every row.
+  const emittedAt = sql`(jsonb_path_query_first(turn.payload,
+    'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
+    '{}'::jsonb, true) #>> '{}')::timestamptz`;
+  return sql<Date | null>`(select max(greatest(${lastClaimAt(run)},
+      least(coalesce(${emittedAt}, turn.created_at), turn.created_at)))
     from ${heartbeatRunEvents} turn
-    cross join lateral (select (jsonb_path_query_first(turn.payload,
-      'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
-      '{}'::jsonb, true) #>> '{}')::timestamptz as emitted_at) stamp
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
-      and turn.event_type in ('turn.accepted', 'turn.started')
-    having count(*) > 0)`;
+      and turn.event_type in ('turn.accepted', 'turn.started'))`;
 }
 
 /** The run's last claim: its coordinator row, which goes away when a run is put back and is written again at the next admission. */
