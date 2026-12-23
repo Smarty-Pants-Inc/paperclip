@@ -4,6 +4,7 @@ import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -34,6 +35,7 @@ import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuati
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
+import { PERSON_BLOCKED_ACTION } from "./native-runtime/person-block.fork.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -325,7 +327,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
-import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
+import { answerToKeep, conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -4863,6 +4865,9 @@ export async function ensureAssignmentIssueAccessGrant(
   actor: { agentId?: string | null; userId?: string | null },
 ) {
   if (issue.visibility !== "private") return null;
+  // The thread of a primary agent link is its person's and their current primary agent's by its kind. A grant would
+  // add nothing, outlive a replaced agent, and name the thread and the agent in the company's feed.
+  if (issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND) return null;
   const subject = issue.assigneeAgentId
     ? { subjectType: "agent" as const, subjectId: issue.assigneeAgentId }
     : issue.assigneeUserId
@@ -9588,30 +9593,28 @@ export function issueService(db: Db) {
     expectedCompanyId?: string,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
-      );
       const issue = await tx
         .select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId })
         .from(issues)
         .where(eq(issues.id, issueId))
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (!issue?.executionRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
-      );
       const run = await tx
         .select(explicitContinuationClaimRunColumns)
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, issue.executionRunId))
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
 
-      await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId });
-      await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId });
+      await Promise.all([
+        notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
+        notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
+      ]);
       const updated = await tx
         .update(issues)
         .set({
@@ -9644,9 +9647,6 @@ export function issueService(db: Db) {
     preserveExecutionRunId?: string | null,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
-      );
       const issue = await tx
         .select({
           id: issues.id,
@@ -9656,17 +9656,23 @@ export function issueService(db: Db) {
         })
         .from(issues)
         .where(eq(issues.id, issueId))
+        .for("no key update")
         .then((rows) => rows[0] ?? null);
       if (!issue?.checkoutRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
-      );
-      const run = await tx
+      const distinctRunIds = [
+        ...new Set(
+          [issue.checkoutRunId, issue.executionRunId].filter((value): value is string => Boolean(value)),
+        ),
+      ].sort();
+      const lockedRuns = await tx
         .select(explicitContinuationClaimRunColumns)
         .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, issue.checkoutRunId))
-        .then((rows) => rows[0] ?? null);
+        .where(inArray(heartbeatRuns.id, distinctRunIds))
+        .for("no key update");
+      const runById = new Map(lockedRuns.map((row) => [row.id, row]));
+
+      const run = runById.get(issue.checkoutRunId) ?? null;
       if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.checkoutRunId, issueId })) return false;
@@ -9674,14 +9680,7 @@ export function issueService(db: Db) {
       const keepExecution = preserveExecutionRunId != null && issue.executionRunId === preserveExecutionRunId &&
         issue.executionRunId !== issue.checkoutRunId;
       if (!keepExecution && issue.executionRunId && issue.executionRunId !== issue.checkoutRunId) {
-        await tx.execute(
-          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
-        );
-        const executionRun = await tx
-          .select(explicitContinuationClaimRunColumns)
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, issue.executionRunId))
-          .then((rows) => rows[0] ?? null);
+        const executionRun = runById.get(issue.executionRunId) ?? null;
         if (
           executionRun &&
           !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)
@@ -9691,8 +9690,10 @@ export function issueService(db: Db) {
           { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
       }
 
-      await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId });
-      await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId });
+      await Promise.all([
+        notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
+        notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
+      ]);
       const updated = await tx
         .update(issues)
         .set({
@@ -9713,6 +9714,106 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
 
       return Boolean(updated);
+    });
+  }
+
+  async function clearStaleRunLocksIfTerminal(
+    issueId: string,
+    expectedCompanyId?: string,
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      const issue = await tx
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId,
+        })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .for("no key update")
+        .then((rows) => rows[0] ?? null);
+      if (
+        !issue ||
+        (expectedCompanyId && issue.companyId !== expectedCompanyId) ||
+        (!issue.executionRunId && !issue.checkoutRunId)
+      ) {
+        return;
+      }
+
+      const distinctRunIds = [
+        ...new Set(
+          [issue.executionRunId, issue.checkoutRunId].filter((value): value is string => Boolean(value)),
+        ),
+      ].sort();
+      const lockedRuns = await tx
+        .select(explicitContinuationClaimRunColumns)
+        .from(heartbeatRuns)
+        .where(inArray(heartbeatRuns.id, distinctRunIds))
+        .for("no key update");
+      const runById = new Map(lockedRuns.map((row) => [row.id, row]));
+
+      const canClearRun = async (runId: string) => {
+        const run = runById.get(runId) ?? null;
+        if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
+        if (
+          isExplicitContinuationRetryClaim(issue, run) ||
+          await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+            companyId: issue.companyId,
+            runId,
+            issueId,
+          })
+        ) {
+          return false;
+        }
+        return true;
+      };
+
+      const clearExecution = issue.executionRunId ? await canClearRun(issue.executionRunId) : false;
+      let clearCheckout = false;
+      if (issue.checkoutRunId) {
+        const checkoutClearable =
+          issue.checkoutRunId === issue.executionRunId
+            ? clearExecution
+            : await canClearRun(issue.checkoutRunId);
+        const executionAllowsCheckoutClear =
+          !issue.executionRunId ||
+          issue.executionRunId === issue.checkoutRunId ||
+          clearExecution;
+        clearCheckout = checkoutClearable && executionAllowsCheckoutClear;
+      }
+
+      if (!clearExecution && !clearCheckout) return;
+
+      await Promise.all([
+        notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
+        notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
+      ]);
+      const clearExecutionFields = clearExecution || clearCheckout;
+      await tx
+        .update(issues)
+        .set({
+          ...(clearCheckout ? { checkoutRunId: null } : {}),
+          ...(clearExecutionFields
+            ? {
+                executionRunId: null,
+                executionAgentNameKey: null,
+                executionLockedAt: null,
+              }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(issues.id, issueId),
+            issue.executionRunId
+              ? eq(issues.executionRunId, issue.executionRunId)
+              : isNull(issues.executionRunId),
+            issue.checkoutRunId
+              ? eq(issues.checkoutRunId, issue.checkoutRunId)
+              : isNull(issues.checkoutRunId),
+          ),
+        );
     });
   }
 
@@ -12941,9 +13042,12 @@ export function issueService(db: Db) {
           }
         }
 
-        // A private root is private by its own mark. Inherited privacy and the welcome chat pass.
+        // A private root is private by its own mark. Inherited privacy and the welcome chat pass, and so does the thread of
+        // a person's primary agent link: the server alone makes it, no request or plugin can name its kind, and an open one
+        // would show one company's words to everybody in the other.
         if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
-          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId) &&
+          !(issueData.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && issueData.originId)) {
           assertNewPrivateRootAllowed("task");
         }
 
@@ -13609,6 +13713,16 @@ export function issueService(db: Db) {
       } else if (data.scope === "chat") {
         throw unprocessable("Non-conversation issues cannot have scope 'chat'");
       }
+      if (existing.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND) {
+        // The server owns a link thread's identity: its person, its primary agent, its privacy and its place.
+        const fixed = ["assigneeAgentId", "assigneeUserId", "responsibleUserId", "visibility", "projectId", "parentId",
+          "channelId", "originKind", "originId", "privacyParentIssueId", "conversationAgentId", "conversationUserId"] as const;
+        const requested = data as Record<string, unknown>;
+        const current = existing as unknown as Record<string, unknown>;
+        if (fixed.some((field) => requested[field] !== undefined && requested[field] !== current[field])) {
+          throw unprocessable("A primary agent link thread keeps its person, its primary agent and its privacy");
+        }
+      }
 
       const {
         labelIds: nextLabelIds,
@@ -13946,6 +14060,22 @@ export function issueService(db: Db) {
             mergedBase,
             kvLabelsPatch,
           );
+        }
+        // Fork: a block's time is decided here, under the row lock, from the locked row. `existing` can be older, so
+        // overlapping saves could replace the time of a block, or set a block without one. A person's save that sets
+        // the block gets its own time, and the row below names it. Another save keeps the time of a block already there.
+        // The hook below may still set a time of its own.
+        let personBlockedAt: Date | null = null;
+        if (patch.status === "blocked") {
+          const byPerson = Boolean(actorUserId) && !actorAgentId;
+          if (receiptExisting.status !== "blocked" || (byPerson && (patch.blockedTransitionAt || !receiptExisting.blockedTransitionAt))) {
+            if (byPerson) personBlockedAt = new Date();
+            patch.blockedTransitionAt = personBlockedAt ?? patch.updatedAt;
+            patch.blockedOwnerNotifiedAt = null;
+          } else {
+            delete patch.blockedTransitionAt;
+            delete patch.blockedOwnerNotifiedAt;
+          }
         }
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
@@ -14592,6 +14722,13 @@ export function issueService(db: Db) {
           );
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
+        // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place.
+        if (personBlockedAt && actorUserId && updated.status === "blocked" && updated.blockedTransitionAt) {
+          const { publication } = await persistActivity(tx as unknown as Db, { companyId: updated.companyId, actorType: "user",
+            actorId: actorUserId, action: PERSON_BLOCKED_ACTION, entityType: "issue", entityId: updated.id,
+            details: { identifier: updated.identifier, blockedAt: updated.blockedTransitionAt.toISOString() } });
+          activityPublications.push(publication);
+        }
         emitTaskStatusTransitionAfterCommit({
           companyId: updated.companyId,
           taskId: updated.id,
@@ -14933,6 +15070,7 @@ export function issueService(db: Db) {
         removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
+        includeLabels?: boolean;
       } = {},
     ): Promise<
       Awaited<ReturnType<typeof withIssueLabels>>[number] & {
@@ -14980,8 +15118,14 @@ export function issueService(db: Db) {
         });
       }
 
-      const clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
-      await clearCheckoutRunIfTerminal(id, companyId, options.removal ? checkoutRunId : null);
+      // A removal must prove it cleared the prior owner, or keep its own execution slot.
+      let clearedTerminalOwner = false;
+      if (options.removal) {
+        clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
+        await clearCheckoutRunIfTerminal(id, companyId, checkoutRunId);
+      } else {
+        await clearStaleRunLocksIfTerminal(id, companyId);
+      }
 
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
@@ -15142,8 +15286,17 @@ export function issueService(db: Db) {
         return { row, responsibleUserChange };
       });
 
+      const formatCheckedOutIssue = async (row: typeof issues.$inferSelect) =>
+        options.includeLabels === false
+          ? {
+              ...row,
+              labelIds: [] as string[],
+              labels: [] as Awaited<ReturnType<typeof withIssueLabels>>[number]["labels"],
+            }
+          : (await withIssueLabels(db, [row]))[0]!;
+
       if (checkoutResult.row) {
-        const [enriched] = await withIssueLabels(db, [checkoutResult.row]);
+        const enriched = await formatCheckedOutIssue(checkoutResult.row);
         if (checkoutResult.responsibleUserChange) {
           return {
             ...enriched,
@@ -15206,8 +15359,7 @@ export function issueService(db: Db) {
           .then((rows) => rows[0] ?? null);
         });
         if (adopted) {
-          const [enriched] = await withIssueLabels(db, [adopted]);
-          return enriched;
+          return formatCheckedOutIssue(adopted);
         }
       }
 
@@ -15231,8 +15383,7 @@ export function issueService(db: Db) {
             .where(eq(issues.id, id))
             .then((rows) => rows[0] ?? null);
           if (!row) throw notFound("Issue not found");
-          const [enriched] = await withIssueLabels(db, [row]);
-          return enriched;
+          return formatCheckedOutIssue(row);
         }
       }
 
@@ -15296,8 +15447,7 @@ export function issueService(db: Db) {
               .then((rows) => rows[0] ?? null);
           });
           if (adopted) {
-            const [enriched] = await withIssueLabels(db, [adopted]);
-            return enriched;
+            return formatCheckedOutIssue(adopted);
           }
         }
       }
@@ -15314,8 +15464,7 @@ export function issueService(db: Db) {
           .where(eq(issues.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) throw notFound("Issue not found");
-        const [enriched] = await withIssueLabels(db, [row]);
-        return enriched;
+        return formatCheckedOutIssue(row);
       }
 
       throw conflict("Issue checkout conflict", {
@@ -15931,7 +16080,7 @@ export function issueService(db: Db) {
           and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
         )!,
       );
-      const [recent, human, firstInstruction] = await Promise.all([
+      const [recent, human, agent, firstInstruction] = await Promise.all([
         db
           .select(commentReadFields)
           .from(issueComments)
@@ -15942,6 +16091,12 @@ export function issueService(db: Db) {
           .select(commentReadFields)
           .from(issueComments)
           .where(humanCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(1),
+        db
+          .select(commentReadFields)
+          .from(issueComments)
+          .where(and(baseCondition, isNotNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(1),
         issue.description?.trim()
@@ -15955,7 +16110,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...answerToKeep(human[0], agent[0]), ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);
@@ -16560,6 +16715,14 @@ export function issueService(db: Db) {
       if (!comment) throw new Error("Failed to create issue comment");
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
+      } else if (insertedNewComment && !issue.conversationAgentId && authorType === "user"
+          && actor.userId && actor.userId === comment.authorUserId && !actor.agentId && !createdByRunId
+          && comment.body.trim() && comment.body.trim() !== "/new") {
+        // POST comments can reopen blocked → todo, keep in_progress, or arrive
+        // while todo. Bind against the pending hand-back, with responsibility
+        // under this lock.
+        const { recordSavedInputReply } = await import("./fresh-continuation-fallback.js");
+        await recordSavedInputReply(dbOrTx, comment);
       }
       if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
 

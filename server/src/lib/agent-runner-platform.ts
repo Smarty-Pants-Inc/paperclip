@@ -1,3 +1,5 @@
+// This module starts `getconf` while it loads, so the 1Password token must have left the environment before it.
+import "../secrets/onepassword-token-startup.js";
 import { execFile } from "node:child_process";
 import { paperclipRunnerSupportsPlatform } from "@paperclipai/shared";
 

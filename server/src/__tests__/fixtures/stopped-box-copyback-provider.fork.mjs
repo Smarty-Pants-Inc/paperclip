@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cp, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
@@ -35,6 +35,22 @@ function updateState(update) {
   const state = readState();
   update(state);
   writeState(state);
+}
+
+/** Each box's own state, for tests with more than one box. The shared state above holds the last call's. */
+function updateBox(id, state) {
+  const boxPath = path.join(stateDir, `${id}.json`);
+  let box = { destroyCalls: 0 };
+  try { box = JSON.parse(readFileSync(boxPath, "utf8")); } catch { /* The first call for this box. */ }
+  writeFileSync(boxPath, JSON.stringify({ ...box, state, destroyCalls: box.destroyCalls + (state === "destroyed" ? 1 : 0) }));
+}
+
+/** While the test holds a box, a call that takes it down does not end. */
+async function heldByTest(id) {
+  const hold = path.join(stateDir, `${id}.hold`);
+  if (!existsSync(hold)) return;
+  updateBox(id, "going down");
+  while (existsSync(hold)) await new Promise(resolve => setTimeout(resolve, 20));
 }
 
 function rejectStops() {
@@ -92,13 +108,16 @@ runWorker(definePlugin({
   async setup() {},
   async onEnvironmentResumeLease(params) {
     updateState(state => { state.resumeCalls += 1; state.state = "active"; });
+    if (params.providerLeaseId) updateBox(params.providerLeaseId, "active");
     return { providerLeaseId: params.providerLeaseId, metadata: params.leaseMetadata ?? {} };
   },
   async onEnvironmentStopLease(params) {
     updateState(state => { state.stopCalls += 1; });
     if (rejectStops()) throw new Error("provider stop unavailable");
     if (!params.providerLeaseId) throw new Error("provider stop requires the exact allocation");
+    await heldByTest(params.providerLeaseId);
     updateState(state => { state.state = "stopped"; });
+    updateBox(params.providerLeaseId, "stopped");
     return { providerLeaseId: params.providerLeaseId, state: "stopped" };
   },
   async onEnvironmentReleaseLease(params) {
@@ -107,11 +126,14 @@ runWorker(definePlugin({
       if (params.providerLeaseId) state.state = "stopped";
     });
     if (!params.providerLeaseId) return;
+    updateBox(params.providerLeaseId, "stopped");
     return { providerLeaseId: params.providerLeaseId, state: "stopped" };
   },
   async onEnvironmentDestroyLease(params) {
     if (!params.providerLeaseId) return;
+    await heldByTest(params.providerLeaseId);
     updateState(state => { state.state = "destroyed"; });
+    updateBox(params.providerLeaseId, "destroyed");
     return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
   },
   async onEnvironmentInspectLease(params) {
@@ -119,7 +141,9 @@ runWorker(definePlugin({
   },
   async onEnvironmentAcquireLease(params) {
     updateState(state => { state.acquireCalls += 1; state.state = "active"; });
-    return { providerLeaseId: randomUUID(), metadata: { ...params.config, remoteCwd: "/workspace" } };
+    const providerLeaseId = randomUUID();
+    updateBox(providerLeaseId, "active");
+    return { providerLeaseId, metadata: { ...params.config, remoteCwd: "/workspace" } };
   },
   async onEnvironmentExecute(params) {
     return await runProviderCommand(params.command, params.args ?? [], {
