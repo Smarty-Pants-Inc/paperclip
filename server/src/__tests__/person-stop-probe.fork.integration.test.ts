@@ -27,7 +27,7 @@ describeEmbeddedPostgres("PROBE6 a person's Stop, then the next message", () => 
     return found.length;
   };
   boxIt.each(["a quick save", "a save of 20 seconds", "a box that hangs"])("PROBE6 %s", async how => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
     t = await sandboxConversation(fixture, { modelArgs: ["--hold-first-durable-turn", "--held-output", "--held-output-count", "20"] });
     const { db, companyId, issueId } = t;
     const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(asc(heartbeatRuns.createdAt));
