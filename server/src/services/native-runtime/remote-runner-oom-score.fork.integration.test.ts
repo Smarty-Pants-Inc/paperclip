@@ -106,7 +106,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     };
     const launcher = createRemoteRunnerProcessLauncher({
       target: { kind: "remote", transport: "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: folder } as never,
-      runner: { execute }, remoteBinary: binary, processIdentityPath: join(folder, "identity"), stateDirectory: join(records ?? folder, "state"),
+      runner: { execute }, remoteBinary: binary, processIdentityPath: join(records ?? folder, "identity"), stateDirectory: join(records ?? folder, "state"),
       diagnosticsDirectory: join(records ?? folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => pack,
     });
     return { folder, binary, manager, launcher,
@@ -181,7 +181,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   // The real Runner with its real event journal, connected to the server's real control plane. The provider is the fake
   // Codex app server. Its turn calls a tool of the server's, and a container's load fills the memory before the answer.
   realProcessIt("a turn of the real Runner goes on while a container's load fills the memory, and its record is whole", async () => {
-    // The record of the run, the server's and the Runner's, is written outside the user's home. Nothing here removes it.
+    // The record of the run, the server's, the Runner's and the provider's, is written outside the user's home. Nothing here removes it.
     const controller = await mkdtemp(join(tmpdir(), "runner-oom-turn-")), runnerInstanceId = "runner-oom-turn";
     const records = await root('d=$(mktemp -d /var/tmp/runner-oom-turn-XXXXXX); chown "$1" "$d"; echo "$d"', USER);
     const box = await sandbox({}, runnerInstanceId, {}, { "paperclip-runnerd": defaultCapabilityRunnerdBinary(), codex: fakeCodexAppServer }, records);
@@ -192,7 +192,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     const { port } = server.address() as { port: number };
     const bundle = createRunnerdCodexTransport({ runnerBinary: box.binary, runnerStateDirectory: join(records, "state"), stateDirectory: controller,
       runnerFilesystemRoot: join(box.folder, "filesystem"), sourceCodexHome: join(controller, "no-sign-in"),
-      codexCommand: join(box.folder, "codex"), codexArgs: ["--state-file", join(box.folder, "provider.json"), "--emit-tool-call"],
+      codexCommand: join(box.folder, "codex"), codexArgs: ["--state-file", join(records, "provider.json"), "--emit-tool-call"],
       runnerProcessLauncher: spec => {
         if (handle) throw new Error("The Runner was lost in the middle of the turn");
         return handle = box.launcher(spec);
@@ -202,7 +202,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     });
     bundle.transport.setServerRequestHandler(async () => {
       tools += 1;
-      runner = await root('sed -n 2p "$1/identity"', box.folder);
+      runner = await root('sed -n 2p "$1/identity"', records);
       await container(box);
       return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
     });
