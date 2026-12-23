@@ -682,9 +682,12 @@ export function registeredNativeRunnerCheckpointOwner(authority: DurablePrpContr
 }
 
 export function nativeRunnerCheckpointPersistence(db: Db, bootId: string, authorityRunId: string | (() => string),
-  detach: (runIds: readonly string[], leaseOwner?: string) => Promise<unknown>) {
-  return { db, bootId, authorityRunId, onFailure: async (runId: string, leaseOwner: string) => {
-    try { await detach([runId], leaseOwner); }
+  detach: (runIds: readonly string[], leaseOwner?: string, options?: { ownerLost?: boolean }) => Promise<unknown>) {
+  return { db, bootId, authorityRunId, onFailure: async (runId: string, leaseOwner: string, error?: unknown) => {
+    // Fork: a save refused because the run is another controller's now is how this one often learns of it first. It has
+    // to say so: a plain detach still tears its GitHub bridge down with commands in the sandbox, which is the other's.
+    const ownerLost = (error as { code?: unknown } | undefined)?.code === "native_runner_checkpoint_owner_lost";
+    try { await detach([runId], leaseOwner, { ownerLost }); }
     finally {
       // End only a live lease. Setting a lapsed one to the current time would
       // move its expiry past a restart claim's earlier time sample.
@@ -706,7 +709,7 @@ export function nativeRunnerCheckpointRegistration(input: Omit<Parameters<typeof
 export async function registerNativeRunnerCheckpoint(input: {
   db: Db; binding: Binding; bootId: string; authority: DurablePrpControlPlane;
   authorityRunId?: string | (() => string);
-  onFailure?: (runId: string, leaseOwner: string) => Promise<void>;
+  onFailure?: (runId: string, leaseOwner: string, error?: unknown) => Promise<void>;
 }): Promise<void> {
   const authorityRunId = typeof input.authorityRunId === "function"
     ? input.authorityRunId() : input.authorityRunId ?? input.binding.runId;
@@ -744,7 +747,7 @@ export async function registerNativeRunnerCheckpoint(input: {
     writers.set(input.binding.runId, { fence, owner: writerOwner, write: async checkpoint => {
       try { await write(checkpoint); }
       catch (error) {
-        void input.onFailure?.(authorityRunId, owner.leaseOwner!).catch(() => undefined);
+        void input.onFailure?.(authorityRunId, owner.leaseOwner!, error).catch(() => undefined);
         throw error;
       }
     } });
