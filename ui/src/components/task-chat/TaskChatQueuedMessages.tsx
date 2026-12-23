@@ -266,6 +266,7 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const questionAnswer = immutableResponse && entry.source?.interactionKind === "ask_user_questions";
   const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
   const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
     (queue.steeringDisposition !== "available" && onInterrupt);
@@ -358,14 +359,15 @@ function SortableQueuedMessage({
         <GripVertical className="h-3.5 w-3.5" aria-hidden />
       </button>
 
-      <CornerDownRight
+      {/* A saved answer to a question card is not a sent message: no message arrow, and a small muted label. */}
+      {questionAnswer ? null : <CornerDownRight
         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
         aria-hidden
-      />
+      />}
       <div className="flex min-w-24 max-w-full flex-1 flex-col items-start gap-1 overflow-hidden px-1 sm:flex-row sm:items-center sm:gap-2" title={label || undefined}>
         {label ? <MarkdownBody
           replayContent="work"
-          className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
+          className={cn("w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!", questionAnswer && "text-xs! text-muted-foreground! [&_p]:text-xs! [&_p]:text-muted-foreground!")}
           linkIssueReferences={false}
           invisibleConstructs={false}
           mediaMode="omit"
