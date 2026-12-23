@@ -204,14 +204,20 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
       where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
         and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1);
   if (replied) return null;
-  const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
-    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
+  const found = await executor.select({ id: issueComments.id, authorAgentId: issueComments.authorAgentId, deletedAt: issueComments.deletedAt })
+    .from(issueComments).where(and(
+      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening)));
+  const earlier = found.filter(comment => !comment.deletedAt && !comment.authorAgentId);
   if (!earlier.length) return null;
+  // A message the person has since deleted no longer counts against the opening.
+  const standing = opening.length - found.filter(comment => comment.deletedAt).length;
   const many = earlier.length > 1;
   return {
     text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
-    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+    // Names the opening this message is answered with: a sole opening by its own id; several, all the person's, by the
+    // run's wake message, which stands for them all.
+    combinedOpeningId: opening.length === 1 ? earlier[0]!.id
+      : earlier.length === standing && opening.includes(context.wakeCommentId as string) ? context.wakeCommentId as string : undefined,
   };
 }
 
