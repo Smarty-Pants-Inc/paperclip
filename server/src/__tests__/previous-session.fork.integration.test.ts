@@ -564,18 +564,37 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
+  /** A person sets the agent's trust, as on its page. */
+  const trust = (c: Company, trustPreset: "standard" | "low_trust_review") => api("PATCH", "/agents/" + c.agentId + "/permissions", { canCreateAgents: false,
+    canAssignTasks: false, trustPreset, authorizationPolicy: { trustPreset, ...(trustPreset === "low_trust_review"
+      ? { trustBoundary: { mode: trustPreset, companyId: c.companyId, rootIssueId: c.issueId, issueIds: [c.issueId] } } : {}) } });
+  const trustOf = (run: Run) => (run.contextSnapshot?.executionPolicy as { trustPreset?: string } | undefined)?.trustPreset;
+
   it("an earlier run with low trust is not named to a run with standard trust", async () => {
     const c = await company();
-    const trust = (trustPreset: string, trustBoundary = {}) => api("PATCH", "/agents/" + c.agentId + "/permissions", { canCreateAgents: false,
-      canAssignTasks: false, trustPreset, authorizationPolicy: { trustPreset, ...trustBoundary } });
-    await trust("low_trust_review", { trustBoundary: { mode: "low_trust_review", companyId: c.companyId, rootIssueId: c.issueId, issueIds: [c.issueId] } });
+    await trust(c, "low_trust_review");
     const first = await c.firstTurn();
-    await trust("standard");
+    await trust(c, "standard");
     await c.comment("Check the second span.");
     const next = await c.ended(c.issueId, 2);
     expect(next.responsibleUserId).toBe(first.responsibleUserId);
-    expect((first.contextSnapshot?.executionPolicy as { trustPreset?: string }).trustPreset).toBe("low_trust_review");
+    expect(trustOf(first)).toBe("low_trust_review");
     expect(next.contextSnapshot).not.toHaveProperty("executionPolicy");
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  it("an earlier run with standard trust is not named to a run with low trust", async () => {
+    const c = await company();
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    // Nobody resets the session. The change of trust starts the new conversation.
+    await trust(c, "low_trust_review");
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    expect(next.responsibleUserId).toBe(first.responsibleUserId);
+    expect(first.contextSnapshot).not.toHaveProperty("executionPolicy");
+    expect(trustOf(next)).toBe("low_trust_review");
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
     await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
@@ -841,6 +860,24 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     const current = await c.ended(c.issueId, 3);
     expect(current.responsibleUserId).toBe(firstUser.id);
     await verifyRefused(c, current, [first, mixed]);
+  }, CASE_MS);
+
+  it("names a person's own session when another person's run came before it", async () => {
+    const c = await company(), other = await c.firstTurn();
+    // This conversation is the second person's alone. Only the run before it was somebody else's.
+    await c.comment("CHOOSE-MARKERS for the second span.", secondUser);
+    const own = await c.ended(c.issueId, 2);
+    expect(own.responsibleUserId).toBe(secondUser.id);
+    expect(own.nativeSessionId).not.toBe(other.nativeSessionId);
+    expect(await c.backups(own.id)).toMatchObject([{ status: "current" }]);
+    await c.reset();
+    await c.comment("Check the third span.", secondUser);
+    const next = await c.ended(c.issueId, 3), { inputs } = await records(next.id);
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    console.info("own session after another person's", { other: other.id, own: own.id, next: next.id, namesOwn: inputs[0]!.raw!.includes(own.id),
+      namesOther: inputs[0]!.raw!.includes(other.id), sentence: inputs[0]!.raw!.includes(refusal) });
+    expect(inputs[0]!.raw!.includes(other.id)).toBe(false);
+    await verifyPages(c, own.id, next.id);
   }, CASE_MS);
 
   it("rechecks the person if a second person's comment joins before the first read", async () => {
