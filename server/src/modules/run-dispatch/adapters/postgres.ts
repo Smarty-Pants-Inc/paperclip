@@ -77,6 +77,7 @@ import { hasPendingLinkedApproval } from "../../../services/issue-approvals.js";
 import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "../../../services/heartbeat/run-json-keys.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
@@ -314,7 +315,10 @@ export function createPostgresRunDispatchAdapter(
       const hint = skipPreTxHint
         ? null
         : await db
-            .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
+            .select({
+              // Every key issueToLock reads.
+              contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "workspaceWaitIssueId"]),
+              agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
             .from(heartbeatRuns)
             .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
             .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))

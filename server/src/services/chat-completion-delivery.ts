@@ -6,6 +6,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { issueReadSqlCondition } from "./authorization.js";
 import { conflict, forbidden, notFound } from "../errors.js";
@@ -29,7 +30,15 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Connection = Db | Tx;
 const pending = ["pending", "queued"] as const;
 const activeRuns = ["queued", "scheduled_retry", "running"];
-function ids(run: Run): string[] {
+/** The columns existingChatCompletionReply and acknowledgeChatCompletionReply read. Fork: whether the turn was started with its
+ * reports, and which message joined it, too. A function: the key's own file may still be loading when this one is. */
+const completionReplyRunColumns = () => ({
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["chatCompletionDeliveryIds", "chatCompletionUpdates", FIRST_TURN_QUEUED_INPUT_KEY]),
+});
+function ids(run: { contextSnapshot: { chatCompletionDeliveryIds?: unknown } | null }): string[] {
   const value = run.contextSnapshot?.chatCompletionDeliveryIds;
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
@@ -401,7 +410,7 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
  * started with stays its report when the task is opened again meanwhile. The answer is posted all the same, and
  * acknowledgeChatCompletionReply returns the tasks whose news has changed. A report set aside before its turn stays unsaid. */
 export async function existingChatCompletionReply(tx: Connection, runId: string, issueId: string) {
-  const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const [run] = await tx.select(completionReplyRunColumns()).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || ids(run).length === 0) return null;
   const rows = await tx.select().from(deliveries).where(and(eq(deliveries.companyId, run.companyId), inArray(deliveries.id, ids(run))));
   const admitted = Array.isArray(run.contextSnapshot?.chatCompletionUpdates) && run.contextSnapshot.chatCompletionUpdates.length > 0;
@@ -432,7 +441,7 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
 /** The opening reply owns only the frozen input; later steering requires explicit attribution.
  * Returns the reported tasks that were opened again before this reply. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
-  const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const [run] = await tx.select(completionReplyRunColumns()).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   const reported = answers ?? (run ? ids(run) : []);
   if (!run || !reported.length) return [];
   const mine = reportsOfRun(run, reported);
