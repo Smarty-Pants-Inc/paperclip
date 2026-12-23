@@ -10,7 +10,7 @@ import { Button } from "./ui/button";
 import { cn } from "../lib/utils";
 import { TaskProjectAccessNotice } from "./TaskProjectAccessNotice";
 import { InlineBanner } from "./InlineBanner";
-import { ProviderFailureNotice, providerFailureTitle } from "./ProviderFailureNotice";
+import { localizeResetTime, ProviderFailureNotice, providerFailureTitle } from "./ProviderFailureNotice";
 import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
 import { PreviousServerStopConfirmation } from "./WorkspaceExportRecovery";
 import { issuesApi } from "../api/issues";
@@ -424,7 +424,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     // Keep this branch and all of its existing continuation facts. A named
     // server fact adds detail; it must never replace nextAction or saved input.
     const specificReason = [presentation.retryWait?.message, presentation.providerFailure
-      ? `${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}` : undefined,
+      ? `${providerFailureTitle(presentation.providerFailure)}. ${localizeResetTime(presentation.providerFailure)}` : undefined,
       !presentation.retryWait && queuedMessageWait && ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied", "remote_cleanup", "process_identity_missing"].includes(queuedMessageWait.reason)
         ? queuedMessageWait.message : undefined].filter(Boolean).join(" ");
     const decisive = Boolean(specificReason || presentation.canRetry || blocker?.canRetry || blocker?.nextAction?.trim());
@@ -559,14 +559,14 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}`, <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
-      retryingAutomatically={retryingAutomatically} className={className}
+    return statusCopy(`${providerFailureTitle(presentation.providerFailure)}. ${localizeResetTime(presentation.providerFailure)}`, <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
+      retryingAutomatically={retryingAutomatically} className={cn(!retryingAutomatically && "mt-4", className)}
       actions={<>
         {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
-      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}…` : "Paperclip will retry automatically."}</p>}
+      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : `Paperclip will retry automatically. ${retryIn}`}</p>}
       {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
       {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}

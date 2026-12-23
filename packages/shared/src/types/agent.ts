@@ -102,6 +102,7 @@ export interface Agent {
   avatarUrl?: string;
   status: AgentStatus;
   lifecycleState?: AgentLifecycleState;
+  lifecycleHolds?: string[];
   lifecycleVersion?: number;
   lifecycleError?: string | null;
   /** Agent detail: ISO timestamp while a retry after an environment provisioning failure is scheduled. */

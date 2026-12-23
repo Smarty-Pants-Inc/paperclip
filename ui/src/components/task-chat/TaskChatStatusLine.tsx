@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -118,8 +118,9 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName, waitAction }: {
   state: TaskChatLineState;
+  waitAction?: ReactNode;
   clockKey: string;
   clockScope?: "run" | "turn";
   startedAtMs: number | null;
@@ -138,6 +139,7 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
     <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
+    {waitAction}
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"
       aria-label={`Elapsed ${clockScope} time`}>
       {duration}
