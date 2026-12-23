@@ -57,7 +57,7 @@ import { freshContinuationIsolatesRun } from "../../../services/fresh-continuati
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
-import { isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
+import { isRefusedBeforeItStarted, isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -402,7 +402,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
-        if (isSupersededReviewStop(run) && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null; // Fork
+        // Fork: also when a run that a hold refused releases the queue. It can be newer than the stopped review.
+        if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
+          && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.

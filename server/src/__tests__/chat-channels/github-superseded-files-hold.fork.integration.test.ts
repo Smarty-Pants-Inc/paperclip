@@ -318,6 +318,10 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
   it("keeps a comment that is written beside a returned request when the task is cancelled, and delivers it once after Todo", async () => {
     const f = await refusedOnce();
     const commentId = await f.comment("Please also check the migration.");
+    // The page has its answer before the comment's own request is saved. That one waits for the box; after the stop it would start at once.
+    await expect.poll(async () => (await f.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(wake => wake.payload?.commentId === commentId).map(wake => [wake.status, (wake.payload!.executionWait as { reason?: string } | undefined)?.reason]), { timeout: 10_000 })
+      .toEqual([["deferred_issue_execution", "remote_cleanup"]]);
     await issueService(f.db).update(f.issueId, { status: "cancelled", actorUserId: "owner-user" });
     await f.boxStops();
     await f.cleanup();
