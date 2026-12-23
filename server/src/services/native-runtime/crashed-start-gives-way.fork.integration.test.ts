@@ -8,11 +8,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -175,6 +179,35 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(t.boxes.size).toBe(1);
     expect(await readFile(good)).toEqual(saved);
     if (next === "Retry" && !cutOff) await onlyItsOwnCard(first.id);
+  }, 400_000);
+
+  boxIt("a Retry that the person stops leaves the failed start's card, and the next answer takes it along", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await fall(() => t.say(WORDS), false, () => live);
+    await secondFall(false, () => live);
+    const card = () => issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId), before = await card();
+    expect(before).toMatchObject({ cause: "native_provider_process_crashed" });
+    await t.holdNextAnswer();
+    const fallen = (await t.runs()).at(-1)!, pressed = pressRetry();
+    const turn = async () => (await t.db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.runId, (await t.runs()).at(-1)!.id), eq(heartbeatRunEvents.eventType, "turn.started"))))[0]?.runId;
+    await expect.poll(async () => await turn() ?? fallen.id, { timeout: 60_000 }).not.toBe(fallen.id);
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
+      next();
+    });
+    app.use("/api", agentRoutes(t.db), errorHandler);
+    expect((await request(app).post(`/api/heartbeat-runs/${await turn()}/cancel`).send({})).status).toBe(200);
+    expect(await pressed).toMatchObject({ status: "succeeded", resultJson: { personStop: { userId: t.owner } } });
+    expect((await card())?.id, "the first card still stands").toBe(before!.id);
+    await t.say("Go on then.");
+    const answer = (await t.drain()).at(-1)!;
+    expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(await t.heard("Go on then.")).toBe(1);
+    expect(await card()).toBeNull();
   }, 400_000);
 
   boxIt.each([false, true])("another server goes on with the saved conversation in the same sandbox, the fallen Runner cut off: %s", async cutOff => {
