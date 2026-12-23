@@ -731,6 +731,28 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       and ${issueComments.metadata}->>'sourceRunId' = ${resumed!.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).toHaveLength(1);
   }, 560_000);
 
+  boxIt("leaves a silent box after two missed starts of a task's first conversation and answers once", async () => {
+    t.provider.reopenRecordedFolder = true;
+    let box: string | undefined;
+    t.provider.answers = id => id !== (box ??= id);
+    await t.say(WORDS);
+    await t.drain();
+    let last = await pass();
+    const [missed] = await t.runs();
+    expect(missed!.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
+    const [record] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, missed!.id));
+    expect(record!.recoveryHistory.filter(entry => entry.reason === "runner_ingress_startup_failed")).toHaveLength(2);
+    expect(record, "the second missed start ends the run").toMatchObject({ phase: "terminal_failure" });
+    // Its files are saved in the meantime, by the file worker's own clock.
+    await expect.poll(async () => (last = await pass()).status, { timeout: 60_000, interval: 500 }).toBe("succeeded");
+    expect(await t.runs()).toHaveLength(2);
+    expect(last.runnerProfileJson?.remoteWorkspace).not.toMatchObject({ providerLeaseId: box });
+    expect(t.boxes.has(box!)).toBe(true);
+    expect(t.boxes.size).toBe(2);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.answerCount()).toBe(1);
+  }, 700_000);
+
   boxIt("keeps the conversation when the next start's Runner never signs in", async () => {
     const first = await firstTurn();
     let dialled = 0;
