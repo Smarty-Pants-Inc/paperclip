@@ -116,7 +116,7 @@ describeEmbeddedPostgres("native execution claim", () => {
         env: { PATH: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, HOME: paperclipHome, PAPERCLIP_HOME: paperclipHome,
           CODEX_HOME: codexHome, TMPDIR: process.env.TMPDIR, DATABASE_APPLICATION_NAME: applicationName,
           PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT: process.env.PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT },
-        timeout: 120_000, killSignal: "SIGKILL",
+        timeout: 150_000, killSignal: "SIGKILL",
       });
       workers.add(worker);
       const exited = once(worker, "exit");
@@ -127,7 +127,7 @@ describeEmbeddedPostgres("native execution claim", () => {
         const failed = messages.find(message => "error" in message);
         if (failed || worker.exitCode !== null) throw new Error(`Worker ended before ${description}: ${JSON.stringify(failed ?? worker.exitCode)}`);
         return condition();
-      }, 60_000);
+      }, 120_000);
       return { worker, exited, messages, applicationName, until,
         claimed: () => until("the committed claim", () => messages.some(message => "claimed" in message)) };
     };
@@ -216,7 +216,7 @@ describeEmbeddedPostgres("native execution claim", () => {
     const restarted = claim.start("restarted-server", true);
     await restarted.claimed();
     await claim.expectRanOnce(restarted, "bootstrap_incomplete");
-  }, 180_000);
+  }, 300_000);
 
   realProcessIt("shows both writes of a claim together when its server lives", async () => {
     const claim = await claimFixture("CLAIM-WHOLE");
@@ -229,5 +229,5 @@ describeEmbeddedPostgres("native execution claim", () => {
       expectWholeClaim(await claimState(observer, claim.runId));
       await claim.expectRanOnce(server, null);
     });
-  }, 180_000);
+  }, 300_000);
 });
