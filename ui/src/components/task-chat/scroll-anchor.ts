@@ -91,3 +91,26 @@ export function refreshThreadScrollAnchor(root: Element, anchor: ThreadScrollAnc
 export function threadScrollAnchorDelta(root: Element, anchor: ThreadScrollAnchor | null, viewportTop: number): number {
   return findThreadScrollAnchorDelta(root, anchor, viewportTop) ?? 0;
 }
+
+/**
+ * Like readThreadScrollAnchor, but holds the innermost row at the reading line (a third of the way down the
+ * viewport) instead of the first visible row. Content added between the first visible row and the line
+ * being read moves the reading line's row, not the first one, so only this anchor sees it.
+ */
+export function readThreadReadingAnchor(root: Element, viewportTop: number, viewportBottom: number): ThreadScrollAnchor | null {
+  const line = viewportTop + (viewportBottom - viewportTop) / 3;
+  let anchor = null as ThreadScrollAnchor | null;
+  let scope: Element = root;
+  for (;;) {
+    let found: HTMLElement | null = null;
+    let rect: DOMRect | null = null;
+    for (const row of scope.querySelectorAll<HTMLElement>("[data-thread-anchor]")) {
+      const r = row.getBoundingClientRect();
+      if (r.height > 0 && r.top <= line && r.bottom > line) { found = row; rect = r; break; }
+    }
+    if (!found || !rect) return anchor;
+    const id = found.dataset.threadAnchor!;
+    if (id !== anchor?.id) anchor = { id, top: rect.top - viewportTop, ...(anchor ? { outer: anchor } : {}) };
+    scope = found;
+  }
+}
