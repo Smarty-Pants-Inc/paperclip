@@ -7387,6 +7387,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
+          let differentCommenter = false;
           if (explicitContinuation) {
             // A verified explicit continuation owns its own run and adopts the
             // saved comments. Do not promote their carrier as another primary.
@@ -7398,12 +7399,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
+            // A comment can arrive as soon as the files are recovered. Only the person
+            // the failed start acted for may take its conversation, even on a shared account.
+            const samePerson = await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,
+              personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: explicitContinuation.commentId ?? null });
+            differentCommenter = !!explicitContinuation.commentId && !samePerson;
             if (!taskRetryKeepsSession && !startRefused
-              // Fork: nor after a run that only waited until its last turn was saved. The next run tries that save again.
-              // Only for the person that run acted for: it can hold what was read with that person's access.
-              && !(await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,
-                personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: explicitContinuation.commentId ?? null })
-                && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
+              && !(samePerson && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
@@ -7445,6 +7447,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (refused) {
               enrichedContextSnapshot.forceFreshSession = true;
               enrichedContextSnapshot.refusedBackupSourceRunId = failedSource;
+            } else if (saved && !retry && !deliveryId && differentCommenter) {
+              enrichedContextSnapshot.forceFreshSession = true;
             } else if (saved) {
               delete enrichedContextSnapshot.forceFreshSession;
               enrichedContextSnapshot.preTurnRetrySession = retry || deliveryId

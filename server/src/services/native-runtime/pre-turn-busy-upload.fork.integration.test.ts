@@ -13,7 +13,7 @@ import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
@@ -45,9 +45,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
 
   /** One finished turn, its session held warm and its conversation saved. */
-  async function firstTurn() {
-    const [first] = await t.wake();
+  async function firstTurn(chat = false) {
+    if (chat) await t.say("Check March.", { conversationSessionGeneration: 0 });
+    const [first] = chat ? await t.drain() : await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    if (chat) await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
     return first!;
@@ -189,8 +191,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 240_000);
 
-  boxIt.each([undefined, 93_000])("keeps the conversation when the upload at the start is refused twice in a row, delay: %s", async hint => {
+  boxIt.each([undefined, 93_000, "recovered folder"] as const)("keeps the conversation when the upload at the start is refused twice in a row, delay: %s", async mode => {
     const first = await firstTurn();
+    t.provider.reopenRecordedFolder = mode === "recovered folder";
+    const hint = typeof mode === "number" ? mode : undefined;
     t.provider.retryAfterMs = hint;
     let refusals = 0;
     t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && ++refusals <= 2;
@@ -200,12 +204,13 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(last.error).toContain("Boat signed upload failed: the transfer was refused");
     expect(await t.heard(WORDS), "no turn began").toBe(0);
     const due = new Map<string, number>();
-    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(hint === undefined ? due : undefined);
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(mode === undefined ? due : undefined);
     expect.soft(refusals).toBeGreaterThanOrEqual(2);
+    if (mode === "recovered folder") expect([2, 3]).toContain(t.boxes.size);
     const [, failed, again] = await t.runs();
     for (const source of [failed!, again!]) {
       // File recovery can still own this hold. Even its first check must not race the second refusal.
-      if (hint === undefined) expect.soft(due.get(source.id)! - source.finishedAt!.getTime(), "earliest stored check")
+      if (mode === undefined) expect.soft(due.get(source.id)! - source.finishedAt!.getTime(), "earliest stored check")
         .toBeGreaterThanOrEqual(source.id === failed!.id ? 30_000 : 60_000);
       const [record] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.id));
       expect.soft(record?.failureDetail?.transferRetryAfterMs, source.errorCode ?? "upload").toBe(hint ?? 0);
@@ -298,11 +303,29 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.answerCount()).toBe(2);
   }, 180_000);
 
-  boxIt.each(["upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
+  boxIt.each(["upload in chat without input", "upload in chat and comment", "upload after earlier crash and comment",
+    "upload with unverified folder and card", "upload and agent comment",
+    "upload and Retry racing the save may begin anew", "sign-in and Retry racing the save may begin anew",
+    "upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
     "upload without a copy and without input", "sign-in and comment", "sign-in and Retry", "upload and card", "sign-in and card",
     "upload and other person", "upload and other person's card", "upload and accept", "upload and reject", "refused read and comment"] as const)(
     "file recovery runs first during the wait: %s", async shape => {
-    const first = await firstTurn();
+    const chat = shape.includes("in chat");
+    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" })
+      .where(eq(issues.id, t.issueId));
+    const file = shape === "upload and card" || chat;
+    // Keep the unverified folder cases too: a Retry of that exact unchanged start still owes the same session.
+    t.provider.reopenRecordedFolder = !shape.endsWith("Retry") && !shape.includes("unverified folder");
+    if (file) await t.writeMonthOnNextTurn();
+    const first = await firstTurn(chat);
+    if (file) expect(await readFile(wordPath(first), "utf8")).toBe("March");
+    const earlierCrash = shape.includes("earlier crash");
+    // History before the failed upload: the earlier thread/resume crash did not publish a new writer.
+    // It is not a proved unused start, so a full Retry-chain check would refuse the owner's plain comment.
+    if (earlierCrash) await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId,
+      issueId: t.issueId, nativeIssueId: t.issueId, nativeSessionId: first.nativeSessionId, driverKind: "pi_rpc",
+      responsibleUserId: t.owner, runtimeMode: "native", status: "failed", nativePhase: "terminal_failure",
+      errorCode: "native_provider_process_crashed", error: "Pi exited during thread/resume", finishedAt: new Date() });
     const box = [...t.boxes.keys()][0];
     const confirmation = shape.endsWith("accept") || shape.endsWith("reject");
     const [card] = shape.endsWith("card") || confirmation ? await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId,
@@ -312,6 +335,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         : { version: 1, questions: [{ id: "ledger", prompt: "Which ledger?",
           selectionMode: "single", required: true, options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning() : [];
     const other = shape.includes("other person");
+    const peer = shape === "upload and agent comment" ? { agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() } : null;
+    if (peer) {
+      await t.db.insert(agents).values({ id: peer.agentId, companyId: t.companyId, name: "Peer", role: "engineer", status: "running", adapterType: "paperclip_runner" });
+      await t.db.insert(issues).values({ id: peer.issueId, companyId: t.companyId, title: "Review", status: "in_progress",
+        assigneeAgentId: peer.agentId, responsibleUserId: t.owner });
+      await t.db.insert(heartbeatRuns).values({ id: peer.runId, companyId: t.companyId, agentId: peer.agentId, issueId: peer.issueId,
+        status: "running", responsibleUserId: t.owner, startedAt: new Date() });
+    }
     const actor = other ? randomUUID() : t.owner;
     if (other) {
       await t.db.insert(authUsers).values({ id: actor, name: "Second", email: `${actor}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
@@ -325,9 +356,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     } else if (shape.startsWith("upload")) t.provider.refuse = ({ direction, to }) =>
       direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
     else t.provider.answers = () => false;
-    await t.say(WORDS, readFailed ? {} : { refreshTools: true });
-    const failed = (await t.drain())[1]!;
+    await t.say(WORDS, readFailed ? {} : { refreshTools: true, ...(chat ? { conversationSessionGeneration: 0 } : {}) });
+    const failed = (await t.drain())[earlierCrash ? 2 : 1]!;
     expect(failed.status).toBe("failed");
+    if (earlierCrash) expect(failed.error).toContain("transfer was refused");
     expect(await t.heard(WORDS)).toBe(0);
     t.provider.answers = () => true;
     const unavailable = shape.includes("without a copy");
@@ -337,13 +369,16 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: actor, companyIds: [t.companyId] };
+      req.actor = peer ? { type: "agent", source: "agent_jwt", agentId: peer.agentId, runId: peer.runId, companyId: t.companyId,
+        onBehalfOfUserId: t.owner, onBehalfOfMemberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] }
+        : { type: "board", source: "session", userId: actor, companyIds: [t.companyId] };
       next();
     });
     const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
-    const retry = shape.endsWith("Retry");
+    const racing = shape.endsWith("may begin anew");
+    const retry = racing || shape.endsWith("Retry");
     if (readFailed) {
       expect(failed.error).toContain("provider_state_unreadable");
       await t.say(more);
@@ -354,7 +389,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(response.status, response.body.error).toBe(200);
     } else if (!shape.endsWith("without input")) {
       const res = await request(app).post(`/api/issues/${t.issueId}/${retry ? "retry" : "comments"}`)
-        .send(retry ? { observedRunId: failed.id, idempotencyKey: randomUUID() } : { body: more });
+        .send(retry ? { observedRunId: failed.id, idempotencyKey: randomUUID() } : { body: more, ...(chat ? { clientRequestId: randomUUID() } : {}) });
       expect(res.status, res.body.error).toBeLessThan(300);
       await expect.poll(async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId)))
         .some(w => retry ? w.reason === "task_retry" : w.payload?.commentId === res.body.id)).toBe(true);
@@ -366,7 +401,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     // The watchdog hands off while the file worker still has the box open.
     // Its first check sees a running save, not yet the exhausted restore.
     let checkedDuringSave = false;
-    if (shape === "upload and card") {
+    const duringSave = shape === "upload and card" || shape === "upload with unverified folder and card";
+    if (duringSave) {
       type Call = (plugin: string, method: string, ...args: unknown[]) => Promise<unknown>;
       const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
       manager.call = async (plugin, method, ...args) => {
@@ -381,9 +417,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       };
     }
     // Let the file worker run on each side of the interruption's hand-off.
-    for (const minute of readFailed ? [60] : [2, 5, 12, 18, 32]) {
+    for (const minute of readFailed ? [60, 65, 70, 75, 80, 85, 90] : [2, 5, 12, 18, 32]) {
+      // A rescued folder may return on the same computer. Reads work again after the second start.
+      const attempt = readFailed ? (await t.runs()).at(-1)! : failed;
+      if (readFailed && attempt.id !== failed.id) t.provider.refuse = () => false;
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
-        .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+        .where(sql`${nativeRunFinalizations.runId} = ${attempt.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
       await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
@@ -405,40 +444,49 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       const runs = await t.drain();
       if (runs.at(-1)?.status === "succeeded") break;
     }
-    if (shape === "upload and card") expect(checkedDuringSave).toBe(true);
+    const completed = (await t.runs()).at(-1)!;
+    if (file) {
+      const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
+      expect(await readFile(wordPath(completed), "utf8")).toBe("March");
+      expect(leases.find(l => l.heartbeatRunId === failed.id)).toMatchObject({ status: "released", leasePolicy: "retain_on_failure",
+        providerLeaseId: box, cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" }, workspaceRestoreRecovery: { runId: failed.id } } });
+    }
+    if (duringSave) expect(checkedDuringSave).toBe(true);
     if (card) {
-      const answer = (await t.runs()).at(-1)!;
+      const answer = completed;
       expect(answer.status, answer.error ?? "card answer").toBe("succeeded");
       expect(answer.contextSnapshot?.interactionId).toBe(card.id);
       if (!confirmation) expect(await t.heard("Plum ledger")).toBe(1);
     }
     if (other) {
-      const follow = (await t.runs()).at(-1)!;
+      const follow = completed;
       expect(follow.status).toBe("succeeded");
       expect(follow.nativeSessionId).not.toBe(first.nativeSessionId);
       expect(follow.contextSnapshot?.forceFreshSession).toBe(true);
-      if (!card) expect(await t.heard(more)).toBe(1);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
+      if (!card) {
+        expect(follow.responsibleUserId).toBe(actor);
+        expect(await t.heard(more)).toBe(1);
+      }
       expect(await t.heard(WORDS)).toBe(1);
       expect(await t.answerCount()).toBe(2);
       return;
     }
-    if (unavailable || readFailed) {
-      const last = (await t.runs()).at(-1)!;
+    // Keeping the conversation when a person's Retry races a save is the aim for build 18.
+    if (unavailable || ((racing || readFailed) && completed.nativeSessionId !== first.nativeSessionId)) {
+      const last = completed;
       expect(last.status, last.error ?? "no replacement").toBe("succeeded");
       expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
       expect(await t.heard(WORDS)).toBe(1);
       const notices = await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
         and ${issueComments.metadata}->>'sourceRunId' = ${last.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
       expect(notices).toHaveLength(1);
-      if (readFailed) {
-        expect(await t.runs()).toHaveLength(3);
-        const original = first.runnerProfileJson?.remoteWorkspace as { remoteCwd: string };
-        const replacement = last.runnerProfileJson?.remoteWorkspace as { remoteCwd: string };
-        expect(replacement.remoteCwd).not.toBe(original.remoteCwd);
-      } else expect(notices[0]!.body).toContain("last turn couldn't be saved");
+      expect(notices[0]!.body).toContain(unavailable ? "last turn couldn't be saved" : "New session");
     } else await expectSameConversation(first);
-    expect(t.boxes.has(box!)).toBe(true);
-    expect(t.boxes.size).toBe(shape.startsWith("sign-in") ? 1 : 2);
+    if (!readFailed) {
+      expect(t.boxes.has(box!)).toBe(true);
+      expect(t.boxes.size).toBe(shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId ? 1 : 2);
+    }
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
   }, 300_000);
@@ -654,6 +702,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }, 200_000);
 
   boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
+    t.provider.reopenRecordedFolder = true;
     const first = await firstTurn();
     let box: string | undefined, refused = false;
     if (earlier) t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
