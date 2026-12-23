@@ -385,7 +385,8 @@ export interface SandboxCallbackBridgeQueueClient {
 }
 
 export interface SandboxCallbackBridgeWorkerHandle {
-  stop(options?: { drainTimeoutMs?: number }): Promise<void>;
+  /** Fork: `drain: false` ends the worker without a last look at the queue, for a queue whose callers are gone. */
+  stop(options?: { drainTimeoutMs?: number; drain?: boolean }): Promise<void>;
   /**
    * The host is about to cause a request on this queue (for example a start-up
    * check it runs in the sandbox). Until the returned function is called, the
@@ -397,6 +398,19 @@ export interface SandboxCallbackBridgeWorkerHandle {
    * configured poll interval and idle backoff apply again.
    */
   expectRequest?(): () => void;
+  /**
+   * Fork: stop asking the sandbox without giving the queue up. Once an exchange
+   * under way has ended, a paused worker makes no call of its own until
+   * `resume()` or `stop()`. Its queue and the server in the sandbox stay as they
+   * are, so a resumed worker goes on where it was.
+   *
+   * `refuseQueued`: the queue now serves someone else than before the pause. What
+   * lies there at the first look is refused, not forwarded, and the returned
+   * promise resolves once that look is done: begin the new work after it, and none
+   * of its requests is among those refused.
+   */
+  pause?(): void;
+  resume?(options?: { refuseQueued?: boolean }): Promise<void>;
 }
 
 export interface StartedSandboxCallbackBridgeServer {
@@ -963,6 +977,21 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
   };
 }
 
+/**
+ * Fork: what the log says of a failed command: the error's class, and its code if it has one. Its message can hold whatever
+ * the command printed or the sandbox's provider answered, so it is never logged.
+ */
+function loggedErrorKind(error: unknown): string {
+  if (!error || typeof error !== "object") return typeof error;
+  const { constructor, code } = error as { constructor?: { name?: unknown }; code?: unknown };
+  return [constructor?.name, code].filter((word) => typeof word === "string" && /^[A-Za-z0-9_$]{1,64}$/.test(word)).join(" ") || "error";
+}
+
+/** Fork: the gateway names a request file by a random id. Any other name was given in the sandbox and can carry words. */
+function loggedRequestName(fileName: string): string {
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/i.test(fileName) ? fileName : "a request with a name of its own";
+}
+
 async function writeBridgeResponse(
   client: SandboxCallbackBridgeQueueClient,
   requestPath: string,
@@ -1091,6 +1120,29 @@ export async function startSandboxCallbackBridgeWorker(input: {
     return false;
   };
   let endIdleWait: (() => void) | null = null;
+  // Fork: see `pause` on the handle.
+  let paused = false;
+  let drain = true;
+  let refuseQueuedSince: number | null = null;
+  let queuedRefused: (() => void) | null = null;
+  /** Requests refused after a pause. A file whose refusal could not be written is not served later either. */
+  const refusedFiles = new Set<string>();
+  const refuseQueued = async (fileNames: string[], since: number) => {
+    // The server in the sandbox gives a request up after its response timeout, and removes it. So what lies there later
+    // can only be new: it is told to try again.
+    const late = Date.now() - since > DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS;
+    for (const fileName of fileNames) {
+      if (inFlightRequestGuards.has(fileName)) continue;
+      refusedFiles.add(fileName);
+      const requestPath = path.posix.join(directories.requestsDir, fileName);
+      await withTimeout(writeBridgeResponse(input.client, requestPath, path.posix.join(directories.responsesDir, fileName), {
+        id: fileName.replace(/\.json$/i, ""), status: late ? 503 : 403, headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: late ? "The bridge was paused. Retry." : "The run that sent this request has ended." }),
+        completedAt: new Date().toISOString(),
+      }).then(() => input.client.remove(requestPath)), iterationTimeoutMs, `Sandbox callback bridge refuse ${fileName}`)
+        .catch((error) => console.warn(`[paperclip] sandbox callback bridge could not refuse ${loggedRequestName(fileName)}: ${loggedErrorKind(error)}`));
+    }
+  };
   const idleWait = (ms: number) => new Promise<boolean>((resolve) => {
     const finish = (elapsed: boolean) => {
       clearTimeout(timer);
@@ -1742,7 +1794,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
     // per-iteration timeout does not catch. `unref` keeps it from holding the
     // process open. The loop `finally` clears it on every exit.
     const watchdogTimer = setInterval(() => {
-      if (settled || stopping) return;
+      if (settled || stopping || paused) return;
       const idleMs = Date.now() - lastSuccessfulIterationAt;
       if (idleMs < watchdogTimeoutMs) return;
       // Fire once per hang period. Re-arm only after the loop advances
@@ -1776,7 +1828,17 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // listing: a listed in-flight file would end every wait at once, and a
       // failed wait must not be followed by another long one.
       let mayWaitInSandbox = false;
-      while (true) {
+      while (drain || !stopping) {
+        // Fork: each call wakes the sandbox, so a paused worker waits here, without a timer.
+        if (paused && !stopping) {
+          // A plain poll still in flight at pause can arm a wait before we park.
+          // Resume needs a fresh look at the queue, not another idle hold.
+          mayWaitInSandbox = false;
+          await new Promise<void>((resolve) => { endIdleWait = resolve; });
+          endIdleWait = null;
+          lastSuccessfulIterationAt = Date.now();
+          continue;
+        }
         let fileNames: string[];
         const listedText = new Map<string, string>(); // Fork: small requests' text, from the same poll.
         const waits = mayWaitInSandbox && !sandboxWaitOpen && !stopping && !requestExpected();
@@ -1839,6 +1901,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
           await new Promise((resolve) => setTimeout(resolve, backoffMs));
           continue;
         }
+        if (refuseQueuedSince !== null) {
+          const since = refuseQueuedSince;
+          refuseQueuedSince = null;
+          await refuseQueued(fileNames, since);
+          queuedRefused?.();
+          continue;
+        }
         // A file whose attempt is still in flight (or waiting on its 504
         // backstop) is not actionable: `processRequestFile` would skip it via
         // the guard map. Treat an all-guarded listing like an empty one and
@@ -1853,7 +1922,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           // even if the caller disappeared between the two listings.
           if (waits) continue;
         }
-        const actionableFileNames = fileNames.filter((fileName) => !inFlightRequestGuards.has(fileName));
+        const actionableFileNames = fileNames.filter((fileName) => !inFlightRequestGuards.has(fileName) && !refusedFiles.has(fileName));
         if (actionableFileNames.length === 0) {
           lastSuccessfulIterationAt = Date.now();
           if (stopping) {
@@ -1944,6 +2013,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       listedReservation.release(); // Fork
       clearInterval(watchdogTimer);
       settled = true;
+      queuedRefused?.();
       if (settleResolve) {
         settleResolve();
       }
@@ -1959,6 +2029,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       stopDeadline = Date.now() + drainMs;
       // End the idle wait now. The loop still runs its last poll, so a request
       // queued before the stop is still drained inside `drainMs`.
+      drain = options.drain !== false;
       endIdleWait?.();
       if (!settled) {
         await Promise.race([
@@ -1966,7 +2037,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           new Promise<void>((resolve) => setTimeout(resolve, drainMs)),
         ]);
       }
-      await failPendingRequests("Bridge worker stopped before request could be handled.");
+      if (drain) await failPendingRequests("Bridge worker stopped before request could be handled.");
     },
     expectRequest: () => {
       const hold = { shortPollUntil: Date.now() + EXPECTED_REQUEST_SHORT_POLL_MAX_MS };
@@ -1975,6 +2046,21 @@ export async function startSandboxCallbackBridgeWorker(input: {
       return () => {
         expectedRequests.delete(hold);
       };
+    },
+    pause: () => {
+      paused = true;
+      // Leave the wait on this side. Even a lost command from a stopped box
+      // is then a late reply, not a failure of the next run.
+      endIdleWait?.();
+    },
+    resume: async (options = {}) => {
+      if (!paused || settled) return;
+      paused = false;
+      lastSuccessfulIterationAt = Date.now();
+      const refused = options.refuseQueued ? new Promise<void>((resolve) => { queuedRefused = resolve; }) : undefined;
+      if (refused) refuseQueuedSince = Date.now();
+      endIdleWait?.();
+      await refused;
     },
   };
 }

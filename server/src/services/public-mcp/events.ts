@@ -14,6 +14,8 @@ import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.
 import { type ApiDispatch } from "./capabilities.js";
 import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
+import { isReadableEventHint } from "./event-hints.js";
+import { logger } from "../../middleware/logger.js";
 import { waitingForDotPickup } from "./idle-event-schedule.js";
 
 const names = ["paperclip.task.status_changed", "paperclip.task.comment_created", "paperclip.task.document_updated", "paperclip.dot.work_available", "paperclip.dot.mailbox_updated"] as const;
@@ -27,6 +29,8 @@ const hour = 3600_000;
 const lifetime = 24 * hour;
 const rotationMs = 5 * 60_000;
 const dotPickupGraceMs = 45_000;
+// Fork: after this many failures in a row a scan for certain ids is replaced by a full one.
+const scanAttempts = 5;
 const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
@@ -464,7 +468,20 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     let requested = 0, completed = -1;
     let nextDeadline: number | null = null;
     let requestedIds: Set<string> | null = null;
-    let scan: (Scan & { generation: number }) | null = null;
+    let scan: (Scan & { generation: number; failures: number }) | null = null;
+    // Fork: hints can come from another server process, also an older one. One line per value, for the last hundred. The
+    // value itself is text from a caller, so the line has only the kind of the hint and how many were ignored so far.
+    const unreadable = new Set<string>();
+    let ignored = 0;
+    const readable = (hint: string) => {
+      if (isReadableEventHint(hint)) return true;
+      if (!unreadable.has(hint)) {
+        if (unreadable.size >= 100) unreadable.clear();
+        unreadable.add(hint);
+        logger.warn({ queue, kind: hint.slice(0, hint.indexOf(":")), count: ++ignored }, "Ignored an event hint whose id is not a uuid");
+      }
+      return false;
+    };
     return coordinator.register(queue, {
       retryMs: 2_000,
       pausePassiveMaintenance: true,
@@ -473,17 +490,27 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         invalidate();
         requested++;
         if (!hints || hints.has("*")) requestedIds = null;
-        else if (requestedIds) for (const id of hints) requestedIds.add(id);
+        else if (requestedIds) for (const id of hints) if (readable(id)) requestedIds.add(id); // Fork: one bad id fails the read for all
       },
       async run() {
         invalidate();
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         const generation = requested;
         if (!scan && completed !== requested) {
-          scan = { generation: requested, after: null, ids: requestedIds ? [...requestedIds] : null };
+          scan = { generation: requested, after: null, ids: requestedIds ? [...requestedIds] : null, failures: 0 };
           requestedIds = new Set();
         }
-        await tick(scan);
+        // Fork: a scan is kept until it succeeds, so ids that can never be read would hold the queue until a restart.
+        try { await tick(scan); }
+        catch (error) {
+          if (scan?.ids && ++scan.failures >= scanAttempts) {
+            logger.warn({ queue, ids: scan.ids.length }, "An event scan for certain ids kept failing; scanning every subscription instead");
+            scan = { generation: requested, after: null, ids: null, failures: 0 };
+            requestedIds = new Set();
+          }
+          throw error;
+        }
+        if (scan) scan.failures = 0;
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         nextDeadline = null;
         if (enabled) {
