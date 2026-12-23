@@ -48,7 +48,7 @@ import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/he
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueChanges, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -5130,6 +5130,8 @@ export function issueRoutes(
     resumeRequested?: boolean;
     reopened?: boolean;
     blockedToTodoRecovery?: boolean;
+    /** Fork: what the update really changed, from its receipt. */
+    changes?: IssueChanges;
     /** The caller reads on someone's behalf: say what the stale action's projection is, change nothing. */
     projectOnly?: boolean;
   }, dbOrTx: RecoveryRevalidationDb = db) {
@@ -5157,7 +5159,8 @@ export function issueRoutes(
 
     // Fork: the system resumes a crashed conversation by itself. A message, a document or a work product decides nothing
     // about the task, so it does not end that plan: without the hold every automatic start is refused.
-    const decidesTask = input.statusChanged || input.assigneeChanged || input.blockersChanged || input.executionPolicyChanged
+    // Clients often send every field, so a repeated blocker list or policy is no decision either: only a changed one is.
+    const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds || input.changes?.executionPolicy
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
     if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
 
@@ -18677,6 +18680,7 @@ export function issueRoutes(
             existing.assigneeUserId !== issue.assigneeUserId,
           blockersChanged: Array.isArray(req.body.blockedByIssueIds),
           executionPolicyChanged: req.body.executionPolicy !== undefined,
+          changes: issueChanges,
           monitorChanged,
           resumeRequested: resumeRequested === true,
           reopened,
