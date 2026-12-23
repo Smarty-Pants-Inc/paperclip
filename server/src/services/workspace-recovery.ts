@@ -39,6 +39,7 @@ import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery
 import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
 import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
+import { readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
@@ -555,7 +556,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           : classification.code === "workspace_sync_out_unrecoverable"
             ? new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy")
             : new SystemRecoveryFailure(current!.phase === "verify_execution" ? "provider_unavailable" : "export_interrupted", "retry_transient");
-      const retryAfterAt = (error as { retryAfterAt?: unknown })?.retryAfterAt;
+      // Fork: a sandbox that may not start before a named time says so in the refused resume, not in a field of its own.
+      const startsAgainAt = readProviderUnavailableWindow(error)?.unavailableUntil;
+      const retryAfterAt = (error as { retryAfterAt?: unknown })?.retryAfterAt ?? (startsAgainAt ? Date.parse(startsAgainAt) : undefined);
       // A generic transient code says only that the step can be retried. Keep
       // why it failed in closed labels so a repeated deferral is diagnosable.
       // A classified failure already names its subsystem.
