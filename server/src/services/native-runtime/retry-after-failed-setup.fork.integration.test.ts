@@ -250,11 +250,18 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   /** The leases that one transaction wrote more than once to take a stopped sandbox. A second write checks the lease's foreign keys again, and waits there with the
    * lease in hand. The failing start's own end holds one of those rows and waits for the lease: PostgreSQL then ends one of the two. */
   async function takenWithTwoWrites() {
+    // The counter stands in the database, which the cases share. It goes at the end, and at the start if a case before broke off.
+    const takeDown = async () => { for (const counter of ["function if exists note_lease_write() cascade", "table if exists lease_writes"]) await t.db.execute(sql.raw(`drop ${counter}`)); };
+    await takeDown();
     await t.db.execute(sql.raw("create table lease_writes (xact bigint not null, lease uuid not null)"));
     await t.db.execute(sql.raw(`create function note_lease_write() returns trigger language plpgsql as $$
       begin if new.status = 'pending_cleanup' then insert into lease_writes values (txid_current(), new.id); end if; return null; end $$`));
     await t.db.execute(sql.raw("create trigger note_lease_write after update on environment_leases for each row execute function note_lease_write()"));
-    return async () => (await t.db.execute(sql.raw("select lease from lease_writes group by xact, lease having count(*) > 1"))).length;
+    return async () => {
+      const twice = (await t.db.execute(sql.raw("select lease from lease_writes group by xact, lease having count(*) > 1"))).length;
+      await takeDown();
+      return twice;
+    };
   }
 
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
