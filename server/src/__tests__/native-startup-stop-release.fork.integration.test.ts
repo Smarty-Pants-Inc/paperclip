@@ -341,15 +341,16 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
   // This Runner uses the repository's unmanaged provider fixture. Compare
   // actual provider opens, not a rule about who ought to share a session.
   async function followUp(stop: Stop | null, other: boolean, saved = false, reset = false) {
-    const t = stop ? await stopped(stop) : await started();
+    const interrupted = stop ? await stopped(stop) : null;
+    const t = interrupted ?? await started();
     const { db, issueId, companyId, agentId } = t;
     const writer = other ? randomUUID() : t.person;
     if (writer !== t.person) {
       await db.insert(authUsers).values({ id: writer, name: "Member", email: `${writer}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: writer, status: "active", membershipRole: "owner" });
     }
-    if ("release" in t && !saved) await t.release();
-    const createdAt = saved && "pressed" in t ? new Date(t.pressed.getTime() + 50) : new Date();
+    if (interrupted && !saved) await interrupted.release();
+    const createdAt = saved && interrupted ? new Date(interrupted.pressed.getTime() + 50) : new Date();
     const [comment] = await db.insert(issueComments).values({
       companyId, issueId, authorType: "user", authorUserId: writer, body: "Check the revision.", createdAt,
     }).returning();
@@ -357,14 +358,14 @@ describeEmbeddedPostgres("admission after a native startup Stop", () => {
     const context = { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
       source: "issue.comment", wakeReason: "issue_commented", ...(reset ? { forceFreshSession: true } : {}) };
     const payload = { issueId, commentId, mutation: "comment" };
-    if (saved && "release" in t) {
+    if (saved && interrupted) {
       const [wake] = await db.insert(agentWakeupRequests).values({
         companyId, agentId, requestedAt: createdAt, requestedByActorType: "user", requestedByActorId: writer,
         source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
         payload: { ...payload, _paperclipWakeContext: context },
       }).returning();
-      await t.release();
-      await t.heartbeat.resumeRemoteStopComments(t.run, wake!.id);
+      await interrupted.release();
+      await t.heartbeat.resumeRemoteStopComments(interrupted.run, wake!.id);
     } else {
       await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: writer, payload, contextSnapshot: context });
