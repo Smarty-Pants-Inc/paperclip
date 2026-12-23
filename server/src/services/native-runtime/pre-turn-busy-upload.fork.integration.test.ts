@@ -765,6 +765,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const binding = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
     expect(await preTurnFailure(t.db, binding)).toHaveProperty("retiredLeases");
     const workspaceId = (last.runnerProfileJson!.remoteWorkspace as { workspaceId: string }).workspaceId;
+    // A copy that file recovery only read is no change. Its record must say so: one that says nothing counts as a change.
+    for (const [what, metadata, released] of [["read", { applied: false }, true], ["applied", { applied: true }, false],
+      ["silent", {}, false], ["empty", null, false]] as const) {
+      const rollback = new Error(what);
+      await expect(t.db.transaction(async tx => {
+        await tx.insert(workspaceOperations).values({ companyId: t.companyId, issueId: t.issueId, heartbeatRunId: binding.runId,
+          executionWorkspaceId: workspaceId, phase: "workspace_recovery_quarantine", status: "succeeded", finishedAt: new Date(), metadata });
+        expect(await releaseUnchangedRemoteWorkspaceWriterById(tx, { ...binding, workspaceId, retiredAttachmentOnly: true }) !== null, what).toBe(released);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
     for (const changed of ["files", "lease", "stop", "other task"]) {
       const rollback = new Error(changed);
       await expect(t.db.transaction(async tx => {
