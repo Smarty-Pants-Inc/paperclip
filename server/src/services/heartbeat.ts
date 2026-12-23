@@ -85,7 +85,7 @@ import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/wo
 import { handBackFailedReattachPreparation, handBackFailedResumePreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_RETIREMENT_BOUND_MS, RESUME_PREPARATION_RETRY_MS, dueHandedBackResumeAfterRetirement } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
-import { giveBackClaimOfStoppedStart } from "./native-runtime/stopped-before-runner.fork.js";
+import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
@@ -4857,10 +4857,13 @@ export function heartbeatService(
           // no other controller, so it settles the recorded Stop itself. A
           // restart-recovery or reattach attempt may still have a live remote
           // runner; it keeps waiting for that owner's acknowledgement.
+          // Fork: so does one that the dispatch had begun with and that was refused before it asked for a Runner.
+          const askedForNoRunner = err.claim !== undefined && !runOptions.nativeRestartRecovery && !runOptions.nativeLeaseOwner
+            && await nativeRunAskedForNoRunner(db, { companyId: run.companyId, runId: run.id });
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
-            { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() } },
+            { nativeStopRecovery: { exitedBeforeDispatch: askedForNoRunner || !nativeDispatchMayHaveStarted(), askedForNoRunner } },
           );
           // Fork: what kept the folder from being recorded above was this start's own claim. Without it the teardown below is due.
           if (err.claim && await giveBackClaimOfStoppedStart(db, run, err.claim)) nativeOwnershipHeld = false;

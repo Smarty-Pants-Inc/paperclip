@@ -23,14 +23,26 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-pr
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
 
-/** Holds a Stop after it is written on the run, and before the server that prepares that run hears of it. */
-const held = vi.hoisted(() => ({ until: null as Promise<void> | null, reached: false }));
+/** Holds a Stop after it is written on the run, and before the server that prepares that run hears of it. The start's own end comes after
+ * the press then: once that is answered, or waits for the acknowledgement of whoever has the run. */
+const held = vi.hoisted(() => ({ until: null as Promise<void> | null, reached: false, elsewhere: false, waits: () => {}, first: Promise.resolve() as Promise<unknown> }));
 vi.mock("./index.js", async original => {
   const real = await original<typeof import("./index.js")>();
   return { ...real, cancelNativeSession: async (...input: Parameters<typeof real.cancelNativeSession>) => {
-    if (held.until) { held.reached = true; await held.until; }
-    return real.cancelNativeSession(...input);
+    if (!held.until) return real.cancelNativeSession(...input);
+    if (held.reached) { await held.until; await held.first; return real.cancelNativeSession(...input); }
+    const waits = new Promise<void>(resolve => { held.waits = resolve; });
+    // The press came in on another server: it knows none of this one's sessions, starts and Stops, only the database.
+    const { cancelNativeSession } = held.elsewhere ? await import("./native-session-executor.js?another-server" as string) as typeof real : real;
+    const answer = held.until.then(() => cancelNativeSession(...input));
+    held.first = Promise.race([waits, answer.catch(() => undefined)]);
+    held.reached = true;
+    return answer;
   } };
+});
+vi.mock("./native-cancellation-delivery.js", async original => {
+  const real = await original<typeof import("./native-cancellation-delivery.js")>();
+  return { ...real, waitForNativeCancellation: (...input: Parameters<typeof real.waitForNativeCancellation>) => { const answer = real.waitForNativeCancellation(...input); held.waits(); return answer; } };
 });
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -65,7 +77,8 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
       await t.close();
     }
   }
-  afterEach(() => { letGo(); });
+  const own = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  afterEach(() => { letGo(); held.elsewhere = false; if (own === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK; else process.env.PAPERCLIP_CROSS_PROCESS_WORK = own; });
 
   /** The server's own background work, as index.ts registers it. */
   async function startServer() {
@@ -260,7 +273,9 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
 
   // The Stop is written on the run, and the server that prepares the run has not heard of it. The start is refused in that moment. The
   // claim of its executor stayed standing for about 40 seconds more, and the next message waited for it.
-  boxIt("answers the next message at once when the start was refused before the server heard of the Stop", () => onTask(async () => {
+  boxIt.each([["one server", false, false], ["servers that share their work", true, false], ["a press on another server", true, true]] as const)("answers the next message at once when the start was refused before the server heard of the Stop: %s", (_what, shared, elsewhere) => onTask(async () => {
+    if (shared) process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; else delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    held.elsewhere = elsewhere;
     const first = await firstTurn();
     const { run, draining, release } = await preparing("while the pack is sent");
     const thisRun = eq(nativeRunFinalizations.runId, run.id), claim = async () => (await t.db.select().from(nativeRunFinalizations).where(thisRun))[0]!;
@@ -279,7 +294,9 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
       expect(refused!.resultJson?.nativeCancellation, "the start is refused before the Stop is handed on").toBeUndefined();
       held.until = null;
       hear();
-      expect((await pressed).status).toBe(200);
+      const since = Date.now(), answer = await pressed;
+      expect.soft(answer.status, JSON.stringify(answer.body)).toBe(200);
+      expect.soft(Date.now() - since, "ms until the press was answered").toBeLessThan(10_000);
     } finally { held.until = null; hear(); }
     await draining;
     expect.soft((await claim()).leaseOwner).toBeNull();
