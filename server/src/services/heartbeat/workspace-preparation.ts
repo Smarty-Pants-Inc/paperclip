@@ -157,12 +157,14 @@ async function retrySandboxPolicy(db: Db, run: typeof heartbeatRuns.$inferSelect
     && !intent.initiatedBy && !wake.idempotencyKey?.startsWith("task-retry:budget-resume:")));
   const pin = parseObject(context.preTurnRetrySession);
   const tied = context.forceFreshSession !== true && context.requireSameSession !== true && pin.personRetry === true
-    && pin.receivingRunId === run.id && !pin.refused && text(pin.sessionId) !== null;
+    && pin.receivingRunId === run.id && !pin.refused && text(pin.sessionId) !== null && text(pin.lastRunId) !== null;
   const issueId = text(context.issueId);
-  const [saved] = tied || !issueId ? [] : await db.select({ sessionId: sql<string | null>`${agentTaskSessions.sessionParamsJson}->>'sessionId'` })
+  const [saved] = tied ? [{ sessionId: text(pin.sessionId), writerRunId: text(pin.lastRunId) }] : !issueId ? [] : await db
+    .select({ sessionId: sql<string | null>`${agentTaskSessions.sessionParamsJson}->>'sessionId'`, writerRunId: agentTaskSessions.lastRunId })
     .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
       eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId))).limit(1);
-  return { sourceRunId: previousRunId, tied, savedSessionId: tied ? text(pin.sessionId) : text(saved?.sessionId),
+  return { sourceRunId: previousRunId, tied,
+    saved: saved?.sessionId && saved.writerRunId ? { sessionId: saved.sessionId, writerRunId: saved.writerRunId } : null,
     mayGiveUpConversation: person && (context.forceFreshSession === true || tied) && !run.nativeSessionId };
 }
 

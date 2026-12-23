@@ -5,6 +5,7 @@ import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, he
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { nativeTurnEnded } from "./execution-blocker.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
@@ -47,9 +48,9 @@ export interface RetrySandboxPolicy {
   mayGiveUpConversation: boolean;
   /** It is tied to the old conversation. Then it gives it up only when that one is proven to be unusable. */
   tied: boolean;
-  /** The task's saved conversation. The new lease names it when it was given up, so that a next Retry, which can be tied
-   * to it again after a failed start, does not look for it there. */
-  savedSessionId: string | null;
+  /** The task's saved conversation and the run that wrote it last. The new lease names both when the conversation was
+   * left behind, so that a next Retry, which can be tied to it again after a failed start, does not look for it there. */
+  saved: { sessionId: string; writerRunId: string } | null;
 }
 
 /** `readable`: its backup is whole, holds the last turn of the sandbox's writer, and its key record opens.
@@ -269,15 +270,16 @@ export async function reusableSandboxReplacementPlan(input: {
     const deadline = warmSaveDeadline(lease);
     const destroyed = hasRemoteTerminationReceipt(lease) &&
       (lease.metadata?.remoteExecutionTermination as { state?: unknown }).state === "destroyed";
-    // A person's Retry waits for that save too. After it, the Retry starts a new conversation, whether or not this
-    // writer's result was committed: the files are safe, and the disk stays.
-    if (conversation === "given_up") return !deadline || input.providerConfirmedAbsent || destroyed || deadline.getTime() <= Date.now() ? "keep" : null;
+    // A person's Retry that starts a new conversation waits for that save too. After it, the writer's turn must have
+    // ended, but its result need not be committed: the files are safe, and the disk stays.
     return deadline && (input.providerConfirmedAbsent || destroyed || deadline.getTime() <= Date.now()) &&
-      input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
+      input.unretiredOwnerRunId && await (conversation === "given_up" ? nativeTurnEnded : committedNativeOwner)(
+        db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   }
   // The files are safe and the run starts a new conversation. A sandbox that may hold the only copy of the old one is
-  // kept, never destroyed.
-  if (conversation === "given_up") return "keep";
+  // kept, never destroyed. A writer that could not be retired there must have ended its turn first.
+  if (conversation === "given_up") return !input.unretiredOwnerRunId || (backup === "unavailable" && input.providerCannotStart === true)
+    || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   if (backup === "unavailable") {
     if (input.providerCannotStart === true) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the

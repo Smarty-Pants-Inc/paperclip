@@ -3811,11 +3811,12 @@ export function heartbeatService(
       if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
         const assignedRoot = preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null;
-        const left = await conversationLeftByRetry(db, run, acquired, pin, assignedRoot);
-        const reset = left ?? (await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
-          // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
-          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId,
-            assignedRoot));
+        // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
+        const failedStart = pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId;
+        // A last turn that was never saved comes first: the person has to be told that it is missing.
+        const unsaved = await replacedUnsavedWriter(db, acquired, agent.id, pin);
+        const left = unsaved ? null : await conversationLeftByRetry(db, run, acquired, pin, failedStart, assignedRoot);
+        const reset = unsaved ? "missing" : left ?? await retiredOpeningReset(db, run, acquired, pin, failedStart, assignedRoot);
         if (reset) {
           delete context.preTurnRetrySession;
           context.forceFreshSession = true;

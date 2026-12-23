@@ -2815,8 +2815,8 @@ function createSandboxEnvironmentDriver(
                   outcome: "created",
                 },
           // A given-up conversation does not follow the run: its backup is not this sandbox's.
-          ...(input.retry?.savedSessionId && (gaveUp || (!providerLease && conversation === "readable"))
-            ? { retryLeftNativeSession: { sessionId: input.retry.savedSessionId, readable: !gaveUp } }
+          ...(input.retry?.saved && (gaveUp || (!providerLease && conversation === "readable"))
+            ? { retryLeftNativeSession: { ...input.retry.saved, providerLeaseId: acquiredLease.providerLeaseId, readable: !gaveUp } }
             : providerLease && reusableLease?.metadata?.retryLeftNativeSession
               ? { retryLeftNativeSession: reusableLease.metadata.retryLeftNativeSession } : {}),
           ...(reusableLease?.metadata?.nativeHarnessBackup && !gaveUp
@@ -2851,9 +2851,9 @@ function createSandboxEnvironmentDriver(
               && input.heartbeatRunId
             ? async (tx, replacementLeaseId) => {
                 const mark = { db: tx, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId };
-                // Each spared one too, or the next message would destroy it.
+                // Each spared one too, or the next message would destroy it. A sandbox that this run goes on in gets no mark.
                 for (const lease of sparedLeases) if (!await keepReplacedReusableSandboxLease({ ...mark, lease })) return false;
-                if (!reusableLease || (replacementReason !== "resume_failed" && replacementPlan !== "keep")) return true;
+                if (providerLease || !reusableLease || (replacementReason !== "resume_failed" && replacementPlan !== "keep")) return true;
                 return (replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({ ...mark, lease: reusableLease });
               }
             : undefined,
