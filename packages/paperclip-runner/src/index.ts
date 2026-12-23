@@ -59,6 +59,7 @@ export {
   inspectDurablePrpCheckpointRunner,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnauthenticatedBootstrapCheckpoint,
+  inspectUnauthenticatedContinuationCheckpoint,
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
@@ -113,6 +114,8 @@ export * from "./drivers/runner-tool-bridge.js";
 export {
   createRunnerdCodexTransport,
   revertUnattachedRelaunchRotation,
+  isRunnerStageUploadFailure,
+  isRunnerIngressUploadFailure,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
   NativeEnvironmentProbeInterruptedError,
@@ -123,6 +126,7 @@ export {
   readRunnerdArtifactBinding,
   drainRetainedRunnerdMaintenanceOperations,
   coldAdmissionTimeoutMs,
+  releasedResumeAdmissionTimeoutMs,
   resolveSourceCodexHome,
   settleRetainedRunnerdSession,
   retainedRunnerdCleanupProofIsCurrent,
@@ -179,3 +183,7 @@ export {
   type NativeRunnerCheckpointErrorCode,
 } from "./control-plane/checkpoint-errors.js";
 export { materializeNativeRuntimeSkills, remoteSkillNameFormatter } from "./drivers/runtime-context-materializer.js";
+export {
+  REQUEST_HUMAN_INPUT_DECISION_VIEW_DESCRIPTION_SUFFIX,
+  withInteractiveDecisionViewRequestHumanInput,
+} from "./protocol-actions/request-human-input.js";

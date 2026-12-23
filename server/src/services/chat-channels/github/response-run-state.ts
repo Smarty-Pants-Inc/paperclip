@@ -5,7 +5,6 @@ import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.j
 import { continuesAutomaticallySql } from "../../continuation-cause.js";
 import { canonicalExecutionUuid } from "../../execution-identity.js";
 import type { DbOrTransaction } from "../runtime-types.js";
-import { pinned, rowsOfLists } from "../../prepared-pins.js";
 
 type WakeKey = string | ReturnType<typeof sql.placeholder>;
 
@@ -208,9 +207,10 @@ const columns: Array<[keyof Of, string]> = [["companyId", "company_id"], ["endpo
  * the literals. */
 async function readRunRows(db: Db, inputs: Array<GitHubResponseRunInput & { issueId: string }>) {
   const of = Object.fromEntries(columns.map(([key, name]) => [key, column(name)])) as Of;
-  return db.select({ ordinal: sql<number>`${pinned("github.response-run-state")} ${column("ordinal")}`.mapWith(Number), ...responseRunColumns,
+  return db.select({ ordinal: sql<number>`${column("ordinal")}`.mapWith(Number), ...responseRunColumns,
     wokeForRequest: wokeForRequest(of), requestRunId: finishedRequestRunId(of) })
-    .from(sql`${rowsOfLists("github_response_request", columns.map(([key, name]) => ({ name, type: "uuid" as const, values: inputs.map(input => input[key]) })))}
+    .from(sql`unnest(${sql.join(columns.map(([key]) => sql`${sql.param(inputs.map(input => input[key]))}::uuid[]`), sql`, `)})
+      with ordinality as ${request}(${sql.join([...columns.map(([, name]) => sql.identifier(name)), sql.identifier("ordinal")], sql`, `)})
       cross join lateral (select ${latestRunId(of)} as id) latest_request_run`)
     .innerJoin(heartbeatRuns, and(sql`${heartbeatRuns.id} = latest_request_run.id`,
       sql`${heartbeatRuns.companyId} = ${column("company_id")}`));
