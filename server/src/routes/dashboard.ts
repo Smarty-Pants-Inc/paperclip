@@ -1,6 +1,8 @@
 import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { dashboardService } from "../services/dashboard.js";
+// Fork: what is being worked on now.
+import { dashboardRunsNow } from "../services/dashboard-runs-now.js";
 import {
   DEFAULT_RECOVERY_RATE_THRESHOLD_PERCENT,
   MAX_WINDOW_WEEKS,
@@ -27,8 +29,9 @@ export function dashboardRoutes(db: Db) {
   router.get("/companies/:companyId/dashboard", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const summary = await svc.summary(companyId);
-    res.json(summary);
+    // Fork: `runs` is read beside the summary.
+    const [summary, runs] = await Promise.all([svc.summary(companyId), dashboardRunsNow(db, companyId)]);
+    res.json({ ...summary, runs });
   });
 
   router.get("/companies/:companyId/recovery-observability", async (req, res) => {

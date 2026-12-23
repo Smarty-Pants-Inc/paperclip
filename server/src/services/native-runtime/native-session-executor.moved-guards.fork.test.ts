@@ -201,6 +201,7 @@ type BackendFactoryOptions = {
 };
 
 type RunnerTransportOptions = {
+  deferRemoteSkills?: boolean;
   inheritControllerNetworkSettings?: boolean;
   authorityRunId?: string;
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
@@ -579,6 +580,7 @@ import {
   shouldRestoreNativeHarnessBackupIntoSandbox,
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
+  providerStateSaveMayPassLater,
   restoreRemoteSuspendedRunnerCheckpoint,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -868,7 +870,10 @@ describe("remote provider pack manifest", () => {
         providerStateUnsaved.mark.mockClear();
         providerStateUnsaved.clear.mockClear();
         if (provider === "opencode-new-durable-store-failed" || provider === "opencode-new-durable-publish-failed") {
-          await expect(driver.mock.calls.at(-1)![0].checkpoint!("settled")).rejects.toThrow();
+          const failure = await (async () => { await driver.mock.calls.at(-1)![0].checkpoint!("settled"); })().then(() => null, (error: unknown) => error);
+          expect(failure).toBeInstanceOf(Error);
+          // Only a save that never stored anything is repeated before the next turn starts.
+          expect(providerStateSaveMayPassLater(failure)).toBe(provider === "opencode-new-durable-store-failed");
           // Only a backup that was never stored makes the next run start fresh.
           if (provider === "opencode-new-durable-store-failed") {
             expect(providerStateUnsaved.mark).toHaveBeenCalledWith(preparedDb, remoteExecution.binding);
@@ -5079,7 +5084,7 @@ describe("runnerd provider runtime wiring", () => {
       // those files without trying to claim/restore the session a second time.
       const home = join(options.stateDirectory!, "codex-home");
       if (homeMode === "isolated") {
-        await prepareIsolatedCodexHome({ codexHome: home, context: runtimeContext });
+        await prepareIsolatedCodexHome({ codexHome: home, context: runtimeContext, deferSkills: options.deferRemoteSkills });
         await writeFile(join(home, "auth.json"), "fixture-current-credential");
         await writeFile(join(home, "config.toml"), "fixture-current-config");
       }

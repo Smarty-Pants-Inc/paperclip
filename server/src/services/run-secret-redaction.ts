@@ -422,17 +422,23 @@ export function createRunOutputSecretStore(db: Db) {
  * runIds null reads every run of the company that carries either key.
  */
 async function readBothRegistries(db: Db, companyId: string, runIds: readonly string[] | null) {
-  const context = heartbeatRuns.contextSnapshot;
-  const carries = sql`(jsonb_exists(${context}, 'paperclipSecretRedactions') or jsonb_exists(${context}, 'paperclipOutputSecretRedactions'))`;
+  // A saved context can hold megabytes, and PostgreSQL unpacks a stored value again for every use of its column.
+  // Unpack it once per run: joining an empty object returns the unpacked value itself, and OFFSET 0 keeps the planner
+  // from putting the column back in place of it. All reads below use that value.
+  // It stands in the FROM expression, so the statement stays a plain select, from and where; the id is then an expression.
+  const context = sql`unpacked.context`;
   const rows = await db.select({
-    id: heartbeatRuns.id,
+    id: sql<string>`${heartbeatRuns.id}`,
     registries: sql<Record<string, unknown>>`jsonb_build_object(
       'paperclipSecretRedactions', ${context} -> 'paperclipSecretRedactions',
       'paperclipOutputSecretRedactions', ${context} -> 'paperclipOutputSecretRedactions',
       'present', jsonb_build_array(jsonb_exists(${context}, 'paperclipSecretRedactions'),
         jsonb_exists(${context}, 'paperclipOutputSecretRedactions')))`,
-  }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), carries, runIds ? inArray(heartbeatRuns.id, [...runIds]) : undefined));
+  }).from(sql`${heartbeatRuns} cross join lateral (select ${heartbeatRuns.contextSnapshot} || '{}'::jsonb as context offset 0) unpacked`)
+    .where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`(jsonb_exists(${context}, 'paperclipSecretRedactions') or jsonb_exists(${context}, 'paperclipOutputSecretRedactions'))`,
+      // One array, so that every number of runs is the same statement.
+      runIds ? sql`${heartbeatRuns.id} = any(${sql.param([...runIds])}::uuid[])` : undefined));
   return rows.map((row) => {
     const registries = asRecord(row.registries) ?? {};
     const present = Array.isArray(registries.present) ? registries.present : [];
