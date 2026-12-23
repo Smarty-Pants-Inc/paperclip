@@ -2790,6 +2790,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
         environmentName: resolvedEnvironmentProviderUnavailable.environmentName,
         ...(environmentProviderUnavailable?.unavailableUntil ? { unavailableUntil: environmentProviderUnavailable.unavailableUntil } : {}) } } : {}),
+      // Fork: a refused resume that can pass by itself names its environment too, so that the wait for the provider covers it.
+      ...(setupFailureErrorCode === reusableSandboxResumeFailure?.code && reusableSandboxResumeFailure.passing
+        && outerErr instanceof EnvironmentRunError && outerErr.environmentId
+        ? { environmentProvider: { environmentId: outerErr.environmentId, environmentName: outerErr.environmentName ?? null } } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
