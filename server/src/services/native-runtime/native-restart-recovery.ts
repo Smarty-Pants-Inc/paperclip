@@ -261,7 +261,10 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
   const { runFellOpeningConversation } = await import("./fallen-start.fork.js");
-  if (!warmSessionOwnerClosed(owner) && !await runFellOpeningConversation(db, owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  // A start that fell names its crash in this very record. Nobody else is asked about.
+  const fell = async (run: { runId: string; companyId: string; failureDetail?: unknown }) =>
+    (run.failureDetail as { providerCrash?: unknown } | null | undefined)?.providerCrash != null && await runFellOpeningConversation(db, run);
+  if (!warmSessionOwnerClosed(owner) && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
   const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
@@ -287,7 +290,7 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
     const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
-    if (at && !await runFellOpeningConversation(db, run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+    if (at && !await fell(run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
   }
   return null;
 }
