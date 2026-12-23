@@ -6,7 +6,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { fellOpeningConversation } from "./fallen-start.fork.js";
+import { ENDING_ORDERS, fellOpeningConversation } from "./fallen-start.fork.js";
 import { sandboxRunRunnerGone } from "./sandbox-runner-port-holders.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -18,8 +18,6 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
 type Run = { db: Db; execution: NativeExecutionInput };
-/** The orders that end a Runner, in the order the controller gives them. */
-const ENDING = ["runner.drain", "runner.suspend"];
 /** Every state a Runner writes for itself. */
 const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
 
@@ -51,13 +49,13 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   if (seen < 1 || seen > sent || live.lastControllerCommandSeq !== seen) return null;
   for (const [index, command] of commands.entries()) {
     const receipt = receipts[command?.commandId], first = index === 0;
-    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" : !ENDING.includes(command.type))) return null;
+    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" : !ENDING_ORDERS.includes(command.type))) return null;
     if (!receipt ? index < seen : receipt.commandId !== command.commandId || receipt.commandType !== command.type ||
         receipt.controllerSeq !== index + 1 || (first && receipt.status !== "failed")) return null;
   }
   const ended = live.lifecycle === "suspended" && sent === 3 && seen === 3 && live.outbox.length === 0 &&
     live.pendingTerminalDelivery == null && live.pendingProviderCleanup == null && commands.every((command, index) =>
-      command.type === ["run.attach", ...ENDING][index] && command.status === (index ? "completed" : "failed") &&
+      command.type === ["run.attach", ...ENDING_ORDERS][index] && command.status === (index ? "completed" : "failed") &&
       receipts[command.commandId]!.status === command.status);
   if (ended) return identity;
   // Cut off while it ended: what it could not deliver or finish may only belong to those orders, never to a turn.
