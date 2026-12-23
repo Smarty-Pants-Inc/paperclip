@@ -1,5 +1,5 @@
 import { observeCodexUsage, codexRunUsage } from "./codex-usage-baseline.js";
-import { codexRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged } from "../provider-rate-limits.js";
+import { codexRateLimitObservedWindowIds, codexRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged } from "../provider-rate-limits.js";
 import { classifyCodexNotification } from "./codex-notification-identity.js";
 import { paperclipWorkspaceFileReferencesFromText } from "../../live/workspace-file-reference.js";
 import { canonicalProviderEventsFromCodex, isCanonicalProviderEventType } from "../../provider-events.js";
@@ -198,16 +198,27 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
     }
     if (notification.method === "account/rateLimits/updated") {
       // Account-scoped: it names no thread or turn, so it bypasses thread binding.
-      const next = codexRateLimitSnapshot(record(notification.params), state.rateLimits, state.now().toISOString());
-      if (next && rateLimitSnapshotChanged(state.rateLimits, next)) {
+      const params = record(notification.params);
+      const observedAt = state.now().toISOString();
+      const next = codexRateLimitSnapshot(params, state.rateLimits, observedAt);
+      if (!next) return;
+      const observedWindowIds = codexRateLimitObservedWindowIds(params);
+      const windowObservedAt: Record<string, string> = { ...state.rateLimitWindowObservedAt };
+      for (const id of observedWindowIds) windowObservedAt[id] = observedAt;
+      const noticeWindowObservedAt: Record<string, string> = {};
+      for (const window of next.windows) {
+        noticeWindowObservedAt[window.id] = windowObservedAt[window.id] ?? next.observedAt;
+      }
+      state.rateLimitWindowObservedAt = noticeWindowObservedAt;
+      if (rateLimitSnapshotChanged(state.rateLimits, next)) {
         const itemId = `codex-rate-limits:${++state.rateLimitNoticeSequence}`;
-        const notice = rateLimitNoticeEvent(next, itemId);
+        const notice = rateLimitNoticeEvent(next, itemId, noticeWindowObservedAt);
         state.emit(notice.eventType, notice.payload, {
           ...(state.activeTurnId ? { turnId: state.activeTurnId } : {}),
           itemId,
         });
       }
-      if (next) state.rateLimits = next;
+      state.rateLimits = next;
       return;
     }
     if (!isSupportedCodexNotificationMethod(notification.method)) return;

@@ -5,6 +5,8 @@
 //! `src/drivers/provider-rate-limits.ts` and `@paperclipai/shared`
 //! `provider-rate-limits.ts` (schema `paperclip.provider.rate_limits.v1`).
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value};
 
 use crate::durable::EventPriority;
@@ -151,6 +153,28 @@ fn merge(previous: Option<&Value>, mut next: Value) -> Value {
     next
 }
 
+/// Window ids present in this Codex update, before it is merged with cached windows.
+pub fn codex_rate_limit_observed_window_ids(params: &Value) -> Vec<String> {
+    let Some(snapshot) = params.get("rateLimits").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let limit_id = bounded(snapshot.get("limitId"), 160);
+    let limit_name = bounded(snapshot.get("limitName"), 160);
+    ["primary", "secondary"]
+        .into_iter()
+        .filter(|slot| {
+            snapshot
+                .get(*slot)
+                .and_then(|raw| codex_window(limit_id.as_deref(), limit_name.as_deref(), slot, raw))
+                .is_some()
+        })
+        .map(|slot| {
+            let scoped = limit_id.as_deref().filter(|id| *id != "codex");
+            format!("{}.{}", scoped.unwrap_or("codex"), slot)
+        })
+        .collect()
+}
+
 /// Normalize Codex `account/rateLimits/updated`, merged into the previous snapshot.
 pub fn codex_rate_limit_snapshot(
     params: &Value,
@@ -227,6 +251,32 @@ pub fn codex_rate_limit_snapshot(
         });
     }
     Some(merged)
+}
+
+/// Track each window's actual observation time across sparse Codex updates.
+/// Windows retained from an older snapshot keep their prior time; a window
+/// with no known time (an old checkpoint written before this field existed) is
+/// omitted instead of being stamped with the current snapshot time.
+pub fn codex_rate_limit_window_observed_at(
+    previous: &BTreeMap<String, String>,
+    params: &Value,
+    next: &Value,
+    observed_at: &str,
+) -> BTreeMap<String, String> {
+    let mut tracked = previous.clone();
+    for id in codex_rate_limit_observed_window_ids(params) {
+        tracked.insert(id, observed_at.to_owned());
+    }
+    let mut observed = BTreeMap::new();
+    for window in next["windows"].as_array().into_iter().flatten() {
+        let Some(id) = window["id"].as_str() else {
+            continue;
+        };
+        if let Some(at) = tracked.get(id).filter(|at| iso_epoch(at).is_some()) {
+            observed.insert(id.to_owned(), at.clone());
+        }
+    }
+    observed
 }
 
 /// Normalize Claude's sanitized `_claude/rateLimit` (SDK rate_limit_info).
@@ -330,6 +380,16 @@ fn summary(snapshot: &Value) -> String {
 
 /// The notice event carrying `snapshot` as one JSON detail (kept whole under the cap).
 pub fn rate_limit_notice(snapshot: &Value, notice_id: &str) -> NormalizedProviderEvent {
+    rate_limit_notice_with_window_observed_at(snapshot, notice_id, None)
+}
+
+/// The notice event carrying `snapshot` and, when known, each window's actual
+/// observation time in the same optional detail the TypeScript producer emits.
+pub fn rate_limit_notice_with_window_observed_at(
+    snapshot: &Value,
+    notice_id: &str,
+    window_observed_at: Option<&BTreeMap<String, String>>,
+) -> NormalizedProviderEvent {
     let mut bounded_snapshot = snapshot.clone();
     let mut serialized = bounded_snapshot.to_string();
     while serialized.chars().count() > MAX_DETAIL_CHARS {
@@ -341,6 +401,40 @@ pub fn rate_limit_notice(snapshot: &Value, notice_id: &str) -> NormalizedProvide
         };
         windows.pop();
         serialized = bounded_snapshot.to_string();
+    }
+    let mut details = vec![json!({"name": "rateLimits", "value": serialized})];
+    if let Some(window_observed_at) = window_observed_at {
+        let mut marker_windows = Map::new();
+        for window in bounded_snapshot["windows"].as_array().into_iter().flatten() {
+            let Some(id) = window["id"].as_str() else {
+                continue;
+            };
+            if let Some(at) = window_observed_at
+                .get(id)
+                .filter(|at| iso_epoch(at).is_some())
+            {
+                marker_windows.insert(id.to_owned(), Value::String(at.clone()));
+            }
+        }
+        let mut marker = json!({
+            "provider": bounded_snapshot["provider"],
+            "windows": Value::Object(marker_windows),
+        });
+        let mut marker_serialized = marker.to_string();
+        while marker_serialized.chars().count() > MAX_DETAIL_CHARS {
+            let Some(windows) = marker["windows"].as_object_mut() else {
+                break;
+            };
+            let Some(last_key) = windows.keys().next_back().cloned() else {
+                break;
+            };
+            windows.remove(&last_key);
+            marker_serialized = marker.to_string();
+        }
+        // Keep the marker even when the known observed set is empty: absence
+        // means a legacy unmarked producer, while an empty window map tells the
+        // control plane that every carried window is cached, not newly observed.
+        details.push(json!({"name": "rateLimitsObservedAt", "value": marker_serialized}));
     }
     let mut payload = Map::new();
     payload.insert("schema".into(), json!("paperclip.provider.notice.v1"));
@@ -361,10 +455,7 @@ pub fn rate_limit_notice(snapshot: &Value, notice_id: &str) -> NormalizedProvide
         "summary".into(),
         json!(summary(snapshot).chars().take(4_000).collect::<String>()),
     );
-    payload.insert(
-        "details".into(),
-        json!([{"name": "rateLimits", "value": serialized}]),
-    );
+    payload.insert("details".into(), Value::Array(details));
     NormalizedProviderEvent {
         event_type: "provider.notice.recorded".to_owned(),
         priority: EventPriority::P1,
