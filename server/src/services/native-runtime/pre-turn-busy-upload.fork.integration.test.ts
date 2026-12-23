@@ -490,7 +490,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(t.boxes.has(box!)).toBe(true);
       // A start that is proven unused leaves the box as it was: the same one goes on. A Retry that waited for a real save goes on in the
       // same conversation too, but that save's box stays put away, as it did when such a Retry began anew: a second box is right there.
-      expect(t.boxes.size).toBe(shape.startsWith("sign-in") && !racing && completed.nativeSessionId === first.nativeSessionId ? 1 : 2);
+      // Whether that save had really begun when Retry was pressed is a race: without it the first box goes on.
+      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId;
+      expect(sameBox && racing ? [1, 2] : [sameBox ? 1 : 2]).toContain(t.boxes.size);
     }
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
