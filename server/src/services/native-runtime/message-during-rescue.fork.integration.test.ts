@@ -102,6 +102,15 @@ describeEmbeddedPostgres("a message while the answered turn's files are being re
     return [...lines, `opens=${JSON.stringify(await t.opens())}`, `turns=${JSON.stringify((await t.turns()).map(turn => turn.before))}`].join("\n");
   }
 
+  /** The words got one finished answer, and nothing is done again in the ten seconds after it. */
+  async function expectAnsweredOnce(words: string) {
+    const before = { runs: (await t.runs()).length, turns: (await t.turns()).length };
+    expect((await t.runs()).at(-1)!.status, await report()).toBe("succeeded");
+    await new Promise(resolve => setTimeout(resolve, 10_000));
+    expect({ runs: (await t.runs()).length, turns: (await t.turns()).length }, `nothing starts after the answer\n${await report()}`).toEqual(before);
+    expect(await t.heard(words)).toBe(1);
+  }
+
   /** Same folder, same conversation with all of its turns, nothing given up, and the person heard once. */
   async function expectKept(first: typeof heartbeatRuns.$inferSelect, words: string, atLeast: number) {
     const seen = await report(), last = (await t.runs()).at(-1)!, [opened] = await t.opens();
@@ -114,7 +123,7 @@ describeEmbeddedPostgres("a message while the answered turn's files are being re
     expect.soft(turns.length, seen).toBeGreaterThanOrEqual(atLeast);
     expect.soft(turns.map(turn => turn.before), "each turn knew every turn before it").toEqual(turns.map((_turn, index) => index));
     expect.soft(await t.heard("Check April too."), "the stopped message is not repeated").toBeLessThanOrEqual(1);
-    expect(await t.heard(words)).toBe(1);
+    await expectAnsweredOnce(words);
   }
 
   /** An answered turn whose files nobody can fetch, until so many seconds after the server itself gave the save up. */
@@ -178,7 +187,7 @@ describeEmbeddedPostgres("a message while the answered turn's files are being re
     const waited = await answered("Only April, please.", 480_000);
     await draining;
     await tell("box lost", waited);
-    expect(await t.heard("Only April, please.")).toBe(1);
+    await expectAnsweredOnce("Only April, please.");
     expect(await t.turns(), "the answered turn is not done again").toHaveLength(3);
   }), 900_000);
 });
