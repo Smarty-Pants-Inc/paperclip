@@ -2421,7 +2421,8 @@ function StandardConnectionSetupFlow({
         ? "all_agents"
         : { agentIds: Array.from(installAgentIds) };
       const preservingSavedAccess = Boolean(
-        connected.connection.config?.mcpPreserveAccess === true
+        connected.keepsSavedAccess
+        || connected.connection.config?.mcpPreserveAccess === true
         || (
           editAuthRequested
           && reconnectConnection
@@ -2434,6 +2435,7 @@ function StandardConnectionSetupFlow({
         askFirstCatalogEntryIds: askFirstIds,
         access: selection,
         ...(requestedAgentId || preservingSavedAccess ? { preserveExistingAccess: true } : {}),
+        ...(connected.keepsSavedAccess ? { keepSavedAccess: true } : {}),
       });
       if (!preservingSavedAccess) {
         await applyAccessInstalls(connected.connectionId);

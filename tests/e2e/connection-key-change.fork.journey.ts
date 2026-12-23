@@ -59,7 +59,12 @@ async function connected(request: APIRequestContext, app: Awaited<ReturnType<typ
     const text = await answer.text();
     return { answered: answer.ok() && text.includes("two kites"), key: app.calls.at(-1) ?? null };
   };
-  return { company, connectionId: setup.connectionId as string, connection, stored, agentCalls };
+  /** What the Permissions page sends when a person turns every action of the app off. */
+  const turnOff = async () => json(await request.post(`${apps}/${setup.connectionId}/finish`, { data: { access: "all_agents", enabledCatalogEntryIds: [] } }));
+  /** How many of the app's actions are saved as on, read as the Permissions page reads it. */
+  const actionsOn = async () => (await json(await request.get(`/api/tool-connections/${setup.connectionId}/profile-configuration`)) as { profiles: Array<{ entries: unknown[] }> })
+    .profiles.flatMap(profile => profile.entries).length;
+  return { company, connectionId: setup.connectionId as string, connection, stored, agentCalls, turnOff, actionsOn };
 }
 
 async function enterKey(page: Page, prefix: string, connectionId: string, key: string) {
@@ -110,5 +115,28 @@ test("a new key replaces the old one, and an agent does not wait while the app t
     record("after the app accepted it", after);
     await page.screenshot({ path: test.info().outputPath("new-key.png") });
     expect(after).toEqual({ status: "active", enabled: true, versions: [2], agent: { answered: true, key: "new" } });
+  } finally { await app.close(); }
+});
+
+test("what a person turned off in another tab stays off when the setup ends after a new key", async ({ page, request }) => {
+  const app = await kites();
+  try {
+    const f = await connected(request, app);
+    expect(await f.actionsOn()).toBe(1);
+    // The setup's last step is on its way; just before it arrives, the other tab saves "off".
+    let lastStep: unknown;
+    await page.route(url => url.pathname.endsWith(`/tools/apps/${f.connectionId}/finish`), async route => {
+      await f.turnOff();
+      lastStep = route.request().postDataJSON();
+      await route.continue();
+    });
+    await enterKey(page, f.company.issuePrefix, f.connectionId, app.keys.new);
+    await expect.poll(() => lastStep, { message: "the setup's last step was sent", timeout: 30_000 }).toBeTruthy();
+    await expect(page.getByRole("button", { name: /Check link|Checking/ })).toHaveCount(0, { timeout: 30_000 });
+    await page.waitForTimeout(1_000);
+    const { status, enabled } = await f.connection();
+    const seen = { status, enabled, versions: await f.stored(), actionsOn: await f.actionsOn() };
+    record("turned off meanwhile", seen);
+    expect(seen).toEqual({ status: "active", enabled: true, versions: [2], actionsOn: 0 });
   } finally { await app.close(); }
 });

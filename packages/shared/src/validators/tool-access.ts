@@ -575,6 +575,8 @@ export const finishToolAppSchema = z.object({
   agentInstructions: connectionAgentInstructionsSchema.nullable().optional(),
   /** Task setup adds access while preserving existing assignments and action policies. */
   preserveExistingAccess: z.boolean().optional(),
+  /** Fork: the setup only changed the key of an app in use. Everything saved about its access stays, whatever else is sent. */
+  keepSavedAccess: z.boolean().optional(),
   enabledCatalogEntryIds: z.array(z.string().guid()).max(500).default([]),
   askFirstCatalogEntryIds: z.array(z.string().guid()).max(500).default([]),
   reviewedCatalogEntryIds: z.array(z.string().guid()).max(500).optional(),

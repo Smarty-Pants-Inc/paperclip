@@ -158,6 +158,7 @@ import {
 import { secretService } from "./secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
 import { findSecretConsumers } from "./connection-secret-consumers.js";
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -2848,11 +2849,12 @@ export function toolAccessService(
     );
     // The same app, address, kind of sign-in and owner, with a new value for each stored key: only the key changes. It becomes the next
     // version of the stored one. A dedicated agent's key is set up anew below, because a new setup may choose another agent. So is a
-    // connection with a secret address: a new address is not tried by asking at the stored one.
+    // connection with a secret address: a new address is not tried by asking at the stored one. And so is a paused app.
+    const inUse = requestedResumeConnection?.status === "active" && requestedResumeConnection.enabled;
     const storedKeyPaths = (requestedResumeConnection?.credentialRefs ?? []).map(credentialRefConfigPath);
     const suppliedKeyPaths = Object.keys(credentialValues).filter((path) => credentialValues[path]!.trim());
     if (
-      requestedResumeConnection && requestedResumeConnection.status !== "archived" && !galleryEntry && !remoteUrlCredential?.secretUrl &&
+      requestedResumeConnection && (inUse || requestedResumeConnection.status === "draft") && !galleryEntry && !remoteUrlCredential?.secretUrl &&
       requestedResumeConnection.credentialSource === "paperclip_vault" &&
       requestedResumeConnection.authKind === "api_key" && genericAuthKind === "api_key" &&
       requestedGrantKind !== "agent" && previousGrantKind === requestedGrantKind &&
@@ -2866,8 +2868,8 @@ export function toolAccessService(
       const accessBefore = await accessOf(db, connection);
       await assertAppAcceptsCredentials(connection, credentialValues, actor);
       const updated = await replaceStoredCredentials(connection, companyId, { credentialValues }, actor, {
-        // Finishing the setup keeps the access that was saved for this app.
-        preserveAccess: retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions, setup: { accessBefore },
+        // Finishing a setup that was left keeps the access that was saved for the app. An app in use gets no such mark: see keepsSavedAccess.
+        preserveAccess: !inUse && retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions, setup: { accessBefore },
       });
       forgetMcpHttpSessions(updated.id);
       emitConnectionUpdated(updated, connection, "gallery");
@@ -2879,6 +2881,7 @@ export function toolAccessService(
       return {
         connectionId: updated.id, application: toApplication(application), connection: refresh.connection, catalog: refresh.catalog,
         actions: groupedActions(refresh.catalog), suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] },
+        ...(inUse ? { keepsSavedAccess: true } : {}),
       };
     }
     // A dedicated agent's API key lives on its grant, not on the connection.
@@ -3852,13 +3855,22 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
+    const savedAccess = async (saved: typeof toolProfiles.$inferSelect, current: typeof toolConnections.$inferSelect) => {
+      const details = await profileDetails(saved.id, companyId);
+      const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
+      return { connection: toConnection(current), profile: toProfile(saved), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+    };
+    // Fork: the setup has only changed the key of an app in use. What is saved about the app stays, also what was saved meanwhile.
+    if (input.keepSavedAccess) {
+      const [saved] = await db.select().from(toolProfiles).where(and(
+        eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
+      )).limit(1);
+      if (saved) return savedAccess(saved, connection);
+    }
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
       && connection.transport === "mcp_remote"
-      && !connection.config.sourceTemplateKey
-      // Fork: after a key change the app stays in use, so its Permissions page can come here too when the setup was left before its
-      // last step. The setup says that saved access is to be kept. Without that, this is a person's new choice.
-      && (connection.status !== "active" || connection.authKind !== "api_key" || input.preserveExistingAccess === true);
+      && !connection.config.sourceTemplateKey;
     if (
       connection.config.mcpPreserveAccess === true
       && (
@@ -3884,9 +3896,7 @@ export function toolAccessService(
           await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
           return row;
         });
-        const details = await profileDetails(profile.id, companyId);
-        const policies = (await db.select().from(toolPolicies).where(eq(toolPolicies.companyId, companyId))).filter((policy) => asRecord(policy.config).connectionId === connection.id);
-        return { connection: toConnection(updated), profile: toProfile(profile), profileEntries: details.entries, profileBindings: details.bindings, policies: policies.map(toPolicy) };
+        return savedAccess(profile, updated!);
       }
     }
     const enabledIds = [
@@ -4387,12 +4397,26 @@ export function toolAccessService(
     return { ...health, connection: refresh.connection };
   }
 
-  /** Which of these stored keys anything but this connection uses. They stay locked, so that nothing takes one up meanwhile. */
+  /**
+   * Which of these stored keys anything but this app uses. They stay locked, so that nothing takes one up meanwhile; whoever is just
+   * doing so holds a share of the row, and is waited for. An app has room for one key in each place: while another installation of
+   * it uses the same one, it can be neither changed for one of them nor given a second one.
+   */
   async function secretsUsedElsewhere(tx: ToolAccessMutationDb, connection: typeof toolConnections.$inferSelect, refs: { secretId: string }[]) {
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
-    if (secretIds.length) await tx.select({ id: companySecrets.id }).from(companySecrets)
+    if (!secretIds.length) return new Set<string>();
+    await tx.select({ id: companySecrets.id }).from(companySecrets)
       .where(and(eq(companySecrets.companyId, connection.companyId), inArray(companySecrets.id, secretIds)))
-      .orderBy(companySecrets.id).for("no key update");
+      .orderBy(companySecrets.id).for("update");
+    const others = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
+      eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, false), ne(connectionGrants.status, "revoked"),
+    ));
+    if (others.some((grant) => grant.refs.some((ref) => secretIds.includes(ref.secretId)))) {
+      throw conflict("Another installation of this app uses the same key, so nothing was changed. Remove that installation, or add it as an app of its own, and try again.", {
+        code: "connection_key_shared_by_installation", connectionId: connection.id,
+      });
+    }
     return findSecretConsumers(tx as unknown as Db, {
       companyId: connection.companyId, connectionId: connection.id, secretIds, removingConnection: true, liveOnly: true,
     });
@@ -4496,7 +4520,8 @@ export function toolAccessService(
       ...(connection.credentialRefs ?? []),
     ];
 
-    const updated = await db.transaction(async (tx) => {
+    // The lock under which every change to the company's keys is made comes first, as it does everywhere else.
+    const updated = await withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
       await tx.select({ id: connectionGrants.id }).from(connectionGrants)
         .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connection.id)))
         .orderBy(connectionGrants.id).for("update");
@@ -4619,7 +4644,7 @@ export function toolAccessService(
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
-    });
+    }));
     return updated;
   }
 

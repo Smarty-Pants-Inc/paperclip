@@ -1,14 +1,16 @@
+import { AsyncResource } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  companies, companyMemberships, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections,
+  companies, companyMemberships, companySecretBindings, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { secretRoutes } from "../routes/secrets.js";
@@ -18,6 +20,9 @@ const original = randomUUID();
 const replacement = randomUUID();
 const second = randomUUID();
 const names: Record<string, string> = { [original]: "original", [replacement]: "replacement", [second]: "second" };
+/** Run something as if it had not been started from here. */
+const outer = new AsyncResource("outside");
+const outside = <T>(run: () => T): T => outer.runInAsyncScope(run);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const field = "credentials.authorization";
 const header = "headers.X-Kite-Key";
@@ -102,7 +107,7 @@ describe("Change sign-in method on a connected custom app", () => {
     const { body } = await request(board).post(`${path}/connect`)
       .send({ ...input, link: options.address ?? link, credentialValues: { [keyPath]: original } }).expect(201);
     const id: string = body.connectionId;
-    const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id), more: { preserveExistingAccess?: true } = {}) =>
+    const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id), more: { preserveExistingAccess?: true; keepSavedAccess?: true } = {}) =>
       request(board).post(`${path}/${id}/finish`).send({ access: "all_agents", enabledCatalogEntryIds: enabled, ...more }).expect(200);
     await finish();
     const change = (value: string, more: Record<string, string> = {}) => request(board).post(`${path}/connect`)
@@ -310,14 +315,18 @@ describe("Change sign-in method on a connected custom app", () => {
     await request(board).post(`${url}/health-check`).expect(200);
   });
 
+  /** What the setup page sends as its last step after a key change: every action on, and that saved access is to be kept. */
+  const lastStep = { preserveExistingAccess: true, keepSavedAccess: true } as const;
+
   it("keeps the access that was saved for the app when the change is finished", async () => {
     const { change, finish, row } = await connect();
+    await finish([]);
     const result = await change(replacement).expect(201);
     expect(result.body.catalog).toHaveLength(1);
-    expect(result.body.connection).toMatchObject({ status: "active", enabled: true, config: { mcpPreserveAccess: true } });
-    // The setup page may send its own defaults here, and says that saved access is to be kept; what was saved wins.
-    const finished = await finish([], { preserveExistingAccess: true });
-    expect(finished.body.profileEntries).toHaveLength(1);
+    expect(result.body).toMatchObject({ keepsSavedAccess: true, connection: { status: "active", enabled: true } });
+    // The setup page sends its own defaults here; what was saved wins.
+    const finished = await finish(undefined, lastStep);
+    expect(finished.body.profileEntries, "actions allowed that were off before").toEqual([]);
     expect((await row()).config).not.toHaveProperty("mcpPreserveAccess");
   });
 
@@ -330,6 +339,64 @@ describe("Change sign-in method on a connected custom app", () => {
     expect((await row()).config).not.toHaveProperty("mcpPreserveAccess");
     expect(await row()).toMatchObject({ status: "active", enabled: true });
     await check("replacement");
+  });
+
+  it("leaves permissions alone that were changed, and an app that was paused, before the setup's last step arrived", async () => {
+    const { id, change, finish, row } = await connect();
+    await change(replacement).expect(201);
+    await finish([]); // The Permissions page, in another tab.
+    await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, id));
+    const finished = await finish(undefined, lastStep);
+    expect(finished.body.profileEntries, "actions the setup's last step turned on again").toEqual([]);
+    expect(await row()).toMatchObject({ enabled: false });
+  });
+
+  it("changes nothing, and says why, while another installation of the app uses the same stored key", async () => {
+    const { url, change, check, row, secret, versions } = await connect();
+    const before = await row();
+    await request(board).post(`${url}/grants/installations`)
+      .send({ providerTenant: { name: "Second workspace" }, credentialSecretRefs: before.credentialSecretRefs }).expect(201);
+    const answer = await change(replacement);
+    expect.soft({ status: answer.status, code: answer.body.details?.code }).toEqual({ status: 409, code: "connection_key_shared_by_installation" });
+    expect(await versions()).toEqual([{ id: secret.id, version: 1, value: "original", status: "current" }]);
+    expect(await row()).toMatchObject({ ...before, healthStatus: expect.anything() });
+    await check("original");
+  });
+
+  it("sees a project that is just taking up the same stored key", async () => {
+    const { companyId, change, check, secret, versions } = await connect();
+    let commit!: () => void;
+    const mayCommit = new Promise<void>((resolve) => { commit = resolve; });
+    let written!: () => void;
+    const isWritten = new Promise<void>((resolve) => { written = resolve; });
+    const binding = db.transaction(async (tx) => {
+      await tx.insert(companySecretBindings).values({ companyId, secretId: secret.id, targetType: "project", targetId: randomUUID(), configPath: "env.KITE_KEY" });
+      written();
+      await mayCommit;
+    });
+    await isWritten;
+    const changing = change(replacement).then((response) => response);
+    await new Promise((resolve) => setTimeout(resolve, 1_500)); // The change has asked the app by now, and waits for the project.
+    commit();
+    await binding;
+    expect((await changing).status).toBe(201);
+    await check("replacement");
+    expect((await versions()).filter((version) => version.id === secret.id), "the key the project uses").toEqual([{ id: secret.id, version: 1, value: "original", status: "current" }]);
+  });
+
+  it("does not hold the stored key while it waits for other changes to the company's keys", async () => {
+    const { companyId, change, expectRotated } = await connect();
+    let changing: Promise<{ status: number }> | undefined;
+    await withAccountHomeSecretMutationLock(undefined, companyId, async () => { // As the Secrets page holds it while it changes a key.
+      received.length = 0;
+      // Not awaited in here: it must not count as part of this lock's holder.
+      changing = outside(() => change(replacement).then((response) => response));
+      await vi.waitFor(() => expect(received).toContain("replacement"), { timeout: 10_000 });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await db.transaction((tx) => tx.select().from(companySecrets).where(eq(companySecrets.companyId, companyId)).for("update", { noWait: true }));
+    });
+    expect((await changing!).status).toBe(201);
+    await expectRotated();
   });
 
   it("leaves another app's key alone when both used the same stored one", async () => {
