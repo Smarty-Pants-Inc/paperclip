@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, budgetPolicies, companies, createDb, type Db } from "@paperclipai/db";
 import { budgetService } from "../services/budgets.js";
@@ -49,6 +49,20 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(begun(), "none of them began again").toBe(agentIds.length);
   }, 60_000);
 
+  it("lets the last of three changes of one limit stand", async () => {
+    const { companyId, agentIds } = await company(1), { budgets, begun } = counted();
+    const [agentId] = agentIds, amounts = [100, 300, 200];
+    const saved = await Promise.all(amounts.map(amount => budgets.upsertPolicy(companyId, { scopeType: "agent", scopeId: agentId!, amount }, null)));
+    // Each answer tells its own change, and none of them began again.
+    expect(saved.map(policy => policy.amount)).toEqual(amounts);
+    expect(begun()).toBe(amounts.length);
+    const policies = await db.select({ amount: budgetPolicies.amount }).from(budgetPolicies)
+      .where(and(eq(budgetPolicies.companyId, companyId), eq(budgetPolicies.scopeId, agentId!)));
+    expect(policies).toEqual([{ amount: 200 }]);
+    const [agent] = await db.select({ amount: agents.budgetMonthlyCents }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId!)));
+    expect(agent).toEqual({ amount: 200 });
+  }, 60_000);
+
   it("goes on after a refused change", async () => {
     const { companyId, agentIds } = await company(2), { budgets } = counted();
     const results = await Promise.allSettled([
@@ -65,9 +79,9 @@ const support = await getEmbeddedPostgresTestSupport();
       await tx.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, slow.companyId)).for("update");
       waiting = budgets.upsertPolicy(slow.companyId, { scopeType: "agent", scopeId: slow.agentIds[0]!, amount: 5 }, null);
       await budgets.upsertPolicy(other.companyId, { scopeType: "agent", scopeId: other.agentIds[0]!, amount: 5 }, null);
-      expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, slow.agentIds[0]!))).toEqual([]);
+      expect(await db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, slow.companyId), eq(budgetPolicies.scopeId, slow.agentIds[0]!)))).toEqual([]);
     });
     await waiting;
-    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, slow.agentIds[0]!))).toHaveLength(1);
+    expect(await db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, slow.companyId), eq(budgetPolicies.scopeId, slow.agentIds[0]!)))).toHaveLength(1);
   }, 60_000);
 });
