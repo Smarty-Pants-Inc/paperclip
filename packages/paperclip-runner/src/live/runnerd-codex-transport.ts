@@ -8623,7 +8623,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
         : null;
     if (recoveryProbeCommandId !== null) {
-      core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", {}, recoveryProbeCommandId);
+      // Fork: on a relaunched Runner this barrier reopens the conversation, so it carries the same wait as run.attach.
+      core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", (provider === "codex" || provider === "pi_rpc")
+        && !sourceAttachmentTarget && !this.options.adoptExistingRunner ? { providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS } : {}, recoveryProbeCommandId);
       this.#openingCommandId = recoveryProbeCommandId;
     }
     // A controller retry can open the exact authority after run.attach has
@@ -9014,7 +9016,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     // Fork: a cold Codex reopens its conversation inside run.attach, and the Runner itself waits 30 s for each answer. The
-    // plain 30 s wait ended first, so the Runner's own report never came. Only the command that reopens gets the longer wait.
+    // plain 30 s wait ended first, so the Runner's own report never came. Only the command that reopens gets the longer wait:
+    // the attachment, or the barrier of a relaunched Runner that has none.
     // A controller that adopts a Runner in the middle of such an attachment waits as long as that command promised.
     const promisedWait = runAttachment?.status === "pending" && this.#sourceAttachmentDeadline === null
       && typeof core.getCommand(runAttachment.commandId)?.payload.providerStartWaitMs === "number";
@@ -9083,7 +9086,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (recoveryProbeCommandId !== null) {
       await measureResumeStep("runner.resume.recovery_probe", async () => {
-        await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId!, admissionDeadline, true);
+        await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId!, attachDeadline, true);
         if (this.#checkpointProviderIdentityExpectation !== null) {
           // A replacement runner can restore the exact provider while its fresh
           // session.resumed event is compacted or delayed behind the completed
