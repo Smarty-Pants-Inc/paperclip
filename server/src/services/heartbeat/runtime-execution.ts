@@ -118,13 +118,15 @@ import type { workspaceOperationService } from "../workspace-operations.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
+import { earlierSecretValues } from "./earlier-secret-values.fork.js";
+import { otherConfiguredEnvironmentDigest } from "../native-runtime/other-configured-environment.fork.js";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import type { NativeExecutionInput, NativeSessionBackend } from "../../vendor/paperclip-runner/index.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
-import { providerPackPathForEnvironment } from "../native-runtime/provider-pack-path.js";
+import { providerPackPathForEnvironment, runnerBinaryPathForEnvironment } from "../native-runtime/provider-pack-path.js";
 import { runOutputWithheld, WITHHELD_RUN_OUTPUT } from "./run-output.js";
 import { readPluginRunnerCodexAuthFile } from "../native-runtime/plugin-runner-credentials.js";
 
@@ -172,12 +174,16 @@ export interface HeartbeatRuntimeExecutionInput {
     issueId: string | null;
     taskKey: string | null;
   };
-  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
+  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff" | "registeredTaskValues"> & {
+    /** Fork: this run's settings differ from those the kept conversation's last run had: no running process is taken over. */
+    settingsChanged?: boolean;
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
     allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
+    piLegacyMcpDigest?: string;
     /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
     allowPiInstructionChange?: boolean;
     allowPiSkillVersionChange?: boolean;
+    allowPiSettingsChange?: boolean;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -751,6 +757,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         throw new Error("session_goal_control_payload_invalid");
       }
       const outputSecretStore = createRunOutputSecretStore(db);
+      // Fork: the conversation and its files can still hold the value a secret had before its new version. Register it for
+      // this run too, so its log, transcript and tool calls mask it as they mask the current one.
+      identityRedactor.addSecretValues(await earlierSecretValues(db, { companyId: run.companyId, issueId,
+        secretManifest: parseObject(context.paperclipSecrets).manifest, registered: input.runtime.registeredTaskValues ?? [],
+        known: identityRedactor.secretSources }));
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
       const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
         prepareUsageRecorder(),
@@ -887,11 +898,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               execution: nativeExecution,
               observability,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
-              refreshTools: context.refreshTools === true,
+              refreshTools: context.refreshTools === true || input.runtime.settingsChanged === true,
+              otherConfiguredEnvironmentDigest: otherConfiguredEnvironmentDigest(configuredTaskEnvironment),
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
+              piLegacyMcpDigest: input.runtime.piLegacyMcpDigest,
               allowPiInstructionChange: input.runtime.allowPiInstructionChange,
               allowPiSkillVersionChange: input.runtime.allowPiSkillVersionChange,
+              allowPiSettingsChange: input.runtime.allowPiSettingsChange,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
               runnerInstanceId: nativeRunnerInstanceId,
@@ -1007,8 +1021,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 runtimeEnv.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() ||
                 null,
               runnerRemoteBinaryPath:
-                runtimeEnv.PAPERCLIP_RUNNER_REMOTE_BINARY_PATH?.trim() ||
-                null,
+                runnerBinaryPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
               runnerRemoteCodexPath:
                 runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH?.trim() ||
                 null,

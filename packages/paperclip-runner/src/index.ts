@@ -62,6 +62,8 @@ export {
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
+  type PrpAuthStage,
+  type PrpAuthProgress,
   type TransportCloseReason,
   type RunnerProcessConnection,
   type RunnerProcessLaunchSpec,
@@ -176,4 +178,4 @@ export {
   nativeRunnerCheckpointError,
   type NativeRunnerCheckpointErrorCode,
 } from "./control-plane/checkpoint-errors.js";
-export { materializeNativeRuntimeSkills } from "./drivers/runtime-context-materializer.js";
+export { materializeNativeRuntimeSkills, remoteSkillNameFormatter } from "./drivers/runtime-context-materializer.js";

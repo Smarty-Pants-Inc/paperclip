@@ -115,7 +115,10 @@ export async function connectionAvailabilityReplay(db: Db, input: Binding & {
   const changed = [...lost, ...gained];
   if (!changed.length) return null;
   if (savedDigests) {
-    if (changed.some(id => savedDigests[hash(id)] !== inventory.get(id)!.digest)) return null;
+    // The save lists every source installed for the agent then. One it doesn't list was connected since: an addition,
+    // which reaches the conversation like a source that became available again. A listed one must still be the same.
+    if (changed.some(id => savedDigests[hash(id)] !== inventory.get(id)!.digest &&
+        !(gained.includes(id) && !Object.hasOwn(savedDigests, hash(id))))) return null;
   } else {
     // Read the last selection above, but check assignment and edit history back to the pre-update
     // checkpoint. An intervening save of this conversation does not verify a hidden source.

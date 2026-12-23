@@ -113,6 +113,7 @@ export function githubChatWizardService(
       credentials: Record<string, string>,
       requester: SupportSessionActor | null,
     ) => Promise<void>;
+    requestSetupPing: (bot: Endpoint) => Promise<void>;
     refreshRepositories: (
       endpointId: string,
       userId: string,
@@ -888,6 +889,8 @@ export function githubChatWizardService(
         };
       }
     }
+    if (!bot.setup.webhookVerifiedAt && !bot.setup.github?.cloudRegistrationId && !session?.handoff?.cloudId)
+      await options.requestSetupPing(bot);
     const needsInitialInstall = isGitHubInitialInstallRequired(bot);
     const refreshPlan = planGitHubAdvanceRepositoryRefresh(bot);
     let shouldRefreshRepositories = refreshPlan === "refresh";
