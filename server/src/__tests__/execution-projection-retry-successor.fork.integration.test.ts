@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -135,7 +135,7 @@ describe.skipIf(!support.supported)("automatic retry successor projection", () =
     expect(projection?.successorRunId).toBe(recordedSuccessorId);
   });
 
-  it("reads automatic retry successors for a batch of failed runs in one query", async () => {
+  it("reads automatic retry successors for a batch of failed runs with the runs themselves", async () => {
     const f = await fixture();
     const firstFailedId = await f.failedRun(at(300));
     const secondFailedId = await f.failedRun(at(280));
@@ -147,33 +147,30 @@ describe.skipIf(!support.supported)("automatic retry successor projection", () =
 
     expect(projections.get(firstFailedId)?.successorRunId).toBe(firstRetryId);
     expect(projections.get(secondFailedId)?.successorRunId).toBe(secondRetryId);
-    const retryQueries = queries.filter((entry) => {
-      const where = entry.query.toLowerCase().replace(/\s+/g, " ").split(" where ")[1] ?? "";
-      return entry.query.includes('from "heartbeat_runs"') && where.includes("retry_of_run_id");
-    });
-    expect(retryQueries).toHaveLength(1);
+    expect(queries.filter(({ query }) => query.includes('from "heartbeat_runs"'))).toHaveLength(1);
   });
 
   it("reads retry successors through an index that covers retries in every status", async () => {
     const f = await fixture();
     const failedId = await f.failedRun(at(300));
     const finishedRetryId = await f.automaticRetry(failedId, at(60), "failed");
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, status, created_at)
+      select ${f.companyId}::uuid, ${f.agentId}::uuid, 'succeeded', now() - make_interval(mins => n)
+      from generate_series(1, 20000) n`);
+    await db.execute(sql`analyze heartbeat_runs`);
 
     const { result: projections, queries } = await captureClientQueries(db, () =>
       executionProjectionsForRuns(db, f.companyId, [failedId], now));
 
     // A retry that already ran (here it failed too) is still the failed run's successor.
     expect(projections.get(failedId)?.successorRunId).toBe(finishedRetryId);
-    const [retryQuery] = queries.filter((entry) => {
-      const where = entry.query.toLowerCase().replace(/\s+/g, " ").split(" where ")[1] ?? "";
-      return entry.query.includes('from "heartbeat_runs"') && where.includes("retry_of_run_id");
-    });
+    const retryQuery = queries.find(({ query }) => query.includes('from "heartbeat_runs"'));
     expect(retryQuery).toBeDefined();
-    // The generic plan, as a large table would get it: no scan of the whole run history.
+    // The generic plan on a long history: no scan of the whole run table.
     const planDb = createDb(database.connectionString, { maxConnections: 1 });
     let plan: Awaited<ReturnType<typeof explainGenericPlan>>;
     try {
-      plan = await explainGenericPlan(planDb, retryQuery!, { disableSeqScan: true });
+      plan = await explainGenericPlan(planDb, retryQuery!);
     } finally {
       await planDb.$client.end({ timeout: 5 });
     }
@@ -226,33 +223,10 @@ describe.skipIf(!support.supported)("automatic retry successor projection", () =
     }
   });
 
-  // issue-runs-read-cost.test.ts expects the full run list to read heartbeat_runs by a
-  // list of ids zero times. The successor lookup adds one such read, so that case stops
-  // there. This one expects exactly that one read and keeps the checks that follow it.
-  it("adds one lookup to a task's full run list and keeps its other reads the same size", async () => {
+  it("names the retry in a task's full, selected and recent run lists", async () => {
     const f = await fixture();
-    const other = await fixture();
-    const history = Array.from({ length: 125 }, (_, i) => ({
-      id: randomUUID(),
-      companyId: f.companyId,
-      agentId: f.agentId,
-      issueId: i === 0 ? null : f.issueId,
-      status: i === 124 ? "failed" : "succeeded",
-      livenessState: "completed" as const,
-      createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
-    }));
-    await db.insert(heartbeatRuns).values(history);
-    await db.insert(activityLog).values({
-      companyId: f.companyId,
-      actorType: "agent",
-      actorId: f.agentId,
-      action: "issue.updated",
-      entityType: "issue",
-      entityId: f.issueId,
-      runId: history[0]!.id,
-    });
-    const foreignId = await other.failedRun(at(300));
-
+    const failedId = await f.failedRun(at(300));
+    const retryId = await f.automaticRetry(failedId, at(200), "cancelled");
     const app = express();
     app.use((req, _res, next) => {
       req.actor = { type: "board", source: "local_implicit", companyIds: [f.companyId], userId: "viewer" };
@@ -260,33 +234,15 @@ describe.skipIf(!support.supported)("automatic retry successor projection", () =
     });
     app.use("/api", activityRoutes(db));
     app.use(errorHandler);
-    const url = `/api/issues/${f.issueId}/runs`;
-    const ids = history.map((run) => run.id).reverse();
-    const read = async (expected: string[], selected?: string[]) => {
-      const { result: response, queries } = await captureClientQueries(db, async () =>
-        await request(app).get(url).query(selected ? { runIds: selected.join(",") } : {}).expect(200));
-      expect(response.body.map((run: { runId: string }) => run.runId)).toEqual(expected);
-      return queries
-        .filter(({ query }) => /^select /i.test(query) && / = any\(\$\d+::uuid\[\]\)/.test(query))
-        .map(({ query, params }) => ({ query, binds: params.length }))
-        .sort((a, b) => a.query.localeCompare(b.query));
+    const successorIn = async (query: Record<string, string>) => {
+      const { body } = await request(app).get(`/api/issues/${f.issueId}/runs`).query(query).expect(200);
+      const row = body.find((run: { runId: string }) => run.runId === failedId);
+      expect(Object.keys(row).filter((key) => key.startsWith("_"))).toEqual([]);
+      return row.execution.successorRunId;
     };
-
-    const single = await read([ids[0]!], [ids[0]!]);
-    const selected = ids.slice(0, 97);
-    expect(await read(selected, [...selected, selected[0]!, foreignId])).toEqual(single);
-    const full = await read(ids);
-
-    expect(single).toHaveLength(full.length + 3);
-    const runReads = full.filter(({ query }) => query.includes('from "heartbeat_runs"'));
-    expect(runReads).toHaveLength(1);
-    expect(runReads[0]!.query).toMatch(/^select distinct on \("heartbeat_runs"\."retry_of_run_id"\)/i);
-    expect(single).toContainEqual(runReads[0]);
-    for (const table of ["heartbeat_run_events", "environment_leases"]) {
-      const matches = full.filter(({ query }) => query.includes(`from "${table}"`));
-      expect(matches.length, table).toBeGreaterThan(0);
-      for (const statement of matches) expect(single).toContainEqual(statement);
-    }
-    await request(app).get(url).query({ runIds: ids.slice(0, 101).join(",") }).expect(400);
-  }, 60_000);
+    const lists: Record<string, string>[] = [{}, { runIds: failedId }, { view: "recent" }];
+    for (const query of lists) expect(await successorIn(query), JSON.stringify(query)).toBeNull();
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, retryId));
+    for (const query of lists) expect(await successorIn(query), JSON.stringify(query)).toBe(retryId);
+  });
 });
