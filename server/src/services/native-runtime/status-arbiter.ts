@@ -439,8 +439,9 @@ export function arbitrateNativeStatus(input: {
       + (refusedTurn?.stop ?? "The provider refused the task's text. Change the text or the model, then start a fresh session.");
     const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
-    // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task.
-    if (refusedTurn?.flagged && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
+    // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task. A person's message can
+    // have taken the turn between two flags: the second is still the second.
+    if (refusedTurn?.flagged && refusedTurn.first && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: preserve ? "preserve" : "blocked",
