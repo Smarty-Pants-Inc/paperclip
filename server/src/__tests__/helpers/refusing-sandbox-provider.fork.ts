@@ -277,6 +277,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     create?: () => boolean | Promise<boolean>;
     /** A provider without the stop call: it can only put a box away for its next use, or destroy it. */
     cannotStop?: boolean;
+    /** A wake hands back all it was given with the lease, as one of the providers does. */
+    handsBack?: boolean;
     /** A stop is over when this is. */
     stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -376,7 +378,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
-      return { providerLeaseId: id, metadata: { remoteCwd } };
+      return { providerLeaseId: id, metadata: { ...(provider.handsBack ? params.leaseMetadata : {}), remoteCwd } };
     }
     if (method === "environmentReleaseLease") {
       if (provider.cannotStop) {

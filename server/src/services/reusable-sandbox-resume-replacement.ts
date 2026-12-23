@@ -338,8 +338,8 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
 /**
  * Fork: that sandbox holds the only copy of a turn, so this run tries it once more before the task goes on without it. The mark
  * stays and names the run: the cleanup leaves the sandbox alone while that run works, and owes it a stop as before when the run
- * ends without it. The mark goes with the write that hands the sandbox over to the run. Never while a cleanup works on it, nor
- * one that is destroyed or has a replacement.
+ * ends without it. The mark goes with the write that hands the sandbox over to the run. Never while a cleanup works on it (the
+ * claim of a server that is gone counts until its time is over), nor one that is destroyed or has a replacement.
  */
 export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease, runId: string): Promise<EnvironmentLease | null> {
   const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
@@ -350,7 +350,9 @@ export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease,
       - 'pendingCleanupRetryCapWarned')`,
   }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
     reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
-    sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+    sql`(coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
+      or case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+        then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= extract(epoch from clock_timestamp()) * 1000 else false end)`,
     sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
     sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup'])`,
     sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });

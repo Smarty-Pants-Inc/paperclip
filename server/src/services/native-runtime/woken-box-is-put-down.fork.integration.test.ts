@@ -2,6 +2,7 @@
 // is put down whether the new one comes or is refused, and whether or not its provider has a stop call; the only copy of a turn
 // is never destroyed for it. Real queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model
 // are stand-ins.
+import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, expect } from "vitest";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
@@ -182,6 +183,39 @@ describeEmbeddedPostgres("a sandbox that a wake started for nothing", () => {
         expect([...t.boxes.keys()], "in the same sandbox").toEqual([box]);
       } finally { t.provider.stop = undefined; await t.close(); }
     }, 240_000);
+
+  boxIt("is an ordinary sandbox again once a run has it, also when its provider hands back all it was given", async () => {
+    const { t, box, cleanUp } = await wokenForNothing({ newestSaved: false, cannotStop: false, newRefused: true });
+    try {
+      await cleanUp();
+      t.provider.handsBack = true;
+      t.provider.resume = undefined;
+      const last = await goesOn(t, true);
+      expect([...t.boxes.keys()]).toEqual([box]);
+      const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, last.id));
+      expect.soft(lease!.metadata?.reusableSandboxKeptAfterReplacement, "the mark stayed with the old lease").toBeUndefined();
+      await cleanUp(false);
+      expect.soft([...t.running], "the cleanup leaves it alone").toEqual([box]);
+      await t.say("And June?");
+      expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+      expect((await t.turns()).at(-1)!.before, "the next message finds it").toBe(3);
+      expect([...t.boxes.keys()]).toEqual([box]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("is tried once more when the server that was cleaning it up is gone", async () => {
+    const { t, box, lease } = await wokenForNothing({ newestSaved: false, cannotStop: false, newRefused: true });
+    try {
+      // All that a server leaves behind when it ends in the middle of a cleanup: its claim, which nobody renews. Its time is over.
+      await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+        pendingCleanupAttemptId: randomUUID(), pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() - 1_000 })}::jsonb` })
+        .where(eq(environmentLeases.id, (await lease()).id));
+      t.provider.resume = undefined;
+      await goesOn(t, true);
+      expect((await t.turns()).at(-1)!.before, "it knows both turns before").toBe(2);
+      expect([...t.boxes.keys()], "in the same sandbox").toEqual([box]);
+    } finally { await t.close(); }
+  }, 240_000);
 
   boxIt.each([["the new one is refused again", true], ["the new one comes", false]] as const)(
     "still owes its stop when it is tried once more and falls after its start, and %s", async (_what, newRefused) => {
