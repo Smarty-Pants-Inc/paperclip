@@ -327,6 +327,8 @@ export function arbitrateNativeStatus(input: {
   historyCut?: boolean;
   /** Fork: such cuts of this task before this one, within the hour and since a person last acted. */
   historyCutContinuationCount?: number;
+  /** Fork: all such cuts of this task before this one within the hour, for the words to a person. */
+  historyCutsBefore?: number;
   /** Fork: where the conversation is held and when it was last saved, for the words to a person once those continuations are spent. */
   historyCutPlace?: NativeHistoryCutPlace;
   historyCutSavedAt?: string | null;
@@ -575,7 +577,7 @@ export function arbitrateNativeStatus(input: {
         ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
       ],
     };
-    const cuts = (input.historyCutContinuationCount ?? 0) + 1, place = input.historyCutPlace ?? "task";
+    const cuts = Math.max(input.historyCutContinuationCount ?? 0, input.historyCutsBefore ?? 0) + 1, place = input.historyCutPlace ?? "task";
     const action = nativeHistoryCutExhaustedAction(cuts, place);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,

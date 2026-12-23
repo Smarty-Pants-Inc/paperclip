@@ -253,6 +253,11 @@ describeEmbeddedPostgres("a turn that the history guard ended", () => {
     });
     expect(third.scheduledRetryReason).not.toBe("pi_history_cut");
     expect(secondsToGo((await waiting(t))[0]!)).toBe(kind === "a person's message" ? 5 : 600);
+    // The limit begins again with the person. What the page says does not: these are all cuts of the last hour.
+    for (let more = kind === "a person's message" ? 3 : 1; more > 0; more -= 1)
+      await cut(t, "cut", async () => { await t.heartbeat.promoteDueScheduledRetries((await waiting(t))[0]!.scheduledRetryAt!); await t.drain(); });
+    expect(await waiting(t)).toEqual([]);
+    expect((await taskInterruptionPresentation(t.db, await task(t)))?.historyCutStop?.cuts).toBe(kind === "a person's message" ? 6 : 4);
   }, 120_000);
 
   realProcessIt("keeps what the page says together with the block, and names no save of another conversation", async () => {

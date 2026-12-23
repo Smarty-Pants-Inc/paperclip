@@ -29,7 +29,7 @@ export type NativeHistoryCutPlace = "task" | "agent_chat" | "outside_chat";
 
 /** The reason once Paperclip stops continuing by itself. The page says the same with the time of the last save (history-cut-copy.fork.ts). */
 export const nativeHistoryCutExhaustedAction = (cuts: number, place: NativeHistoryCutPlace) =>
-  `This conversation couldn\u2019t be saved in time, ${["zero", "one", "two", "three", "four", "five"][cuts] ?? cuts} times in the last hour. `
+  `This conversation couldn\u2019t be saved in time, ${["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][cuts] ?? cuts} times in the last hour. `
   + "Everything up to the last save is safe. "
   + `${place === "outside_chat" ? "Send a message to continue." : "Press Retry to continue."} `
   + `If it stops again, the conversation has probably grown too long: ${place === "agent_chat"

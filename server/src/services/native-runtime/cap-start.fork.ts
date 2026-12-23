@@ -325,7 +325,8 @@ export async function withdrawContinuationOfStoppedRun(db: Db, source: Pick<Run,
   });
 }
 
-/** How often the history guard has cut this task's turns before `run`: within the last hour, and since a person last started one.
+/** How often the history guard has cut this task's turns before `run` within the last hour: in all, which is what a person is
+ * told, and since a person last started a turn, which is what limits the server's own continuations.
  * Counted from the runs themselves, because a sub-task's report or a timer can take the continuation's place and carries no count. */
 export async function historyCutsBefore(db: Db, run: Pick<Run, "id" | "companyId" | "agentId">, issueId: string, now = new Date()) {
   const rows = await db.select({ id: heartbeatRuns.id,
@@ -338,10 +339,7 @@ export async function historyCutsBefore(db: Db, run: Pick<Run, "id" | "companyId
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, run.agentId),
       or(eq(heartbeatRuns.id, run.id), gt(heartbeatRuns.finishedAt, new Date(now.getTime() - NATIVE_HISTORY_CUT_WINDOW_MS)))))
     .orderBy(desc(heartbeatRuns.createdAt));
-  let cuts = 0;
-  for (const row of rows) {
-    if (row.id !== run.id && row.cut) cuts += 1;
-    if (row.byPerson) break;
-  }
-  return cuts;
+  const before = (from: typeof rows) => from.filter(row => row.id !== run.id && row.cut).length;
+  const started = rows.findIndex(row => row.byPerson);
+  return { inHour: before(rows), sincePerson: before(started < 0 ? rows : rows.slice(0, started + 1)) };
 }

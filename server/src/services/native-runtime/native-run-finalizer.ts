@@ -2203,6 +2203,7 @@ export async function finalizeNativeRun(input: {
     const historyCut = terminalState !== "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
       && !nativeRunTurnStopRequested(savedStop)
       && await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_HISTORY_CUT_NOTICE) !== null;
+    const earlierCuts = historyCut ? await historyCutsBefore(input.db, run, authoritativeIssue.id) : null;
     const historyCutPlace = !historyCut ? undefined : isConversation(authoritativeIssue) ? "agent_chat" as const
       : (await input.db.select({ id: chatConversations.id }).from(chatConversations).where(and(eq(chatConversations.companyId, run.companyId),
         eq(chatConversations.issueId, authoritativeIssue.id))).limit(1)).length ? "outside_chat" as const : "task" as const;
@@ -2235,7 +2236,8 @@ export async function finalizeNativeRun(input: {
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
       historyCut,
       historyCutPlace,
-      historyCutContinuationCount: historyCut ? await historyCutsBefore(input.db, run, authoritativeIssue.id) : 0,
+      historyCutContinuationCount: earlierCuts?.sincePerson ?? 0,
+      historyCutsBefore: earlierCuts?.inHour ?? 0,
       // A 'cancelled' cut saved everything as it ended. After a 'failed' one the last save is that of the turn before it in this conversation.
       historyCutSavedAt: !historyCut ? null : terminalState === "cancelled" ? new Date().toISOString() : !run.nativeSessionId ? null
         : (await input.db.select({ at: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
