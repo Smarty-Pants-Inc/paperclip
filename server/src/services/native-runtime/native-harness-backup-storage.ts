@@ -14,6 +14,7 @@ import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provid
 import type { StorageService } from "../../storage/types.js";
 import { lockNativeRunnerCheckpointOwner, validateNativeRunnerCheckpointOwner, type NativeRunnerCheckpointFenceOwner } from "./native-runner-checkpoint.js";
 import { loadConfig } from "../../config.js";
+import { HttpError } from "../../errors.js";
 import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
@@ -479,6 +480,27 @@ export async function verifyDurableNativeHarnessBackup(input: {
   if (!row) return false;
   await withDownloadProgressDeadline(input, (storage, signal) => receive(storage, reference(row), undefined, signal));
   return true;
+}
+
+/** The check of a backup ended with an answer, and the answer is no: the object is missing, or it is not the one that was
+ * stored. Anything else (the store or the database is down, a timeout) is no answer. */
+export function nativeHarnessBackupProvenUnusable(error: unknown): boolean {
+  return error instanceof HttpError ? error.status === 404 : error instanceof Error &&
+    /^native_harness_storage_(?:reference_invalid|size_mismatch|hash_mismatch)$/.test(error.message);
+}
+
+/** Whether the key record of the backup that a lease's stamp names opens. It needs no download. */
+export async function nativeHarnessBackupKeyOpens(input: {
+  db: Db; companyId: string; scopeDigest: string; manifestSha256: string;
+}): Promise<boolean> {
+  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input),
+    eq(nativeHarnessBackups.manifestSha256, input.manifestSha256),
+    inArray(nativeHarnessBackups.status, ["current", "superseded"]))).limit(1);
+  if (!row) return !durableNativeHarnessStorage();
+  try {
+    unwrapNativeHarnessObjectKey(reference(row), createLocalEncryptedCipher("read"));
+    return true;
+  } catch { return false; }
 }
 
 /** @deprecated Retirement does not prove the session is preserved elsewhere. False means kept. */

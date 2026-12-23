@@ -3,7 +3,7 @@ import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
@@ -23,6 +23,8 @@ import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { nativeExecutionUsesTaskWorkspace } from "./heartbeat/external-provider.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
+import { conflict } from "../errors.js";
+import { pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
@@ -30,7 +32,9 @@ export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
   | { mode: "reuse_current_workspace"; retryIntentId: string; sourceRunId: string; workspaceId: string; cwd: string }
   | { mode: "resume_stopped_native_workspace"; retryIntentId: string; sourceRunId: string; workspaceId: string; cwd: string }
-  | { mode: "reuse_issue_workspace"; retryIntentId: string; sourceRunId: string; workspaceId: string; cwd: string | null }
+  | { mode: "reuse_issue_workspace"; retryIntentId: string; sourceRunId: string; workspaceId: string; cwd: string | null;
+      /** `savedRemoteWorkspaceForRetry` answered "stay": the reservation asks it again under its locks. */
+      savedRemoteWorkspace?: true }
   | { mode: "fresh_isolated_workspace"; retryIntentId: string; sourceRunId: string; retainedSourceIds: string[] };
 /** Workspace selections a Retry receipt records and its continuation can carry. */
 export const freshReadinessSchema = z.discriminatedUnion("mode", [z.object({
@@ -243,6 +247,88 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   }
   if (!await probe) return keepFresh("git_unreadable");
   return { id: workspace.id, cwd: workspace.cwd };
+}
+
+type SavedRemoteWorkspace = { id: string; cwd: string | null; snapshotId: string };
+export type SavedRemoteWorkspaceAnswer =
+  | { answer: "stay" | "wait"; workspace: SavedRemoteWorkspace }
+  /** `workspace` is set when the bound workspace holds a committed save that this Retry would leave behind. */
+  | { answer: "leave"; reason: string; workspace: SavedRemoteWorkspace | null };
+
+/** The one rule for a Retry of a task whose files live in a sandbox. `stay`: the workspace the task is bound to holds
+ * the task's own clean save, so the Retry goes on in it. `wait`: a failed writer's files are still being saved there.
+ * `leave`: the earlier decision stands. It looks at the bound workspace, never at the attempt, so a stopped run that
+ * was refused before it recorded any workspace does not hide the save. Old restore or export marks do not count: they
+ * say that a run once owed files, and a clean workspace owes none. The caller asks before it prepares, and
+ * `reserveRemoteWorkspace` asks again under its locks. It only reads. Null: the task has no remote workspace. */
+export async function savedRemoteWorkspaceForRetry(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; sourceRunId: string;
+}): Promise<SavedRemoteWorkspaceAnswer | null> {
+  const [bound] = await db.select({ workspace: executionWorkspaces, pendingSelection: issues.workspacePendingSelection,
+    headOwned: sql<boolean>`exists (select 1 from execution_workspace_snapshots s join ${workspaceOperations} o
+      on o.id = s.source_operation_id and o.company_id = s.company_id and o.execution_workspace_id = s.execution_workspace_id
+      where s.company_id = ${issues.companyId} and s.execution_workspace_id = ${executionWorkspaces.id}
+      and s.id::text = ${executionWorkspaces.metadata}#>>'{remoteWorkspace,snapshotId}' and s.status = 'committed'
+      and o.status = 'succeeded' and o.issue_id = ${issues.id})`,
+    otherBinding: sql<boolean>`exists (select 1 from ${issues} other where other.company_id = ${issues.companyId}
+      and other.execution_workspace_id = ${executionWorkspaces.id} and other.id <> ${issues.id})` }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
+      eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId),
+      eq(issues.assigneeAgentId, input.agentId))).limit(1);
+  const authority = readRemoteWorkspaceAuthority(bound?.workspace.metadata);
+  if (!bound || !authority) return null;
+  const { workspace } = bound;
+  const saved = authority.snapshotId ? { id: workspace.id, cwd: workspace.cwd, snapshotId: authority.snapshotId } : null;
+  const leave = (reason: string): SavedRemoteWorkspaceAnswer => ({ answer: "leave", reason, workspace: saved });
+  if (!saved) return leave("no_save");
+  if (bound.pendingSelection) return leave("workspace_selection_pending");
+  if (workspace.sourceIssueId !== input.issueId || !reusableWorkspaceStatuses.includes(workspace.status)
+    || (workspace.mode === "shared_workspace" && workspace.projectWorkspaceId) || bound.otherBinding) return leave("workspace_not_task_owned");
+  if (!bound.headOwned) return leave("save_not_task_owned");
+  // Only a sandbox release records the stop that a Retry in the same workspace waits for. SSH does not.
+  const [environment] = await db.select({ driver: environments.driver }).from(environments).where(authority.location
+    ? eq(environments.id, authority.location.environmentId)
+    : sql`${environments.id} = (select l.environment_id from ${environmentLeases} l where l.company_id = ${input.companyId}
+        and l.execution_workspace_id = ${workspace.id} order by l.acquired_at desc limit 1)`).limit(1);
+  if (environment?.driver !== "sandbox") return leave("not_a_sandbox");
+  const [source] = await db.select({
+    unsafeArchive: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->>'workspaceRestoreFailure' = 'restore_unsafe_archive', false)
+      or exists (select 1 from ${issueRecoveryActions} a where a.company_id = ${input.companyId} and a.source_issue_id = ${input.issueId}
+        and a.evidence->>'runId' = ${input.sourceRunId} and a.evidence->>'workspaceRestoreFailure' = 'restore_unsafe_archive')`,
+    reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
+    nativeSync: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'`,
+    contextWorkspaceId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId),
+    eq(heartbeatRuns.agentId, input.agentId))).limit(1);
+  if (!source) return leave("stopped_run_changed");
+  if (source.unsafeArchive) return leave("unsafe_archive");
+  // Every workspace the stopped run did record is this one. Having recorded none is fine: a run writes the link
+  // together with the "not clean" mark, before its agent's first turn.
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(source.reference);
+  const leases = await db.select({ provider: environmentLeases.provider, workspaceId: environmentLeases.executionWorkspaceId })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.heartbeatRunId, input.sourceRunId)));
+  if ((source.nativeSync ?? null) !== null || ((source.reference ?? null) !== null
+      && (!reference.success || reference.data.workspaceId !== workspace.id))
+    || (source.contextWorkspaceId !== null && source.contextWorkspaceId !== workspace.id)
+    || leases.some(lease => lease.provider === "local" || (lease.workspaceId !== null && lease.workspaceId !== workspace.id)))
+    return leave("stopped_run_used_another_workspace");
+  const writerRunId = authority.writerRunId;
+  if (writerRunId === input.runId) {
+    // This run already took the workspace. What it prepared there is its own copy of the save.
+    return { answer: "stay", workspace: saved };
+  }
+  if (authority.dirty) {
+    return writerRunId && await pendingFailedWriterCapture(db, { id: writerRunId, companyId: input.companyId })
+      ? { answer: "wait", workspace: saved } : leave("unsaved_files");
+  }
+  if (writerRunId) {
+    const [writer] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, writerRunId))).limit(1);
+    if (!writer || !terminalRunStatuses.includes(writer.status)) return leave("writer_not_ended");
+  }
+  return { answer: "stay", workspace: saved };
 }
 
 /** This chooses a strategy, never establishes termination or effect safety.
@@ -706,8 +792,21 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
   });
 }
 
-/** A running retry can retain its previous checkout after verifying a committed fresh fallback. */
-export async function verifyRetryWorkspace(
+/** A person's Retry went on without the old sandbox. The conversation this run is tied to cannot be resumed in the new
+ * one when the Retry gave it up (its backup is unusable), or when the task's folder moved: its state names the old one. */
+export async function conversationLeftByRetry(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "agentId">,
+  lease: Pick<typeof environmentLeases.$inferSelect, "issueId" | "metadata">, pin: Record<string, unknown>, assignedRoot: string | null | undefined) {
+  const left = lease.metadata?.retryLeftNativeSession as { sessionId?: unknown; readable?: unknown } | undefined;
+  if (!left || typeof pin.sessionId !== "string" || left.sessionId !== pin.sessionId) return null;
+  if (left.readable === false) return "given_up" as const;
+  if (left.readable !== true || typeof pin.lastRunId !== "string" || !lease.issueId || !assignedRoot?.startsWith("/")) return null;
+  const [writer] = await db.select({ root: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,workingDirectory}'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.nativeIssueId, lease.issueId), eq(heartbeatRuns.id, pin.lastRunId)));
+  return writer?.root?.startsWith("/") && writer.root !== assignedRoot ? "moved" as const : null;
+}
+
+type VerifyRetryWorkspaceArguments = [
   db: Db,
   workers: WorkspaceWorkers | undefined,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot">,
@@ -717,11 +816,37 @@ export async function verifyRetryWorkspace(
   options?: {
     selectCandidate?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
   },
-): Promise<ContinuationReadiness & { spentSignIn?: boolean }> {
+];
+
+/** A running retry can retain its previous checkout after verifying a committed fresh fallback. A task whose saved
+ * files are in a remote workspace is asked first: its Retry stays with them, or waits while they are being saved. */
+export async function verifyRetryWorkspace(...args: VerifyRetryWorkspaceArguments): Promise<ContinuationReadiness & { spentSignIn?: boolean }> {
+  const [db, , run, issueId, responsibleUserId, readiness] = args;
   if (readiness.mode !== "fresh_isolated_workspace") return readiness;
   const resumed = await retainedOpening(db, run, issueId, responsibleUserId, readiness);
   if (resumed) return resumed;
   if (run.contextSnapshot?.taskRetryRequestId !== readiness.retryIntentId) return readiness;
+  const saved = await savedRemoteWorkspaceForRetry(db, { companyId: run.companyId, issueId, agentId: run.agentId,
+    runId: run.id, sourceRunId: readiness.sourceRunId });
+  if (saved?.answer === "wait") throw conflict("Paperclip is recovering saved work before continuing. Press Retry again in a moment.",
+    { code: "remote_workspace_save_pending", workspaceId: saved.workspace.id });
+  if (saved?.answer === "stay") {
+    const reuse = { mode: "reuse_issue_workspace" as const, retryIntentId: readiness.retryIntentId,
+      sourceRunId: readiness.sourceRunId, workspaceId: saved.workspace.id, cwd: saved.workspace.cwd };
+    await recordVerifiedRetryWorkspace(db, run, issueId, reuse);
+    return { ...reuse, savedRemoteWorkspace: true };
+  }
+  const result = await verifyRetainedRetryWorkspace(...args);
+  if (saved?.answer === "leave" && saved.workspace && result.mode === "fresh_isolated_workspace") await persistActivity(db, { companyId: run.companyId,
+    actorType: "system", actorId: "task-recovery", action: "issue.retry_workspace_left", entityType: "issue", entityId: issueId, runId: run.id,
+    details: { reason: saved.reason, workspaceId: saved.workspace.id, snapshotId: saved.workspace.snapshotId, sourceRunId: readiness.sourceRunId } });
+  return result;
+}
+
+async function verifyRetainedRetryWorkspace(
+  ...[db, workers, run, issueId, responsibleUserId, readiness, options]: VerifyRetryWorkspaceArguments
+): Promise<ContinuationReadiness> {
+  if (readiness.mode !== "fresh_isolated_workspace") return readiness;
   const [source] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
     eq(heartbeatRuns.id, readiness.sourceRunId),

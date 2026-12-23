@@ -134,7 +134,7 @@ export type ExecutionPhase =
   | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
   | "environment.acquire.candidates" | "environment.acquire.guards" | "environment.acquire.last_run"
   | "environment.acquire.snapshot_qualification" | "environment.acquire.guard_export_pending" | "environment.acquire.guard_legacy_shutdown"
-  | "environment.acquire.guard_never_launched"
+  | "environment.acquire.guard_never_launched" | "environment.acquire.outdated_backup"
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
