@@ -4187,6 +4187,34 @@
       "when": 1797939586208,
       "tag": "0606_onepassword_pointer_index",
       "breakpoints": true
+    },
+    {
+      "idx": 607,
+      "version": "7",
+      "when": 1797939586209,
+      "tag": "0607_remarkable_cerebro",
+      "breakpoints": true
+    },
+    {
+      "idx": 608,
+      "version": "7",
+      "when": 1797939586210,
+      "tag": "0608_whole_diamondback",
+      "breakpoints": true
+    },
+    {
+      "idx": 609,
+      "version": "7",
+      "when": 1797939586211,
+      "tag": "0609_invite_primary_agent",
+      "breakpoints": true
+    },
+    {
+      "idx": 612,
+      "version": "7",
+      "when": 1798024023494,
+      "tag": "0612_company_retry_of_index",
+      "breakpoints": true
     }
   ]
 }
