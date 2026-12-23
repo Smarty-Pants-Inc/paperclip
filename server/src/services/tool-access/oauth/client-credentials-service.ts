@@ -68,7 +68,7 @@ type Dependencies = OAuthTransport & {
   assertRemoteConnectionEndpointsAllowed(config: Record<string, unknown>): Promise<unknown>;
   ensureDefaultOrganizationGrant: ReturnType<typeof createOrganizationGrantStore>;
   checkConnectionHealth(connectionId: string, actor?: ActorInfo): Promise<ToolConnectionHealthCheckResult>;
-  refreshCatalog(connectionId: string, actor?: ActorInfo, options?: { enableAllByDefault?: boolean }): Promise<ToolCatalogRefreshResult>;
+  refreshCatalog(connectionId: string, actor?: ActorInfo, options?: { enableAllByDefault?: boolean; restoreDraftDefaults?: boolean }): Promise<ToolCatalogRefreshResult>;
   /** List the server's tools with exactly these credentials, never the stored ones. */
   probeServerWithToken(connection: typeof toolConnections.$inferSelect, authorization: string, actor?: ActorInfo): Promise<unknown>;
   nextAvailableConnectionName(requestedName: string, existingNames: readonly string[]): string;
@@ -667,7 +667,8 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       return active!;
     });
     emitConnectionUpdated(connection, before, "gallery");
-    const refresh = await deps.refreshCatalog(connection.id, actor, { enableAllByDefault: false });
+    // Fork: a draft is an app being added, so its defaults may be restored. A test of an active sign-in is not.
+    const refresh = await deps.refreshCatalog(connection.id, actor, { enableAllByDefault: false, restoreDraftDefaults: before.status === "draft" });
     const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, connection.applicationId));
     return {
       connectionId: refresh.connection.id,

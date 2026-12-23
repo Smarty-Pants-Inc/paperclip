@@ -22,6 +22,7 @@ import {
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
 import { isCompanyManagedProfile } from "./native-assignment.js";
+import { lockAccessProfileConnection, recordAccessProfileDeleted } from "./deleted-access-profile.fork.js";
 import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
 
@@ -662,6 +663,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       await managementContext?.reauthorize();
       const existing = await getProfileRow(profileId, undefined, tx);
       const db = tx as unknown as Db;
+      const accessConnectionId = await lockAccessProfileConnection(tx, existing); // Fork: before the profile, as a refresh locks them.
       await tx.select({ id: toolProfiles.id }).from(toolProfiles)
         .where(and(eq(toolProfiles.companyId, existing.companyId), inArray(toolProfiles.id, [profileId, ...(input.reassignToProfileId ? [input.reassignToProfileId] : [])])))
         .orderBy(toolProfiles.id).for("update");
@@ -755,6 +757,8 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .where(eq(toolProfiles.id, existing.id))
         .returning();
       if (!deleted) throw notFound("Tool profile not found");
+      // Fork: a later refresh must not build the connection's access again.
+      if (accessConnectionId) await recordAccessProfileDeleted(tx, existing, accessConnectionId, managementContext?.audit);
       return {
         profile: toProfile(deleted),
         summary: details.summary,

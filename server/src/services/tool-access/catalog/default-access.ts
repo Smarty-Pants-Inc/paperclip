@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolPolicy } from "@paperclipai/shared";
 import { defaultConnectionProfileBindingTargets } from "../connection-access-boundary.js";
+import { wasAccessProfileDeleted } from "../profiles/deleted-access-profile.fork.js";
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -71,6 +72,9 @@ export function createCatalogDefaultAccess(db: Db) {
         ),
       )
       .limit(1);
+    // Fork: a person who archived or deleted this profile took the access away. Only adding the app again restores the
+    // defaults. An ordinary refresh leaves the access off; opening an old action list starts one by itself.
+    if (!input.restoreDraftDefaults && (profile ? profile.status !== "active" : await wasAccessProfileDeleted(dbClient, input.connection))) return;
     await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";

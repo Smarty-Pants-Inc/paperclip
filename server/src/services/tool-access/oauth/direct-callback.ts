@@ -484,6 +484,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       const refresh = await refreshCatalog(connection.id, input.actor, {
         enableAllByDefault: shouldFinalizeDefaults,
         skipDefaultProfileSync: shouldFinalizeDefaults,
+        restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.
         credentialHeaders: { Authorization: `Bearer ${token.accessToken}` },
       });
       const [application] = await db
@@ -730,6 +731,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     const refresh = await refreshCatalog(connection.id, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
+      restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.
     });
     const [application] = await db
       .select()

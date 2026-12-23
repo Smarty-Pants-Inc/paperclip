@@ -268,6 +268,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
     const refresh = await refreshCatalog(connection.id, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
+      restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.
       credentialHeaders: {
         ...projectedConnectionHeaders(connection),
         [credential.headerName]: `${credential.headerPrefix ?? ""}${token.token}`,

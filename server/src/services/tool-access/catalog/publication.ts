@@ -423,7 +423,8 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           .filter((entry) => newCatalogEntryIds.has(entry.id))
           .map((entry) => entry.id),
         activeCatalogEntryIds: activeEntries.map((entry) => entry.id),
-        restoreDraftDefaults: refreshOptions.restoreDraftDefaults || preserveMcpAccess,
+        // Fork: a saved mcpPreserveAccess restores defaults only while the app is being added again, not at every later refresh.
+        restoreDraftDefaults: refreshOptions.restoreDraftDefaults || (preserveMcpAccess && connection.status === "draft"),
         actor,
       }, tx));
     }
