@@ -321,7 +321,10 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   }, 240_000);
 
   // Nobody can see that before the files are opened. The turn cannot start, and nobody is told that it goes on.
+  // The provider says that the box has stopped, so all this happens before the card of the start before has aged. That card is about work
+  // that the person has already gone on from: it must not stand in the way of what the person has to do now.
   boxIt("does not say that it goes on from the last save when that save cannot be opened", async () => {
+    releaseStopsBox();
     await filesLostForGood();
     await spoilSavedFiles("damaged");
     await press();
