@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { pinned } from "../prepared-pins.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
@@ -817,10 +816,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
     const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
       ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
-      // Fork: a check of two to five issues by id is one text for each number of them, and holds a pinned slot for each.
-      : scope.companyId && scope.issueIds && scope.issueIds.length <= 5 && !scope.createdAfter && !scope.changed && !cursor
-        ? sql<string>`${pinned("assigned-work.issue-list")} ${issues.id}`
-        : issues.id;
+      : issues.id;
     return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,
@@ -868,15 +864,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // predicate checks the recovery deadline and the failed run's cause.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
-        and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
+        and (ra.cause in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
+        -- except a saved-work recovery the queue still owes: the predicate
+        -- counts it pending for its bound and starts it once it is overdue
+        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
           and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
           where sr.company_id = ra.company_id and sr.id = ${textAsUuid(sql`ra.evidence->>'latestRunId'`)}
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
                 and ${setupFailureBeforeProviderWorkSql("sr")}))))
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
+        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
           and ${latestRunRefusedAtDispatch(at)}))`,
       // An assignee that cannot take work (paused, being set up, held) is
       // its own wait; the predicate names it when anything else asks.

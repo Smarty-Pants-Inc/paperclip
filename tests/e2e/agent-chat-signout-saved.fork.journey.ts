@@ -44,7 +44,7 @@ function gate() {
   return { open, pending };
 }
 
-type Frame = { f: number; ms: number; url: string; chatMounted: boolean; exposed: string[]; text: string };
+type Frame = { f: number; ms: number; url: string; title: string; chatMounted: boolean; exposed: string[]; text: string };
 
 async function installFrameSampler(tab: Page, secrets: string[], log: Frame[]) {
   await tab.exposeBinding("__recordAgentChatFrame", (_source, row: Frame) => {
@@ -60,7 +60,7 @@ async function installFrameSampler(tab: Page, secrets: string[], log: Frame[]) {
       )).map(el => ("value" in el ? String((el as HTMLInputElement).value ?? "") : el.textContent ?? "")).join(" ");
       const seen = `${text} ${fields}`;
       const row = {
-        f: frame, ms: Math.round(performance.now() - started), url: location.pathname,
+        f: frame, ms: Math.round(performance.now() - started), url: location.pathname, title: document.title,
         // The agent chat page itself is on screen: its thread, or its own loading copy.
         chatMounted: location.pathname.includes("/chats/")
           && (document.querySelector('[data-testid="task-chat-history-content"]') !== null || text.includes("Loading conversation…")),
@@ -323,6 +323,7 @@ test("agent-only saved chat clears and never shows saved text after server-side 
         utc: new Date().toISOString(), scenario: "other-person-session-first", frames: otherFrames.length, exposedFrames: shown,
       }));
       expect.soft(shown, "the first person's saved text shown to another person").toBe(0);
+      expect(otherFrames.filter(frame => frame.title.includes(agent.name)), "previous agent in the next person's title").toEqual([]);
     } finally {
       otherRest.open();
     }
@@ -454,11 +455,16 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
     try {
       await tab.goto(url, { waitUntil: "commit" });
       await expect.poll(() => identitySeen, { timeout: 30_000 }).toBe(true);
+      await expect(tab.getByTestId("task-chat-history-loading")).toBeVisible();
+      await expect(tab).toHaveTitle("Paperclip");
+      expect(frames.filter(frame => frame.title.includes(agent.name)), "agent named before identity confirmation").toEqual([]);
       const answerPromise = tab.waitForResponse(response => new URL(response.url()).pathname === "/api/auth/get-session", { timeout: 30_000 });
       identityGate.open();
       const answer = await answerPromise;
       expect(answer.status()).toBe(200);
       await expect(tab.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 25_000 });
+      const title = `${agent.name} • Chat • ${company.name} • Paperclip`;
+      await expect(tab).toHaveTitle(title);
       await afterPaint(tab);
       const audit = await storageAudit(tab, { userId, text, chatId: chat.id, identifier: chat.identifier });
       console.log("agent-chat-signout-saved", JSON.stringify({
@@ -470,6 +476,12 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
       expect(audit.userKeys.length, "owner query cache records stay").toBeGreaterThan(0);
       expect(audit.queryKinds, "saved chat list, detail and recent comments stay").toEqual(expect.arrayContaining(["chat-list", "chat-detail", "recent-comments"]));
       expect(audit.active).toBe(userId);
+      const bootstrap = `/api/companies/by-prefix/${company.issuePrefix}/chats/${agent.id}/bootstrap`;
+      const refreshed = tab.waitForResponse(response => new URL(response.url()).pathname === bootstrap);
+      restGate.open();
+      expect((await refreshed).status()).toBe(200);
+      await afterPaint(tab);
+      await expect(tab).toHaveTitle(title);
     } finally {
       identityGate.open();
       restGate.open();
