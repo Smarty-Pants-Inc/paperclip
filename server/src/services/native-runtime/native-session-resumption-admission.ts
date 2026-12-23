@@ -10,7 +10,7 @@ import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { readStallWaiter } from "./native-blocker-stall-resume.fork.js";
-import { readBlockedTaskComment } from "./native-blocked-comment-wait.fork.js";
+import { startsAfterItsWait } from "./native-blocked-comment-wait.fork.js";
 
 export async function restoreNativeSessionExecution(db: Db, input: {
   issue: Pick<typeof issues.$inferSelect, "id" | "executionRunId">;
@@ -56,15 +56,18 @@ export async function readNativeSessionResumptionAgent(db: Db, input: NativeSess
 
 /** `readNativeSessionResumptionAgent`, naming the check that refused the resumption when it is refused. */
 export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSessionResumptionAdmissionInput,
-  recheckStall = false):
-  Promise<{ agent: typeof agents.$inferSelect } | { refused: string; obsoleteSince?: number }> {
+  // Fork: set for a run that has only waited so far, the time of this look. Then its own wake decides, as when it started.
+  waitedAt: Date | null = null):
+  Promise<{ agent: typeof agents.$inferSelect; stallNotice: boolean } | { refused: string; obsoleteSince?: number }> {
   const { issue, run, coordinator } = input;
   if (issue.companyId !== run.companyId || issue.id !== run.nativeIssueId ||
       coordinator.companyId !== run.companyId || coordinator.issueId !== issue.id || coordinator.runId !== run.id) return { refused: "task_binding" };
-  const stall = recheckStall ? await readStallWaiter(db, issue, run, coordinator) : null;
-  // Fork: neither the status nor the open dependency refuses a comment's run that was let in with both (no checkout).
-  const comment = recheckStall && !stall && await readBlockedTaskComment(db, issue, run, coordinator);
-  if (!stall && !comment && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return { refused: "task_status" };
+  const stall = waitedAt ? await readStallWaiter(db, issue, run, coordinator) : null;
+  // Fork: read only where the status or an open dependency would refuse the run.
+  let starts: boolean | undefined;
+  const startsByItsWake = async () => starts ??= waitedAt !== null && await startsAfterItsWait(db, issue, run, coordinator, waitedAt);
+  if (!stall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)
+      && !await startsByItsWake()) return { refused: "task_status" };
   if ((issue.executionRunId && issue.executionRunId !== run.id) ||
       (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return { refused: "task_held_by_another_run" };
   const [agent] = await db.select().from(agents).where(and(
@@ -75,7 +78,8 @@ export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSes
     companyId: run.companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
   })) return { refused: "agent_not_assignee" };
   if (await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return { refused: "pause_hold" };
-  if (!stall && !comment && !(await issueService(db).getDependencyReadiness(issue.id, db)).isDependencyReady) return { refused: "dependencies_not_ready" };
+  if (!stall && !(await issueService(db).getDependencyReadiness(issue.id, db)).isDependencyReady
+      && !await startsByItsWake()) return { refused: "dependencies_not_ready" };
   const [competing] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.id, run.id),
     inArray(heartbeatRuns.status, issue.executionRunId === run.id
@@ -86,5 +90,5 @@ export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSes
   if (competing) return { refused: "competing_run" };
   if (nativeSessionResumptionStopped(run, coordinator)) return { refused: "stopped" };
   if (stall && !stall.current) return { refused: "obsolete_blocker_stall", obsoleteSince: stall.since };
-  return { agent };
+  return { agent, stallNotice: stall !== null };
 }

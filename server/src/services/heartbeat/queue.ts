@@ -11,6 +11,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, W
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { startsPastOpenDependency } from "./queued-dependency-start.fork.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
@@ -2216,35 +2217,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const readiness = dependencyReadiness?.get(issueId);
       const unresolvedBlockerCount = readiness?.unresolvedBlockerCount ?? 0;
-      // The run's wake request records who asked for it.
-      const blockerStallVerified = unresolvedBlockerCount > 0 && await verifyBlockerStallWake(db, {
-        companyId: run.companyId, issueId, contextSnapshot: context,
-        requestedByActorType: run.wakeupRequestId
-          ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
-            .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
-          : null,
-      });
-      const monitorWakeVerified = unresolvedBlockerCount > 0 && await verifyIssueMonitorWake(db, {
-        companyId: run.companyId,
-        issueId,
-        agentId: run.agentId,
-        contextSnapshot: context,
-        wakeupRequestId: run.wakeupRequestId,
-      });
-      if (
-        unresolvedBlockerCount > 0 &&
-        !allowsDependencyBlockedWake(
-          context,
-          ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-          blockerStallVerified,
-          await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
-            issueId, agentId: run.agentId, context }),
-          monitorWakeVerified,
-        ) &&
-        // A removal has to restore the new wait, not just drop the run.
-        // Its locked claim below rechecks the entire dependency graph.
-        !savedDecision(run) && !await removalForRun(db, run)
-      ) {
+      // Fork: the rule is one function, so a run that waited for a warm session is judged by it too.
+      if (unresolvedBlockerCount > 0 && !await startsPastOpenDependency(db, run, issueId)) {
         await cancelQueuedRunForBlockedDependencies(
           run,
           issueId,

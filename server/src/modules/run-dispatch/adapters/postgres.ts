@@ -270,9 +270,14 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
   };
 }
 
+/** Fork: read for a run that is already claimed but has done nothing (native-blocked-comment-wait.fork.ts); no port of the module. */
+type RunStartDecisionReader = {
+  readRunStartDecision(input: { companyId: string; runId: string; now: Date }): Promise<ReturnType<typeof decideQueuedRunStaleness> | null>;
+};
+
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & RunStartDecisionReader {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -1543,6 +1548,12 @@ export function createPostgresRunDispatchAdapter(
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
+  /** Fork: that decision, only read. The caller holds the issue and run locks, in that order. */
+  async function readRunStartDecision(input: { companyId: string; runId: string; now: Date }) {
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+    return run ? (await decideCurrentRunStaleness(db, run, input.now)).decision : null;
+  }
+
   /**
    * Keep the existing attempt durable while the previous execution releases
    * ownership. Only an unstarted legacy conversation retry can wait here;
@@ -1972,6 +1983,7 @@ export function createPostgresRunDispatchAdapter(
 
   return {
     evaluateScheduledRetryGate,
+    readRunStartDecision,
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
