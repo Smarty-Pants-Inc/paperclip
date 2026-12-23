@@ -5,6 +5,7 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
   issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { heartbeatService } from "../heartbeat.js";
+import { createHeartbeatRunState } from "./run-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 
 // A person writes while a run works, and the run falls. Its recovery hold can be settled before the message is looked at. Then nothing
@@ -30,8 +31,8 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
 
   type Shape = { hold: "restored" | "blocked" | "board" | "person_blocked" | "restored_then_person_blocked"; wait?: "nameless" | "none"; stopped?: boolean;
     /** Minutes ago that a person pressed Stop while the run was ending. The run then failed, and no cancellation is on record. */
-    pressed?: number; later?: boolean; newer?: boolean; task?: "done" | "moved" };
-  async function saved({ hold, wait = "none", stopped, pressed, later, newer, task }: Shape) {
+    pressed?: number; /** And pressed it again. The run's mark keeps the first press. */ pressedAgain?: number; later?: boolean; newer?: boolean; task?: "done" | "moved" };
+  async function saved({ hold, wait = "none", stopped, pressed, pressedAgain, later, newer, task }: Shape) {
     const issueId = randomUUID(), runId = randomUUID(), at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: task === "done" ? "done" : "in_progress", assigneeAgentId: task === "moved" ? otherAgentId : agentId, responsibleUserId: person });
     const run = { companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", invocationSource: "automation", triggerDetail: "system",
@@ -40,7 +41,9 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
       errorCode: stopped ? "cancelled" : "native_continuation_requires_reconciliation", nativePhase: "terminal_failure", nativeSessionId: randomUUID(),
       runnerInstanceId: randomUUID(), ...(stopped ? { resultJson: { cancelledByActorType: "user", cancelledByUserId: person, cancellation: {
         source: "operator", expected: true, initiator: { type: "user", id: person }, reason: "Stopped", recordedAt: at(21).toISOString() } } } : {}),
-      ...(pressed ? { resultJson: { personStop: { requestedAt: at(pressed).toISOString(), userId: person } } } : {}) });
+      ...(pressed ? { resultJson: { personStop: { requestedAt: at(pressed).toISOString(), userId: person },
+        ...(pressedAgain ? { personStopPresses: [pressed, pressedAgain].map(minutes => ({ pressId: randomUUID(), requestId: null, userId: person,
+          pressedAt: at(minutes).toISOString(), target: "finalization", attemptId: null })) } : {}) } } : {}) });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", attempt: 1, failureCode: "native_continuation_requires_reconciliation" });
     if (newer) await db.insert(heartbeatRuns).values({ ...run, status: "succeeded", createdAt: at(15), startedAt: at(15), finishedAt: at(12), nativePhase: "committed" });
     const action = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
@@ -69,6 +72,12 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
       look: async () => {
         const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         await heartbeat.resumeRemoteStopComments(ended!);
+      },
+      /** The same look by the server's pass over messages behind a standing hold. It reads the run as a shortened row, and the hold can be settled
+       * right after it was read. */
+      passLook: async () => {
+        const read = await createHeartbeatRunState(db).getRunExecutionWait(companyId, runId);
+        await heartbeat.resumeRemoteStopComments(read!);
       },
       pass: async () => { for (const wake of [first, second]) if (wake) await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: wake.id }); } };
   }
@@ -99,17 +108,19 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     ["a hold that a person ended with \"blocked\" after another one was settled", { hold: "restored_then_person_blocked" }],
     ["a person's Stop that came after it", { hold: "restored", stopped: true }],
     ["a person's Stop during the end of the run, which then failed", { hold: "restored", pressed: 22 }],
+    ["a second Stop that came after it, when the first came before", { hold: "restored", pressed: 27, pressedAgain: 22 }],
     ["the end of its task", { hold: "restored", task: "done" }],
   ] as [string, Shape][])("stays as it is after %s", async (_what, shape) => {
     for (const wait of ["none", "nameless"] as const) {
       const t = await saved({ ...shape, wait });
       await t.look();
+      await t.passLook();
       await t.pass();
       expect(await t.starts()).toEqual([]);
     }
   }, 60_000);
 
-  it.each(["look", "pass"] as const)("starts when it was written after a Stop during the end of the run (%s)", async way => {
+  it.each(["look", "passLook", "pass"] as const)("starts when it was written after a Stop during the end of the run (%s)", async way => {
     for (const wait of ["none", "nameless"] as const) {
       const t = await saved({ hold: "restored", pressed: 27, wait });
       await t[way]();
@@ -118,7 +129,7 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
   }, 60_000);
 
   // Who writes again after a Stop starts the task again: only then may the older message go along, as with every saved message.
-  it.each(["look", "pass"] as const)("starts once, for the message after the Stop, when another one came before it (%s)", async way => {
+  it.each(["look", "passLook", "pass"] as const)("starts once, for the message after the Stop, when another one came before it (%s)", async way => {
     for (const wait of ["none", "nameless"] as const) {
       const t = await saved({ hold: "restored", pressed: 22, later: true, wait });
       await t[way]();
