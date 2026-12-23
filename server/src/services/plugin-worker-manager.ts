@@ -295,33 +295,24 @@ const DUPLEX_CHANNEL_ROUTE_BUSY = "DUPLEX_CHANNEL_ROUTE_BUSY";
 /** The fixed non-secret error a failed duplex channel open returns. */
 const DUPLEX_CHANNEL_OPEN_FAILED = "DUPLEX_CHANNEL_OPEN_FAILED";
 
-// The process-scoped monotonic route-generation source. The host mints one
-// strictly increasing, non-reusable `hostRouteId` on each duplex channel open,
-// across every worker in the process. A retired generation never returns, so a
-// late frame for a closed pair never collides with a new open. The host owns the
-// value; no worker field sets it.
-let duplexHostRouteIdSequence = 0;
-/** Mint the next monotonic, non-reusable host route identifier for a duplex channel open. */
-function nextDuplexHostRouteId(): string {
-  duplexHostRouteIdSequence += 1;
-  return `duplex-route-${duplexHostRouteIdSequence}`;
+// The process-scoped source of duplex route namespaces. Each worker process gets
+// its own namespace and numbers its duplex channel opens 1, 2, 3, ... inside it, so
+// a `hostRouteId` is unique across every worker and is never issued twice. A late
+// frame for a closed route therefore never collides with a new open, and a route
+// number alone tells whether this worker process was ever given that route. The
+// host owns the value; no worker field sets it.
+let duplexRouteNamespaceSequence = 0;
+/** Mint the `hostRouteId` prefix for one worker process. */
+function nextDuplexRoutePrefix(): string {
+  duplexRouteNamespaceSequence += 1;
+  return `duplex-route-${duplexRouteNamespaceSequence}-`;
 }
 
-// The separator between the two identifiers of a duplex route pair key. It is a
-// null byte, which appears in neither a host route id nor a worker session id, so
-// two distinct pairs never collapse to one key.
-const DUPLEX_PAIR_KEY_SEPARATOR = "\u0000";
-/** Build the exact-pair routing key from the host route id and the worker session id. */
-function duplexPairKey(hostRouteId: string, workerSessionId: string): string {
-  return `${hostRouteId}${DUPLEX_PAIR_KEY_SEPARATOR}${workerSessionId}`;
-}
-
-// The maximum number of tombstoned duplex pairs one worker retains. The worker
-// keeps every tombstone until it retires, so a closed pair never returns. Before
-// the set would exceed this bound, the host retires the worker, which drops every
-// route and every tombstone at once. A tombstone overflow fails closed; the host
-// never evicts a tombstone and lets a pair return.
-const MAX_DUPLEX_ROUTE_TOMBSTONES = 4096;
+// How many closed duplex routes one worker keeps with their worker session id. A
+// frame for one of these must name the exact pair. The host forgets the session id
+// of an older one and recognizes it by its route number, so a worker can close any
+// number of routes with bounded memory and without losing its open ones.
+const MAX_CLOSED_DUPLEX_ROUTE_SESSIONS = 4096;
 
 /** Minimum time between two dropped-`execute.log` debug records. The router
  * rate-limits the record so a flood of dropped chunks writes at most one line
@@ -2169,20 +2160,26 @@ export function createPluginWorkerHandle(
     // path: a reply, a rejection, a timeout, a worker exit, or a shutdown.
     pendingWriteBytes: number;
   }
-  // The live duplex routes on this worker, keyed by the exact
-  // `{ hostRouteId, workerSessionId }` pair. The host binds one pair once, at
-  // open, and routes each data, exit, and close frame only to the route that owns
-  // its exact pair. The host never routes by the worker session id alone.
+  // The live duplex routes on this worker, keyed by the host route id. The host
+  // binds one `{ hostRouteId, workerSessionId }` pair once, at open, and routes each
+  // data, exit, and close frame only to the route that owns its exact pair. The
+  // host never routes by the worker session id alone.
   const liveDuplexRoutes = new Map<string, DuplexChannelRoute>();
   // The reserved-or-opening routes, keyed by the host route id. A route lives here
   // from the open call until the worker session id binds. The host then moves it
-  // to `liveDuplexRoutes` under the exact pair key.
+  // to `liveDuplexRoutes`.
   const openingDuplexRoutes = new Map<string, DuplexChannelRoute>();
-  // The tombstoned pairs on this worker, keyed by the exact pair key. The host
-  // installs a tombstone atomically when it removes a live binding, and retains it
-  // until the worker retires. A late frame for a tombstoned pair reaches no
-  // listener. A closed pair never returns.
-  const duplexPairTombstones = new Set<string>();
+  // The `hostRouteId` namespace of the current worker process and the last route
+  // number issued in it. A worker exit starts a new namespace.
+  let duplexRoutePrefix = nextDuplexRoutePrefix();
+  let lastDuplexRouteNumber = 0;
+  // The most recently closed routes, host route id to worker session id, oldest
+  // first. The host adds an entry in the same step that removes a live binding.
+  const closedDuplexRouteSessions = new Map<string, string>();
+  // The highest route number the host dropped from the map above. A route number up
+  // to this one that is neither live, opening, nor in the map has ended: the host
+  // issued it to this worker process and never issues it again.
+  let highestForgottenDuplexRouteNumber = 0;
 
   // The process-scoped aggregate route-slot controller. The manager injects it, so
   // the ceiling counts every duplex route across every worker in the process, not
@@ -2215,35 +2212,40 @@ export function createPluginWorkerHandle(
     duplexRouteSlots?.release();
   }
 
-  // Retire the worker at once. The host kills the process, so every live route,
-  // every reserved route, and every tombstone drops together. The host uses this
-  // as the fail-closed response to an ownership violation and to a tombstone-set
-  // overflow. The host never logs the raw frame content on a violation.
+  // Retire the worker at once. The host kills the process, so every live route
+  // and every reserved route drops together. The host uses this as the fail-closed
+  // response to an ownership violation. The host never logs the raw frame content on
+  // a violation.
   function retireDuplexWorkerOnViolation(reason: string): void {
     log.error({ pluginId }, `duplex channel ownership violation (${reason}); retiring worker`);
     retireWorkerProcess();
   }
 
-  // Install a tombstone for a bound pair atomically with the removal of its live
-  // binding. This runs in one synchronous step, before any slot release or reuse,
-  // so a late frame for the pair reaches no listener. Before the set would exceed
-  // its hard bound, retire the worker, which drops every route and every tombstone
-  // at once. A tombstone overflow fails closed; the host never evicts a tombstone
-  // and lets a pair return.
-  function tombstoneBoundDuplexPair(route: DuplexChannelRoute): void {
+  // Read the route number out of a host route id of this worker process. Return null
+  // for any other text, including another worker's route and a number not written
+  // exactly as the host writes it.
+  function readDuplexRouteNumber(hostRouteId: string): number | null {
+    if (!hostRouteId.startsWith(duplexRoutePrefix)) return null;
+    const digits = hostRouteId.slice(duplexRoutePrefix.length);
+    return /^[1-9]\d*$/.test(digits) ? Number(digits) : null;
+  }
+
+  // Remove the live binding of a bound route and remember the route as closed, in one
+  // synchronous step before any slot release or reuse, so a late frame for the pair
+  // reaches no listener. Past the bound, forget the session id of the oldest closed
+  // route and keep only its number. That never lets a closed pair return: the host
+  // issues each route number once, so no later route can own it.
+  function closeBoundDuplexPair(route: DuplexChannelRoute): void {
     if (route.workerSessionId === null) return;
-    const pairKey = duplexPairKey(route.hostRouteId, route.workerSessionId);
-    liveDuplexRoutes.delete(pairKey);
-    if (!duplexPairTombstones.has(pairKey)) {
-      if (duplexPairTombstones.size >= MAX_DUPLEX_ROUTE_TOMBSTONES) {
-        // The set is full. Do not evict a tombstone. Retire the worker, which
-        // drops every route and every tombstone together, so no closed pair ever
-        // returns.
-        retireDuplexWorkerOnViolation("tombstone set overflow");
-        return;
-      }
-      duplexPairTombstones.add(pairKey);
-    }
+    liveDuplexRoutes.delete(route.hostRouteId);
+    closedDuplexRouteSessions.set(route.hostRouteId, route.workerSessionId);
+    if (closedDuplexRouteSessions.size <= MAX_CLOSED_DUPLEX_ROUTE_SESSIONS) return;
+    const oldest = closedDuplexRouteSessions.keys().next().value!;
+    closedDuplexRouteSessions.delete(oldest);
+    highestForgottenDuplexRouteNumber = Math.max(
+      highestForgottenDuplexRouteNumber,
+      readDuplexRouteNumber(oldest) ?? 0,
+    );
   }
 
   // Close the worker channel by the host route identifier and verify the bound
@@ -2310,12 +2312,12 @@ export function createPluginWorkerHandle(
       terminalDuplexRoutes.add(route);
     }
     clearDuplexChannelLifetimeTimer(route);
-    // Remove the live binding and install the tombstone in one synchronous step,
+    // Remove the live binding and remember the closed pair in one synchronous step,
     // before the worker close and before any reuse. A reserved route that never
-    // bound leaves the opening map only; it has no pair to tombstone, and the
-    // monotonic host route id never returns.
+    // bound leaves the opening map only; it has no pair to remember, and its host
+    // route id never returns.
     openingDuplexRoutes.delete(route.hostRouteId);
-    tombstoneBoundDuplexPair(route);
+    closeBoundDuplexPair(route);
     releaseDuplexRouteSlot(route);
     // A terminalized route reports a null exit code, which the caller treats as a
     // failure.
@@ -2369,25 +2371,34 @@ export function createPluginWorkerHandle(
   // cap. Buffer a valid frame under the pre-bind bounds when no listener has
   // attached yet. Never log the raw bytes.
   // Resolve one inbound duplex frame to its owning route by the exact pair. Return
-  // the live route on an exact live-pair match. Return `"tombstoned"` for a late
-  // frame whose exact pair the host already closed; that frame reaches no listener
-  // and changes no state. Return `"violation"` for any unknown, foreign,
-  // duplicate, ambiguous, or malformed pair; the caller fails closed and retires
-  // the worker. The lookup never routes by the worker session id alone.
+  // the live route on an exact live-pair match. Return `"closed"` for a late frame
+  // whose route the host already closed; that frame reaches no listener and changes
+  // no state. Return `"violation"` for any unknown, foreign, duplicate, ambiguous, or
+  // malformed pair; the caller fails closed and retires the worker. The lookup never
+  // routes by the worker session id alone.
   function resolveDuplexRouteByPair(
     hostRouteId: string | null,
     workerSessionId: string | null,
-  ): DuplexChannelRoute | "tombstoned" | "opening" | "violation" {
+  ): DuplexChannelRoute | "closed" | "opening" | "violation" {
     if (!hostRouteId || !workerSessionId) return "violation";
-    const pairKey = duplexPairKey(hostRouteId, workerSessionId);
-    const live = liveDuplexRoutes.get(pairKey);
-    if (live && live.state === "open") return live;
-    if (duplexPairTombstones.has(pairKey)) return "tombstoned";
+    // Look for a live or an opening route first. Such a route can be older than every
+    // forgotten one, so its number alone must never make it count as closed.
+    const live = liveDuplexRoutes.get(hostRouteId);
+    if (live) {
+      return live.state === "open" && live.workerSessionId === workerSessionId ? live : "violation";
+    }
     // A frame whose host route id names a route that is still opening arrived
     // before the bind. It is the host's own reserved route, not a foreign frame.
     // The caller defers it, so the bind replays it through the exact-pair routing.
     if (openingDuplexRoutes.has(hostRouteId)) return "opening";
-    return "violation";
+    const closedSessionId = closedDuplexRouteSessions.get(hostRouteId);
+    if (closedSessionId !== undefined) {
+      return closedSessionId === workerSessionId ? "closed" : "violation";
+    }
+    const routeNumber = readDuplexRouteNumber(hostRouteId);
+    return routeNumber !== null && routeNumber <= highestForgottenDuplexRouteNumber
+      ? "closed"
+      : "violation";
   }
 
   // Route one duplex channel data frame. On a live route with a listener, deliver
@@ -2397,7 +2408,7 @@ export function createPluginWorkerHandle(
     const hostRouteId = readNonEmptyString(params.hostRouteId);
     const workerSessionId = readNonEmptyString(params.workerSessionId);
     const resolved = resolveDuplexRouteByPair(hostRouteId, workerSessionId);
-    if (resolved === "tombstoned") {
+    if (resolved === "closed") {
       // A late frame for a closed pair. It reaches no listener and changes no
       // state. A bind replay never lands here, because the replayed route is live;
       // a carried token stays on its route and the terminal cleanup releases it.
@@ -2472,7 +2483,7 @@ export function createPluginWorkerHandle(
     const hostRouteId = readNonEmptyString(params.hostRouteId);
     const workerSessionId = readNonEmptyString(params.workerSessionId);
     const resolved = resolveDuplexRouteByPair(hostRouteId, workerSessionId);
-    if (resolved === "tombstoned") {
+    if (resolved === "closed") {
       // A late exit for a closed pair. It reaches no wait and changes no state.
       return;
     }
@@ -2607,10 +2618,10 @@ export function createPluginWorkerHandle(
 
   // Close every route on a worker exit. The worker is gone, so the manager
   // resolves each wait with the fixed non-secret exit, releases each aggregate
-  // slot, and clears the live, opening, and tombstone state. A worker exit is a
-  // worker retirement, so the host drops every tombstone; the monotonic host route
-  // id never returns, so no closed pair can revive on a restart. The pending
-  // channel calls reject through `rejectAllPending`.
+  // slot, and clears the live, opening, and closed state. The next worker process gets
+  // a new route namespace, so no closed pair can revive on a restart and a route of
+  // the old process is unknown to the new one. The pending channel calls reject
+  // through `rejectAllPending`.
   function closeDuplexChannelRouteOnWorkerExit(): void {
     // Enumerate the opening index, the live index, and the terminal registry. A
     // terminalized route left the opening and live maps but may still hold buffered
@@ -2622,7 +2633,10 @@ export function createPluginWorkerHandle(
     ];
     openingDuplexRoutes.clear();
     liveDuplexRoutes.clear();
-    duplexPairTombstones.clear();
+    closedDuplexRouteSessions.clear();
+    highestForgottenDuplexRouteNumber = 0;
+    duplexRoutePrefix = nextDuplexRoutePrefix();
+    lastDuplexRouteNumber = 0;
     for (const route of routes) {
       if (!route.terminalized) {
         route.terminalized = true;
@@ -2653,7 +2667,8 @@ export function createPluginWorkerHandle(
   async function openDuplexChannel(
     input: DuplexChannelOpenInput,
   ): Promise<DuplexChannelHostSession> {
-    const hostRouteId = nextDuplexHostRouteId();
+    lastDuplexRouteNumber += 1;
+    const hostRouteId = `${duplexRoutePrefix}${lastDuplexRouteNumber}`;
     let settleWait: (value: { exitCode: number | null; transportClosed?: boolean }) => void =
       () => {};
     const waitPromise = new Promise<{ exitCode: number | null; transportClosed?: boolean }>(
@@ -2723,20 +2738,19 @@ export function createPluginWorkerHandle(
       await terminalizeDuplexChannelRoute(route);
       throw new Error(DUPLEX_CHANNEL_OPEN_FAILED);
     }
-    const pairKey = duplexPairKey(hostRouteId, workerSessionId);
-    if (liveDuplexRoutes.has(pairKey) || duplexPairTombstones.has(pairKey)) {
-      // The worker returned a pair that is already live or already tombstoned. Fail
+    if (liveDuplexRoutes.has(hostRouteId) || closedDuplexRouteSessions.has(hostRouteId)) {
+      // The worker returned a pair that is already live or already closed. Fail
       // closed: terminalize this route and retire the worker before any reuse.
       await terminalizeDuplexChannelRoute(route);
       retireDuplexWorkerOnViolation("duplicate bound pair");
       throw new Error(DUPLEX_CHANNEL_OPEN_FAILED);
     }
     // Bind the worker session identifier one time and move the route from the
-    // opening map to the live map under the exact pair key.
+    // opening map to the live map.
     route.workerSessionId = workerSessionId;
     route.state = "open";
     openingDuplexRoutes.delete(hostRouteId);
-    liveDuplexRoutes.set(pairKey, route);
+    liveDuplexRoutes.set(hostRouteId, route);
 
     // Start the route lifetime timer now the route is open. The route ends when
     // the timer expires. Every terminal path and the worker-exit path clears the
@@ -3317,11 +3331,11 @@ export function createPluginWorkerHandle(
     }
   }
 
-  // The retired process is gone, together with every route, reservation, and
-  // tombstone it held (the exit path above already settled them as failed).
+  // The retired process is gone, together with every route and reservation it held
+  // (the exit path above already settled them as failed).
   // Replace it with a fresh process through the same backoff timer a crash uses.
-  // The fresh process starts with empty route state, and host route ids are
-  // monotonic, so no retired route can resolve against it. The retirement count
+  // The fresh process starts with empty route state and its own route
+  // namespace, so no retired route can resolve against it. The retirement count
   // survives a successful restart, so repeated retirements stop restarting after
   // `maxConsecutiveRetirements` within the crash window.
   function handleRetiredProcessExit(
