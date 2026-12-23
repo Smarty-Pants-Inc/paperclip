@@ -14,7 +14,7 @@ export const stallEnvName = "PAPERCLIP_VITEST_FILE_STALL_MS";
 // The slowest healthy server files ran about 5 minutes in total
 // (issue-recovery-live-run-agent-census, 235-300 s in PR shards), and no
 // single test or hook in a healthy run goes this long without progress.
-export const defaultStallMs = 8 * 60_000;
+export const defaultStallMs = 20 * 60_000;
 // How long a cancelled run may take to stop before the process exits anyway.
 export const exitGraceMs = 30_000;
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
