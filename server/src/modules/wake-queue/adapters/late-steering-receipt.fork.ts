@@ -4,7 +4,7 @@ import { logger } from "../../../middleware/logger.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { queuedCommentIdsFromWakePayload } from "../../../services/issue-queued-comment-queue.js";
 import { boundRunIssueIdSql } from "../../../services/run-task-binding.js";
-import { steeringMessageDigest } from "../../../services/native-runtime/native-steering-delivery.js";
+import { steeringMessageDigest, waitsAfterStop } from "../../../services/native-runtime/native-steering-delivery.js";
 import { storedSteeringAcknowledgement } from "../../../services/run-identity.js";
 import { parseObject } from "../domain/values.js";
 import { createQueuedCommentSteeringAdapter, pressIsWaiting } from "./queued-comment-board-postgres.js";
@@ -48,13 +48,15 @@ async function settle(db: Db, late: { companyId: string; issueId: string; queueI
       const ids = queuedCommentIdsFromWakePayload(wake?.payload), saved = parseObject(parseObject(wake?.payload?.queuedSteeringReservations)[commentId]);
       if (locked.previousAcknowledgement.status === "acknowledged" || wake?.status !== "deferred_issue_execution" || !ids.includes(commentId) ||
           saved.targetRunId !== runId || saved.ownerId !== sent.ownerId || saved.expectedTurnId !== sent.expectedTurnId) return false;
+      if (await waitsAfterStop(tx, { companyId, runId, commentId })) return false;
       // Words that were changed after they were sent still wait.
       const [now] = await tx.select({ body: issueComments.body, updatedAt: issueComments.updatedAt }).from(issueComments)
         .where(and(eq(issueComments.id, commentId), isNull(issueComments.deletedAt)));
       if (!now || now.updatedAt.toISOString() !== saved.commentUpdatedAt || steeringMessageDigest(now.body) !== saved.messageDigest) return false;
       const [identity] = await tx.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, companyId),
         eq(runIdentityContexts.runId, runId), eq(runIdentityContexts.messageId, commentId), eq(runIdentityContexts.cause, "steering"))).limit(1);
-      return await locked.acceptAcknowledgement({ identity: identity ?? null, turnId, remainingIds: ids.filter(id => id !== commentId) }) !== null;
+      return await locked.acceptAcknowledgement({ identity: identity ?? null, turnId,
+        combinedOpeningId: typeof saved.combinedOpeningId === "string" ? saved.combinedOpeningId : undefined, remainingIds: ids.filter(id => id !== commentId) }) !== null;
     });
   if (settled) await logActivity(db, { companyId, ...actor, action: "issue.queued_comment_steered", entityType: "issue", entityId: issueId,
     details: { commentId, targetRunId: runId, turnId, duplicate: false, automatic: false } });

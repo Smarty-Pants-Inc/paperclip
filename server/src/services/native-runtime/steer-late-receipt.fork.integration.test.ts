@@ -2,6 +2,8 @@
 // worker, PostgreSQL and Runner; only the provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { activityLog, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, runIdentityContexts } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -9,6 +11,9 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { createBoardQueuedCommentSteering } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -20,7 +25,7 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), ben: string;
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), leave: undefined | (() => Promise<void>), ben: string;
   beforeEach(async () => {
     if (!boxSupported) return;
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
@@ -34,7 +39,10 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: ben, principalType: "user", status: "active", membershipRole: "owner" });
     await untilPressed(true);
   });
-  afterEach(async () => { await t?.release("answer"); await t?.release("steer"); await stopSignals?.(); await t?.close(); });
+  afterEach(async () => {
+    await t?.release("answer"); await t?.release("steer"); await leave?.(); leave = undefined; vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
+    await stopSignals?.(); await t?.close();
+  });
 
   const nameOf = (id: string | null) => id === t.owner ? "Anna" : id === ben ? "Ben" : id ? "other" : "nobody";
   const steered = async () => (await t.db.select({ person: runIdentityContexts.responsibleUserId, status: runIdentityContexts.status }).from(runIdentityContexts)
@@ -96,7 +104,7 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     const run = await annasTurn(wakeup);
     await t.hold("steer");
     await writes(ben, WORDS);
-    expect(await (await bensPage(run)).press()).toBe("steering_timeout");
+    expect(await (await bensPage(run)).press()).toBe(crossProcessWorkEnabled() ? "native_steer_pending" : "steering_timeout");
     expect([(await t.steers()).length, await steered()]).toEqual([1, [["Ben", "pending"]]]);
     return run;
   }
@@ -135,10 +143,60 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     expect(await t.heard(WORDS)).toBe(1);
   }, 200_000);
 
-  boxIt("is heard once when the press comes to another server than the one that has the run", async () => {
+  /** The board's own Stop. */
+  function stops(run: { id: string }) {
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
+      next();
+    });
+    app.use("/api", agentRoutes(t.db), errorHandler);
+    return request(app).post(`/api/heartbeat-runs/${run.id}/cancel`).send({}).then(response => response.status);
+  }
+  const receipts = async (run: { id: string }) => (await t.db.select({ at: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'`))).map(event => event.at);
+
+  boxIt.each([["has read it", "one server"], ["hands it back", "one server"], ["has read it", "servers that share the work"], ["hands it back", "servers that share the work"]] as const)(
+    "is answered in a run of its own when another person stops the turn, and the late receipt comes after that: the model %s, %s", async (how, servers) => {
+    if (servers !== "one server") {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
+    }
+    if (how === "hands it back") await t.returnSteers();
+    const run = await pressGivesUp(), stopped = stops(run);
+    await expect.poll(async () => Boolean((await t.runs())[0]!.resultJson?.personStop), { timeout: 15_000 }).toBe(true);
+    await t.release("steer");
+    await expect.poll(async () => (await receipts(run)).length, { timeout: 25_000 }).toBe(1);
+    await t.release("answer");
+    expect(await stopped).toBe(200);
+    // What the end of the stopped turn leaves to do comes a moment after it.
+    await expect.poll(async () => (await finish()).slice(1).map(row => [row.status, nameOf(row.responsibleUserId)]), { timeout: 40_000, interval: 500 }).toEqual([["succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 1 });
+  }, 200_000);
+
+  /** The task is a chat: Anna's opening and Ben's words get one answer. */
+  const isChat = () => t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
+  /** Its opening, and when the model took it: what decides afterwards whether an answer covers the two. */
+  async function knowsItsOpening(run: { id: string }) {
+    const [row] = (await t.runs()).filter(row => row.id === run.id), [ack] = Object.values(row!.resultJson?.queuedSteeringAcknowledgements as Record<string, Record<string, string>> ?? {});
+    const [at] = await receipts(run);
+    expect(ack).toMatchObject({ combinedOpeningId: row!.contextSnapshot!.wakeCommentId, acknowledgedAt: at!.toISOString() });
+  }
+
+  boxIt("is taken together with the turn's opening, at the time when the model took it", async () => {
+    await isChat();
+    const run = await pressGivesUp();
+    await t.release("steer");
+    await expect.poll(waiting, { timeout: 15_000 }).toBe(0);
+    await knowsItsOpening(run);
+    await finish();
+  }, 200_000);
+
+  boxIt.each([["is heard once", false], ["is taken together with the opening of a chat", true]] as const)("%s when the press comes to another server than the one that has the run", async (_name, chat) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
-    try {
+    leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
+    {
+      if (chat) await isChat();
       const other = await t.otherServer(), run = await annasTurn(other.wakeup);
       await t.hold("steer");
       await writes(ben, WORDS);
@@ -147,9 +205,11 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
       expect(await said).not.toBe("steered");
       await t.release("steer");
       await expect.poll(waiting, { timeout: 20_000 }).toBe(0);
+      if (chat) await knowsItsOpening(run);
       await t.release("answer");
+      if (chat) return void await expect.poll(async () => (await t.runs()).every(row => !["queued", "running"].includes(row.status)), { timeout: 60_000 }).toBe(true);
       await expect.poll(async () => (await t.runs()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)]), { timeout: 60_000 }).toEqual([[run.id, "succeeded", "Ben"]]);
       expect(await delivered()).toEqual({ steered: 1, opened: 0 });
-    } finally { await leave(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); }
+    }
   }, 200_000);
 });
