@@ -968,10 +968,10 @@ jobs:
           ulimit -c 0
           node scripts/test-sandbox-providers.mjs
 
-      # Seven S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
+      # Eight S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
       # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
       # (https://rclone.org/commands/rclone_serve_s3/ and https://rclone.org/install/#docker, read 2026-12-18).
-      # All seven must pass; any failure fails the job.
+      # All eight must pass; any failure fails the job.
       - name: Run the S3-backed run-log and run-evidence suites
         if: ${{ !cancelled() }}
         env:
@@ -1002,7 +1002,8 @@ jobs:
             src/services/provider-trace-object-store.test.ts \
             src/services/provider-trace-retention.integration.test.ts \
             src/services/run-evidence-migration-work.integration.test.ts \
-            src/services/run-evidence-storage.integration.test.ts
+            src/services/run-evidence-storage.integration.test.ts \
+            src/services/run-log-source-prefix-proof.integration.test.ts
           pnpm exec vitest run \
             src/services/native-runtime/native-run-log-export.integration.test.ts \
             src/services/run-evidence-migration.integration.test.ts
