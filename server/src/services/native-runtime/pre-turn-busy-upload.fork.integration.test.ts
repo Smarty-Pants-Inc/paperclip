@@ -22,6 +22,7 @@ import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fo
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
@@ -86,6 +87,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
+    // The clock moves by an hour below. A save under way ends before that, as it does within seconds in truth.
+    await expect.poll(async () => (await t.holds()).some(hold => readSystemRecovery(hold.evidence)?.state === "running"), { timeout: 30_000 }).toBe(false);
     if (due) {
       // Read what another server would pick up before advancing to that deadline.
       await settleUnrecoverableExecutions(t.db, new Date());
