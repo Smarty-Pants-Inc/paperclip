@@ -405,6 +405,7 @@ type Answer = { status: number; body: any };
       const res = await fetch(`${one.base}/api/primary-agent-link-exchange`, { method: "POST",
         headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": statement }, body });
       const answer = await res.json() as { code?: string };
+      expect(res.headers.get("server-timing"), "the exchange answers without it").toBeNull();
       answers.push([res.status, answer]);
       return [res.status, answer.code];
     };
@@ -423,6 +424,7 @@ type Answer = { status: number; body: any };
       expect([await half(), await calledByBirch(), callsOut()], String(list)).toEqual([undefined, [404, "no_link"], 0]);
     }
     const withoutList = await allAnswers();
+    expect((await fetch(`${one.base}/api/health`)).headers.get("server-timing"), "every other address has it").toContain("dur=");
     vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid, https://BIRCH.example.invalid/");
     try {
       expect(await allAnswers(), "the same answers with a list").toEqual(withoutList);
