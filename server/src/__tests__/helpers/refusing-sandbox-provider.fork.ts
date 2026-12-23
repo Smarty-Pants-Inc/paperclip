@@ -274,11 +274,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     uploadsReplaceFolder?: boolean;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
     inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch";
+    resume?: () => "expired" | "refused" | "unknown" | "mismatch" | "broken";
     /** Asked before a box is made. True refuses it. */
     create?: () => boolean | Promise<boolean>;
     /** A provider without the stop call: it can only put a box away for its next use, or destroy it. */
-    cannotStop?: boolean } = { refuse: () => false, answers: () => true };
+    cannotStop?: boolean;
+    /** A stop is over when this is. */
+    stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -372,6 +374,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
+      // It started the box, and then its look at the folder failed.
+      if (unavailable === "broken") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "the folder can't be read" });
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
@@ -388,6 +392,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (method === "environmentStopLease") {
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       if (provider.cannotStop) throw new Error("This provider has no stop");
+      await provider.stop?.();
       boxOf(id).halt();
       running.delete(id);
       return { state: "stopped", providerLeaseId: id };

@@ -25,7 +25,7 @@ import {
   keepReplacedReusableSandboxLease,
   nameReusableSandboxReplacement,
   sandboxAwaitingReplacement,
-  takeBackSandboxAwaitingReplacement,
+  tryRetiredSandboxOnceMore,
   retireReplacedReusableSandboxLease,
   sandboxSeenDestroyed,
   reusableSandboxKeptAfterReplacement,
@@ -54,7 +54,7 @@ import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandb
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
+import { pendingCleanupDeadlineSql, isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
 import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
@@ -2468,9 +2468,14 @@ function createSandboxEnvironmentDriver(
           executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
           adapterType: input.adapterType, provider: parsed.config.provider, config: providerConfigForLease, leaseFingerprint,
         }) ? lastLease : null;
-        const reusableLease = ownLease ?? (awaitingLease && input.adapterType === "paperclip_runner"
+        const onlyCopy = awaitingLease && input.adapterType === "paperclip_runner"
           && await replacedSandboxUnsaved(db, awaitingLease) && (await filterUnprotectedReusableCandidates([awaitingLease])).length
-          ? await takeBackSandboxAwaitingReplacement(db, awaitingLease) : null);
+          ? awaitingLease : null;
+        const reusableLease = ownLease ?? (onlyCopy && await tryRetiredSandboxOnceMore(db, onlyCopy, input.heartbeatRunId!));
+        // A cleanup works on it, longer than the wait above. It is kept, so this start is tried again rather than going on without it.
+        if (onlyCopy && !reusableLease && isPendingCleanupInFlight((await environmentsSvc.getLeaseById(onlyCopy.id))?.metadata)) {
+          throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: onlyCopy.providerLeaseId! });
+        }
         const replacedLease = reusableLease ?? awaitingLease;
 
         let providerLease: PluginEnvironmentLease | null = null;

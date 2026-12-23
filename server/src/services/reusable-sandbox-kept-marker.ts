@@ -26,6 +26,14 @@ export function reusableSandboxRetiredSql() {
   return sql`coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire', false)`;
 }
 
+/** Fork: the run that tries a retired sandbox once more. The mark stays until that run has taken the sandbox over. */
+export const reusableSandboxTriedBySql = () => sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'triedBy'`;
+
+/** Fork: a sandbox this run may take: one that nothing marked, or the retired one it tries once more. */
+export function reusableSandboxFreeForSql(runId: string | null | undefined) {
+  return sql`(${reusableSandboxNotKeptAfterReplacementSql()} or (${reusableSandboxRetiredSql()} and ${reusableSandboxTriedBySql()} = ${runId ?? ""}))`;
+}
+
 export function reusableSandboxNotKeptAfterReplacementSql() {
   return sql`not coalesce(${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, false)`;
 }
