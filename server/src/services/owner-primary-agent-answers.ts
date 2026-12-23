@@ -379,8 +379,10 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     return refused("inbox_agent_not_allowed", baseDetails);
   }
 
-  // Origin A: P's own message in P's own chat with this agent started the run, and nothing else joined it.
-  const origin = await evaluatePersonMessageOrigin(db, { companyId, agentId, runId, personUserId: forUserId });
+  // Origin A: P's own message in P's own chat with this agent started the run, and nothing else joined it. A message of
+  // P's that waited behind a running turn and was promoted by the queue counts too: the answers ask for it.
+  const origin = await evaluatePersonMessageOrigin(db, { companyId, agentId, runId, personUserId: forUserId,
+    promotedChatMessage: true });
   if (!origin.ok) return refused(origin.code, baseDetails, origin.message);
 
   // None of P's primary agents raised it.

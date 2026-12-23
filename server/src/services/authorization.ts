@@ -1270,7 +1270,8 @@ export async function ownerSwitchAllowsInboxRead(
     .where(and(eq(userInboxAgentPolicies.companyId, companyId), eq(userInboxAgentPolicies.userId, userId)));
   if (policy?.mode === "disabled") return false;
   if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(agentId)) return false;
-  return requestFromPersonMessage(db as Db, { companyId, agentId, personUserId: userId, actor });
+  // The switch's read takes a message of the person's that waited behind a running turn as theirs, as the answers do.
+  return requestFromPersonMessage(db as Db, { companyId, agentId, personUserId: userId, actor, promotedChatMessage: true });
 }
 
 /**

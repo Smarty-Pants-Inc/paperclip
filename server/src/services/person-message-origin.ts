@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   agents,
   agentSessionGoalActions,
@@ -11,6 +11,7 @@ import {
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { credentialMayAnswer } from "./message-credential.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 
@@ -22,6 +23,13 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  * the chat session has not been reset; and the person's own Agent Chat message (written by them, not deleted, after any
  * reset boundary) started the run through the chat outbox's own wake (`conversation-comment:<message id>`, on demand),
  * or a server-linked retry of that run carried the same accepted identity.
+ *
+ * A message the person sends while the agent is in the middle of a turn waits behind that turn. When its own turn
+ * starts, the queue promotes the same wake row in place (`issue_execution_promoted`), keeping every other field. Only a
+ * caller that asks for it (`promotedChatMessage: true`) reads that row as the person's chat message; with no option the
+ * row is refused as before. When asked, the reason is read from the row and never from the run's context; every message
+ * the row carries from its wait passes the same tests as the first one, in this chat's session, after any reset
+ * boundary; and a row promoted after another person's Stop (`promotedAfterPersonStopRunId`) is not the person's.
  *
  * Added here:
  * - every message came from the person's own sign-in with authority to answer, by the mark the server saved on it
@@ -93,15 +101,32 @@ type WakeRow = {
   payload: Record<string, unknown> | null;
 };
 
-/** Test 3 on one wake request: its comment id when it is this person's chat message for this chat, else null. */
-function chatMessageCommentId(row: WakeRow, personUserId: string, issueId: string): string | null {
+/**
+ * Test 3 on one wake request: when it is this person's chat message for this chat, its comment id and the other
+ * messages it carries from its wait (a promoted row's queued ids), else null. The chat outbox admits the message as
+ * `issue_commented`; the queue rewrites that reason in place to `issue_execution_promoted` when a message that waited
+ * behind a running turn starts its own, and that row counts only when the caller asked (`promotedChatMessage`). The
+ * reason is the row's: the run's context keeps the reason from before the promotion.
+ */
+function chatMessageWake(
+  row: WakeRow,
+  personUserId: string,
+  issueId: string,
+  promotedChatMessage: boolean,
+): { commentId: string; queuedCommentIds: string[] } | null {
   const payload = readObject(row.payload);
   const commentId = readString(payload.commentId);
-  if (row.source !== "on_demand" || row.reason !== "issue_commented") return null;
+  const promoted = row.reason === "issue_execution_promoted";
+  if (row.source !== "on_demand" || !(row.reason === "issue_commented" || (promoted && promotedChatMessage))) return null;
+  // Promoted after another person's Stop of the turn it waited behind: not this person's own turn.
+  if (promoted && Object.hasOwn(payload, "promotedAfterPersonStopRunId")) return null;
   if (row.requestedByActorType !== "user" || row.requestedByActorId !== personUserId) return null;
   if (readString(payload.issueId) !== issueId || !commentId) return null;
   if (row.idempotencyKey !== `conversation-comment:${commentId}`) return null;
-  return commentId;
+  return {
+    commentId,
+    queuedCommentIds: promoted ? queuedCommentIdsFromWakePayload(row.payload).filter((id) => id !== commentId) : [],
+  };
 }
 
 /**
@@ -196,8 +221,14 @@ export async function evaluatePersonMessageOrigin(
     personUserId: string;
     /** Also require the run to be running now: a run that has ended is not origin A for a new request. */
     liveRun?: boolean;
+    /**
+     * Read the person's chat message that waited behind a running turn, promoted by the queue in place, as their own
+     * message. Off unless the caller passes it: only the owner answers and the switch's Inbox read ask for it.
+     */
+    promotedChatMessage?: boolean;
   },
 ): Promise<PersonMessageOriginResult> {
+  const promotedChatMessage = input.promotedChatMessage === true;
   const [run] = await db
     .select({
       id: heartbeatRuns.id,
@@ -230,7 +261,12 @@ export async function evaluatePersonMessageOrigin(
 
   // Test 1: the chat.
   const [chat] = await db
-    .select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
+    .select({
+      conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId,
+      conversationSessionGeneration: issues.conversationSessionGeneration,
+      conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
+    })
     .from(issues)
     .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)))
     .limit(1);
@@ -264,8 +300,9 @@ export async function evaluatePersonMessageOrigin(
   if (!initiating) return refuse("origin_unproven");
 
   // Test 3: the initiating request is the person's chat message.
-  const originCommentId = chatMessageCommentId(initiating, input.personUserId, issueId);
-  if (!originCommentId) return refuse("origin_not_person");
+  const initiatingMessage = chatMessageWake(initiating, input.personUserId, issueId, promotedChatMessage);
+  if (!initiatingMessage) return refuse("origin_not_person");
+  const originCommentId = initiatingMessage.commentId;
 
   async function directHumanComment(commentId: string) {
     const [comment] = await db
@@ -298,6 +335,30 @@ export async function evaluatePersonMessageOrigin(
     return credentialMayAnswer(comment.senderCredential) ? "person" as const : "limited" as const;
   }
 
+  /**
+   * Whether a message is in the chat's session as it is now: of this generation, and at or after the reset boundary
+   * (`/new`) in the database's own order. The server's own test asks this of the message that started the run.
+   */
+  async function inCurrentSession(commentId: string) {
+    const [row] = await db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(and(
+        eq(issueComments.id, commentId),
+        eq(issueComments.companyId, input.companyId),
+        eq(issueComments.issueId, issueId!),
+        or(isNull(issueComments.conversationSessionGeneration),
+          eq(issueComments.conversationSessionGeneration, chat!.conversationSessionGeneration)),
+        chat!.conversationBoundaryCommentId
+          ? sql`(${issueComments.createdAt}, ${issueComments.id}) >= (select boundary.created_at, boundary.id
+              from issue_comments boundary where boundary.id = ${chat!.conversationBoundaryCommentId}
+              and boundary.company_id = ${input.companyId} and boundary.issue_id = ${issueId})`
+          : undefined,
+      ))
+      .limit(1);
+    return Boolean(row);
+  }
+
   /** The refusal for a message that is not the person's own; `other` is the code for one that somebody else wrote. */
   function refuseMessage(author: "missing" | "other" | "unmarked" | "limited", other: PersonMessageOriginCode) {
     if (author === "limited") return refuse("origin_limited_credential");
@@ -326,6 +387,18 @@ export async function evaluatePersonMessageOrigin(
     if (author !== "person") return refuseMessage(author, "origin_mixed");
     verified.add(messageId);
   }
+  /** Each message that a promoted row carries from its wait: the first message's own test, and this chat's session. */
+  async function verifyQueued(ids: string[]) {
+    for (const id of ids) {
+      const author = verified.has(id) ? "person" as const : await directHumanComment(id);
+      if (author !== "person") return refuseMessage(author, "origin_mixed");
+      if (!(await inCurrentSession(id))) return refuse("origin_mixed");
+      verified.add(id);
+    }
+    return null;
+  }
+  const queuedRefusal = await verifyQueued(initiatingMessage.queuedCommentIds);
+  if (queuedRefusal) return queuedRefusal;
   if (taken.some(({ cause }) => cause === "steering")) return refuse("origin_steered");
   if (Object.keys(readObject(run.steeringReceipts)).length) return refuse("origin_steered");
   if (await sessionHadGoal(db, { id: run.id, companyId: input.companyId, agentId: input.agentId, issueId,
@@ -347,11 +420,13 @@ export async function evaluatePersonMessageOrigin(
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.runId, run.id)));
   for (const row of joined) {
     if (row.id === initiating.id) continue;
-    const commentId = chatMessageCommentId(row, input.personUserId, issueId);
-    if (!commentId) return refuse("origin_mixed");
-    const author = await directHumanComment(commentId);
+    const message = chatMessageWake(row, input.personUserId, issueId, promotedChatMessage);
+    if (!message) return refuse("origin_mixed");
+    const author = await directHumanComment(message.commentId);
     if (author !== "person") return refuseMessage(author, "origin_mixed");
-    verified.add(commentId);
+    verified.add(message.commentId);
+    const joinedRefusal = await verifyQueued(message.queuedCommentIds);
+    if (joinedRefusal) return joinedRefusal;
   }
 
   // Added test: the run's context names no other comment.
@@ -384,11 +459,19 @@ export type PersonMessageRequestActor = {
  * person's own message in their own chat with this agent started that run with nothing else joined
  * (evaluatePersonMessageOrigin, the same test the answers use). An agent key, a run that has ended, a
  * routine, a monitor, an assignment, another agent's comment, a continuation, a mixed wake, a retry without its own
- * record and a run whose person came from the company's default are not origin A.
+ * record and a run whose person came from the company's default are not origin A. A message that waited behind a running
+ * turn counts only when the caller passes `promotedChatMessage` (evaluatePersonMessageOrigin).
  */
 export async function requestFromPersonMessage(
   db: Db,
-  input: { companyId: string; agentId: string; personUserId: string; actor: PersonMessageRequestActor },
+  input: {
+    companyId: string;
+    agentId: string;
+    personUserId: string;
+    actor: PersonMessageRequestActor;
+    /** As in evaluatePersonMessageOrigin: off unless the caller passes it. */
+    promotedChatMessage?: boolean;
+  },
 ): Promise<boolean> {
   const { actor } = input;
   const runId = actor.runId?.trim();
@@ -400,6 +483,6 @@ export async function requestFromPersonMessage(
   if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
   if (actor.onBehalfOfUserId?.trim() !== input.personUserId) return false;
   const origin = await evaluatePersonMessageOrigin(db, { companyId: input.companyId, agentId: input.agentId, runId,
-    personUserId: input.personUserId, liveRun: true });
+    personUserId: input.personUserId, liveRun: true, promotedChatMessage: input.promotedChatMessage === true });
   return origin.ok;
 }
