@@ -18152,15 +18152,14 @@ export function issueRoutes(
                   validatedPatchCommentSchemaBlocks: validatedBaseCommentSchemaBlocks,
                 });
                 resolvedLockedOutputBlock = completion.lockedOutputBlock;
-                // Fork: whoever may change the task was decided for the assignee read above. Another one meanwhile, or a new
-                // recovery hold, brings the refusal back.
-                if (agentCancelsBlocked && lockedIssue.status === "blocked" && lockedPatch.status === "cancelled") {
-                  const readiness = await svc.getDependencyReadiness(lockedIssue.id, tx);
-                  if (readiness.unresolvedBlockerCount > 0) {
-                    if (lockedIssue.assigneeAgentId !== existing.assigneeAgentId || lockedIssue.assigneeUserId !== existing.assigneeUserId) {
-                      throw conflict("Issue follow-up blocked by unresolved blockers",
-                        { issueId: lockedIssue.id, unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds });
-                    }
+                // Fork: whoever may change the task was decided for the assignee read above. Another one meanwhile refuses the
+                // cancellation, whatever the task's status is by now. So does a new recovery hold on a task that is still blocked.
+                if (agentCancelsBlocked && lockedPatch.status === "cancelled") {
+                  if (lockedIssue.assigneeAgentId !== existing.assigneeAgentId || lockedIssue.assigneeUserId !== existing.assigneeUserId) {
+                    throw conflict("Issue got another assignee before it could be cancelled", { issueId: lockedIssue.id });
+                  }
+                  const readiness = lockedIssue.status === "blocked" ? await svc.getDependencyReadiness(lockedIssue.id, tx) : null;
+                  if (readiness && readiness.unresolvedBlockerCount > 0) {
                     const hold = await getExecutionBlocker(tx as unknown as Db, lockedIssue.companyId, lockedIssue.id, { recoveryHoldOnly: true });
                     if (hold?.recoveryActionId) {
                       const refusal = recoveryHoldRefusal(lockedIssue.id, hold);

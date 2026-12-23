@@ -231,9 +231,9 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
     return agentActor(companyId, agentId, runId);
   }
 
-  async function expectUntouched(f: Awaited<ReturnType<typeof seedBlockedTask>>, assigneeAgentId: string | undefined = f.agentId) {
+  async function expectUntouched(f: Awaited<ReturnType<typeof seedBlockedTask>>, now: Partial<typeof issues.$inferSelect> = {}) {
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.blockedIssueId));
-    expect(issue).toMatchObject({ status: "blocked", cancelledAt: null, assigneeAgentId, assigneeUserId: null });
+    expect(issue).toMatchObject({ status: "blocked", cancelledAt: null, assigneeAgentId: f.agentId, assigneeUserId: null, ...now });
     const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
     expect(interaction?.status).toBe("pending");
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
@@ -317,12 +317,14 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
     expect(same.status, JSON.stringify(same.body)).toBe(200);
   });
 
-  it("refuses the cancellation when the task gets another assignee while it is being decided", async () => {
+  it.each([["another agent", "blocked"], ["another agent", "todo"], ["a person", "blocked"], ["a person", "todo"]] as const)(
+    "refuses the cancellation when the task gets another assignee while it is being decided: %s, then %s", async (who, status) => {
     const f = await seedBlockedTask();
-    const next = await anotherAgent(f.companyId, f.blockedIssueId);
+    const now = { status, ...who === "a person" ? { assigneeAgentId: null, assigneeUserId: "board" }
+      : { assigneeAgentId: (await anotherAgent(f.companyId, f.blockedIssueId)).agentId } };
     let sent!: Promise<request.Response>;
     await db.transaction(async (tx) => {
-      await tx.update(issues).set({ assigneeAgentId: next.agentId }).where(eq(issues.id, f.blockedIssueId));
+      await tx.update(issues).set(now).where(eq(issues.id, f.blockedIssueId));
       sent = request(appFor(agentActor(f.companyId, f.agentId, f.runId))).patch(`/api/issues/${f.blockedIssueId}`)
         .send({ status: "cancelled" }).then((res) => res);
       await vi.waitFor(async () => {
@@ -333,8 +335,8 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
     });
     const res = await sent;
     expect(res.status, JSON.stringify(res.body)).toBe(409);
-    expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
-    await expectUntouched(f, next.agentId);
+    expect(res.body.error).toBe("Issue got another assignee before it could be cancelled");
+    await expectUntouched(f, now);
   }, 40_000);
 
   it("still refuses an assigned agent closing a blocked task as done while blockers are unresolved", async () => {
