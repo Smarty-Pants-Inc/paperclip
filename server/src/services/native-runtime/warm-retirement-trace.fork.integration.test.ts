@@ -62,7 +62,9 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
         const newRoot = runId !== previousRunId && (refused || road === "environment_runs_per_turn");
         const options = fixture.transportOptions({ ...first, runId, native: ids }, join(root, newRoot ? runId : "session"));
         const runner = createRunnerdCodexTransport({ ...options, provider: "pi_rpc", piProxyPath: proxy, piRpcModel: "example/model",
-          lifecyclePolicy: execution.session.lifecyclePolicy, closeGraceMs: 1000,
+          lifecyclePolicy: execution.session.lifecyclePolicy,
+          // Only the frozen Runner has to run out of time. The others stop within the product's own bound, also on a busy machine.
+          ...(refused ? { closeGraceMs: 1000 } : {}),
           onCloseTimings: timings => diagnostics.closeTimings(timings),
           controlPlaneRegistration: async authority => {
             const registration = await options.controlPlaneRegistration(authority);
