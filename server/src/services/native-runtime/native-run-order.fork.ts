@@ -14,7 +14,9 @@ export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date 
   const emittedAt = sql`(jsonb_path_query_first(turn.payload,
     'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
     '{}'::jsonb, true) #>> '{}')::timestamptz`;
-  return sql<Date | null>`(select max(greatest(${lastClaimAt(run)},
+  // A coordinator restored after the delivery cannot have been its claim. Do not use it as a lower bound.
+  const claim = lastClaimAt(run);
+  return sql<Date | null>`(select max(greatest(case when ${claim} <= turn.created_at then ${claim} end,
       least(coalesce(${emittedAt}, turn.created_at), turn.created_at)))
     from ${heartbeatRunEvents} turn
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
