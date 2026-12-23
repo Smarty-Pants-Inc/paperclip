@@ -155,6 +155,53 @@ describeEmbeddedPostgres("a sandbox that a wake started for nothing", () => {
       } finally { await t.close(); }
     }, 240_000);
 
+  boxIt.each([["the start waits for that", false], ["the stop takes longer than the start waits, which is tried again", true]] as const)(
+    "is tried once more, and knows the turn that is only in it, when the message comes while the cleanup is stopping it: %s", async (_how, long) => {
+      const { t, box, cleanUp } = await wokenForNothing({ newestSaved: false, cannotStop: false, newRefused: true });
+      try {
+        let asked = false, stopped: () => void = () => undefined;
+        t.provider.stop = () => new Promise<void>(resolve => { asked = true; stopped = resolve; });
+        const cleaning = cleanUp();
+        await expect.poll(() => asked, { timeout: 20_000 }).toBe(true);
+        t.provider.create = undefined;
+        t.provider.resume = undefined;
+        await t.say("And May?");
+        const start = t.drain();
+        if (long) await start; else await new Promise(resolve => setTimeout(resolve, 2_000));
+        expect([...t.boxes.keys()], "no other sandbox is made meanwhile").toEqual([box]);
+        t.provider.stop = undefined;
+        stopped();
+        await cleaning;
+        await start;
+        for (const end = Date.now() + 60_000; Date.now() < end && !(await t.heard("And May?"));) {
+          await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60 * 60_000));
+          await t.drain();
+        }
+        const turns = (await t.turns()).filter(turn => turn.text!.includes("And May?"));
+        expect(turns.map(turn => turn.before), "once, and it knows both turns before").toEqual([2]);
+        expect([...t.boxes.keys()], "in the same sandbox").toEqual([box]);
+      } finally { t.provider.stop = undefined; await t.close(); }
+    }, 240_000);
+
+  boxIt.each([["the new one is refused again", true], ["the new one comes", false]] as const)(
+    "still owes its stop when it is tried once more and falls after its start, and %s", async (_what, newRefused) => {
+      const { t, box, there, cleanUp } = await wokenForNothing({ newestSaved: false, cannotStop: false, newRefused: true });
+      try {
+        await cleanUp();
+        expect(t.running.size).toBe(0);
+        t.provider.resume = () => "broken";
+        t.provider.create = () => newRefused;
+        await t.say("And May?");
+        const last = (await t.drain()).at(-1)!;
+        expect(last.status, last.error ?? "").toBe(newRefused ? "failed" : "succeeded");
+        expect(t.running.has(box), "it runs for nothing").toBe(true);
+        await cleanUp(false);
+        expect(t.running.has(box), "put down again").toBe(false);
+        expect(t.running.size, "sandboxes that cost money").toBe(newRefused ? 0 : 1);
+        expect(there(), "with the only copy").toBe(true);
+      } finally { await t.close(); }
+    }, 240_000);
+
   boxIt("goes with its last save to the next message, when that comes before the cleanup", async () => {
     const { t, there, lease, cleanUp } = await wokenForNothing({ newestSaved: true, cannotStop: false, newRefused: true });
     try {
