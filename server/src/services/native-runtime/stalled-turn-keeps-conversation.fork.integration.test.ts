@@ -964,6 +964,14 @@ child.on('exit', code => process.exit(code ?? 0));
       }
     });
 
+  scenario("a setting of the agent that changed while its task was held does not cost the conversation", async () => {
+    const t = await task();
+    await heldTask(t);
+    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+    await t.db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, env: { REGION: { type: "plain", value: "north" } } } }).where(eq(agents.id, t.agentId));
+    await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
+  });
+
   scenario("a changed delivery receipt cannot give a held conversation to a different batch of messages", async () => {
     const t = await task();
     await heldTask(t);
