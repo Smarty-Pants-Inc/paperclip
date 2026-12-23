@@ -85,10 +85,10 @@ export async function markAnsweredAfterTurn(db: Reads, task: { id: string; compa
   for (const entry of entries) if (held.has(entry.comment)) entry.automaticHold = "behind_held";
 }
 
-/** Whether this saved comment may go into what the task's agent works on now. */
+/** Whether this saved comment may go into what the task's agent works on now. Without a turn it waits: nothing else asks on this way in. */
 export async function commentJoinsRunningTurn(db: Reads, comment: { companyId: string; issueId: string; commentId: string }): Promise<boolean> {
   const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, nativeSessionId: heartbeatRuns.nativeSessionId })
     .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId)))
     .where(and(eq(issues.id, comment.issueId), eq(issues.companyId, comment.companyId)));
-  return !run || !(await messagesAnsweredAfterThisTurn(db, run, comment.issueId, [comment.commentId])).size;
+  return run !== undefined && !(await messagesAnsweredAfterThisTurn(db, run, comment.issueId, [comment.commentId])).size;
 }

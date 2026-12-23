@@ -686,7 +686,9 @@ async function refuseForItsOwnTurn(tx: IdentityTransaction, run: typeof heartbea
   // A run without an identity of its own keeps the receipt only.
   if (letIn || (run.resultJson?.queuedSteeringAcknowledgements as Record<string, { status?: unknown }> | undefined)?.[input.messageId]?.status === "acknowledged") return;
   const person = await steeringAuthor(tx, input);
-  if (await answeredAfterThisTurn(tx, run, input.issueId, person)) throw new AnsweredAfterThisTurnError();
+  // The Runner's receipt can be there before the queue has it. Then this settles it.
+  if (await answeredAfterThisTurn(tx, run, input.issueId, person) && !await storedSteeringAcknowledgement(tx, { companyId: run.companyId, runId: run.id, messageId: input.messageId }))
+    throw new AnsweredAfterThisTurnError();
 }
 
 /** The person whose message or answer it is; nobody for an agent's message, which works for the run's person. */

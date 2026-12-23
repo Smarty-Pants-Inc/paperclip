@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, createDb, heartbeatRuns, issueComments, issues, personalCredentialHolders, runIdentityContexts, type Db } from "@paperclipai/db";
+import { agents, authUsers, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, personalCredentialHolders, runIdentityContexts, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createAutomaticGoalCommentSteering } from "../modules/wake-queue/application/automatic-goal-comment-steering.js";
 import { commentJoinsRunningTurn, messagesAnsweredAfterThisTurn } from "./answered-after-turn.fork.js";
@@ -32,7 +32,7 @@ async function turn(opener: "anna" | "ben" | null, session: string | null = rand
   await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
   const says = async (person: Name | "agent") => (await db.insert(issueComments).values({ companyId, issueId, body: "Example",
     ...(person === "agent" ? { authorType: "agent", authorAgentId: agentId } : { authorType: "user", authorUserId: people[person] }) }).returning())[0]!.id;
-  return { companyId, issueId, runId, people, run, session, says,
+  return { companyId, agentId, issueId, runId, people, run, session, says,
     async waits(person: Name | "agent") {
       const id = await says(person);
       const [held, joins] = [(await messagesAnsweredAfterThisTurn(db, { id: runId, companyId, agentId, nativeSessionId: session }, issueId, [id])).has(id),
@@ -82,6 +82,20 @@ dbIt("keeps no place in the turn for a message that waits", async () => {
   const messageId = await t.says("ben");
   await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [messageId]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, t.runId));
   await expect(reserveSteeredIdentity(db, { companyId: t.companyId, issueId: t.issueId, runId: t.runId, messageId })).resolves.toBeDefined();
+});
+
+dbIt("settles a message that the agent has, also when its person would wait by now", async () => {
+  const t = await turn("anna"), messageId = await t.says("ben");
+  // The Runner's receipt is saved; the queue has not been told. The run began without an identity of its own.
+  await db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: t.runId, agentId: t.agentId, seq: 1, eventType: "item.completed", sourceInstanceId: "runner", sourceEventId: randomUUID(),
+    sourceSeq: 1, payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:steer:${messageId}`, payload: { kind: "steering_acknowledgement" } } } });
+  await expect(reserveSteeredIdentity(db, { companyId: t.companyId, issueId: t.issueId, runId: t.runId, messageId })).resolves.toBeDefined();
+});
+
+dbIt("lets a comment wait when the task has no turn to join", async () => {
+  const t = await turn("ben"), commentId = await t.says("cleo");
+  await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, t.issueId));
+  expect(await commentJoinsRunningTurn(db, { companyId: t.companyId, issueId: t.issueId, commentId })).toBe(false);
 });
 
 it("sends no comment that waits into the turn of an active goal", async () => {
