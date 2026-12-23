@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues,
-  nativeRunFinalizations } from "@paperclipai/db";
+  issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -241,7 +241,14 @@ child.on('exit', code => process.exit(code ?? 0));
 
   realProcessIt("a native status retry continues the session of a first run whose accepted result failed", async () => {
     const t = await firstRun("fail");
-    const [first, retry] = await t.drain();
+    const completed = await t.drain();
+    const actions = await t.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, t.companyId), eq(issueRecoveryActions.sourceIssueId, t.issueId)));
+    console.info("HOLD264", JSON.stringify({ phase: "inline-finished", statuses: completed.map(r => r.status), actions: actions.map(a => ({
+      kind: a.kind, status: a.status, cause: a.cause, owner: a.ownerType, outcome: a.outcome,
+      latest: completed.findIndex(r => r.id === a.evidence?.latestRunId), source: completed.findIndex(r => r.id === a.evidence?.runId),
+      hasRecoveryTask: a.recoveryIssueId != null,
+    })) }));
+    const [first, retry] = completed;
     expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
     expect(await t.coordinator(first!.id)).toMatchObject({ phase: "committed" });
     // The status decision keeps the work and schedules the task's retry from the failed run's own commit. A retry

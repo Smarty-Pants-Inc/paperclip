@@ -41,7 +41,17 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     await writeFile(calls + ".fail", "interrupt");
     await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId },
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" } });
+    async function probe(phase: string) {
+      const history = await runs(issueId);
+      const actions = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+      console.info("HOLD264", JSON.stringify({ phase, statuses: history.map(r => r.status), actions: actions.map(a => ({
+        kind: a.kind, status: a.status, cause: a.cause, owner: a.ownerType, outcome: a.outcome,
+        latest: history.findIndex(r => r.id === a.evidence?.latestRunId), source: history.findIndex(r => r.id === a.evidence?.runId),
+        hasRecoveryTask: a.recoveryIssueId != null,
+      })) }));
+    }
     await drain();
+    await probe("inline-drained");
     await rename(calls + ".fail", calls + ".ended");
     const initial = await runs(issueId);
     expect(initial).toHaveLength(2);
@@ -69,6 +79,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       expect(request.accepted).toBe(true);
       await heartbeat.resumeTaskRetry(companyId, request.requestId!);
     } else {
+      await probe("before-insert");
       const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
         status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "native_continuation_requires_reconciliation",
         fingerprint: `native-continuation:${source.id}`, nextAction: "Awaiting recovery", maxAttempts: 3,
