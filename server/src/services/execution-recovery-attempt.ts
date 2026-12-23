@@ -5,6 +5,7 @@ import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.j
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { NATIVE_HISTORY_CUT_CODE } from "./native-runtime/native-history-cut.fork.js";
 import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
 /**
@@ -39,6 +40,8 @@ const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   // Fork: a run that reached the tool-call limit made progress; its continuations keep their own count, saved
   // with the chain (toolCallLimitContinuations) so a resource wait in between never resets it.
   NATIVE_TOOL_CALL_LIMIT_CODE,
+  // Fork: the history guard's cuts are counted from the task's runs (historyCutsBefore).
+  NATIVE_HISTORY_CUT_CODE,
 ]);
 
 type RetryRun = {

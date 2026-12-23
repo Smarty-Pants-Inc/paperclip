@@ -192,7 +192,8 @@ export async function loadLatestInterruptionRuns(
     "workspaceRestoreFailure" jsonb,
     "workspaceRestoreRecovery" jsonb,
     "continuationScheduling" jsonb,
-    "failureCause" jsonb
+    "failureCause" jsonb,
+    "historyCutStop" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -376,6 +377,7 @@ export async function loadLatestInterruptionRuns(
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
         'finalizationReasonCode', ${boundedJsonString(rjCol("finalizationReasonCode"), 80)},
+        'historyCutStop', ${rjCol("historyCutStop")},
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         -- The typed account refusal that ended the run, beside its first failure: the account repair reads it first.
         'providerAccountRefusal', ${rjCol("providerAccountRefusal")},
