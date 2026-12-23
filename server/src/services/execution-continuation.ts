@@ -884,6 +884,10 @@ export async function buildExecutionContinuation(input: {
             interactions.some(interaction => interaction.id === value.interactionId &&
               ["accepted", "answered", "rejected"].includes(interaction.status) &&
               interaction.resolvedByUserId === value.actorId && !interaction.resolvedByAgentId)
+          // Fork: the comment by which another agent broke the last turn off. Admission proved that and recorded its author.
+          : value.actorType === "agent"
+          ? rows.some(comment => comment.id === value.commentId && comment.authorType === "agent" && comment.authorAgentId === value.actorId && !comment.deletedAt &&
+              value.commentUpdatedAt === comment.updatedAt.toISOString() && value.commentBodyHash === createHash("sha256").update(comment.body).digest("hex"))
           : rows.some(comment => comment.id === value.commentId &&
               comment.authorType === "user" &&
               (!("commentUpdatedAt" in value || "commentBodyHash" in value || value.automaticRetry) || (
