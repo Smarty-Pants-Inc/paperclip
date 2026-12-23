@@ -536,7 +536,7 @@ describeEmbeddedPostgres("question response delivery", () => {
     }).deliver(seeded.interaction.id);
 
     expect(outcome).toMatchObject({
-      status: "delivered",
+      status: "reserved",
       mode: "steered",
       targetRunId: seeded.sourceRunId,
     });
@@ -588,7 +588,7 @@ describeEmbeddedPostgres("question response delivery", () => {
     }).deliver(seeded.interaction.id);
 
     expect(outcome).toMatchObject({
-      status: "delivered",
+      status: "fallback_queued",
       mode: "coalesced",
       targetRunId: successor.id,
     });
@@ -919,7 +919,7 @@ describeEmbeddedPostgres("question response delivery", () => {
     }).deliver(seeded.interaction.id);
 
     expect(outcome).toMatchObject({
-      status: "delivered",
+      status: "fallback_queued",
       mode: "coalesced",
       targetRunId: wakeRun!.id,
     });
