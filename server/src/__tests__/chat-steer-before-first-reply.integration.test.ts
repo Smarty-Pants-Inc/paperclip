@@ -11,8 +11,8 @@ import { FIRST_TURN_QUEUED_INPUT_KEY, FIRST_TURN_QUEUED_INPUT_SCHEMA } from "../
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // Decided: the chat first-reply hold comes out. A chat message saved
-// after the run was created is steered into the run's first turn, whatever the number of inputs that opened it.
-// This file first held the message (RED for the removal); it now asserts the steer. The recorded take it was
+// after the run was created is steered into the run's first turn; only an opening with more than one input is held
+// (D1). This file first held the message (RED for the removal); it now asserts the steer. The recorded take it was
 // written for: (two fresh agents, no Pause): ALPHA wakes a run; KIWI is sent 17 s later, while the run is
 // still starting. A chat's opening never batches later messages, so the opening was sealed without KIWI
 // (first-turn receipt with no comments, 57 s after the run was created). KIWI was then steered into the turn 2 s
@@ -96,9 +96,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await head(f)).toMatchObject({ commentId: f.kiwiId });
   }, 60_000);
 
-  // An opening with more than one input is steered into as well: the steered copy asks for one answer with all of them,
-  // and the reply is credited to each.
-  it("steers a chat message while the opening has more than one input (a batch, no carried id)", async () => {
+  // D1: an opening with more than one input is held, whether or not it carries a question: the reply publisher
+  // cannot credit one opening final to several questions once a steer joins the turn: a reply that answered only the
+  // steered message would leave the opening unanswered.
+  it("holds a chat message while the opening has more than one input (a batch, no carried id)", async () => {
     const f = await seed({ kiwiAfterMs: 70_000 });
     const second = randomUUID();
     await db.insert(issueComments).values({ id: second, companyId: f.issue.companyId, issueId: f.issue.id, authorType: "user",
@@ -107,10 +108,10 @@ const support = await getEmbeddedPostgresTestSupport();
       wakeCommentIds: [...(f.run.contextSnapshot as { wakeCommentIds: string[] }).wakeCommentIds, second] })}::jsonb` })
       .where(eq(heartbeatRuns.id, f.run.id));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
-    expect(await findAutomaticSteeringHead(db, f.issue, run!, false)).toMatchObject({ commentId: f.kiwiId });
+    expect(await findAutomaticSteeringHead(db, f.issue, run!, false)).toBeNull();
   }, 60_000);
 
-  it("steers a chat message while the first turn's receipt names more than one opening comment", async () => {
+  it("holds a chat message while the first turn's receipt names more than one opening comment", async () => {
     const f = await seed({ kiwiAfterMs: 70_000 });
     const second = randomUUID();
     await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({
@@ -118,7 +119,7 @@ const support = await getEmbeddedPostgresTestSupport();
         commentIds: [(f.run.contextSnapshot as { wakeCommentId: string }).wakeCommentId, second], interactionIds: [],
         claimedAt: new Date().toISOString() } })}::jsonb` }).where(eq(heartbeatRuns.id, f.run.id));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
-    expect(await findAutomaticSteeringHead(db, f.issue, run!, false)).toMatchObject({ commentId: f.kiwiId });
+    expect(await findAutomaticSteeringHead(db, f.issue, run!, false)).toBeNull();
   }, 60_000);
 
   it("keeps the line at the run's creation for a chat run that no message woke", async () => {

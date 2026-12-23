@@ -194,7 +194,7 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
     const payload = await buildPaperclipWakePayload({ db, ...scope, runId: winner.id, contextSnapshot: context });
     expect(payload?.comments.map(comment => comment.id)).toEqual(expected);
     if (scenario === "message during carried opening") {
-      const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId,
+      const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, driverKind: "pi_rpc",
         startedAt: new Date(), contextSnapshot: { ...context, paperclipWake: payload } })
         .where(eq(heartbeatRuns.id, winner.id)).returning();
       const [issue] = await db.update(issues).set({ executionRunId: winner.id }).where(eq(issues.id, issueId)).returning();
