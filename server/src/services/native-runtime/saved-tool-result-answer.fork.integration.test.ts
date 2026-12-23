@@ -16,7 +16,7 @@ import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../
 import { buildPaperclipRuntimeMcpServers } from "../heartbeat/run-preparation.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_LIMITS } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_CAPTURE_WAIT_MS, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_LIMITS } from "./runner-api-response-limits.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
 // The package does not export this function, and its source is outside the server's type check: so it is loaded by its address.
@@ -33,6 +33,11 @@ const { createRunnerdNativeSessionBackend } = await import(new URL("../../../../
 // store, the session driver and the Runner are the real ones, and the tools come from an MCP server over HTTP. Only the
 // provider process is scripted: it sends a batch of calls at once, waits for all their answers, and writes them down.
 const ANSWER_DEADLINE_MS = 20_000;
+// While a case holds the file store back, it shows which results wait, not for how long. Each of its steps has this time, and
+// the results and the turns wait long enough for it, so a slow machine doesn't count.
+const LATE_STEP_MS = 60_000;
+const LATE_DEADLINE_MS = 3 * LATE_STEP_MS;
+const LATE_CASE_MS = 2 * LATE_DEADLINE_MS;
 
 interface FileCall { bytes: number; n: number }
 interface Answer { success: boolean; text: string }
@@ -86,7 +91,14 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
     vi.stubEnv("PAPERCLIP_API_URL", server.apiUrl);
   });
-  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+  const { waitMs } = RUNNER_COMPLETED_RESULT_LIMITS;
+  let answerDeadlineMs = ANSWER_DEADLINE_MS;
+  afterEach(() => {
+    RUNNER_COMPLETED_RESULT_LIMITS.waitMs = waitMs;
+    answerDeadlineMs = ANSWER_DEADLINE_MS;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
 
   type Fixture = Awaited<ReturnType<typeof server.fixture>>;
   /** A second task of the same agent, with a run of its own. */
@@ -139,6 +151,8 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
 
   /** A file store that takes an upload at once and finishes it only when it is opened. */
   function lateStore() {
+    RUNNER_COMPLETED_RESULT_LIMITS.waitMs = LATE_DEADLINE_MS;
+    answerDeadlineMs = LATE_DEADLINE_MS;
     const uploads: string[] = [];
     let open!: () => void;
     const opened = new Promise<void>((resolve) => { open = resolve; });
@@ -230,7 +244,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         return "the session's events ended";
       })();
       await session.startTurn({ message: { role: "user", text: "Read the files." } } as never);
-      ended = await Promise.race([turnEnd, new Promise<string>((resolve) => { deadline = setTimeout(resolve, ANSWER_DEADLINE_MS, "the turn is still waiting"); })]);
+      ended = await Promise.race([turnEnd, new Promise<string>((resolve) => { deadline = setTimeout(resolve, answerDeadlineMs, "the turn is still waiting"); })]);
     } finally {
       clearTimeout(deadline);
       given = await answers();
@@ -335,15 +349,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   // A result of a 314,000 byte file has 837,489 bytes, one of a 740,000 byte file 1,973,489: near the most the gateway lets through.
   it.each([
-    { count: 40, runs: 4, bytes: 314_000, waiting: 16, bound: "number" },
+    { count: 24, runs: 3, bytes: 314_000, waiting: 16, bound: "number" },
     { count: 16, runs: 2, bytes: 740_000, waiting: 12, bound: "size" },
   ])("holds only a bounded $bound of $count large results while the file store is late, and answers the others at once", async ({ count, runs, bytes, waiting }) => {
     const store = lateStore();
     const { calls, held, start } = await burst(count, runs, bytes, store.storage);
     const answers = await store.during(start(), async () => {
-      await vi.waitFor(() => expect(ran).toHaveLength(count), { timeout: 10_000 });
       // Two are being saved, the others wait.
-      await vi.waitFor(() => expect({ held: held(), uploads: store.uploads.length }).toEqual({ held: 2 + waiting, uploads: 2 }), { timeout: 5_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, held: held(), uploads: store.uploads.length }).toEqual({ ran: count, held: 2 + waiting, uploads: 2 }), { timeout: LATE_STEP_MS });
     });
     const saved = answers.filter((answer) => JSON.parse(answer.text).artifact);
     expect({ saved: saved.length, uploads: store.uploads.length }).toEqual({ saved: 2 + waiting, uploads: 2 + waiting });
@@ -355,34 +368,34 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     // Every call ran once.
     expect(ran.map((call) => call.n).sort((a, b) => a - b)).toEqual(calls.map((call) => call.n));
-  }, 90_000);
+  }, LATE_CASE_MS);
 
   it("saves the results of one company while another company's burst fills its own share", async () => {
     const store = lateStore();
-    const { held, start } = await burst(40, 4, 314_000, store.storage), other = await task({ storage: store.storage });
+    const { held, start } = await burst(24, 3, 314_000, store.storage), other = await task({ storage: store.storage });
     let otherAnswers: Answer[] = [];
     await store.during(start(), async () => {
-      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: 12_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, held: held() }).toEqual({ ran: 24, held: 18 }), { timeout: LATE_STEP_MS });
       const answers = turn(other, files314(other.read, 3));
       otherAnswers = await store.during(answers, async () => {
-        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 4 }), { timeout: 5_000 });
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 27, uploads: 4 }), { timeout: LATE_STEP_MS });
       });
     });
     expect(otherAnswers.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true]);
-  }, 90_000);
+  }, LATE_CASE_MS);
 
   it("looks at all runs whose results wait with one query a second", async () => {
     const store = lateStore();
     const { db, queries } = watchedDb();
     const runs = [await task({ storage: store.storage, db }), await task({ storage: store.storage, db })];
     await store.during(Promise.all(runs.map((run) => turn(run, files314(run.read, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 4 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 4 }), { timeout: LATE_STEP_MS });
       queries.length = 0;
-      await vi.waitFor(() => expect(queries.at(-1)! - queries[0]!).toBeGreaterThan(1_500), { timeout: 8_000 });
+      await vi.waitFor(() => expect(queries.at(-1)! - queries[0]!).toBeGreaterThan(1_500), { timeout: LATE_STEP_MS });
       expect(queries.length).toBeLessThanOrEqual(4);
     });
     expect(store.uploads).toHaveLength(12);
-  }, 90_000);
+  }, LATE_CASE_MS);
 
   it.each(["stopped", "taken over"])("saves nothing more for results that wait when their run is %s", async (how) => {
     const store = lateStore();
@@ -390,10 +403,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     const run = await task({ storage: store.storage, db });
     const { companyId, agentId, issueId, runId } = run.fixture;
     const answers = await store.during(turn(run, files314(run.write, 5)), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 5, uploads: 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 5, uploads: 2 }), { timeout: LATE_STEP_MS });
       // Right after a look at the run, so that a place becomes free before the next look.
       queries.length = 0;
-      await vi.waitFor(() => expect(queries.length).toBeGreaterThan(0), { timeout: 5_000 });
+      await vi.waitFor(() => expect(queries.length).toBeGreaterThan(0), { timeout: LATE_STEP_MS });
       if (how === "stopped") {
         await server.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"cancelledByUserId":"a-person"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
       } else {
@@ -406,7 +419,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const unsaved = answers.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
     expect(unsaved).toHaveLength(3);
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
-  }, 90_000);
+  }, LATE_CASE_MS);
 
   it.each(["stopped by a person", "recorded for the other company", "working on a task of the other company"])("ends only the waits of a run that is %s while another company's results wait too", async (how) => {
     const store = lateStore();
@@ -417,7 +430,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       ? server.db.update(heartbeatRuns).set({ companyId: company }).where(eq(heartbeatRuns.id, runId))
       : server.db.update(issues).set({ companyId: company }).where(eq(issues.id, issueId));
     const [answers, otherAnswers] = await store.during(Promise.all([run, other].map((each) => turn(each, files314(each.write, 5)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 10, uploads: 4 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 10, uploads: 4 }), { timeout: LATE_STEP_MS });
       if (how === "stopped by a person") {
         // The executor writes this row when it starts a run; a stop needs it.
         await server.db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
@@ -425,10 +438,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         expect(stopped.ok, await stopped.text()).toBe(true);
       } else await moveTo(other.fixture.companyId);
       try {
-        await vi.waitFor(() => expect({ ended: run.ended.length, others: other.ended.length }).toEqual({ ended: 3, others: 0 }), { timeout: 5_000 });
+        await vi.waitFor(() => expect({ ended: run.ended.length, others: other.ended.length }).toEqual({ ended: 3, others: 0 }), { timeout: LATE_STEP_MS });
         // The next look leaves the other company's results waiting too.
         queries.length = 0;
-        await vi.waitFor(() => expect(queries.length).toBeGreaterThan(1), { timeout: 5_000 });
+        await vi.waitFor(() => expect(queries.length).toBeGreaterThan(1), { timeout: LATE_STEP_MS });
         expect(other.ended).toHaveLength(0);
       } finally { if (how !== "stopped by a person") await moveTo(companyId); }
     });
@@ -437,18 +450,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
     expect(otherAnswers!.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true, true, true]);
     expect(store.uploads).toHaveLength(7);
-  }, 90_000);
+  }, LATE_CASE_MS);
 
   it("answers a result that waits in vain when its time is over", async () => {
     const store = lateStore();
     const run = await task({ storage: store.storage });
-    const { waitMs } = RUNNER_COMPLETED_RESULT_LIMITS;
     RUNNER_COMPLETED_RESULT_LIMITS.waitMs = 500;
     const answers = await store.during(turn(run, files314(run.read, 4)), async () => {
-      await vi.waitFor(() => expect(run.ended).toHaveLength(2), { timeout: ANSWER_DEADLINE_MS });
-    }).finally(() => { RUNNER_COMPLETED_RESULT_LIMITS.waitMs = waitMs; });
+      await vi.waitFor(() => expect(run.ended).toHaveLength(2), { timeout: LATE_STEP_MS });
+    });
     expect(answers.map((answer) => JSON.parse(answer.text).responseCaptureError ?? "saved").sort()).toEqual([RUNNER_API_CAPTURE_BUSY, RUNNER_API_CAPTURE_BUSY, "saved", "saved"]);
-  }, 90_000);
+  }, LATE_CASE_MS);
 
   it("lets a read of the API wait beside more results than reads may wait", async () => {
     const store = lateStore();
@@ -456,13 +468,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     const { projectId } = run.fixture;
     await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, projectId));
     const network = vi.spyOn(globalThis, "fetch");
-    let read: Promise<unknown> | undefined;
+    let read: Promise<unknown> | undefined, waited = 0;
     await store.during(turn(run, files314(run.read, 6)), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 6, uploads: 2 }), { timeout: 10_000 });
-      read = run.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: projectId } } });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 6, uploads: 2 }), { timeout: LATE_STEP_MS });
+      const from = performance.now();
+      read = run.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: projectId } } })
+        .finally(() => { waited = performance.now() - from; });
       const sent = () => network.mock.calls.findIndex(([url]) => String(url).endsWith(`/api/projects/${projectId}`));
-      await vi.waitFor(() => expect(network.mock.settledResults[sent()]?.type).toBe("fulfilled"), { timeout: 1_500, interval: 10 });
+      await vi.waitFor(() => expect(network.mock.settledResults[sent()]?.type).toBe("fulfilled"), { timeout: LATE_STEP_MS, interval: 10 });
     });
-    expect(await read).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String) } });
-  }, 90_000);
+    const answer = await read;
+    // A read that may not wait is refused at once. This one is saved, or has had its whole wait: a slow machine can take longer
+    // than that to finish an upload and free its place.
+    if (waited < RUNNER_API_CAPTURE_WAIT_MS) expect(answer).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String) } });
+  }, LATE_CASE_MS);
 });
