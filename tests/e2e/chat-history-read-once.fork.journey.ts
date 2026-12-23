@@ -7,7 +7,8 @@ import { json, setup } from "./agent-chat.shared";
 
 // Ours. A chat opened while a reply runs reads the history of the runs on screen. The page's live line for the running reply
 // becomes ready a moment later, or much later on a slow phone; that says nothing new about a finished run, so its history is not
-// read a second time. Once that line has been ready and is lost, an old read may hang on the same dead connection and starts again.
+// read a second time. The loss of that line says nothing new about it either: its read goes on, however often the line is lost, and
+// only the running reply, whose new rows the line did not bring, is read again.
 test.setTimeout(120_000);
 
 const FINISHED = 4;
@@ -116,7 +117,7 @@ test("opening a chat while a reply runs reads each finished run's history once, 
   }
 });
 
-test("a history read under way starts again when the live line is lost", async ({ page, request }) => {
+test("losing the live line again and again reads the running reply again, and no finished run's history", async ({ page, request }) => {
   const f = await setup(request);
   try {
     const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
@@ -125,17 +126,26 @@ test("a history read under way starts again when the live line is lost", async (
     line.connect();
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
     await expect(page.getByText(`Answer ${FINISHED - 1}`, { exact: true })).toBeVisible({ timeout: 45_000 });
-    const read = () => reads.filter(entry => entry.run === finished.at(-1));
-    await expect.poll(() => read().length, { timeout: 20_000 }).toBe(1);
+    const ofFinished = () => reads.filter(read => finished.includes(read.run)), ofRunning = () => reads.filter(read => !finished.includes(read.run));
+    await expect.poll(() => new Set(ofFinished().map(read => read.run)).size, { timeout: 20_000 }).toBe(FINISHED);
     await expect.poll(line.ready, { message: "the live line is ready", timeout: 20_000 }).toBeGreaterThan(0);
-    await page.waitForTimeout(Math.max(0, OLD - age(read()[0]!)));
-    expect(read().length, "reads before the line is lost").toBe(1);
-    await line.lose();
-    await expect.poll(() => read().length, { message: "reads after the line is lost", timeout: 5_000 }).toBe(2);
-    // The loss started it, not the 15 s after which a request gives up and is tried again.
-    expect(read()[1]!.ms - read()[0]!.ms, "ms between the two reads").toBeLessThan(14_000);
-    answer();
-    console.log("chat-history-read-again", JSON.stringify({ utc: new Date().toISOString(), reads: read().map(entry => `${entry.ms}${entry.query}`) }));
+    await page.waitForTimeout(Math.max(0, OLD - age(ofFinished()[0]!)));
+    // Twice while the histories are being read, and once when they are on the page.
+    for (let loss = 1; loss <= 3; loss += 1) {
+      const ready = line.ready(), before = ofRunning().length;
+      await line.lose();
+      await expect.poll(line.ready, { message: "the live line is ready again", timeout: 20_000 }).toBeGreaterThan(ready);
+      if (loss === 1) await expect.poll(() => ofRunning().length, { message: "reads of the running reply after the line is lost", timeout: 5_000 }).toBeGreaterThan(before);
+      if (loss === 2) {
+        expect(age(ofFinished()[0]!), "the histories were still being read").toBeLessThan(14_500);
+        answer();
+        await page.waitForTimeout(1_000);
+      }
+    }
+    await page.waitForTimeout(3_000); // Every read, and any second one, is out by now.
+    const perRun = finished.map(id => ofFinished().filter(read => read.run === id).map(read => `${read.ms}${read.query}`));
+    console.log("chat-history-read-again", JSON.stringify({ utc: new Date().toISOString(), finished: perRun, running: ofRunning().map(read => `${read.ms}${read.query}`) }));
+    expect(perRun.map(list => list.length), "reads of each finished run's history").toEqual(finished.map(() => 1));
   } finally {
     const sql = database();
     await sql`update heartbeat_runs set status = 'cancelled', finished_at = now() where company_id = ${f.company.id} and status = 'running'`
