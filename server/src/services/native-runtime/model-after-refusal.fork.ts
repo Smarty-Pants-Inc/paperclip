@@ -11,6 +11,7 @@ import { persistActivity, publishActivity, type ActivityPublication } from "../a
 import { isConversation } from "../agent-conversations.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { sameModelRoute } from "../heartbeat/conversation-keep-rule.fork.js";
+import { shouldResetTaskSessionForWake } from "../heartbeat/run-state.js";
 import { isQualifiedPiSessionModel } from "../heartbeat/session-fingerprint-inputs.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -20,6 +21,7 @@ import { stableHash } from "../tool-catalog-hash.js";
 import { isOpenAiFlagRefusal } from "./native-provider-failure.js";
 import { type PiRefusal, readRefusedRunsBefore } from "./native-provider-failure-evidence.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { savedConversationIs } from "./refused-conversation.fork.js";
 import { applyPiChatModelCorrection } from "./pi-chat-model-retry.js";
 import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
 
@@ -59,6 +61,8 @@ export type ModelAfterRefusal = {
   /** The agent's own model, level and connection at that moment: a later change of them ends the choice. */
   agentChoice: string;
   connection: ServerConnection | null;
+  /** Whose conversation this is. Another agent, or another conversation of the same one, does not take the choice over. */
+  conversation: { agentId: string; sessionId: string | null };
   /** One line for the person who reads the task: the model changed, and the conversation went to the next one's provider with it. */
   notice: string;
 };
@@ -238,6 +242,7 @@ type HistoryEntry = Awaited<ReturnType<typeof settingsHistory>>[number];
 const isServersChoice = (last: HistoryEntry | undefined, overrides: unknown) => last?.type === "system" && last.id === ACTOR && last.details?.source === CHOSEN
   && modelChoiceOf(last.details.assigneeAdapterOverrides) === modelChoiceOf(overrides);
 
+const conversationOf = (choice: HistoryEntry) => parseObject(choice.details?.conversation) as { agentId?: string; sessionId?: string | null };
 const connectionOf = (choice: HistoryEntry | undefined) => (choice?.details?.connection ?? null) as ServerConnection | null;
 
 /** Who wrote the task's settings last. Without an entry they are from the task's creation. What cannot be told counts as a person's. */
@@ -339,7 +344,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   if (full) return notUsed(full);
   const who = family === "openai" ? `OpenAI refused this text${times}.` : `${modelName(refusing)} refused this turn.`;
   return { ...result, next: { from, to: entry.to, effort, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
-    connection, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
+    connection, conversation: { agentId: run.agentId, sessionId: run.nativeSessionId }, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
 }
 
 const history = (issue: Pick<Issue, "id" | "companyId">, runId: string) => ({ companyId: issue.companyId, actorType: "system" as const, actorId: ACTOR,
@@ -362,7 +367,7 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   const [last] = await settingsHistory(tx, issue).limit(1);
   const before = isServersChoice(last, issue.assigneeAdapterOverrides) ? last!.details!.before : issue.assigneeAdapterOverrides;
   return { overrides, publications: [
-    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, connection: change.connection,
+    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, connection: change.connection, conversation: change.conversation,
       _previous: { assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? null } } })).publication,
     (await persistActivity(tx, { ...activity, action: "issue.comment_added", details: { commentId: comment!.id, source: CHOSEN } })).publication,
   ] };
@@ -394,8 +399,9 @@ export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: 
   const [choice] = await settingsHistory(db, issue).limit(1);
   if (!choice?.details || !isServersChoice(choice, issue.assigneeAdapterOverrides)) return undefined;
   const holds = { connection: connectionOf(choice) };
-  if (!input.newConversation && choice.details.agentChoice === agentChoiceOf(agent)
-    || parseObject(run.runnerProfileJson).nativeExecutionInput || await isFailedTurnContinuationRun(db, run, issue.id)) return holds;
+  // The task came to another agent: that one's conversation was never refused, and it runs on its own model.
+  if (conversationOf(choice).agentId === agent.id && (!input.newConversation && choice.details.agentChoice === agentChoiceOf(agent)
+    || parseObject(run.runnerProfileJson).nativeExecutionInput || await isFailedTurnContinuationRun(db, run, issue.id))) return holds;
   const ended = await db.transaction(async tx => {
     const [current] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
     const [last] = await settingsHistory(tx as unknown as Db, issue).limit(1);
@@ -411,14 +417,19 @@ export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: 
   return { ended: { overrides: ended.overrides } };
 }
 
-/** The agent as this run uses it: with the connection of the server's choice, while that stands on the task. */
+/** The agent as this run will use it, asked before the run is prepared: with the connection of the server's choice, while that holds
+ * for this agent's saved conversation. After a fresh session, or another model in the agent's settings, it is the agent's own. */
 export async function agentOnServersConnection<A extends typeof agents.$inferSelect>(db: Db, run: Run, agent: A): Promise<A> {
   const issueId = run.issueId ?? run.nativeIssueId ?? parseObject(run.contextSnapshot).issueId;
   if (typeof issueId !== "string" || !isNativePiAgent(agent)) return agent;
   const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id)));
   if (!issue || !hasPiTaskModelChoice(issue.assigneeAdapterOverrides)) return agent;
   const [choice] = await settingsHistory(db, issue).limit(1);
-  return isServersChoice(choice, issue.assigneeAdapterOverrides) ? withConnection(agent, connectionOf(choice)) : agent;
+  if (!choice?.details || !isServersChoice(choice, issue.assigneeAdapterOverrides) || conversationOf(choice).agentId !== agent.id) return agent;
+  const kept = async () => choice.details!.agentChoice === agentChoiceOf(agent) && !shouldResetTaskSessionForWake(parseObject(run.contextSnapshot))
+    && await savedConversationIs(db, { companyId: agent.companyId, issueId, agentId: agent.id }, conversationOf(choice).sessionId ?? null);
+  return parseObject(run.runnerProfileJson).nativeExecutionInput || await isFailedTurnContinuationRun(db, run, issueId) || await kept()
+    ? withConnection(agent, connectionOf(choice)) : agent;
 }
 
 export { withConnection as withServersConnection };

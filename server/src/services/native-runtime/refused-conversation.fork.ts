@@ -13,13 +13,17 @@ import { lastTurnRefused } from "./native-provider-failure-evidence.js";
 /** The last turn of this agent on the task that did anything was refused, and its conversation is still the one that the agent
  * would go on with there. After a fresh session, or when the saved conversation is gone, no refused text stands. */
 export async function refusedTextStands(db: Db, task: { companyId: string; issueId: string; agentId: string }): Promise<boolean> {
-  const refused = await lastTurnRefused(db, task);
-  if (!refused?.nativeSessionId) return false;
+  return savedConversationIs(db, task, (await lastTurnRefused(db, task))?.nativeSessionId ?? null);
+}
+
+/** Whether the agent's saved conversation on the task is this one. */
+export async function savedConversationIs(db: Db, task: { companyId: string; issueId: string; agentId: string }, sessionId: string | null): Promise<boolean> {
+  if (!sessionId) return false;
   // An older session can stand under the task's own name (getTaskSession in heartbeat/run-state.ts). The adapter reads what it saved.
   const saved = await db.select({ adapterType: agentTaskSessions.adapterType, params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions)
     .where(and(eq(agentTaskSessions.companyId, task.companyId), eq(agentTaskSessions.agentId, task.agentId),
       sql`${agentTaskSessions.taskKey} in (${task.issueId}, (select ${issues.identifier} from ${issues} where ${issues.id} = ${task.issueId}))`));
-  return saved.some(row => getServerAdapter(row.adapterType).sessionCodec?.deserialize(row.params)?.sessionId === refused.nativeSessionId);
+  return saved.some(row => getServerAdapter(row.adapterType).sessionCodec?.deserialize(row.params)?.sessionId === sessionId);
 }
 
 /** What the refused task waited for has ended, and its refused text still stands in the conversation: a person decides. In the
