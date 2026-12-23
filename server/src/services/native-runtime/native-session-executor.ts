@@ -244,6 +244,7 @@ import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
 import { endSaidWait, writeSaveWait, type SaveWaitState } from "./owner-wait-line.fork.js";
+import { recordWarmOwnerAnswer } from "./warm-owner-answer.fork.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
@@ -555,7 +556,7 @@ import {
   type NativeControllerIdentity,
   type NativeRestartRecoveryClaim,
   carriesSettledPredecessorSession,
-  recordWarmSessionOwnerClosed,
+  recordWarmSessionOwnerClosed, warmSessionOwnerClosed,
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
@@ -1443,6 +1444,8 @@ type WarmNativeSession = {
   sandboxLeaseDb?: Db;
   sandboxRunner?: { runner: CommandManagedRuntimeRunner; remoteCwd: string };
   closeFailureEvidenceLogged?: boolean;
+  /** Fork: when the close that runs now began. */
+  closingSince?: Date;
   /** Closes of this owner that failed (each one recorded on the owner run). */
   failedCloses?: number;
   /** A successor's retirement of this owner failed; it stays registered for its own sandbox. */
@@ -2356,6 +2359,46 @@ async function warmOwnerRunsWaitedOn(db: Db) {
       or(...Array.from(owners, ([companyId, runs]) => and(eq(nativeRunFinalizations.companyId, companyId), inArray(runId, runs))))));
 }
 
+/** Fork: how long after a request the answer is written. A close takes about a second or two and needs no answer. */
+export const warmOwnerAnswerDelay = { ms: 5_000 };
+const warmOwnerAnswersDue = new WeakMap<object, Set<string>>();
+
+/** Fork: a session that a waiting run named and that is not closed a few seconds later is answered for: the run on the other
+ * server says what this one knows, and not only that it waits. The answer decides nothing. */
+function answerForWarmOwnersAsked(db: Db, scope: object, owners: readonly { companyId: string; runId: string }[]): void {
+  const due = warmOwnerAnswersDue.get(scope) ?? new Set<string>();
+  warmOwnerAnswersDue.set(scope, due);
+  for (const owner of owners) {
+    const asked = `${owner.companyId}:${owner.runId}`;
+    if (due.has(asked)) continue;
+    due.add(asked);
+    setTimeout(() => {
+      void answerForWarmOwner(db, scope, owner).catch(error => {
+        logger.warn({ ...boundedErrorFields(error), runId: owner.runId }, "could not tell a waiting run what became of the warm native session");
+      }).finally(() => due.delete(asked));
+    }, warmOwnerAnswerDelay.ms).unref();
+  }
+}
+
+async function answerForWarmOwner(db: Db, scope: object, { companyId, runId }: { companyId: string; runId: string }): Promise<void> {
+  const controllerBootId = currentControllerBootId();
+  const [row] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId, controllerBootId: nativeRunFinalizations.controllerBootId,
+    failureDetail: nativeRunFinalizations.failureDetail }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
+  if (!row?.normalizedSessionId || row.controllerBootId !== controllerBootId || warmSessionOwnerClosed(row)) return;
+  const key = warmConversationKey({ companyId, normalizedSessionId: row.normalizedSessionId });
+  const held = [...warmNativeSessions.values()].find(entry => warmConversationKey(entry) === key
+    && (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) === scope));
+  const givenUp = givenUpWarmOwners.get(scope)?.get(key);
+  const state = held ? held.closingSince ? "closing" : held.failedCloses ? "close_failed" : "in_use"
+    : nativeSessionStartups.has(givenUp?.runId ?? runId) ? "run_ending" : givenUp ? "stop_unproven" : "not_held";
+  const answer = { controllerBootId, state, at: new Date().toISOString(), ...(held?.closingSince ? { since: held.closingSince.toISOString() } : {}),
+    ...(held?.failedCloses ? { failedCloses: held.failedCloses } : {}) } as const;
+  logger.info({ companyId, runId, ...answer }, "a run on another server waits for a warm native session that is not handed over");
+  await recordWarmOwnerAnswer(db, { companyId, runId }, answer);
+}
+
 const warmOwnerHandoverScopes = new WeakSet<object>();
 
 /** Hear hand-over requests on this database for as long as the process may hold warm sessions on it. */
@@ -2373,6 +2416,7 @@ function listenForWarmOwnerHandover(db: Db): void {
       }
       if (named.length > 0) {
         handOverIdleWarmNativeSessions(scope, named);
+        answerForWarmOwnersAsked(db, scope, named);
         void recordClosedWarmOwnersAsked(db, named).catch(error => {
           logger.warn(boundedErrorFields(error), "could not tell a waiting run that the warm native session closed");
         });
@@ -12545,6 +12589,7 @@ function armWarmNativeSessionIdleTimer(
       return;
     }
     current.busy = true;
+    current.closingSince = new Date();
     const released = current.released === true;
     if (armOrigin === "handover" && current.checkpointInFlight && !released && !current.closeOnReleaseReason) {
       const epoch = sessionToolAuthorityEpochs.get(sessionId);
@@ -12608,6 +12653,7 @@ function armWarmNativeSessionIdleTimer(
           logger.warn({ runId: current.runId }, "warm hand-over staging cleanup failed");
         });
         current.busy = false;
+        current.closingSince = undefined;
         if (current.preparationClose?.done === closing) current.preparationClose = undefined;
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
