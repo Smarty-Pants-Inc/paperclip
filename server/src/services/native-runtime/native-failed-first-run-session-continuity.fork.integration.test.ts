@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -285,6 +285,29 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(retry).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
     expect(retry!.resultJson?.configFreshness).toMatchObject({ session: { reset: false, taskSessionReused: true } });
     expect(await t.opens()).toEqual(["thread/start:-", "fail", "thread/resume:codex-thread-1"]);
+  }, 120_000);
+
+  realProcessIt("one board action remains due when the scheduled retry is cancelled before admission", async () => {
+    const t = await firstRun("fail");
+    const scope = { companyId: t.companyId, issueId: t.issueId };
+    const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    const initial = await t.drain();
+    expect(initial).toMatchObject([{ status: "failed" }]);
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+    expect(await holds()).toEqual([]);
+    // A terminal dispatch refusal after release, not a person's Stop or an
+    // explicit replacement. No later run takes over the failed turn's work.
+    const cancelled = await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
+      eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.agentId, t.agentId),
+      eq(agentWakeupRequests.status, "queued"), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+      sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusRetry,sourceRunId}' = ${initial[0]!.id}`,
+    )).returning({ id: agentWakeupRequests.id });
+    expect(cancelled).toHaveLength(1);
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+    expect(await t.runs()).toHaveLength(1);
+    expect(await holds()).toMatchObject([{ kind: "stranded_assigned_issue", status: "active", ownerType: "board",
+      evidence: { latestRunId: initial[0]!.id } }]);
   }, 120_000);
 
   realProcessIt.each([true, false])("the status worker settles only its own earlier stranded action (same source: %s)", async sameSource => {
