@@ -1599,14 +1599,6 @@
    "at": "await expect(review.execute(f.session, \"read_pull_request\", { …",
    "since": "2026-12-23",
    "seen": "bare line 4 of 6 under load: the test looks between the commit of the new wake and the one that marks its request done; the outdated review is refused all the same, and the agent is told to leave the task open. The same flag is asserted in github-superseded-first-review.fork.integration.test.ts"
-  },
-  {
-   "title": "@paperclipai/server src/modules/agent-lifecycle/__tests__/verification-environment-reason.fork.integration.test.ts > verification keeps why its test environment is unavailable > names the check for an SSH environment whose target cannot …, on every automatic retry, and Retry clears it",
-   "file": "server/src/modules/agent-lifecycle/__tests__/verification-environment-reason.fork.integration.test.ts",
-   "error": "AssertionError: expected 'Execution configuration check failed.…' to be null",
-   "at": "expect(retried.lifecycleError).toBeNull();",
-   "since": "2026-12-23",
-   "seen": "#3858 (sister variant), #3255, #3391: green in repeats"
   }
  ],
  "byDesign": [],
