@@ -7,7 +7,8 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  companies, companyMemberships, companySecretBindings, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections,
+  companies, companyMemberships, companySecretBindings, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections, toolProfiles,
+  userSecretDeclarations,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
@@ -107,11 +108,12 @@ describe("Change sign-in method on a connected custom app", () => {
     const { body } = await request(board).post(`${path}/connect`)
       .send({ ...input, link: options.address ?? link, credentialValues: { [keyPath]: original } }).expect(201);
     const id: string = body.connectionId;
-    const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id), more: { preserveExistingAccess?: true; keepSavedAccess?: true } = {}) =>
-      request(board).post(`${path}/${id}/finish`).send({ access: "all_agents", enabledCatalogEntryIds: enabled, ...more }).expect(200);
+    const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id), more: { preserveExistingAccess?: true; keepSavedAccess?: true } = {}, status = 200) =>
+      request(board).post(`${path}/${id}/finish`).send({ access: "all_agents", enabledCatalogEntryIds: enabled, ...more }).expect(status);
     await finish();
-    const change = (value: string, more: Record<string, string> = {}) => request(board).post(`${path}/connect`)
-      .send({ ...input, applicationId: body.application.id, reconnectConnectionId: id, credentialValues: { [keyPath]: value, ...more } });
+    const change = (value: string, more: Record<string, string> = {}, setup: { canKeepSavedAccess?: boolean } = { canKeepSavedAccess: true }) =>
+      request(board).post(`${path}/connect`)
+        .send({ ...input, ...setup, applicationId: body.application.id, reconnectConnectionId: id, credentialValues: { [keyPath]: value, ...more } });
     const row = async () => {
       const [{ status, enabled, authKind, config, credentialRefs, credentialSecretRefs, healthStatus }] = await db.select().from(toolConnections).where(eq(toolConnections.id, id));
       return { status, enabled, authKind, config, credentialRefs, credentialSecretRefs, healthStatus };
@@ -382,6 +384,50 @@ describe("Change sign-in method on a connected custom app", () => {
     expect((await changing).status).toBe(201);
     await check("replacement");
     expect((await versions()).filter((version) => version.id === secret.id), "the key the project uses").toEqual([{ id: secret.id, version: 1, value: "original", status: "current" }]);
+  });
+
+  it("sees a project that is just taking up the same personal key", async () => {
+    const { companyId, change, check, secret, versions } = await connect("user");
+    const [{ definitionId }] = await db.select({ definitionId: companySecrets.userSecretDefinitionId }).from(companySecrets).where(eq(companySecrets.id, secret.id));
+    let commit!: () => void, written!: () => void;
+    const mayCommit = new Promise<void>((resolve) => { commit = resolve; }), isWritten = new Promise<void>((resolve) => { written = resolve; });
+    const declaring = db.transaction(async (tx) => {
+      await tx.insert(userSecretDeclarations).values({ companyId, userSecretDefinitionId: definitionId!, targetType: "project", targetId: randomUUID(), configPath: "env.KITE_KEY", envKey: "KITE_KEY" });
+      written();
+      await mayCommit;
+    });
+    await isWritten;
+    const changing = change(replacement).then((response) => response);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    commit();
+    await declaring;
+    expect((await changing).status).toBe(201);
+    await check("replacement");
+    expect((await versions()).filter((version) => version.id === secret.id), "the key the project uses").toEqual([{ id: secret.id, version: 1, value: "original", status: "current" }]);
+  });
+
+  it("sets the app up as before for a page that does not know how to keep its access", async () => {
+    const { change, finish, row, check } = await connect();
+    await finish([]);
+    const result = await change(replacement, {}, {}).expect(201); // A page that was opened before this version.
+    expect(result.body).not.toHaveProperty("keepsSavedAccess");
+    expect(await row()).toMatchObject({ status: "draft", enabled: false });
+    const finished = await finish(undefined, { preserveExistingAccess: true });
+    expect(finished.body.profileEntries, "actions allowed that were off before").toEqual([]);
+    expect(await row()).toMatchObject({ status: "active", enabled: true });
+    await check("replacement");
+  });
+
+  it("does not make access anew that was removed before the setup's last step arrived", async () => {
+    const { id, companyId, change, finish, check } = await connect();
+    await change(replacement).expect(201);
+    const saved = () => db.select({ id: toolProfiles.id }).from(toolProfiles).where(and(eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${id}`)));
+    expect(await saved()).toHaveLength(1);
+    await db.delete(toolProfiles).where(eq(toolProfiles.companyId, companyId));
+    const answer = await finish(undefined, lastStep, 409);
+    expect(answer.body.details?.code).toBe("connection_access_removed");
+    expect(await saved()).toEqual([]);
+    await check("replacement");
   });
 
   it("does not hold the stored key while it waits for other changes to the company's keys", async () => {

@@ -1883,6 +1883,7 @@ function StandardConnectionSetupFlow({
             : reconnectConnectionId
               ? { reconnectConnectionId }
               : {}),
+          canKeepSavedAccess: true,
           // Zapier issues a credential-bearing URL, so its branded setup keeps
           // the compact pasted-URL step. It is still a curated app, though: the
           // gallery identity must reach the server or Browse can only see a

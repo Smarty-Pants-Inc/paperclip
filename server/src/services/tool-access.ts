@@ -2854,7 +2854,7 @@ export function toolAccessService(
     const storedKeyPaths = (requestedResumeConnection?.credentialRefs ?? []).map(credentialRefConfigPath);
     const suppliedKeyPaths = Object.keys(credentialValues).filter((path) => credentialValues[path]!.trim());
     if (
-      requestedResumeConnection && (inUse || requestedResumeConnection.status === "draft") && !galleryEntry && !remoteUrlCredential?.secretUrl &&
+      input.canKeepSavedAccess && requestedResumeConnection && (inUse || requestedResumeConnection.status === "draft") && !galleryEntry && !remoteUrlCredential?.secretUrl &&
       requestedResumeConnection.credentialSource === "paperclip_vault" &&
       requestedResumeConnection.authKind === "api_key" && genericAuthKind === "api_key" &&
       requestedGrantKind !== "agent" && previousGrantKind === requestedGrantKind &&
@@ -2866,6 +2866,7 @@ export function toolAccessService(
       const connection = requestedResumeConnection;
       // Access taken away before this setup began is given back by it. Access taken away while the app is asked is the newer decision.
       const accessBefore = await accessOf(db, connection);
+      const keepsSavedAccess = inUse && Boolean(await savedAccessProfile(connection));
       await assertAppAcceptsCredentials(connection, credentialValues, actor);
       const updated = await replaceStoredCredentials(connection, companyId, { credentialValues }, actor, {
         // Finishing a setup that was left keeps the access that was saved for the app. An app in use gets no such mark: see keepsSavedAccess.
@@ -2881,7 +2882,7 @@ export function toolAccessService(
       return {
         connectionId: updated.id, application: toApplication(application), connection: refresh.connection, catalog: refresh.catalog,
         actions: groupedActions(refresh.catalog), suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] },
-        ...(inUse ? { keepsSavedAccess: true } : {}),
+        ...(keepsSavedAccess ? { keepsSavedAccess: true } : {}),
       };
     }
     // A dedicated agent's API key lives on its grant, not on the connection.
@@ -3844,6 +3845,10 @@ export function toolAccessService(
     }
   }
 
+  const savedAccessProfile = async (connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) =>
+    (await db.select().from(toolProfiles)
+      .where(and(eq(toolProfiles.companyId, connection.companyId), eq(toolProfiles.profileKey, `app:${connection.id}`))).limit(1))[0];
+
   async function finishGalleryAppConnection(
     companyId: string,
     connectionId: string,
@@ -3862,10 +3867,11 @@ export function toolAccessService(
     };
     // Fork: the setup has only changed the key of an app in use. What is saved about the app stays, also what was saved meanwhile.
     if (input.keepSavedAccess) {
-      const [saved] = await db.select().from(toolProfiles).where(and(
-        eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
-      )).limit(1);
+      const saved = await savedAccessProfile(connection);
       if (saved) return savedAccess(saved, connection);
+      throw conflict("The new key is in use. This app's saved permissions were removed meanwhile, so none were set. Choose them on its Permissions page.", {
+        code: "connection_access_removed", connectionId: connection.id,
+      });
     }
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
@@ -4405,9 +4411,13 @@ export function toolAccessService(
   async function secretsUsedElsewhere(tx: ToolAccessMutationDb, connection: typeof toolConnections.$inferSelect, refs: { secretId: string }[]) {
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
     if (!secretIds.length) return new Set<string>();
-    await tx.select({ id: companySecrets.id }).from(companySecrets)
+    const stored = await tx.select({ definitionId: companySecrets.userSecretDefinitionId }).from(companySecrets)
       .where(and(eq(companySecrets.companyId, connection.companyId), inArray(companySecrets.id, secretIds)))
       .orderBy(companySecrets.id).for("update");
+    // A personal key is taken up by its definition.
+    const definitionIds = stored.flatMap((row) => row.definitionId ?? []);
+    if (definitionIds.length) await tx.select({ id: userSecretDefinitions.id }).from(userSecretDefinitions)
+      .where(inArray(userSecretDefinitions.id, definitionIds)).orderBy(userSecretDefinitions.id).for("update");
     const others = await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(and(
       eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
       eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, false), ne(connectionGrants.status, "revoked"),

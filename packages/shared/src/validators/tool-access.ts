@@ -502,6 +502,8 @@ export const connectToolAppSchema = z.object({
   resumeConnectionId: z.string().guid().optional(),
   /** Exact configured connection to reauthorize without replacing its identity. */
   reconnectConnectionId: z.string().guid().optional(),
+  /** Fork: this setup ends a change of only the key with `keepSavedAccess`. Without it, the app is set up anew. */
+  canKeepSavedAccess: z.boolean().optional(),
   saveDraft: z.boolean().optional(),
   authMode: genericMcpAuthModeSchema.optional(),
   oauthClient: genericMcpOAuthClientSchema.optional(),
