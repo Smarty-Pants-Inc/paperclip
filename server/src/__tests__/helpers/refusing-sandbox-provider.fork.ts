@@ -268,6 +268,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
+    inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -352,7 +354,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
-      boxOf(id);
+      // As the add-on answers for a box that no longer exists: it doesn't throw.
+      if (!boxes.has(id)) return { providerLeaseId: null, metadata: { expired: true } };
       const unavailable = provider.resume?.();
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
@@ -364,10 +367,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
+      if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
-    if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentInspectLease") {
+      const seen = provider.inspect?.() ?? (boxes.has(id) ? "active" : "destroyed");
+      if (seen === "unproven") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat lease absence is not proven in the recorded organization" });
+      return { state: seen, providerLeaseId: id };
+    }
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);

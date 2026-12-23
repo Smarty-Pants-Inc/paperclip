@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
+import { type EnvironmentRetryScope, type PluginEnvironmentLeaseObservation, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -276,6 +276,18 @@ export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease
     }
   }
   return verified ? "current" : "unavailable";
+}
+
+/**
+ * Fork: whether a sandbox no longer exists. A wake that answers "expired" does not say so: a provider also gives that answer for
+ * a sandbox that is there and only fails a check, with its newest turn and files in it. Only the provider's own look at this very
+ * sandbox counts, and only "destroyed". Another answer, an error or none means that nobody knows.
+ */
+export async function sandboxSeenDestroyed(lease: { providerLeaseId: string | null },
+  look: () => PluginEnvironmentLeaseObservation | undefined | Promise<PluginEnvironmentLeaseObservation | undefined>): Promise<boolean> {
+  if (!lease.providerLeaseId) return false;
+  const seen = await Promise.resolve().then(look).catch(() => undefined);
+  return seen?.providerLeaseId === lease.providerLeaseId && seen.state === "destroyed";
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
