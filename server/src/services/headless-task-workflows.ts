@@ -1,9 +1,10 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import {
   activityLog,
   channels,
+  heartbeatRuns,
   issueComments,
   issues,
 } from "@paperclipai/db";
@@ -667,15 +668,25 @@ async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatSe
   const context = run.contextSnapshot as Record<string, unknown> | null;
   const runTaskId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
   if (runTaskId !== issueId) return;
+  // The first canceller stays. A native run gets its canceller with the Stop itself, under the run lock.
+  const cancellingAgentId = actor.principalType === "agent" ? actor.agentId : null;
+  if (cancellingAgentId) {
+    await db.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+        cancelledByActorType: "agent", cancelledByAgentId: cancellingAgentId,
+      })}::jsonb`,
+    }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.runtimeMode, "native"),
+      inArray(heartbeatRuns.status, ["queued", "running"]),
+      sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`))
+      .catch(err => logger.warn({ err, issueId, runId }, "failed to record the agent that cancelled the task's run"));
+  }
   try {
     const stopped = await heartbeat.cancelRun(runId, "Cancelled because the issue was set to cancelled", {
       errorCode: "issue_cancelled",
       eventMessage: "run cancelled because the issue was set to cancelled",
       eventPayload: { issueId },
       keepAcceptedAnswer: true,
-      // Whoever stopped the run first stays its canceller.
-      ...(actor.principalType === "agent" && actor.agentId && !run.resultJson?.cancelledByActorType
-        ? { resultJson: { cancelledByActorType: "agent", cancelledByAgentId: actor.agentId } } : {}),
+      ...(cancellingAgentId ? { cancelledByAgentId: cancellingAgentId } : {}),
     });
     // A run that finished before the stop, or only still saves its workspace, was not cancelled.
     if (stopped?.status !== "cancelled") return;
