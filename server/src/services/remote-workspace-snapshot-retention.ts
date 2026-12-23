@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, not, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
 import { activityLog, companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
@@ -6,6 +6,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { RemoteWorkspaceSnapshotRetentionConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
 import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
+import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
@@ -18,9 +19,14 @@ export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
 const MAX_PROOFS_PER_CHECK = 2;
-/** A replacement that fails this often is reported by name and not read again while the store shows the same object. */
-const MAX_PROOF_TRIES = 3;
+const PROOF_LIMIT = "remote_workspace_snapshot_restore_limit";
+const REFUSAL_RETRY_MS = [15, 60, 240, 960, 3840].map(minutes => minutes * 60_000);
+const MAX_REFUSALS = REFUSAL_RETRY_MS.length + 1;
+// Give an active retry up to the longest supported workspace archive command, then time to settle
+// before a different worker can take over. A normal stop releases the reservation immediately.
+const PROOF_RETRY_BUDGET_MS = 24 * 60 * 60_000;
 const OBJECT_MISSING = "snapshot_object_missing";
+const RELEASE_EXHAUSTED = "snapshot_release_exhausted";
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReadDb = Pick<Db, "select" | "execute"> | Pick<Tx, "select" | "execute">;
@@ -79,7 +85,7 @@ type PinSourceColumns = {
   status: SQLWrapper;
   metadata: SQLWrapper;
 };
-const RETENTION_PIN = "retentionPin";
+const RETENTION_PIN = "retentionPin", RELEASE_RETRY = "releaseRetry";
 const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 const NON_COMMITTED_ACTIVE_STATUSES = ["pending", "uploaded", "superseded", "delete_requested"] as const;
 const ACTIVE_SNAPSHOT_STATUSES = ["pending", "uploaded", "committed", "superseded", "delete_requested"] as const;
@@ -104,6 +110,43 @@ function correlatedPinRow(source: PinSourceColumns): PinRow {
       where w.company_id = ${source.companyId} and w.id = ${source.executionWorkspaceId})`,
     importedChild: sql`jsonb_build_array(jsonb_build_object('workspaceId', ${source.executionWorkspaceId}::text, 'snapshotId', ${source.id}::text))`,
   };
+}
+
+/**
+ * A preview's own copy of what it would have changed. It takes every step of a real run, and one step decides the next:
+ * a save that stays can replace an older one, and a save that goes holds nothing any more. No change reaches the ledger.
+ */
+function previewLedger() {
+  const workspaces = new Map<string, Map<string, Partial<Snapshot>>>(), released = new Set<string>();
+  return {
+    released: released as ReadonlySet<string>,
+    clear() { workspaces.clear(); released.clear(); },
+    see: (row: Snapshot): Snapshot => ({ ...row, ...workspaces.get(row.executionWorkspaceId)?.get(row.id) }),
+    write(row: Snapshot, change: Partial<Snapshot>) {
+      const changes = workspaces.get(row.executionWorkspaceId) ?? new Map<string, Partial<Snapshot>>();
+      workspaces.set(row.executionWorkspaceId, changes.set(row.id, { ...changes.get(row.id), ...change }));
+    },
+    /** The save is gone. Remember whether it held another one. */
+    remove(row: Snapshot, held: boolean) {
+      this.write(row, { status: "deleted", deleteAfter: null, metadata: null });
+      if (held) released.add(row.id);
+    },
+    /** The saves that count as committed now. */
+    committed(workspaceId: string) {
+      const changed = [...workspaces.get(workspaceId) ?? []].filter(([, change]) => change.status);
+      if (!changed.length) return eq(snapshot.status, "committed");
+      const now = changed.filter(([, change]) => change.status === "committed").map(([id]) => id);
+      return or(and(eq(snapshot.status, "committed"), notInArray(snapshot.id, changed.map(([id]) => id))), now.length ? inArray(snapshot.id, now) : undefined);
+    },
+  };
+}
+type Preview = ReturnType<typeof previewLedger>;
+
+/** Every change of a row goes through here, and into the caller's copy of it, which the caller may still write back. */
+async function change(tx: Tx, preview: Preview | null, row: Snapshot, values: Partial<Snapshot>) {
+  Object.assign(row, values);
+  if (preview) preview.write(row, values);
+  else await tx.update(snapshot).set(values).where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
 }
 
 /** Saves that a preview has listed: the real run would have deleted them, so they hold nothing any more. */
@@ -176,15 +219,15 @@ function recordedPinId(source: PinSourceColumns, key: "snapshotId" | "operationI
   return sql`(case when ${value} ~* ${UUID_PATTERN} then (${value})::uuid end)`;
 }
 
-function recordedPinHolds(db: Db, source: PinSourceColumns = snapshot) {
+function recordedPinHolds(db: Db, source: PinSourceColumns, released?: Released) {
   const row = correlatedPinRow(source);
   return sql`(case ${source.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>'kind'
     when 'workspace' then exists (select 1 from ${executionWorkspaces} w where w.company_id = ${row.companyId}
       and w.id = ${row.workspaceId} and w.metadata->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)
-    when 'import' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), importPin(row))))}
+    when 'import' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), importPin(row, released))))}
     when 'operation' then ${exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations)
       .where(and(eq(workspaceOperations.id, recordedPinId(source, "operationId")), operationPin(row))))}
-    when 'child' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), childPin(row))))}
+    when 'child' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), childPin(row, released))))}
     when 'run' then ${exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, recordedPinId(source, "runId")), runPin(row))))}
     when 'recovery' then ${exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.id, recordedPinId(source, "actionId")), recoveryPin(row))))}
@@ -197,9 +240,10 @@ function samePin(value: unknown, pin: Pin) {
   return Object.keys(recorded).length === entries.length && entries.every(([key, item]) => recorded[key] === item);
 }
 
-function withoutPin(metadata: Snapshot["metadata"]) {
-  if (!metadata || !Object.hasOwn(metadata, RETENTION_PIN)) return {};
-  const { [RETENTION_PIN]: _released, ...rest } = metadata;
+/** For a save that gets a deadline: nothing holds it, and its checks have just passed. */
+function settled(metadata: Snapshot["metadata"]) {
+  if (!metadata || !Object.hasOwn(metadata, RETENTION_PIN) && !Object.hasOwn(metadata, RELEASE_RETRY)) return {};
+  const { [RETENTION_PIN]: _released, [RELEASE_RETRY]: _ended, ...rest } = metadata;
   return { metadata: rest };
 }
 
@@ -244,80 +288,185 @@ async function explicitlyRetired(tx: Tx, row: Snapshot, lock: boolean) {
 
 /** Leaves a transaction that has changed nothing yet: the replacement must be read back before it counts. */
 class ProveFirst extends Error {
-  constructor(readonly save: Snapshot, readonly restores: boolean) { super("workspace_save_prove_first"); }
+  constructor(readonly save: Snapshot, readonly object: string, readonly restores: boolean) { super("workspace_save_prove_first"); }
+}
+/** Leaves it the same way, to count outside it, where the replacement's row is not locked: the store does not show the replacement. */
+class ReplacementMissing extends Error {
+  constructor(readonly save: Snapshot) { super("workspace_save_replacement_missing"); }
 }
 
-/** What reading one replacement in full has shown. It holds while the store shows the same object. */
-type Proof = { object: string; restores: boolean; passed: boolean; tries: number; retryAt: number };
+// Every check that the cleanup would repeat by itself has a count in the ledger, so that a restart or a second server does not begin again:
+// - restoreRefusal, on a replacement: the store does not show it, or it does not open.
+// - releaseRefusal, on the older save: the store does not show it. A new decision of the owner to retire it gives it new tries.
+// - releaseRetry, on the older save: its deletion did not get done, for example in an outage or without the permission.
+//   That is about one replacement, or one decision of the owner. The next one gives it new tries.
+type Part = "restoreRefusal" | "releaseRefusal" | typeof RELEASE_RETRY;
+type Refusal = Pick<Snapshot, "sha256" | "manifestDigest"> & { count: number; retryAt: number | null; about?: unknown };
+const aboutOf = (save: Snapshot, part: Part, reason: string | null) => part === "restoreRefusal" ? undefined
+  : part === "releaseRefusal" ? save.metadata?.retirementActivityId : reason ?? undefined;
 
-/** Reads replacements in full, outside every transaction, and remembers what that showed. */
-function replacementProofs(storage: StorageService) {
-  // The proof is about this company's save, these stored bytes and this list.
-  const key = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
-  const known = new Map<string, Proof>();
-  const named = new Set<string>();
-  const name = (save: Snapshot, code: string, detail: Record<string, unknown> = {}) => {
-    if (named.has(`${code}:${save.id}`)) return;
-    named.add(`${code}:${save.id}`);
-    logger.error({ code, companyId: save.companyId, workspaceId: save.executionWorkspaceId, snapshotId: save.id, ...detail },
-      "workspace save needs a look");
-  };
-  return {
-    name,
-    /** One good replacement is remembered for one pass. A failed one keeps its count, so that passes cannot read it for ever. */
-    forgetPassed() { for (const [id, proof] of known) if (proof.passed) known.delete(id); },
-    /** Call with the rows locked. It asks the store for the object's name only, never for its bytes. */
-    async holds(save: Snapshot, restores: boolean, at: Date, signal?: AbortSignal) {
-      const stored = await storedObject(storage, save, signal);
-      if (!stored) { name(save, "snapshot_replacement_missing"); return false; }
-      const unreadable = await recordFailure(save);
-      if (unreadable) { name(save, "snapshot_replacement_unverified", { errorCode: unreadable }); return false; }
-      const proof = known.get(key(save));
-      if (proof?.object !== stored || (proof.passed ? restores && !proof.restores
-        : proof.tries < MAX_PROOF_TRIES && proof.retryAt <= at.getTime())) throw new ProveFirst(save, restores);
-      return proof.passed;
-    },
-    async prove({ save, restores }: ProveFirst, at: Date, signal?: AbortSignal) {
-      const stored = await storedObject(storage, save, signal);
-      if (!stored) return;
-      const before = known.get(key(save));
-      const tries = before && !before.passed && before.object === stored ? before.tries + 1 : 1;
-      let passed = false;
-      try {
-        const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
-        await verifyRetentionSnapshot(storage, save, restores ? "restore" : "read", signal);
-        passed = true;
-      } catch (error) {
-        signal?.throwIfAborted();
-        const errorCode = cleanupErrorCode(error);
-        logger.warn({ snapshotId: save.id, restores, tries, errorCode }, "workspace save verification failed");
-        if (tries >= MAX_PROOF_TRIES) name(save, "snapshot_replacement_unverified", { tries, errorCode });
-      }
-      known.set(key(save), { object: stored, restores, passed, tries, retryAt: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
-    },
-  };
+function refusalOf(save: Snapshot, part: Part, reason: string | null = null) {
+  const refusal = save.metadata?.[part] as Refusal | undefined;
+  return refusal && refusal.sha256 === save.sha256 && refusal.manifestDigest === save.manifestDigest
+    && refusal.about === aboutOf(save, part, reason)
+    && Number.isSafeInteger(refusal.count) && refusal.count > 0 ? refusal : undefined;
 }
 
+/** No try is left, or the next one is not due yet. */
+function mustWait(save: Snapshot, part: Part, at: Date, reason: string | null = null) {
+  const refusal = refusalOf(save, part, reason);
+  return !!refusal && (refusal.count >= MAX_REFUSALS || refusal.retryAt === null || refusal.retryAt > at.getTime());
+}
+
+/** An outage or a stalled download says nothing about a replacement, so it costs it no try. */
+const unanswered = (error: unknown) =>
+  isStorageUnavailableError(error) || cleanupErrorCode(error) === "remote_workspace_snapshot_download_stalled";
+
+const describe = (save: Snapshot) => ({ companyId: save.companyId, workspaceId: save.executionWorkspaceId, snapshotId: save.id });
+
+/** Names the object that the store shows for this save now, or null. */
 async function storedObject(storage: StorageService, save: Snapshot, signal?: AbortSignal) {
   return (await import("./remote-workspace-snapshot-storage.js")).storedRetentionObject(storage, save, signal);
 }
 
+/** The same, but null too when it is another object than the one that the claim to delete this save named. */
+async function shownObject(storage: StorageService, row: Snapshot, signal?: AbortSignal) {
+  const stored = await storedObject(storage, row, signal), claimed = claimedObject(row);
+  return claimed === undefined || claimed === stored ? stored : null;
+}
+const claimedObject = (row: Snapshot) => row.status === "delete_requested" ? row.metadata?.claimedObject : undefined;
+
+/** Why the save's own record can't be opened, or null. Asks the store nothing. */
 async function recordFailure(save: Snapshot) {
   const { verifyRetentionRecord } = await import("./remote-workspace-snapshot-storage.js");
   try { await verifyRetentionRecord(save); return null; } catch (error) { return cleanupErrorCode(error); }
 }
 
-/** Whether this save may go, and which object the store shows for it now. `shown` is null when it shows none, or
- * another one than the claim named: then the save may be gone, and its row must not say that it is there. */
-async function releaseTest(tx: Tx, storage: StorageService, proofs: ReturnType<typeof replacementProofs>, row: Snapshot,
-  { at, lock, signal }: { at: Date; lock: boolean; signal?: AbortSignal }): Promise<{ release: boolean; shown: string | null }> {
+/** What the cleanup knows about saves, beside their rows: it counts what was refused, and remembers what a read has shown. */
+function saveChecks({ db, storage, now, preview }: { db: Db; storage: StorageService; now: () => Date; preview: Preview | null }) {
+  // A proof is about this company's save, these stored bytes and this list. It holds while the store shows the same object.
+  const key = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
+  const proved = new Map<string, { object: string; restores: boolean; until: number }>();
+  // The store did not answer for these. Every save that they replaced would ask again.
+  const silent = new Map<string, { error: unknown; until: number }>();
+  const named = new Set<string>();
+  const until = () => now().getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS;
+
+  /** Tells the operator about a save once. */
+  const name = (save: Snapshot, code: string, detail: Record<string, unknown> = {}) => {
+    if (named.has(`${code}:${save.id}`)) return;
+    named.add(`${code}:${save.id}`);
+    logger.error({ code, ...describe(save), ...detail }, "workspace save needs a look");
+  };
+
+  /** Counts on a row that this transaction has locked. */
+  async function countRefusal(tx: Tx, row: Snapshot, part: Part, errorCode: string, reason: string | null = null) {
+    const count = (refusalOf(row, part, reason)?.count ?? 0) + 1;
+    if (count > MAX_REFUSALS) return null;
+    const delay = REFUSAL_RETRY_MS[count - 1];
+    const refusal: Refusal = { sha256: row.sha256, manifestDigest: row.manifestDigest, count,
+      retryAt: delay === undefined ? null : now().getTime() + delay, about: aboutOf(row, part, reason) };
+    await change(tx, preview, row, { metadata: { ...row.metadata, [part]: refusal } });
+    if (count === MAX_REFUSALS) {
+      logger.warn({ code: part === "restoreRefusal" ? "snapshot_restore_exhausted" : RELEASE_EXHAUSTED, ...describe(row), errorCode },
+        part === "restoreRefusal" ? "workspace save failed six checks as a replacement; cleanup will not try it again"
+          : "workspace save could not be released six times; cleanup will not try it again");
+    }
+    return refusal;
+  }
+
+  // Two first reads can already be in flight: add each refusal to the latest count, not the one
+  // read before the download. Never carry a result onto different bytes.
+  async function countReplacement(save: Snapshot, errorCode: string) {
+    logger.warn({ ...describe(save), errorCode }, "workspace save verification failed");
+    await db.transaction(async tx => {
+      const read = tx.select().from(snapshot).where(and(eq(snapshot.companyId, save.companyId),
+        eq(snapshot.executionWorkspaceId, save.executionWorkspaceId), eq(snapshot.id, save.id)));
+      const [found] = await (preview ? read : read.for("update")), current = found && preview ? preview.see(found) : found;
+      if (!current || current.status === "deleted" || current.sha256 !== save.sha256 || current.manifestDigest !== save.manifestDigest) return;
+      await countRefusal(tx, current, "restoreRefusal", errorCode);
+    });
+  }
+
+  return {
+    name, countRefusal, countReplacement,
+    /** A real pass starts with what the last quarter of an hour has shown. A preview is one pass, and may take hours. */
+    startPass() {
+      silent.clear();
+      if (!preview) for (const [id, proof] of proved) if (proof.until <= now().getTime()) proved.delete(id);
+    },
+    /** Call with the rows locked. It asks the store for the object's name only, never for its bytes. Any other answer than yes is thrown. */
+    async holds(save: Snapshot, restores: boolean, signal?: AbortSignal) {
+      const quiet = silent.get(key(save));
+      if (quiet && quiet.until > now().getTime()) throw quiet.error;
+      const object = await storedObject(storage, save, signal);
+      if (!object) throw new ReplacementMissing(save);
+      const proof = proved.get(key(save));
+      if (proof?.object !== object || restores && !proof.restores) throw new ProveFirst(save, object, restores);
+    },
+    /** Reads the whole replacement, outside every transaction. */
+    async prove({ save, object, restores }: ProveFirst, signal?: AbortSignal) {
+      const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
+      const prior = preview ? undefined : refusalOf(save, "restoreRefusal");
+      // Reserve a retry with one conditional write, not a lock held across the read. Even if the
+      // worker disappears, the reservation expires without spending a try. First successes write nothing.
+      const deadline = prior && AbortSignal.timeout(PROOF_RETRY_BUDGET_MS);
+      const claim = prior && { ...prior, retryAt: now().getTime() + PROOF_RETRY_BUDGET_MS + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS };
+      const replace = (expected: Refusal, next: Refusal, status: SQL) => db.update(snapshot).set({
+        metadata: sql`jsonb_set(${snapshot.metadata}, '{restoreRefusal}', ${JSON.stringify(next)}::jsonb)`,
+      }).where(and(eq(snapshot.companyId, save.companyId), eq(snapshot.executionWorkspaceId, save.executionWorkspaceId),
+        eq(snapshot.id, save.id), status,
+        sql`${snapshot.sha256} is not distinct from ${save.sha256} and ${snapshot.manifestDigest} is not distinct from ${save.manifestDigest}`,
+        sql`${snapshot.metadata}->'restoreRefusal' = ${JSON.stringify(expected)}::jsonb`)).returning({ id: snapshot.id });
+      // Another worker is at it: its reservation is on the row that the caller reads next.
+      if (prior && claim && !(await replace(prior, claim, eq(snapshot.status, "committed"))).length) return;
+      const giveBack = async () => { if (prior && claim) await replace(claim, prior, ne(snapshot.status, "deleted")); };
+      try {
+        const stop = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline ?? signal;
+        await verifyRetentionSnapshot(storage, save, restores ? "restore" : "read", stop);
+      } catch (error) {
+        // Its own time limit is no outage: a retry that never gets done in time must end too.
+        const noAnswer = !deadline?.aborted && unanswered(error);
+        if (signal?.aborted || noAnswer) await giveBack();
+        signal?.throwIfAborted();
+        if (noAnswer) { silent.set(key(save), { error, until: until() }); throw error; }
+        return countReplacement(save, cleanupErrorCode(error));
+      }
+      await giveBack();
+      proved.set(key(save), { object, restores, until: until() });
+    },
+    /** A deletion behind this replacement ends its count. A read alone does not: the store can still show another object. */
+    async forgetRefusals(save: Snapshot) {
+      const refusal = refusalOf(save, "restoreRefusal");
+      if (!refusal) return;
+      if (preview) {
+        const { restoreRefusal: _ended, ...metadata } = save.metadata ?? {};
+        return preview.write(save, { metadata });
+      }
+      await db.update(snapshot).set({ metadata: sql`${snapshot.metadata} - 'restoreRefusal'` })
+        .where(and(eq(snapshot.companyId, save.companyId), eq(snapshot.id, save.id),
+          sql`${snapshot.metadata}->'restoreRefusal' = ${JSON.stringify(refusal)}::jsonb`));
+    },
+  };
+}
+type Checks = ReturnType<typeof saveChecks>;
+
+/** `release` is the replacement that lets the save go, true when it needs none, or false. `shown` is the object that the
+ * store shows for it now. It is null when the store shows none, or another one than the claim named, or was not asked:
+ * then the row must not say that the save is there. `reason` is for the row in that case. */
+type Verdict = { release: Snapshot | boolean; shown: string | null; reason?: string };
+/** `because` is what would let the save go: its replacement, or its owner's decision. The caller counts a failure for that. */
+type Test = { at: Date; preview: Preview | null; signal?: AbortSignal; because: string | null };
+
+async function releaseTest(tx: Tx, storage: StorageService, checks: Checks, row: Snapshot, test: Test): Promise<Verdict> {
+  const { at, preview, signal } = test;
   if (unpublished(row)) return { release: true, shown: null };
-  const retired = await explicitlyRetired(tx, row, lock);
+  const retired = await explicitlyRetired(tx, row, !preview);
   // Older generations can already be tombstones. Walk the ledger, not just
   // live objects. Strictly increasing generations also rule out cycles.
   const descendants = tx.select().from(snapshot).where(and(
     eq(snapshot.companyId, row.companyId), eq(snapshot.executionWorkspaceId, row.executionWorkspaceId),
-    eq(snapshot.status, "committed"), gt(snapshot.generation, row.generation),
+    preview ? preview.committed(row.executionWorkspaceId) : eq(snapshot.status, "committed"), gt(snapshot.generation, row.generation),
     sql`${snapshot.id} in (
       with recursive lineage(id, generation) as (
         select ${row.id}::uuid, ${row.generation}::integer
@@ -328,62 +477,82 @@ async function releaseTest(tx: Tx, storage: StorageService, proofs: ReturnType<t
       ) select id from lineage
     )`,
   )).orderBy(desc(snapshot.generation));
-  const successors = retired ? [] : await (lock ? descendants.for("share") : descendants);
-  // Nothing replaces it and it says so already. A last save is looked at in every pass, so it must not cost a request.
-  if (row.status === "committed" && !retired && !successors.length) return { release: false, shown: null };
-  const stored = await storedObject(storage, row, signal);
-  const claimed = row.status === "delete_requested" ? row.metadata?.claimedObject : undefined;
-  const shown = claimed === undefined || claimed === stored ? stored : null;
+  // Look at the rows before asking the store. Leave out what can't release this save now.
+  let waiting = mustWait(row, "releaseRefusal", at), replacement: Snapshot | null = null;
+  if (!retired && !waiting) for (const found of await (preview ? descendants : descendants.for("share"))) {
+    const successor = preview ? preview.see(found) : found;
+    if (mustWait(successor, "restoreRefusal", at) || await explicitlyRetired(tx, successor, !preview)) continue;
+    const errorCode = await recordFailure(successor);
+    if (errorCode) { checks.name(successor, "snapshot_unreadable", { errorCode }); continue; }
+    replacement = successor;
+    break;
+  }
+  test.because = retired ? row.metadata?.retirementActivityId as string : replacement?.id ?? null;
+  waiting ||= mustWait(row, RELEASE_RETRY, at, test.because);
+  const unreadable = retired || replacement ? await recordFailure(row) : null;
+  if (unreadable) checks.name(row, "snapshot_unreadable", { errorCode: unreadable });
+  if (waiting || unreadable || !retired && !replacement) {
+    // It stays. Ask the store only if the row doesn't tell yet whether the save is there, and a try is left.
+    if (waiting) return { release: false, shown: null, reason: row.lastError ?? RELEASE_EXHAUSTED };
+    if (row.status === "committed" || row.lastError === OBJECT_MISSING && !row.deleteAfter) return { release: false, shown: null, reason: OBJECT_MISSING };
+    const shown = await shownObject(storage, row, signal);
+    if (!shown) checks.name(row, OBJECT_MISSING);
+    return { release: false, shown, reason: OBJECT_MISSING };
+  }
+  const shown = await shownObject(storage, row, signal);
   // A missing HEAD can hide historical versions. Never interpret it as
-  // evidence that an all-versions delete is harmless. Only a claim goes on
-  // without it: its delete may have been done and its answer lost. The
-  // replacement below is the evidence then, as it was for the claim.
-  if (!shown && row.status !== "delete_requested") {
-    proofs.name(row, OBJECT_MISSING);
-    return { release: false, shown };
+  // evidence that an all-versions delete is harmless. Only a claim that named
+  // the object goes on without it: that claim passed this check, and its delete
+  // may have been done and its answer lost.
+  if (!shown && claimedObject(row) === undefined) {
+    checks.name(row, OBJECT_MISSING);
+    await checks.countRefusal(tx, row, "releaseRefusal", OBJECT_MISSING);
+    return { release: false, shown, reason: OBJECT_MISSING };
   }
-  const unreadable = shown ? await recordFailure(row) : null;
-  if (unreadable) {
-    proofs.name(row, "snapshot_unreadable", { errorCode: unreadable });
-    return { release: false, shown };
-  }
-  if (retired) return { release: true, shown };
-  for (const successor of successors) {
-    if (await explicitlyRetired(tx, successor, lock)) continue;
-    const restores = row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT;
-    if (await proofs.holds(successor, restores, at, signal)) return { release: true, shown };
-  }
-  if (!shown) proofs.name(row, OBJECT_MISSING);
-  return { release: false, shown };
+  if (!replacement) return { release: true, shown };
+  await checks.holds(replacement, row.format !== WORKSPACE_ARCHIVE_FORMAT || replacement.format !== WORKSPACE_ARCHIVE_FORMAT, signal);
+  return { release: replacement, shown };
 }
 
 /** The save stays. It counts as committed again only if the store has just shown its object. */
-async function keep(tx: Tx, row: Snapshot, shown: string | null) {
-  const scope = and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id));
+async function keep(tx: Tx, preview: Preview | null, row: Snapshot, { shown, reason = OBJECT_MISSING }: Pick<Verdict, "shown" | "reason">) {
   if (!shown && row.status !== "committed") {
-    if (row.lastError === OBJECT_MISSING && !row.deleteAfter) return;
-    await tx.update(snapshot).set({ deleteAfter: null, lastError: OBJECT_MISSING,
+    if (row.lastError === reason && !row.deleteAfter) return;
+    return change(tx, preview, row, { deleteAfter: null, lastError: reason,
       ...(row.status === "superseded" && row.deleteAfter
-        ? { metadata: { ...row.metadata, retentionDueAt: row.deleteAfter.toISOString() } } : {}) }).where(scope);
-    return;
+        ? { metadata: { ...row.metadata, retentionDueAt: row.deleteAfter.toISOString() } } : {}) });
   }
-  const { retentionPin, retentionDueAt, unpublishedClaim, claimedObject, ...metadata } = row.metadata ?? {};
-  if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim
-    && !claimedObject) return;
-  await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata }).where(scope);
+  const { retentionPin, retentionDueAt, unpublishedClaim, claimedObject: claimed, ...metadata } = row.metadata ?? {};
+  if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim && !claimed) return;
+  await change(tx, preview, row, { status: "committed", deleteAfter: null, lastError: null, metadata });
 }
 
 /** A reference holds the save. That gives up a claim, unless the claim's object may be gone already. */
-async function hold(tx: Tx, row: Snapshot, pin: Pin, shown: string | null) {
-  const { claimedObject, ...kept } = row.metadata ?? {};
+async function hold(tx: Tx, preview: Preview | null, row: Snapshot, pin: Pin, shown: string | null) {
+  const { claimedObject: _claimed, ...kept } = row.metadata ?? {};
   const claimed = row.status === "delete_requested" && !unpublished(row), readable = claimed && shown !== null;
   const metadata: Record<string, unknown> = { ...(readable ? kept : row.metadata), [RETENTION_PIN]: pin };
   if ((row.status === "superseded" || row.status === "delete_requested") && row.deleteAfter) metadata.retentionDueAt = row.deleteAfter.toISOString();
   if (row.status === "committed") delete metadata.retentionDueAt;
   if (!row.deleteAfter && !readable && samePin(row.metadata?.[RETENTION_PIN], pin)) return;
-  await tx.update(snapshot).set({ deleteAfter: null, metadata, ...(readable ? { status: "superseded" as const } : {}),
-    ...(claimed && !readable ? { lastError: OBJECT_MISSING } : {}) })
-    .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+  await change(tx, preview, row, { deleteAfter: null, metadata, ...(readable ? { status: "superseded" as const } : {}),
+    ...(claimed && !readable ? { lastError: OBJECT_MISSING } : {}) });
+}
+
+/** Every key that belongs to this save, each one under the save's own prefix. */
+function objectKeys(row: Snapshot) {
+  const uploads = Array.isArray(row.metadata?.uploads) ? row.metadata.uploads : [];
+  const keys = new Set<string>();
+  for (const value of uploads) {
+    if (!value || typeof value !== "object" || typeof (value as { objectKey?: unknown }).objectKey !== "string") throw new Error("snapshot_upload_reference_invalid");
+    keys.add((value as { objectKey: string }).objectKey);
+  }
+  if (row.objectKey) keys.add(row.objectKey);
+  const prefix = `${row.companyId}/workspace-snapshots/${row.executionWorkspaceId}/${row.id}/`;
+  for (const key of keys) {
+    if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
+  }
+  return keys;
 }
 
 /** From when on this save may be deleted. The claim and the retry after an error must agree: a retry time that is
@@ -401,28 +570,23 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   storage: StorageService; now?: () => Date; batchSize?: number;
 }) {
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
-  const { mode = "off", excludedCompanyIds = [], excludedWorkspaceIds = [] } = options;
+  const { mode = "off", excludedCompanyIds = [], excludedWorkspaces = [], storage } = options;
   const allowed = and(excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined,
-    excludedWorkspaceIds.length ? notInArray(snapshot.executionWorkspaceId, excludedWorkspaceIds) : undefined);
-  const dryRun = mode === "dry-run";
-  let previewStartedAt: Date | null = null;
+    excludedWorkspaces.length ? not(inWorkspaces(excludedWorkspaces)!) : undefined);
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
-  const proofs = replacementProofs(options.storage);
-  // One pass of a preview: what it has listed, and which of those held another save.
-  const listed = new Set<string>(), released = new Set<string>();
+  // A preview lists once. If the store does not answer, it starts again later, as often as any other check.
+  const preview = mode === "dry-run" ? previewLedger() : null;
+  let previewTries = 0, previewAt: number | null = 0, listed = { saves: 0, bytes: 0 };
+  const checks = saveChecks({ db, storage, now, preview });
   async function tick(signal?: AbortSignal) {
     scanning = true;
     const failures = new Map<string, number>();
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
-    if (mode === "off") return result;
-    if (after === null) {
-      // A preview deletes nothing, so the same saves are due in every pass. It keeps what it has read, or it would read it all again each time.
-      if (!dryRun) proofs.forgetPassed();
-      else { previewStartedAt = at; listed.clear(); released.clear(); }
-    }
+    if (mode === "off" || preview && (previewAt === null || previewAt > at.getTime())) return result;
+    if (after === null) checks.startPass();
     const wouldClaim: { companyId: string; workspaceId: string; snapshotId: string; byteSize: number | null }[] = [];
     const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
     const pinColumns = {
@@ -478,7 +642,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           afterFilter,
         )),
         db.select({ id: unscheduledCandidates.id, companyId: unscheduledCandidates.companyId }).from(unscheduledCandidates)
-          .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
+          .where(sql`not ${recordedPinHolds(db, unscheduledCandidates, preview?.released)}`),
       ),
     );
     const rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
@@ -491,102 +655,91 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     // releaseTest locks, does not wait for it. Allow one change of replacement. A further
     // miss defers this candidate, whether we're trying to claim it or rechecking a claim.
     const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
-      for (let reads = 0; ; reads++) {
+      for (let reads = 0; ;) {
         try { return await db.transaction(work); }
         catch (error) {
+          if (error instanceof ReplacementMissing) { await checks.countReplacement(error.save, "snapshot_replacement_missing"); continue; }
           if (!(error instanceof ProveFirst)) throw error;
-          if (reads >= MAX_PROOFS_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
-          await proofs.prove(error, at, signal);
+          if (reads++ >= MAX_PROOFS_PER_CHECK) throw new Error(PROOF_LIMIT);
+          await checks.prove(error, signal);
         }
       }
     };
-    const page = rows.slice(0, batch);
-    let unscanned = page.length;
-    for (const candidate of page) {
-      signal?.throwIfAborted();
-      if (unscanned-- > 0) after = candidate.id;
-      if (listed.has(candidate.id)) continue;
-      result.checked++;
+    const test: Test = { at, preview, signal, because: null };
+    for (const candidate of rows.slice(0, batch)) {
+      signal?.throwIfAborted(); result.checked++; after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
       const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
+      let release = false as Verdict["release"];
+      test.because = null;
       try {
         const claimed = await transact(async tx => {
           const read = tx.select().from(snapshot).where(scope);
-          const [row] = await (dryRun ? read : read.for("update"));
+          const [found] = await (preview ? read : read.for("update")), row = found && preview ? preview.see(found) : found;
           if (!row || row.status === "deleted") return null;
-          const pin = await pinned(tx, row, released);
-          // A held save stays whatever its replacement is like, so don't read that. Two do need the test: a claim, whose
+          // The preview's own changes are not in the candidate query.
+          if (preview && row.status !== "committed" && row.deleteAfter && row.deleteAfter > at) return null;
+          const pin = await pinned(tx, row, preview?.released);
+          if (!pin) objectKeys(row);
+          // A held save stays whatever its replacement is like, so don't ask for either. Two do need the test: a claim, whose
           // object may be gone, and a workspace's current save, which must count as committed again.
-          const { release, shown } = pin && (row.status === "committed" || row.status === "superseded" && pin.kind !== "workspace")
-            ? { release: true, shown: null } : await releaseTest(tx, options.storage, proofs, row, { at, lock: !dryRun, signal });
+          const verdict: Verdict = pin && (row.status === "committed" || row.status === "superseded" && pin.kind !== "workspace")
+            ? { release: true, shown: null } : await releaseTest(tx, storage, checks, row, test);
+          release = verdict.release;
           if (!release) {
-            if (!dryRun) await keep(tx, row, shown);
+            await keep(tx, preview, row, verdict);
             return null;
           }
           if (pin) {
             result.pinned++;
-            if (!dryRun) await hold(tx, row, pin, shown);
+            await hold(tx, preview, row, pin, verdict.shown);
             return null;
           }
           const deadline = deletionDeadline(row, at);
           if (deadline > at) {
-            if (dryRun || row.status === "delete_requested") return null;
+            if (row.status === "delete_requested") return null;
             result.scheduled++;
-            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, lastError: null, ...withoutPin(row.metadata),
-              ...(row.status === "committed" ? { status: "superseded" as const } : {}) }).where(scope);
+            await change(tx, preview, row, { deleteAfter: deadline, lastError: null, ...settled(row.metadata),
+              ...(row.status === "committed" ? { status: "superseded" as const } : {}) });
             return null;
           }
-          if (dryRun) {
-            listed.add(row.id);
-            wouldClaim.push({ companyId: row.companyId, workspaceId: row.executionWorkspaceId, snapshotId: row.id, byteSize: row.byteSize });
-            // Once this save is gone it holds nothing, and the real run comes back for what it held. So look at that again.
-            const imported = Array.isArray(row.metadata?.importedWorkspaceChildren)
-              ? row.metadata.importedWorkspaceChildren as Array<{ snapshotId: string }> : [];
-            const held = [...imported.map(child => child.snapshotId), ...(unpublished(row) && row.parentSnapshotId ? [row.parentSnapshotId] : [])];
-            if (held.length) { released.add(row.id); page.push(...held.map(id => ({ id, companyId: row.companyId }))); }
-            return null;
+          const before = { ...row };
+          if (preview) {
+            preview.remove(row, unpublished(row) && !!row.parentSnapshotId || Array.isArray(row.metadata?.importedWorkspaceChildren));
+            return before;
           }
           const { retentionPin: _pin, unpublishedClaim: _claim, ...metadata } = row.metadata ?? {};
-          const [saved] = await tx.update(snapshot).set({ status: "delete_requested", deleteAfter: at, lastError: null,
-            metadata: unpublished(row) ? { ...metadata, unpublishedClaim: row.id } : { ...metadata, ...(shown ? { claimedObject: shown } : {}) } })
-            .where(scope).returning();
-          return saved!;
+          await change(tx, preview, row, { status: "delete_requested", deleteAfter: at, lastError: null,
+            metadata: unpublished(before) ? { ...metadata, unpublishedClaim: row.id }
+              : { ...metadata, ...(verdict.shown ? { claimedObject: verdict.shown } : {}) } });
+          return row;
         });
         if (!claimed) continue;
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
-        const deleted = await transact(async tx => {
+        const deleted = preview ? true : await transact(async tx => {
           const [current] = await tx.select().from(snapshot).where(scope).for("update");
           if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
-          const uploads = Array.isArray(current.metadata?.uploads) ? current.metadata.uploads : [];
-          const keys = new Set<string>();
-          for (const value of uploads) {
-            if (!value || typeof value !== "object" || typeof (value as { objectKey?: unknown }).objectKey !== "string") throw new Error("snapshot_upload_reference_invalid");
-            keys.add((value as { objectKey: string }).objectKey);
-          }
-          if (current.objectKey) keys.add(current.objectKey);
-          const prefix = `${current.companyId}/workspace-snapshots/${current.executionWorkspaceId}/${current.id}/`;
-          for (const key of keys) {
-            if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
-          }
+          const keys = objectKeys(current);
           // Keep the claim and the verified successor locked through object I/O.
-          const { release, shown } = await releaseTest(tx, options.storage, proofs, current, { at, lock: true, signal });
+          const verdict = await releaseTest(tx, storage, checks, current, test);
+          release = verdict.release;
           if (!release) {
-            await keep(tx, current, shown);
+            await keep(tx, null, current, verdict);
             return false;
           }
           const pin = await pinned(tx, current);
           if (pin) {
-            await hold(tx, current, pin, shown);
+            await hold(tx, null, current, pin, verdict.shown);
             result.pinned++;
             return false;
           }
-          await abortSnapshotAttemptUploads(options.storage, current.companyId, keys, signal);
+          await abortSnapshotAttemptUploads(storage, current.companyId, keys, signal);
           for (const key of keys) {
             signal?.throwIfAborted();
-            await options.storage.deleteObject(current.companyId, key, { signal, allVersions: true });
-            if ((await options.storage.headObject(current.companyId, key, { signal })).exists) throw new Error("snapshot_object_still_present");
+            await storage.deleteObject(current.companyId, key, { signal, allVersions: true });
+            if ((await storage.headObject(current.companyId, key, { signal })).exists) throw new Error("snapshot_object_still_present");
           }
           await tx.update(snapshot).set({ status: "deleted", deleteAfter: null, lastError: null, updatedAt: at }).where(scope);
           return true;
@@ -596,19 +749,44 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         // Revisit it once instead of waiting for an unrelated execution event.
         if (claimed.parentSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
           && claimed.metadata.importedWorkspaceChildren.length > 0) rescanRequested = true;
-        result.deleted++;
+        if (preview) {
+          listed = { saves: listed.saves + 1, bytes: listed.bytes + (claimed.byteSize ?? 0) };
+          wouldClaim.push({ ...describe(claimed), byteSize: claimed.byteSize });
+        } else result.deleted++;
+        if (typeof release === "object") await checks.forgetRefusals(release);
       } catch (error) {
         if (signal?.aborted) throw error;
         result.failed++;
         const errorCode = cleanupErrorCode(error);
         failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
+        // Without an answer from the store the list would not be whole. Start again later, as often as any other check.
+        if (preview && unanswered(error)) {
+          const delay = REFUSAL_RETRY_MS[previewTries++];
+          previewAt = delay === undefined ? null : at.getTime() + delay;
+          logger.warn({ code: "snapshot_preview_incomplete", mode, ...listed, errorCode, nextTryAt: previewAt === null ? null : new Date(previewAt) },
+            "remote workspace snapshot retention preview stopped: the store did not answer, so its list is not whole");
+          preview.clear();
+          listed = { saves: 0, bytes: 0 };
+          after = null; rescanRequested = false; result.truncated = false;
+          return result;
+        }
         // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
         // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
-        if (!dryRun) await db.transaction(async tx => {
-          const [row] = await tx.select().from(snapshot).where(scope).for("update");
+        await db.transaction(async tx => {
+          const read = tx.select().from(snapshot).where(scope);
+          const [found] = await (preview ? read : read.for("update")), row = found && preview ? preview.see(found) : found;
           if (!row || row.status === "deleted") return;
-          await tx.update(snapshot).set({ lastError: "snapshot_cleanup_failed", ...(deletionDeadline(row, at) <= at
-            ? { deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) } : {}) }).where(scope);
+          const due = deletionDeadline(row, at) <= at;
+          let retryAt: number | null = at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS;
+          // Each retry checks both saves again, so after six the save stays. An unfinished upload is never read and keeps its retry.
+          if (!unpublished(row)) {
+            retryAt = (await checks.countRefusal(tx, row, RELEASE_RETRY, errorCode, test.because))?.retryAt ?? null;
+            if (due && retryAt === null) {
+              const shown = await shownObject(storage, row, signal).catch(() => null);
+              return keep(tx, preview, row, { shown, reason: RELEASE_EXHAUSTED });
+            }
+          }
+          await change(tx, preview, row, { lastError: "snapshot_cleanup_failed", ...(due && retryAt !== null ? { deleteAfter: new Date(retryAt) } : {}) });
         });
       }
     }
@@ -618,6 +796,11 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       // Finish the current ordered scan before revisiting a producer that may
       // have inserted a lower UUID. Repeated hints cannot starve later pages.
       if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+      else if (preview) {
+        previewAt = null;
+        logger.info({ code: "snapshot_preview_finished", mode, ...listed }, "remote workspace snapshot retention preview finished: this is the whole list");
+        preview.clear();
+      }
     }
     return result;
     } finally {
@@ -629,14 +812,12 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   }
   async function nextDeadlineAt() {
     if (mode === "off") return null;
-    // A preview leaves due deadlines untouched. Don't wake immediately for the
-    // same rows, but keep deadlines that fell due while paging through the scan.
+    if (preview) return previewAt;
     const [firstStatus, secondStatus, ...restStatuses] = ACTIVE_SNAPSHOT_STATUSES;
     const perStatusQuery = (status: (typeof ACTIVE_SNAPSHOT_STATUSES)[number]) =>
       db.select({ at: executionWorkspaceSnapshots.deleteAfter })
         .from(executionWorkspaceSnapshots)
-        .where(and(allowed, eq(executionWorkspaceSnapshots.status, status), isNotNull(executionWorkspaceSnapshots.deleteAfter),
-          previewStartedAt ? gt(snapshot.deleteAfter, previewStartedAt) : undefined))
+        .where(and(allowed, eq(executionWorkspaceSnapshots.status, status), isNotNull(executionWorkspaceSnapshots.deleteAfter)))
         .orderBy(asc(executionWorkspaceSnapshots.deleteAfter))
         .limit(1);
     const earliestDeadlines = db.$with("earliest_deadlines").as(
@@ -647,23 +828,27 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .from(earliestDeadlines);
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };
+  // A preview is about the moment it started in, so a new save doesn't send it back to the start.
+  return { tick, nextDeadlineAt, resetCursor: () => { if (!preview && (scanning || after !== null)) rescanRequested = true; } };
 }
+
+const inWorkspaces = (workspaces: RemoteWorkspaceSnapshotRetentionConfig["excludedWorkspaces"]) =>
+  or(...workspaces.map(({ companyId, workspaceId }) => and(eq(snapshot.companyId, companyId), eq(snapshot.executionWorkspaceId, workspaceId))));
 
 /** Check the whole exclusion list before registering any work. A valid UUID
  * from the wrong instance must not silently enable cleanup everywhere. */
 export async function canRegisterSnapshotRetention(db: Pick<Db, "select" | "selectDistinct">, settings: RemoteWorkspaceSnapshotRetentionConfig) {
-  const { excludedCompanyIds, excludedWorkspaceIds } = settings;
+  const { excludedCompanyIds, excludedWorkspaces } = settings;
   const matchedCompanyCount = excludedCompanyIds.length
     ? (await db.select({ id: companies.id }).from(companies).where(inArray(companies.id, excludedCompanyIds))).length
     : 0;
   const unknownCompanyCount = excludedCompanyIds.length - matchedCompanyCount;
-  // A deleted workspace can still have saves, so ask the ledger.
-  const matchedWorkspaceCount = excludedWorkspaceIds.length
-    ? (await db.selectDistinct({ id: snapshot.executionWorkspaceId }).from(snapshot)
-      .where(inArray(snapshot.executionWorkspaceId, excludedWorkspaceIds))).length
+  // A deleted workspace can still have saves, so ask the ledger, and only the company that the setting names with it.
+  const matchedWorkspaceCount = excludedWorkspaces.length
+    ? (await db.selectDistinct({ companyId: snapshot.companyId, id: snapshot.executionWorkspaceId }).from(snapshot)
+      .where(inWorkspaces(excludedWorkspaces))).length
     : 0;
-  const unknownWorkspaceCount = excludedWorkspaceIds.length - matchedWorkspaceCount;
+  const unknownWorkspaceCount = excludedWorkspaces.length - matchedWorkspaceCount;
   logger.info({ ...settings, matchedCompanyCount, matchedWorkspaceCount }, "remote workspace snapshot retention configured");
   if (unknownCompanyCount) {
     logger.error({ code: "snapshot_retention_unknown_company", unknownCompanyCount },

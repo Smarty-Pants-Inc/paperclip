@@ -6,7 +6,7 @@ import { resolveDefaultStorageDir, resolveHomeAwarePath } from "../home-paths.js
 export interface RemoteWorkspaceSnapshotRetentionConfig {
   mode: "on" | "dry-run" | "off";
   excludedCompanyIds: string[];
-  excludedWorkspaceIds: string[];
+  excludedWorkspaces: Array<{ companyId: string; workspaceId: string }>;
   /** How long the save writer keeps a save that a newer save has just replaced. */
   supersededGraceMs: number;
 }
@@ -30,15 +30,16 @@ export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = pr
   if (mode !== "on" && mode !== "dry-run" && mode !== "off") {
     throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION must be on, dry-run, or off");
   }
-  const excluded = (name: string, kind: string) => {
+  const excluded = (name: string, parts: number, form: string) => {
     const list = env[name];
-    const ids = list === undefined ? [] : [...new Set(list.split(",").map(id => id.trim().toLowerCase()))];
-    if (ids.some(id => !z.guid().safeParse(id).success)) throw new Error(`${name} must be comma-separated ${kind} UUIDs`);
-    return ids;
+    const items = list === undefined ? [] : [...new Set(list.split(",").map(item => item.trim().toLowerCase()))].map(item => item.split("/"));
+    if (items.some(ids => ids.length !== parts || ids.some(id => !z.guid().safeParse(id).success))) throw new Error(`${name} must be comma-separated ${form}`);
+    return items;
   };
-  const excludedCompanyIds = excluded("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES", "company");
-  const excludedWorkspaceIds = excluded("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_WORKSPACES", "execution workspace");
-  return { mode, excludedCompanyIds, excludedWorkspaceIds, supersededGraceMs: loadSupersededSnapshotGraceMs(env) };
+  const excludedCompanyIds = excluded("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES", 1, "company UUIDs").map(([id]) => id!);
+  const excludedWorkspaces = excluded("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_WORKSPACES", 2,
+    "<company UUID>/<execution workspace UUID> pairs").map(([companyId, workspaceId]) => ({ companyId: companyId!, workspaceId: workspaceId! }));
+  return { mode, excludedCompanyIds, excludedWorkspaces, supersededGraceMs: loadSupersededSnapshotGraceMs(env) };
 }
 
 export interface StorageConfig {

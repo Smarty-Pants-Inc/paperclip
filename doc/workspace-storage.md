@@ -556,40 +556,58 @@ claim and again before deletion, with both rows locked, cleanup asks the store
 which object it shows for the replacement: its version, tag, time and size. It
 must be the object that was read. If it isn't, or if a different save has taken
 the replacement's place, cleanup reads again, at most twice per candidate at
-claim and twice before deletion. If a third is needed, it keeps the object, records `snapshot_cleanup_failed` and
-moves on. As after any other cleanup error, the rest depends on the save:
+claim and twice before deletion. If a third is needed, this try has failed.
 
-- **It was due, or cleanup had already claimed it:** cleanup tries again 15
-  minutes from the start of the page.
-- **It was not due:** its status and its deadline stay as they were. That is a
-  committed save without a deadline, or a superseded one whose deadline lies
-  ahead. The error sets no timer. A later scan checks the save again. If a
-  replacement then passes, a committed save gets a fresh seven-day grace, and a
-  superseded one keeps its deadline.
+**One replacement is read once in a pass,** however many saves it replaced. A
+later pass reads it again if it has something to delete. A save that a run or
+another reference holds stays, so cleanup asks the store for neither save.
 
-**One replacement is read once in a pass,** however many saves it replaced. The
-next pass reads it again if it has something to delete. A save that a run or
-another reference holds stays, so its replacement is not read for it.
+**Every check that cleanup repeats by itself has six tries.** After the first it
+waits at least 15 minutes, then 1, 4, 16 and 64 hours. The counts are in the
+metadata of the save that they are about, so a restart or a second server does
+not begin again. Cleanup looks at them first: if no try is due, the scan sends no
+request about either save.
+
+- **`restoreRefusal`, on the replacement:** the store does not show it, it cannot
+  be read, or it does not restore. On the sixth, cleanup logs
+  `snapshot_restore_exhausted`. Only a deletion behind the replacement clears
+  this count. An outage of the store and a stopped worker cost it no try. A full
+  disk does, so look at `errorCode` before you call a save bad.
+- **`releaseRefusal`, on the older save:** the store does not show its object. An
+  owner who retires the save gives it six new tries.
+- **`releaseRetry`, on the older save:** its deletion did not get done, for
+  example in an outage, without the permission, or because its replacement kept
+  changing. The next replacement or an owner's retirement gives it six new tries.
+
+On the sixth try of the last two, cleanup logs `snapshot_release_exhausted`. All
+of these lines name the company, the workspace and the save. **The older save
+stays.** A failed try leaves its status as it was. If it was due, or already
+claimed, its deadline becomes the next try. If it was not due, the error sets no
+timer, and a later scan checks it again.
+
+A count belongs to one stored digest and manifest digest. Two first reads already
+in progress both count if refused. Only one worker reserves a retry of a
+replacement. A normal stop gives it back immediately. If the worker crashes, the
+reservation expires after the retry's 24-hour limit plus 15 minutes, without
+spending a try. An unfinished upload is never read; its deletion is tried again
+every 15 minutes.
 
 If no replacement passes, the older save returns to committed without a
-deadline. A later scan can check it again and, if a replacement then passes, give
-it a fresh seven-day grace. A replacement that fails is read at most three times,
-at least 15 minutes apart. Then the worker logs
-`snapshot_replacement_unverified` with the company, workspace and save, and does
-not read it again until the store shows another object for it or the server
-restarts. A full disk or a failing store counts as a failure too, so look at
-`errorCode` before you call a save bad.
+deadline. If a replacement passes later, the older save gets a fresh seven-day
+grace.
 
 **A row goes back to committed only if the store has just shown the save's
-object.** The claim to delete a save records which object the store showed. If a server stops
-after the store has deleted that object and before the ledger says so, the next
-pass completes the delete, provided a replacement still passes. If none does, the
-row stays `delete_requested`, or `superseded` when it was never claimed, with
-`last_error` `snapshot_object_missing` and no deadline, and the worker logs the
-save by name. Later passes look again.
+object.** The claim to delete a save records which object the store showed. If a
+server stops after the store has deleted that object and before the ledger says
+so, the next pass completes the delete, provided a replacement still passes. If
+none does, the row stays `delete_requested`, or `superseded` when it was never
+claimed, with `last_error` `snapshot_object_missing` and no deadline. The worker
+logs the save by name. It does not ask for the object again before there is a
+replacement that may be tried.
 
-Unproven legacy cleanup claims return to committed without a deadline, if the
-store shows their object.
+A claim of an older server does not say which object it saw. If the store shows
+one, the claim is checked like any other save. If it shows none, nothing is
+deleted: a store with versions can still have an earlier one.
 Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
@@ -597,26 +615,31 @@ and winning object within the company/workspace prefix.
 
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
-`on`, `dry-run`, or `off` (default, no retention worker). A dry run decides with
-the same code as the real one, reads the same replacements, and logs
-`wouldClaim`: the company, workspace, save and stored bytes of everything that a
-real run would delete now. It changes no row and deletes no object. It reads each
-replacement once and keeps the answer until the store shows another object, so
-its first pass can take hours on a large store. It logs the list again in every
-pass, so switch it off once you have the list.
+`on`, `dry-run`, or `off` (default, no retention worker).
+
+**A dry run takes every step of a real run, but keeps each change to itself.** It
+changes no row and deletes no object. It logs `wouldClaim`, page by page: the
+company, workspace, save and stored bytes of everything that a real run would
+delete now. **The list is whole when `snapshot_preview_finished` follows,** with
+the number of saves and their bytes. It lists once for each start of the server
+and then asks the store for nothing more. If the store does not answer, it logs
+`snapshot_preview_incomplete` and starts the list again after the waits above, at
+most five times. It reads each replacement in full once, so on a large store it
+can take hours. What it can't know is whether the store will refuse a deletion.
+
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_WORKSPACES` does
-the same for execution workspace UUIDs. Omit a variable for no exclusions. Blank
-or invalid values for any of these settings stop startup. If a UUID matches no
-company, or no workspace in the ledger, the controller logs
-`snapshot_retention_unknown_company` or `snapshot_retention_unknown_workspace`
-with the number of them and starts without retention for any company. Check the
-mode, exclusions, `matchedCompanyCount` and `matchedWorkspaceCount` on every
-controller after restart. An old process
-keeps its previous settings until it stops. Exclusion does not restore a
-snapshot already claimed for deletion. Cleanup failures log a
-`snapshot_cleanup_failed` warning with `count` and `errorCode`.
+the same for workspaces, as `<company UUID>/<execution workspace UUID>` pairs.
+Omit a variable for no exclusions. Blank or invalid values for any of these
+settings stop startup. If a company does not exist, or a pair has no save in the
+ledger, the controller logs `snapshot_retention_unknown_company` or
+`snapshot_retention_unknown_workspace` with the number of them and starts without
+retention for any company. Check the mode, exclusions, `matchedCompanyCount` and
+`matchedWorkspaceCount` on every controller after restart. An old process keeps
+its previous settings until it stops. Exclusion does not restore a snapshot
+already claimed for deletion. Cleanup failures log a `snapshot_cleanup_failed`
+warning with `count` and `errorCode`.
 
 When retention finds a pinned version, it records the first reference that holds
 it in `metadata.retentionPin`: the current pointer, an importing parent, an

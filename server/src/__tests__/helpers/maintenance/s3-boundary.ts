@@ -8,7 +8,8 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
   /** With workspaceSnapshots: keep every version of a key, as a bucket with versioning does. Oldest first. */
   versioned?: boolean;
   /** The store has done the delete and has not answered yet. */
-  afterDelete?: (key: string) => Promise<void> }) {
+  afterDelete?: (key: string) => Promise<void>;
+  /** Answers a deletion with this status instead of doing it. */ refuseDelete?: () => 403 | 503 | undefined }) {
   type StoredObject = { bytes: Buffer; etag: string; contentType: string; versionId?: string };
   const objects = new Map<string, StoredObject>();
   const versions = new Map<string, Array<{ versionId: string; object: StoredObject | null }>>();
@@ -81,6 +82,8 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         objects.set(key, object); res.setHeader('ETag', object.etag); reply(200); return;
       }
       if (req.method === 'DELETE') {
+        const refused = options?.refuseDelete?.();
+        if (refused) { res.setHeader('content-type', 'application/xml'); reply(refused, `<Error><Code>${refused === 403 ? 'AccessDenied' : 'ServiceUnavailable'}</Code></Error>`); return; }
         if (options?.versioned) {
           if (versionId === null) addVersion(key, null);
           else versions.set(key, (versions.get(key) ?? []).filter(entry => entry.versionId !== versionId));
@@ -113,6 +116,7 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
     }
   });
   return { server, snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
+    versions: [...versions].flatMap(([key, all]) => all.map(({ versionId, object }) => ({ key, versionId, marker: !object }))),
     objects: [...objects].map(([key, object]) => ({ key, bytes: object.bytes.length, sha256: createHash('sha256').update(object.bytes).digest('hex') })) }) };
 }
 

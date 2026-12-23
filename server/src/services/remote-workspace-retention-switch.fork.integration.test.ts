@@ -23,6 +23,7 @@ const tsxLoader = fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs"
 let pg: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>, root: string, endpoint: string, companyId: string;
 let provider: StorageProvider, storage: StorageService, cleanup: ChildProcess | null = null;
+let s3: ReturnType<typeof createMaintenanceS3Boundary>, refuseDelete: 403 | undefined;
 /** What the test does while the store handles one request of the cleanup. */
 let during: { get?: (key: string) => Promise<void>; head?: (key: string) => Promise<void>; deleted?: (key: string) => Promise<void> };
 
@@ -41,8 +42,8 @@ afterAll(async () => {
   if (root) await rm(root, { recursive: true, force: true });
 });
 aroundEach(async run => {
-  during = {};
-  const s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, versioned: true, beforeGet: async key => during.get?.(key),
+  during = {}; refuseDelete = undefined;
+  s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, versioned: true, refuseDelete: () => refuseDelete, beforeGet: async key => during.get?.(key),
     beforeHead: async key => during.head?.(key), afterDelete: async key => during.deleted?.(key) });
   await withMaintenanceProvider(s3.server, async origin => {
     endpoint = origin;
@@ -87,6 +88,16 @@ async function stored(saved: Saved) {
   return Buffer.concat(chunks);
 }
 
+/** The minutes at which the cleanup may try again after each refusal: 15 minutes, 1, 4, 16 and 64 hours apart. */
+const TRIES = [0, 15, 75, 315, 1275, 5115];
+const after = (...minutes: number[]) => minutes.map(minute => new Date(LATER.getTime() + minute * MINUTE));
+/** The requests that reach the store during `work`, such as "HEAD older". */
+async function asked(saves: Record<string, Saved>, work: () => Promise<unknown>) {
+  const from = s3.snapshot().requests.length;
+  await work();
+  return s3.snapshot().requests.slice(from).map(({ method, path }) => `${method} ${Object.keys(saves).find(name => path.includes(saves[name]!.id)) ?? "other"}`);
+}
+
 /** One cleanup process with the operator's settings, a full pass for each time. Gives back its log. */
 async function cleanUp(mode: "on" | "dry-run", times: Date[] = [LATER], excludedWorkspaces: string[] = []) {
   const log = await new Promise<string>((resolve, reject) => {
@@ -98,8 +109,21 @@ async function cleanUp(mode: "on" | "dry-run", times: Date[] = [LATER], excluded
   });
   return log.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line) as Record<string, unknown>);
 }
-const errorsNaming = (log: Array<Record<string, unknown>>, saved: Saved) =>
-  log.filter(line => Number(line.level) >= 50 && line.snapshotId === saved.id && line.workspaceId === saved.workspaceId).map(line => line.code);
+const warningsNaming = (log: Array<Record<string, unknown>>, saved: Saved) => log.filter(line => Number(line.level) >= 40 && line.code
+  && line.companyId === companyId && line.snapshotId === saved.id && line.workspaceId === saved.workspaceId).map(line => line.code);
+type Listed = { companyId: string; workspaceId: string; snapshotId: string; byteSize: number };
+const listedIn = (log: Array<Record<string, unknown>>) => log.flatMap(line => line.wouldClaim as Listed[] ?? []);
+const deletedNow = async () => [...(await ledger()).values()].filter(entry => entry.status === "deleted")
+  .map(entry => ({ companyId, workspaceId: entry.executionWorkspaceId, snapshotId: entry.id, byteSize: entry.byteSize! }));
+const byId = (list: Listed[]) => list.toSorted((a, b) => a.snapshotId.localeCompare(b.snapshotId));
+const codes = (log: Array<Record<string, unknown>>) => log.map(line => line.code).filter(code => String(code).startsWith("snapshot_preview"));
+/** The store breaks off each read of this save during the first pass, and answers again from the next pass on. */
+function outageDuringFirstPass(saved: Saved) {
+  let broken = 0;
+  during.get = async key => { if (key === saved.objectKey && broken >= 0) { broken++; s3.server.closeAllConnections(); } };
+  // A pass asks for the older save before it reads the newer one.
+  during.head = async () => { if (broken > 0) broken = -1; };
+}
 /** Whether the workspace's next save could replace this one now, which means to update its row. */
 async function canBeReplaced(saved: Saved) {
   try {
@@ -123,26 +147,86 @@ it("reads the newest save once for all the saves it replaced, and the next save 
   expect(nextSaveCouldGoOn).toEqual([true]);
 }, 60_000);
 
-it("reads a newer save that fails three times, names it once, and looks again only at another object", async () => {
-  const { older, newer } = await pair(), good = await stored(newer);
+it("reads a newer save that fails six times in all, restarts included, names it once, and then asks for neither save", async () => {
+  const { older, newer } = await pair();
   await damage(newer);
-  let reads = 0, looks = 0;
-  during.get = async key => { if (key === newer.objectKey) reads++; };
-  // Each pass looks at the older save, and once more after it has read the newer one: 2 + 1 + 2 + 2 + 1 + 1 before the last pass.
-  during.head = async key => { if (key === older.objectKey && ++looks === 10) await put(newer, good); };
-  const log = await cleanUp("on", [0, 5, 15, 30, 45, 60, 24 * 60].map(minutes => new Date(LATER.getTime() + minutes * MINUTE)));
-  expect({ reads, looks }).toEqual({ reads: 4, looks: 11 });
-  expect(errorsNaming(log, newer)).toEqual(["snapshot_replacement_unverified"]);
-  expect(await isStored(older)).toBe(true);
-  // The object that was put back opens, so the older save is replaced after all, with a fresh grace.
-  expect((await row(older)).status).toBe("superseded");
+  const log: Array<Record<string, unknown>> = [], each = ["HEAD older", "HEAD newer", "GET newer"];
+  // A minute before each try, at each try, and long after. The second process starts in the middle.
+  const requests = await asked({ older, newer }, async () => {
+    log.push(...await cleanUp("on", after(0, 14, 15, 74, 75)));
+    log.push(...await cleanUp("on", after(75, 314, 315, 1274, 1275, 5114, 5115, 5116, 90 * 1440)));
+  });
+  // The first pass also looks whether the older save is there, before its row says committed again.
+  expect(requests).toEqual([...each, "HEAD older", ...TRIES.slice(1).flatMap(() => each)]);
+  expect(warningsNaming(log, newer)).toEqual(["snapshot_restore_exhausted"]);
+  expect([(await row(older)).status, await isStored(older)]).toEqual(["committed", true]);
 }, 60_000);
+
+it("stops after six refused deletions, names the save and keeps it", async () => {
+  const { older } = await pair();
+  refuseDelete = 403;
+  let log: Array<Record<string, unknown>> = [];
+  const requests = await asked({ older }, async () => { log = await cleanUp("on", after(...TRIES)); });
+  expect(requests.filter(request => request === "DELETE older")).toHaveLength(6);
+  expect(await asked({}, () => cleanUp("on", after(5116, 90 * 1440)))).toEqual([]);
+  expect(warningsNaming(log, older)).toEqual(["snapshot_release_exhausted"]);
+  expect([(await row(older)).status, await isStored(older)]).toEqual(["committed", true]);
+}, 60_000);
+
+it("does not let an outage of the store cost a try or the older save's deadline", async () => {
+  const { older, newer } = await pair(), before = await row(newer);
+  outageDuringFirstPass(newer);
+  await cleanUp("on");
+  expect(await row(older)).toMatchObject({ status: "superseded", lastError: "snapshot_cleanup_failed", deleteAfter: after(15)[0] });
+  expect(await row(newer)).toEqual(before);
+  await cleanUp("on", after(15));
+  expect([(await row(older)).status, await isStored(older)]).toEqual(["deleted", false]);
+}, 60_000);
+
+it("says that a dry run is not whole when the store does not answer, and lists all of it later", async () => {
+  const workspaceId = randomUUID(), old: Saved[] = [];
+  for (const generation of [1, 2, 3]) old.push(await save(workspaceId, generation, old.at(-1) ?? null, replaced));
+  const newest = await save(workspaceId, 4, old.at(-1)!), before = await ledger();
+  outageDuringFirstPass(newest);
+  const log = await cleanUp("dry-run", after(0, 14, 15));
+  expect(codes(log)).toEqual(["snapshot_preview_incomplete", "snapshot_preview_finished"]);
+  expect(log.find(line => line.code === "snapshot_preview_incomplete")).toMatchObject({ level: 40, nextTryAt: after(15)[0]!.toISOString() });
+  expect(await ledger()).toEqual(before);
+  await cleanUp("on", after(15));
+  const deleted = await deletedNow();
+  expect(deleted.map(entry => entry.snapshotId).sort()).toEqual(old.map(saved => saved.id).sort());
+  expect(byId(listedIn(log))).toEqual(byId(deleted));
+}, 60_000);
+
+it("lists the same as the real run deletes when the newest save is gone and an older one takes its place", async () => {
+  // Which of the older ones go depends on the order of their ids, so take a few workspaces.
+  const newest: Saved[] = [];
+  for (let workspace = 0; workspace < 4; workspace++) {
+    const workspaceId = randomUUID();
+    let parent: Saved | null = null;
+    for (const generation of [1, 2, 3, 4, 5]) parent = await save(workspaceId, generation, parent, replaced);
+    newest.push(await save(workspaceId, 6, parent));
+  }
+  for (const saved of newest) await storage.deleteObject(companyId, saved.objectKey);
+  const preview = await cleanUp("dry-run");
+  expect(codes(preview)).toEqual(["snapshot_preview_finished"]);
+  await cleanUp("on");
+  const deleted = await deletedNow();
+  expect(deleted.length).toBeGreaterThan(0);
+  expect(byId(listedIn(preview))).toEqual(byId(deleted));
+  // Each workspace keeps a save that opens.
+  for (const { workspaceId } of newest) expect([...(await ledger()).values()].filter(entry => entry.executionWorkspaceId === workspaceId
+    && entry.status === "committed" && !newest.some(saved => saved.id === entry.id)).length).toBeGreaterThan(0);
+}, 90_000);
 
 it("lists in a dry run exactly what the real run then deletes", async () => {
   const good = await pair(), damaged = await pair(), missing = await pair(), gone = await pair(), early = await pair({ deleteAfter: new Date(LATER.getTime() + MINUTE) });
   await damage(damaged.newer);
   await storage.deleteObject(companyId, missing.newer.objectKey);
   await storage.deleteObject(companyId, gone.older.objectKey);
+  // An older server claimed this one without saying which object it saw. The store shows none, but still has a version of it.
+  const unclear = await pair({ status: "delete_requested" });
+  await storage.deleteObject(companyId, unclear.older.objectKey);
   const last = await save(randomUUID(), 1, null, replaced), claimed = await pair({ status: "delete_requested" });
   // A queued run starts from the older save.
   const running = await pair(), agentId = randomUUID();
@@ -155,33 +239,40 @@ it("lists in a dry run exactly what the real run then deletes", async () => {
   const goes = [good.older, claimed.older, resumed.older, unfinished, nested.older, outer.older];
 
   const before = await ledger();
-  const preview = (await cleanUp("dry-run", [LATER, LATER])).flatMap(line => line.wouldClaim ? [line.wouldClaim as Array<Record<string, unknown>>] : []);
+  let preview: Array<Record<string, unknown>> = [];
+  const once = await asked({}, async () => { preview = await cleanUp("dry-run"); });
   expect(await ledger()).toEqual(before);
   for (const saved of goes.filter(saved => saved !== unfinished)) expect(await isStored(saved)).toBe(true);
-  // Two passes of one dry run give the same list.
-  expect(preview).toHaveLength(2);
-  const byId = (list: Array<Record<string, unknown>>) => list.toSorted((a, b) => String(a.snapshotId).localeCompare(String(b.snapshotId)));
-  expect(byId(preview[1]!)).toEqual(byId(preview[0]!));
+  // One dry run gives one list. However often a new save wakes it, it asks the store for nothing more.
+  const again = await asked({}, async () => { expect(byId(listedIn(await cleanUp("dry-run", after(0, 0, 15, 90 * 1440))))).toEqual(byId(listedIn(preview))); });
+  expect(again).toHaveLength(once.length);
 
   await cleanUp("on");
-  const after = [...(await ledger()).values()], deleted = after.filter(entry => entry.status === "deleted");
-  expect(byId(preview[0]!)).toEqual(byId(deleted.map(entry => ({ companyId, workspaceId: entry.executionWorkspaceId, snapshotId: entry.id, byteSize: entry.byteSize }))));
-  expect(deleted.map(entry => entry.id).sort()).toEqual(goes.map(saved => saved.id).sort());
+  const deleted = await deletedNow();
+  expect(byId(listedIn(preview))).toEqual(byId(deleted));
+  expect(preview.filter(line => line.code === "snapshot_preview_finished")).toMatchObject([
+    { saves: goes.length, bytes: goes.reduce((sum, saved) => sum + saved.byteSize, 0) }]);
+  expect(deleted.map(entry => entry.snapshotId).sort()).toEqual(goes.map(saved => saved.id).sort());
   for (const saved of goes) expect(await isStored(saved)).toBe(false);
   for (const saved of [damaged.older, missing.older, early.older, last, running.older]) expect(await isStored(saved)).toBe(true);
-  // Every save that counts as committed has its object, but for the two that this test took away.
-  for (const entry of after.filter(entry => entry.status === "committed" && entry.id !== missing.newer.id)) {
+  // Every save that counts as committed has its object, but for the one that this test took away.
+  for (const entry of [...(await ledger()).values()].filter(entry => entry.status === "committed" && entry.id !== missing.newer.id)) {
     expect((await storage.headObject(companyId, entry.objectKey!)).exists).toBe(true);
   }
-  expect((await row(gone.older)).status).toBe("superseded");
+  expect(await row(gone.older)).toMatchObject({ status: "superseded", lastError: "snapshot_object_missing" });
+  expect(await row(unclear.older)).toMatchObject({ status: "delete_requested", lastError: "snapshot_object_missing" });
+  expect(s3.snapshot().versions.filter(version => version.key === unclear.older.objectKey).map(version => version.marker)).toEqual([false, true]);
 }, 120_000);
 
-it("keeps the saves of an excluded workspace, and does not start with one that the ledger does not know", async () => {
-  const kept = await pair(), other = await pair(), before = await ledger();
-  const refused = await cleanUp("on", [LATER], [kept.older.workspaceId, randomUUID()]);
-  expect(refused.map(line => line.code)).toContain("snapshot_retention_unknown_workspace");
+it("keeps the saves of an excluded workspace, and does not start with one that the ledger does not know in that company", async () => {
+  const kept = await pair(), other = await pair(), before = await ledger(), workspace = `${companyId}/${kept.older.workspaceId}`;
+  for (const unknown of [`${companyId}/${randomUUID()}`, `${randomUUID()}/${other.older.workspaceId}`]) {
+    const refused = await cleanUp("on", [LATER], [workspace, unknown]);
+    expect(refused.map(line => line.code)).toContain("snapshot_retention_unknown_workspace");
+  }
+  await expect(cleanUp("on", [LATER], [kept.older.workspaceId])).rejects.toThrow("_EXCLUDE_WORKSPACES must be comma-separated <company UUID>/<execution workspace UUID> pairs");
   expect(await ledger()).toEqual(before);
-  await cleanUp("on", [LATER], [kept.older.workspaceId]);
+  await cleanUp("on", [LATER], [workspace]);
   expect(await row(kept.older)).toEqual(before.get(kept.older.id));
   expect([await isStored(kept.older), await isStored(other.older)]).toEqual([true, false]);
 }, 60_000);
@@ -210,5 +301,5 @@ it.each([
   const log = await cleanUp("on", [new Date(LATER.getTime() + 15 * MINUTE)]);
   expect(await row(older)).toMatchObject({ status, lastError });
   expect(await isStored(older)).toBe(stays);
-  expect(errorsNaming(log, older)).toEqual(lastError ? [lastError] : []);
+  expect(warningsNaming(log, older)).toEqual(lastError ? [lastError] : []);
 }, 60_000);
