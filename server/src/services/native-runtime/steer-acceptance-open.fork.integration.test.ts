@@ -1,0 +1,417 @@
+// Fork: a message is steered into a running turn and its acceptance is still open. Real queue, worker, PostgreSQL, gateway,
+// executor and Runner; the other server is a process of its own. Only the provider and the model are stand-ins. Each moment is
+// held open: nothing here depends on which side is faster.
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { afterEach, beforeEach, describe, expect, vi } from "vitest";
+import { authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, runIdentityContexts,
+  toolApplications, toolConnections } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
+import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
+import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
+import { errorHandler } from "../../middleware/index.js";
+import { actorMiddleware } from "../../middleware/auth.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { deploymentNotifications } from "../deployment-notifications.js";
+import { createToolGatewayService } from "../tool-gateway.js";
+
+type Wakeup = Awaited<ReturnType<typeof refusingSandboxTask>>["heartbeat"]["wakeup"];
+const WORDS = "And April, please.";
+
+describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), ben: string;
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
+    t = await refusingSandboxTask(fixture);
+    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
+    const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
+    stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
+    await signals.ready();
+    ben = randomUUID();
+    await t.db.insert(authUsers).values({ id: ben, name: "Ben", email: `${ben}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: ben, principalType: "user", status: "active", membershipRole: "owner" });
+    // A connection with words for every agent: each start asks the tool gateway for them, in the name of the run's person.
+    const applicationId = randomUUID(), id = randomUUID();
+    await t.db.insert(toolApplications).values({ id: applicationId, companyId: t.companyId, name: `Ledger ${id}`, type: "mcp_http", status: "active", ownerUserId: t.owner });
+    await t.db.insert(toolConnections).values({ id, companyId: t.companyId, applicationId, name: "Ledger", uid: `ledger-${id}`, transport: "mcp_remote",
+      authKind: "none", status: "active", enabled: true, healthStatus: "ok", config: { url: "https://ledger.example.test/mcp" }, transportConfig: {},
+      agentInstructions: { enabled: true, text: "Round to whole euros." } } as never);
+  });
+  afterEach(async () => { await t?.release("answer"); await t?.release("steer"); await stopSignals?.(); await t?.close(); });
+
+  const nameOf = (id: string | null) => id === t.owner ? "Anna" : id === ben ? "Ben" : id ? "other" : "nobody";
+  const steered = async () => (await t.db.select({ person: runIdentityContexts.responsibleUserId, status: runIdentityContexts.status }).from(runIdentityContexts)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, runIdentityContexts.runId)).where(and(eq(heartbeatRuns.agentId, t.agentId),
+      eq(runIdentityContexts.cause, "steering")))).map(row => [nameOf(row.person), row.status]);
+  const seen = async () => (await t.runs()).map(run => ({ run: run.id.slice(0, 8), status: run.status, error: run.error, person: nameOf(run.responsibleUserId),
+    session: run.nativeSessionId?.slice(0, 8), reason: run.contextSnapshot?.wakeReason }));
+  const show = async (label: string) => process.stdout.write(`KC ${label} ${JSON.stringify({ at: new Date().toISOString().slice(11, 23), runs: await seen(),
+    steered: await steered(), model: (await t.model()).map(e => `${e.event} ${e.thread.slice(0, 9)}${e.event === "answer" ? ` ${e.text!.slice(0, 300)}` : ""}`) })}\n`);
+
+  /** The person writes on the task while the turn runs. */
+  async function writes(person: string, body: string, wakeup: (...wake: Parameters<Wakeup>) => Promise<unknown> = t.heartbeat.wakeup) {
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body }).returning();
+    void Promise.resolve(wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
+      payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } })).catch(() => undefined);
+    return comment!;
+  }
+  /** Anna's turn runs on, on this server or on the other one. */
+  async function annasTurn(wakeup?: (...wake: Parameters<Wakeup>) => Promise<unknown>) {
+    await t.hold("answer");
+    void t.say("Check March.", {}, wakeup).then(() => wakeup ? undefined : t.drain()).catch(() => undefined);
+    await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(1).catch(async error => { await show("no turn"); throw error; });
+    const [run] = await t.runs();
+    await expect.poll(async () => (await t.db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, run!.id))).map(event => event.type), { timeout: 15_000 }).toContain("turn.started");
+    return run!;
+  }
+
+  type Other = Awaited<ReturnType<typeof t.otherServer>>;
+  async function dies(other: Other) {
+    const exited = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await exited;
+  }
+  /** This server takes the run over, once the lease of the server that died is over. */
+  async function takesOver(run: { id: string }) {
+    await t.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, run.id));
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+  }
+  /** The new server has prepared the run and calls its Runner. */
+  async function dialled(during: () => Promise<unknown>) {
+    let calls = 0;
+    t.provider.answers = () => { calls++; return true; };
+    await during();
+    await expect.poll(() => calls, { timeout: 30_000 }).toBeGreaterThan(0);
+  }
+  /** The turn ends. Everything the server still has to do is done. */
+  async function finish() {
+    await t.release("answer");
+    for (const end = Date.now() + 60_000; Date.now() < end;) {
+      const runs = await t.drain();
+      if (runs.every(run => !["queued", "running", "scheduled_retry"].includes(run.status))) break;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    await show("end");
+    return t.runs();
+  }
+  const delivered = async () => ({ steered: (await t.steers()).filter(e => e.text!.includes(WORDS)).length, opened: await t.heard(WORDS) });
+
+  const madeFor = async () => (await t.db.select().from(issues).where(and(eq(issues.companyId, t.companyId), eq(issues.parentId, t.issueId))))
+    .map(task => [task.title, nameOf(task.responsibleUserId)]);
+  /** The agent's own call to the server's API, with the key its run was given. */
+  function asks(run: { id: string }, title: string) {
+    const app = express();
+    app.use(express.json(), actorMiddleware(t.db, { deploymentMode: "authenticated" }));
+    app.use("/api", issueRoutes(t.db, createStorageService(createLocalDiskStorageProvider(`${fixture.current.runtimeRoot}/agent-api`)),
+      { pluginWorkerManager: t.pluginWorkerManager }), errorHandler);
+    const state = { answered: false };
+    const answer = request(app).post(`/api/companies/${t.companyId}/issues`)
+      .set("Authorization", `Bearer ${createLocalAgentJwt(t.agentId, t.companyId, "paperclip_runner", run.id, t.owner)}`)
+      .send({ title, status: "backlog", parentId: t.issueId }).then(res => { state.answered = true; return { status: res.status, body: res.body }; });
+    return { state, answer };
+  }
+  /** The same question from the tool gateway, which takes the credentials of a tool call from that person. */
+  function gateway(run: { id: string }) {
+    const state = { answered: false };
+    return { state, answer: createToolGatewayService(t.db).resolveConnectionInstructionsForRun({ companyId: t.companyId, agentId: t.agentId, runId: run.id })
+      .then(() => { state.answered = true; return "served"; }, error => { state.answered = true; return String(error.message); }) };
+  }
+
+  /** The other server steers Ben's words into Anna's turn and dies before it has an answer from the Runner. */
+  async function diesUnanswered() {
+    const other = await t.otherServer();
+    await t.hold("steer");
+    const run = await annasTurn(other.wakeup);
+    await writes(ben, WORDS, other.wakeup);
+    await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    await dies(other);
+    return run;
+  }
+  /** Statements of other sessions that match, held before they write until the test lets them go or ends them. */
+  async function holdWrites(table: string, condition: string) {
+    const name = `held_${randomUUID().slice(0, 8)}`, holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await holder.execute(sql.raw(`select pg_advisory_lock(77)`));
+    await holder.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
+      if ${condition} then perform pg_advisory_xact_lock_shared(77); end if; return new; end $$`));
+    await holder.execute(sql.raw(`create trigger ${name} before insert on ${table} for each row execute function ${name}()`));
+    const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where locktype = 'advisory' and not granted`)).length;
+    return { waiting, async end() {
+      await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and not granted`);
+      await expect.poll(waiting).toBe(0);
+      await holder.execute(sql.raw(`select pg_advisory_unlock(77)`));
+      await holder.execute(sql.raw(`drop function ${name}() cascade`));
+      await holder.$client.end();
+    } };
+  }
+
+  boxIt("goes on in the next server's hands when the Runner answers only there", async () => {
+    const run = await diesUnanswered();
+    await dialled(() => takesOver(run));
+    expect(await steered(), "nobody has said yet whether the model has the words").toEqual([["Ben", "pending"]]);
+    await t.release("steer");
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered(), "the model has the words once").toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
+
+  boxIt("is a saved message again when the Runner refuses it in the next server's hands", async () => {
+    const run = await diesUnanswered();
+    await dialled(() => takesOver(run));
+    await t.refuseSteer();
+    await t.release("steer");
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "rejected"]]);
+    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+    expect(await delivered(), "Ben's own run brings the words, and Anna's turn was asked once").toEqual({ steered: 1, opened: 1 });
+    expect(await steered(), "nobody reserved a place for it again").toEqual([["Ben", "rejected"]]);
+    expect((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
+  }, 200_000);
+
+  boxIt("is confirmed from the journal when the first server had the Runner's answer and died before it wrote that down", async () => {
+    const other = await t.otherServer();
+    const run = await annasTurn(other.wakeup);
+    const held = await holdWrites("heartbeat_run_events", "new.payload->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'");
+    await writes(ben, WORDS, other.wakeup);
+    await expect.poll(held.waiting, { timeout: 30_000 }).toBeGreaterThan(0);
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    await dies(other);
+    await held.end();
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    await dialled(() => takesOver(run));
+    expect(await steered(), "settled before the run is prepared").toEqual([["Ben", "accepted"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered(), "the model has the words once").toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
+
+  boxIt("is a saved message again when the first server died before it sent it", async () => {
+    const other = await t.otherServer();
+    const run = await annasTurn(other.wakeup);
+    // The sender looks for files of the message after it has reserved the message's place, and before it sends.
+    const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await holder.execute(sql`begin`);
+    await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+    await writes(ben, WORDS, other.wakeup);
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "pending"]]);
+    await dies(other);
+    await holder.execute(sql`rollback`);
+    await holder.$client.end();
+    expect(await t.steers()).toEqual([]);
+    await dialled(() => takesOver(run));
+    const runs = await finish();
+    expect(runs.every(row => row.status === "succeeded"), JSON.stringify(await seen())).toBe(true);
+    expect(runs[0]!.id).toBe(run.id);
+    const { steered: sent, opened } = await delivered();
+    expect(sent + opened, "the model has the words once").toBe(1);
+  }, 200_000);
+
+  boxIt("stays with its run when the next server's first try to prepare it fails", async () => {
+    const run = await diesUnanswered();
+    let refused = 0;
+    t.provider.resume = () => refused++ ? undefined as never : "refused";
+    await takesOver(run);
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(refused, "the sandbox did not open once").toBe(1);
+    expect((await t.runs()).map(row => [row.status, row.error])).toEqual([["running", null]]);
+    await t.release("steer");
+    await dialled(() => takesOver(run));
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
+
+  boxIt("does not keep the run waiting when its Runner is gone too", async () => {
+    const run = await diesUnanswered();
+    for (const box of t.boxes.values()) box.halt();
+    await t.release("steer");
+    await t.release("answer");
+    for (const end = Date.now() + 90_000; Date.now() < end && ((await t.runs()).some(row => ["queued", "running", "scheduled_retry"].includes(row.status)) || (await delivered()).opened === 0);) {
+      await takesOver(run);
+      await t.drain();
+      await show("pass");
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+    await show("end");
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", responsibleUserId: ben });
+    expect((await delivered()).opened, "Ben's words get a turn").toBe(1);
+  }, 200_000);
+
+  boxIt("counts as not taken when the Runner gets no answer from the model, and the run goes on", async () => {
+    const run = await diesUnanswered();
+    await takesOver(run);
+    // The Runner gives up on the model by itself. The turn still runs, and is not asked a second time.
+    await expect.poll(steered, { timeout: 120_000 }).toEqual([["Ben", "rejected"]]);
+    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 1 });
+    expect(await steered(), "nobody reserved a place for it again").toEqual([["Ben", "rejected"]]);
+  }, 280_000);
+
+  /** Ben's words are in Anna's running turn, and the Runner has not said so yet. */
+  async function openSteer(person = ben) {
+    await t.hold("steer");
+    const run = await annasTurn();
+    await writes(person, WORDS);
+    await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+    expect(await steered()).toEqual([[nameOf(person), "pending"]]);
+    return run;
+  }
+  /** An acceptance that takes its time: longer than the 1.6 s a call waited before. */
+  const slowAcceptance = () => new Promise(resolve => setTimeout(resolve, 3_000));
+
+  boxIt("holds a call until it is known whose run it is, and then serves that person", async () => {
+    const run = await openSteer();
+    const call = asks(run, "April"), tool = gateway(run);
+    await slowAcceptance();
+    expect([call.state.answered, tool.state.answered], "they wait").toEqual([false, false]);
+    expect(await madeFor()).toEqual([]);
+    await t.release("steer");
+    expect(await call.answer).toMatchObject({ status: 201 });
+    expect(await tool.answer).toBe("served");
+    expect(await madeFor()).toEqual([["April", "Ben"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
+
+  boxIt("answers a call with an error it can repeat when the acceptance takes too long, and the run goes on", async () => {
+    const run = await openSteer();
+    expect(await asks(run, "Too early").answer).toMatchObject({ status: 409, body: { details: { code: "run_identity_reconciling" } } });
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    expect(await madeFor(), "nothing was done in anybody's name").toEqual([]);
+    expect((await t.runs()).map(row => row.status)).toEqual(["running"]);
+    await t.release("steer");
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+    expect(await asks(run, "April").answer).toMatchObject({ status: 201 });
+    expect(await madeFor()).toEqual([["April", "Ben"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.id, row.status])).toEqual([[run.id, "succeeded"]]);
+  }, 200_000);
+
+  boxIt("serves the run's person when the Runner refuses the message", async () => {
+    const run = await openSteer();
+    const call = asks(run, "March");
+    await t.refuseSteer();
+    await t.release("steer");
+    expect(await call.answer).toMatchObject({ status: 201 });
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+  }, 200_000);
+
+  boxIt("serves the run's person when the Runner's error does not say whether the model has the message", async () => {
+    const run = await openSteer();
+    await t.refuseSteer("the connection to the model broke");
+    await t.release("steer");
+    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+    expect(await delivered(), "this turn is not asked twice").toEqual({ steered: 1, opened: 1 });
+  }, 200_000);
+
+  boxIt("does not hold a call when the message is from the run's own person", async () => {
+    const run = await openSteer(t.owner);
+    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+    expect(await gateway(run).answer).toBe("served");
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    expect(await steered(), "still not accepted").toEqual([["Anna", "pending"]]);
+    await t.release("steer");
+    expect((await finish()).map(row => row.status)).toEqual(["succeeded"]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
+
+  boxIt("does nothing for a call that waits when a person stops the run", async () => {
+    const run = await openSteer();
+    const call = asks(run, "April");
+    await expect.poll(async () => (await t.db.execute(sql`select 1 from run_identity_contexts where status = 'pending' and run_id = ${run.id}`)).length).toBe(1);
+    const stopped = t.heartbeat.cancelRun(run.id, "Cancelled by a user");
+    await expect.poll(async () => agentRunWritesRevoked((await t.runs())[0]!), { timeout: 15_000 }).toBe(true).catch(async error => {
+      process.stdout.write(`KC stop ${JSON.stringify((await t.runs())[0]!.resultJson)}\n`); throw error; });
+    await t.release("steer");
+    expect((await call.answer).status, "refused").toBeGreaterThanOrEqual(400);
+    await stopped;
+    await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 30_000 }).toBe("cancelled");
+    expect(await madeFor()).toEqual([]);
+  }, 200_000);
+
+  boxIt("changes nothing for a call without a steered message, or for a steered message without a call", async () => {
+    const run = await annasTurn();
+    expect(await asks(run, "March").answer).toMatchObject({ status: 201 });
+    expect(await gateway(run).answer).toBe("served");
+    expect(await madeFor()).toEqual([["March", "Anna"]]);
+    await writes(ben, WORDS);
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+    const runs = await finish();
+    expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+    expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+  }, 200_000);
+
+  // Servers that share the work: the message arrives here, the run lives on the other one, which sends it.
+  describe("on servers that share the work", () => {
+    let leave: () => Promise<void>;
+    beforeEach(async () => {
+      if (!boxSupported) return;
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
+    });
+    afterEach(async () => { await leave?.(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); });
+
+    async function openSteerElsewhere() {
+      const other = await t.otherServer();
+      await t.hold("steer");
+      const run = await annasTurn(other.wakeup);
+      await writes(ben, WORDS);
+      await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+      return { other, run };
+    }
+
+    boxIt("holds a call that arrives here until the other server has the acceptance", async () => {
+      const { run } = await openSteerElsewhere();
+      const call = asks(run, "April"), tool = gateway(run);
+      await slowAcceptance();
+      expect([call.state.answered, tool.state.answered], "they wait").toEqual([false, false]);
+      await t.release("steer");
+      expect(await call.answer).toMatchObject({ status: 201 });
+      expect(await tool.answer).toBe("served");
+      expect(await madeFor()).toEqual([["April", "Ben"]]);
+      await t.release("answer");
+      await expect.poll(async () => (await t.runs()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)]), { timeout: 60_000 })
+        .toEqual([[run.id, "succeeded", "Ben"]]);
+      expect(await delivered()).toEqual({ steered: 1, opened: 0 });
+    }, 200_000);
+
+    boxIt("goes on here when the other server dies with the acceptance open", async () => {
+      const { other, run } = await openSteerElsewhere();
+      await dies(other);
+      await dialled(() => takesOver(run));
+      expect(await steered()).toEqual([["Ben", "pending"]]);
+      await t.release("steer");
+      await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
+      const runs = await finish();
+      expect(runs.map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
+      expect(await delivered(), "the model has the words once").toEqual({ steered: 1, opened: 0 });
+    }, 200_000);
+  });
+});

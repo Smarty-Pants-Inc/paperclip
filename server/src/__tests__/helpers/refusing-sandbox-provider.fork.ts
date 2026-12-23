@@ -74,7 +74,26 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id;
+/** Frames that wait for as long as their file lies there. */
+const waiting = [];
+const unless = (name, go) => existsSync(shared + "/" + name) ? void waiting.push({ name, go }) : go();
+/** A call the model makes in its running turn, when a file names one. */
+let calls = 0, turnId;
+setInterval(() => {
+  if (!turnId || !existsSync(shared + "/call.json")) return;
+  renameSync(shared + "/call.json", shared + "/called.json");
+  const call = JSON.parse(readFileSync(shared + "/called.json", "utf8")), id = "model-call-" + ++calls;
+  log({ event: "call", thread, text: call.tool });
+  process.stdout.write(JSON.stringify({ id, method: "item/tool/call", params: { threadId: thread, turnId, callId: id, ...call } }) + "\\n");
+}, 25).unref();
+setInterval(() => { for (const entry of waiting.splice(0)) unless(entry.name, entry.go); }, 25).unref();
 createInterface({ input: child.stdout }).on("line", line => {
+  const frame = JSON.parse(line);
+  if (frame.method === "turn/started") turnId = frame.params.turn.id;
+  if (frame.method === "item/tool/call" || waiting.some(entry => entry.name === "hold-answer")) return unless("hold-answer", () => told(line));
+  told(line);
+});
+function told(line) {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
@@ -82,9 +101,10 @@ createInterface({ input: child.stdout }).on("line", line => {
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
-});
+}
 createInterface({ input: process.stdin }).on("line", line => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, ...answer } = JSON.parse(line);
+  if (String(id).startsWith("model-call-")) return log({ event: "answer", thread, text: JSON.stringify(answer) });
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -116,6 +136,12 @@ createInterface({ input: process.stdin }).on("line", line => {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
       return;
     }
+  }
+  if (method === "turn/steer") {
+    log({ event: "steer", thread, text: JSON.stringify(params.input) });
+    // The model has the words. Its answer to them reaches the server when the file is gone.
+    return unless("hold-steer", () => process.stdout.write(JSON.stringify({ id, ...(existsSync(shared + "/refuse-steer")
+      ? { error: { code: -32000, message: readFileSync(shared + "/refuse-steer", "utf8") } } : { result: { turnId: params.expectedTurnId } }) }) + "\\n"));
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -472,7 +498,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer" | "call" | "answer"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -484,7 +510,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
-    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    /** The turn goes on, and its answer waits; the model takes a steered message, and its acceptance waits. */
+    hold: (what: "answer" | "steer") => writeFile(join(shared, `hold-${what}`), ""),
+    release: (what: "answer" | "steer") => rm(join(shared, `hold-${what}`), { force: true }),
+    refuseSteer: (error = "pi_steer_not_delivered: no turn takes it") => writeFile(join(shared, "refuse-steer"), error),
+    /** The model calls a tool in its running turn. Its answers: the tool's own, in order. */
+    calls: async (tool: string, args: Record<string, unknown>) => { await writeFile(join(shared, "call.next"), JSON.stringify({ tool, arguments: args }));
+      await rename(join(shared, "call.next"), join(shared, "call.json")); },
+    toolAnswers: async () => (await model()).filter(e => e.event === "answer").map(e => e.text!),
+    steers: async () => (await model()).filter(e => e.event === "steer"),
+    opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
     histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
