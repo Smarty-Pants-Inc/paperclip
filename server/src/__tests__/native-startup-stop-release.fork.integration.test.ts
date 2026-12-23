@@ -276,6 +276,14 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
     expect(settled).toMatchObject({ status: "blocked", holds: [{ outcome: "blocked" }] });
   });
 
+  it.each<Stop & { name: string }>([
+    ...receipts.filter(stop => !stop.dispatched), { name: "deadline", pending: true, deadline: true },
+  ])("keeps the hold once the server has asked for a Runner process: $name", async stop => {
+    const { released, settled } = await (await seed({ ...stop, event: "native.process_start_requested" })).settle();
+    expect.soft(released).toMatchObject({ status: stop.deadline ? "in_progress" : "blocked", holds: [{ status: "active" }] });
+    expect(settled).toMatchObject({ status: "blocked", holds: [{ status: "resolved", outcome: "blocked" }] });
+  });
+
   it("keeps the hold if a checkpoint cannot be decoded", async () => {
     const { companyId, issueId, runId, settle } = await seed();
     await h.db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId, part: "cursor", material: {} });
