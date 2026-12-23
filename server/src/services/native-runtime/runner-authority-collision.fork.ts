@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { and, eq, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
+import { fellOpeningConversation } from "./fallen-start.fork.js";
 import { sandboxRunRunnerGone } from "./sandbox-runner-port-holders.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -32,27 +31,12 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   gone: (runId: string) => Promise<boolean>) {
   const { companyId, issueId, agentId, runId: currentRunId } = execution.binding, runId = live.runId;
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
-      typeof runId !== "string" || !isUuidLike(runId) || runId === prior.runId || runId === currentRunId) return null;
-  const own = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
-    eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId));
-  const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(and(own, eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.status, "running")));
-  const [failed] = await db.select({ detail: nativeRunFinalizations.failureDetail }).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
-      eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
-      eq(nativeRunFinalizations.failureCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), isNull(nativeRunFinalizations.resultId),
-      isNull(nativeRunFinalizations.leaseOwner)))
-    .where(and(own, eq(heartbeatRuns.id, runId), eq(heartbeatRuns.runnerInstanceId, prior.runnerInstanceId),
-      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
-      eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
-  const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
-  if (!current || crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return null;
-  // Includes both acceptance events and every progress event, in this company only.
-  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
-  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
-    eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
-  if (event || result) return null;
+      typeof runId !== "string" || runId === prior.runId || runId === currentRunId) return null;
+  const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId),
+    eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.status, "running")));
+  if (!current || !await fellOpeningConversation(db, { companyId, issueId, agentId, runId, normalizedSessionId: prior.normalizedSessionId,
+    runnerInstanceId: prior.runnerInstanceId })) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor || journal.workCommandIds.length !== 1) return null;
   const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
