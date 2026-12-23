@@ -26,6 +26,7 @@ import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldI
 import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+import { stillOwedOpening } from "../agent-pause-resume.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -4490,6 +4491,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) {
             return { kind: "skipped" as const };
           }
+          // A Pause's restart carrying the stopped turn's opening (agent-pause-resume.ts): still owed exactly as
+          // carried, re-checked under this lock. A message, Stop, reset or newer run since then leaves it stale.
+          const pauseCarried = reason === "agent_pause_resumed" ? queuedCommentIdsFromRunContext(enrichedContextSnapshot) : [];
+          const pauseSourceRunId = readNonEmptyString(enrichedContextSnapshot.interruptedRunId);
+          if (pauseCarried.length && (!pauseSourceRunId || !isUuidLike(pauseSourceRunId) ||
+              (await stillOwedOpening(tx as unknown as Db, { companyId: issue.companyId, agentId, issueId: issue.id,
+                runId: pauseSourceRunId }, pauseCarried)).length !== pauseCarried.length)) return { kind: "skipped" as const };
 
           if (taskRetryActorId) {
             assertTaskRetryConversationAllowed(issue, taskRetryActorId);
