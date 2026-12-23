@@ -400,7 +400,7 @@ describe("execution truth projection", () => {
       failureCode: "runner_revision_mismatch",
       failureDetail: {},
     });
-    expect(projectExecution(parent, c, [], undefined, now, undefined, false, undefined, false, undefined, undefined, false, false, "retry-run"))
+    expect(projectExecution(parent, c, [], undefined, now, undefined, false, undefined, false, undefined, undefined, false, "retry-run"))
       .toMatchObject({
         phase: "completed",
         label: "Continued in another run",

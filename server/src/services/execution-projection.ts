@@ -602,9 +602,9 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
-        serverAtCapacity && !reservedRunIds?.has(run.id),
         cleanupRequiredKeys.has(run.id),
         revisionWaitSuccessorByRun.get(run.id) ?? null,
+        serverAtCapacity && !reservedRunIds?.has(run.id),
       ),
     );
   }
@@ -635,9 +635,9 @@ export function projectExecution(
   agentQueue?: ExecutionProjection["agentQueue"],
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
-  serverAtCapacity = false,
   predecessorCleanupRequired = false,
   retrySuccessorRunId: string | null = null,
+  serverAtCapacity = false,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;

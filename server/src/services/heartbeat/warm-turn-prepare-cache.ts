@@ -184,15 +184,19 @@ export function computeWarmTurnPrepareInputDigest(input: {
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
   /** The project this start prepares for: its task can move while it prepares, and an entry holds one project's guidance. */
-  projectId: string | null;
+  projectId?: string | null;
   projectEnv: unknown;
   routineId?: string | null;
   routineEnv?: unknown;
 }): string {
+  // Keep the same field order whether a caller omits the project or passes null.
+  const { projectId, projectEnv, routineId, routineEnv, ...context } = input;
   return createHash("sha256").update(JSON.stringify({
-    ...input,
-    routineId: input.routineId ?? null,
-    routineEnv: input.routineEnv ?? null,
+    ...context,
+    projectId: projectId ?? null,
+    projectEnv,
+    routineId: routineId ?? null,
+    routineEnv: routineEnv ?? null,
     selectedEnvironmentForConfig: normalizeEnvironmentForDigest(input.selectedEnvironmentForConfig),
   })).digest("hex");
 }

@@ -537,7 +537,6 @@ const pgSupport = await getEmbeddedPostgresTestSupport();
         useIsolatedTaskDirectory: false,
         explicitTaskDirectory: false,
         requestedExecutionWorkspaceMode: "shared_workspace",
-        projectId: null,
         projectEnv: null,
         routineId: null,
         routineEnv: null,
