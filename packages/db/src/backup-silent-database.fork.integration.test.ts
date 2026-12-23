@@ -81,6 +81,20 @@ describe.skipIf(!support.supported)("a backup of a database that falls silent", 
     expect(child.running()).toBe(false);
   }, 60_000);
 
+  it("names the silence as the cause every time, and is only done when that pg_dump is gone", async () => {
+    for (let round = 0; round < 6; round++) {
+      const child = pretendPgDump("trap 'sleep 0.4; exit 143' TERM\necho '-- begun'\nwhile true; do sleep 0.05; done");
+      await expect(backup(folder(), { backupEngine: "pg_dump", silenceTimeoutSeconds: 1 }), `round ${round}`).rejects.toThrow("sent nothing for 1 s");
+      expect(child.running(), `round ${round}`).toBe(false);
+    }
+  }, 60_000);
+
+  it("takes a limit longer than a timer can be as a long one", async () => {
+    pretendPgDump("sleep 0.3; echo '-- whole'");
+    const { backupFile } = await backup(folder(), { backupEngine: "pg_dump", silenceTimeoutSeconds: 10_000_000 });
+    expect(gunzipSync(readFileSync(backupFile)).toString()).toBe("-- whole\n");
+  }, 60_000);
+
   it("lets a slow pg_dump finish that keeps sending", async () => {
     pretendPgDump("for n in 1 2 3 4 5; do echo \"SELECT $n;\"; sleep 0.6; done");
     const { backupFile } = await backup(folder(), { backupEngine: "pg_dump", silenceTimeoutSeconds: 2 });

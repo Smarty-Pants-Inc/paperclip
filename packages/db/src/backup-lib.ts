@@ -337,16 +337,20 @@ const MAX_TIMER_MS = 2_147_483_647;
 /** How long a connection may take to say goodbye. Without a limit it can wait for an answer that a lost server never sends. */
 const BACKUP_CONNECTION_END = { timeout: 5 };
 
-const pgDumpIsMissing = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+/** pg_dump fell silent or lost its connection: another connection may do better. A full disk or a wrong version stays as it is.
+ * pg_dump names the server's reason on its second line, so the whole message is looked at. */
+const CONNECTION_FAILURE = /sent nothing for|connection to server|server closed the connection|terminating connection|could not (?:connect|receive data|send data)|lost synchronization|SSL (?:error|SYSCALL|connection)|query_wait_timeout/i;
 /** The first line of why an engine failed: its later lines can hold rows. */
 const reasonLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!.slice(0, 300);
 
-/** Ends the child, by force if it does not go. Its exit is still waited for: no backup reports back while it lives. */
-function endChild(child: ReturnType<typeof spawn>): void {
-  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+/** Ends the child, by force if it does not go, and says whether it was still running. Its exit is still waited for: no backup
+ * reports back while it lives. */
+function endChild(child: ReturnType<typeof spawn>): boolean {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false;
   child.kill("SIGTERM");
   const kill = setTimeout(() => child.kill("SIGKILL"), BACKUP_CLI_KILL_GRACE_MS);
   child.once("exit", () => clearTimeout(kill));
+  return true;
 }
 
 /** Passes the child's output on. When none has come for the given time, the stream fails. */
@@ -389,18 +393,13 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
-  // An archive that could not be written ends the child; the child's own failure ends the archive. The first cause is reported.
-  let cause: { error: unknown } | undefined;
-  const fails = (error: unknown) => { cause ??= { error }; };
-  const exited = waitForChildExit(child, pgDumpBin).catch(fails);
-  await pipeline(child.stdout, outputUntilSilent(opts.silenceMs, pgDumpBin), createGzip(), createWriteStream(opts.backupFile))
-    .catch((error) => {
-      // A child that could not start or died closes its output too; its own error says more.
-      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) fails(error);
-      endChild(child);
-    });
-  await exited;
-  if (cause) throw cause.error;
+  const exited = waitForChildExit(child, pgDumpBin).then(() => undefined, (error: unknown) => ({ error }));
+  const archive = await pipeline(child.stdout, outputUntilSilent(opts.silenceMs, pgDumpBin), createGzip(), createWriteStream(opts.backupFile))
+    .then(() => undefined, (error: unknown) => ({ error, endedChild: endChild(child) }));
+  const childFailure = await exited;
+  // A child that failed by itself says more than the pipe it closed. One that was ended here only names the signal.
+  const failure = archive?.endedChild ? archive : childFailure ?? archive;
+  if (failure) throw failure.error;
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
@@ -620,9 +619,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       };
       try {
         await closeSql();
-        // Fork: a lost connection or a lock that was held too long is often over by the next connection.
+        // Fork: a lost connection or a lock that was held too long is often over by the next connection. The second try can take
+        // as long as the first; it is made because the built-in engine's backup is no exact copy.
         await dump().catch(async (error) => {
-          if (pgDumpIsMissing(error)) throw error;
+          if (!CONNECTION_FAILURE.test(error instanceof Error ? error.message : String(error))) throw error;
           console.warn(`Database backup: ${reasonLine(error)}; pg_dump is tried once more`);
           await dump();
         });
@@ -631,8 +631,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         if (backupEngine === "pg_dump") {
           throw error;
         }
-        console.warn(`Database backup: ${reasonLine(error)}; the built-in engine makes this backup. It leaves out CHECK rules, keeps `
-          + "timestamps to the millisecond, and rows that change while it reads can come from different moments");
+        console.warn(`Database backup: ${reasonLine(error)}; the built-in engine makes this backup. It is no exact copy: it leaves out `
+          + "CHECK rules, some values can change (timestamps below a millisecond, empty entries of lists, JSON null, very long numbers), "
+          + "and rows that change while it reads can come from different moments");
         effectiveBackupEngine = "javascript";
         sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         sqlClosed = false;
