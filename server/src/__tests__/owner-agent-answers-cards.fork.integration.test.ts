@@ -2818,6 +2818,15 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       expect(res.status, res.text).toBe(200);
       expect((await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, own.id)))[0]!.status).not.toBe("pending");
     };
+    // Somebody closes the task that a card of the turn stands on, and touches the card itself in no way.
+    const taskClosedBy = (who: "P" | "another member") => async (w: World, sp: Sp) => {
+      const issueId = await task(w, madeBy(w.P));
+      const own = await card(w, { issueId, createdByAgentId: w.SP, sourceRunId: sp.runId, payload: CONFIRMATION });
+      const res = await request(app(who === "P" ? w.asP : w.asK)).patch(`/api/issues/${issueId}`).send({ status: "done" });
+      expect(res.status, res.text).toBe(200);
+      const [row] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, own.id));
+      expect([row!.status, row!.resolvedByUserId]).toEqual(["expired", who === "P" ? w.P : w.K]);
+    };
     const asks = (what: string, body: Record<string, unknown>) => async (w: World, sp: Sp) => {
       const own = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
         payload: { title: "May I accept all your cards?" }, issueIds: [await task(w, madeBy(w.P))] });
@@ -2862,6 +2871,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ["he accepts its confirmation on another task", confirms("accept", true), ANSWERED],
       ["he answers its confirmation on another task in words", inWords("request_confirmation"), DECIDED],
       ["he answers its question on another task in words", inWords("ask_user_questions"), DECIDED],
+      ["another member closes the task of its confirmation", taskClosedBy("another member"), ANSWERED],
+      ["he closes the task of its confirmation", taskClosedBy("P"), ANSWERED],
       ["he ticks one of two on its list and accepts", ticksOne, DECIDED],
       ["he rejects one of two items, and it withdraws the list", closesList("withdraw"), DECIDED],
       ["he rejects one of two items, and it closes the list's task", closesList("close"), DECIDED],

@@ -895,9 +895,11 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
       "P clicked before the message, and the agent withdraws the list after it": await read(-1, { status: "cancelled", resolvedByAgentId: w.SP, resolvedAt: at(1) }, "withdrawn"),
       "P's own message of this turn closed the card": await read(-2, { kind: "request_confirmation", status: "expired", resolvedByUserId: w.P, resolvedAt: at(1),
         result: { version: 1, outcome: "superseded_by_comment", commentId } }, ""),
+      "another member's change closed the card": await read(-2, { kind: "request_confirmation", status: "expired", resolvedByUserId: w.K, resolvedAt: at(1),
+        result: { version: 1, outcome: "stale_target" } }, ""),
       "another message of P's closed the card": await read(-2, { kind: "request_confirmation", status: "expired", resolvedByUserId: w.P, resolvedAt: at(1),
         result: { version: 1, outcome: "superseded_by_comment", commentId: randomUUID() } }, ""),
-    }).toEqual({ "P's own message of this turn closed the card": 200, "another message of P's closed the card": 403,
+    }).toEqual({ "another member's change closed the card": 200, "P's own message of this turn closed the card": 200, "another message of P's closed the card": 403,
       "the agent withdraws the list after P's click": 403, "the list's task is closed after P's click": 403,
       "P clicked before the message and closes the list after it": 403, "P clicked before the message and skips the rest after it": 403,
       "P clicked before the message, and the agent withdraws the list after it": 200 });

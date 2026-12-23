@@ -235,16 +235,17 @@ async function sessionHadGoal(
  * newer word: accepted, rejected or answered, it belongs to that card alone, and a confirmation that they closed was no yes. A
  * question that they skipped or closed says nothing, and neither does a card that expired or that the agent or the server
  * withdrew. A close that is not recorded as one of these leaves nothing standing. A card that expired by something the person did
- * is their word too: the server saves so their click on a card whose document had changed, and their answer in words on the
- * card's task. Only when that was a message of this turn itself (`closedByMessage`) is it nothing new.
+ * to it is their word too (`expiredByThem`): the server saves so their click on a card whose document had changed, and their
+ * answer in words on the card's task. Only when that was a message of this turn itself (`closedByMessage`) is it nothing new.
+ * What another member did to it, and a task that was closed with the card on it, says nothing.
  * The turn that asked and still runs (`sameTurn`) goes on after a plain yes, and after an answer once it has it (`answerIsHere`):
  * an answer in words can be a No too, and so can what they ticked on a list or decided on one item of a card (`itemDecided`).
  */
 function leavesMessageStanding(card: { kind: string; status: string; dismissedAt: Date | null; resolvedByUserId: string | null;
-  outcome: string | null; answerIsHere: boolean; itemDecided: boolean; closedByMessage: boolean }, sameTurn: boolean): boolean {
+  outcome: string | null; answerIsHere: boolean; itemDecided: boolean; expiredByThem: boolean; closedByMessage: boolean }, sameTurn: boolean): boolean {
   if (card.itemDecided) return false;
   if (card.status === "pending" && !card.dismissedAt) return true;
-  if (card.status === "expired" && card.resolvedByUserId) return card.closedByMessage;
+  if (card.expiredByThem) return card.closedByMessage;
   if (card.kind === "ask_user_questions") {
     return card.status === "answered" ? sameTurn && card.answerIsHere : ["pending", "cancelled", "expired"].includes(card.status);
   }
@@ -460,6 +461,8 @@ export async function evaluatePersonMessageOrigin(
         outcome: sql<string | null>`${issueThreadInteractions.result} ->> 'outcome'`,
         answerIsHere: sql<boolean>`${issueQuestionResponseDeliveries.id} is not null`,
         itemDecided: sql<boolean>`${itemAt} is not null`,
+        expiredByThem: sql<boolean>`coalesce(${issueThreadInteractions.status} = 'expired' and ${issueThreadInteractions.resolvedByUserId} = ${input.personUserId}
+          and ${issueThreadInteractions.result} ->> 'outcome' is distinct from 'issue_closed', false)`,
         closedByMessage: sql<boolean>`coalesce(${issueThreadInteractions.result} ->> 'commentId' = any(${sql.param(ids)}::text[]), false)`,
       })
       .from(issueThreadInteractions)
