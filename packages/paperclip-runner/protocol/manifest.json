@@ -85,7 +85,7 @@
     {
       "path": "schemas/provider-descriptor.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/provider-descriptor.schema.json",
-      "sha256": "88d1352b18fb8be9a7a7a23d833c96d07bfcdb5190bd0c79e7c38ed560418ad2"
+      "sha256": "0d46aed02dbe004457e8ccdfc07cb859f5d2463a4fea521ecdf0331cdf3ce6ae"
     },
     {
       "path": "schemas/provider-event.schema.json",

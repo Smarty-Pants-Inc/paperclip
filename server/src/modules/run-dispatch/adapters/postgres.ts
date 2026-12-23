@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
@@ -1066,9 +1065,6 @@ export function createPostgresRunDispatchAdapter(
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
-        // Gate refusals bypass the normal run lifecycle. Give the status
-        // worker notified above a durable cancellation to publish on commit.
-        executionStatusDeliveryId: randomUUID(),
         finishedAt: input.now,
         error: input.removalWait ? null : input.reason,
         errorCode: input.errorCode,
