@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, type PluginEnvironmentLeaseObservation, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -12,8 +12,9 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
+import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -318,18 +319,70 @@ async function markOnly(db: Db, lease: EnvironmentLease, companyId: string, mark
 }
 
 /**
+ * Fork: the sandbox an earlier run of the task gave up before its new one was refused. It is marked, so nobody wakes it, and
+ * no lease came after it. The next new sandbox is its replacement and goes on from its save.
+ */
+export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: string; environmentId: string; agentId: string;
+  executionWorkspaceId: string | null; issueId: string | null }): Promise<{ id: string } | null> {
+  const [last] = await db.select({ id: environmentLeases.id, awaiting: sql<boolean>`${reusableSandboxRetiredSql()}
+      and ${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null` })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, scope.companyId), eq(environmentLeases.environmentId, scope.environmentId),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"), sql`${environmentLeases.metadata}->>'agentId' = ${scope.agentId}`,
+      scope.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
+        : and(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.issueId, scope.issueId!)),
+      isNotNull(environmentLeases.providerLeaseId)))
+    .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id)).limit(1);
+  return last?.awaiting ? { id: last.id } : null;
+}
+
+/**
+ * Fork: that sandbox holds the only copy of a turn, so it is tried once more before the task goes on without it. Its marker, the
+ * stop it still owes and an earlier stop's receipt are taken back in one write, which makes it an ordinary sandbox of the task: a
+ * wake that fails marks it again. Never while a cleanup works on it, nor one that is destroyed or has a replacement.
+ */
+export async function takeBackSandboxAwaitingReplacement(db: Db, lease: EnvironmentLease): Promise<EnvironmentLease | null> {
+  const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+    status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
+    metadata: sql`(${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text - ${SANDBOX_STOP_AND_RETAIN_KEY}::text
+      - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
+      - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
+      - 'pendingCleanupRetryCapWarned')`,
+  }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
+    reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
+    sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+    sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
+    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup'])`,
+    sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+  return back ? { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata } : null;
+}
+
+/** Fork: name the new lease on a predecessor that was marked before anybody asked for one. Only an absent name is filled in. */
+export async function nameReusableSandboxReplacement(input: { db: Db; lease: EnvironmentLease; companyId: string;
+  replacementLeaseId: string }): Promise<boolean> {
+  const key = REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, marker = sql`${environmentLeases.metadata}->${key}`;
+  const [named] = await input.db.update(environmentLeases).set({
+    metadata: sql`case when ${marker}->>'disposition' = 'retire' and ${marker}->>'replacementLeaseId' is null
+      then jsonb_set(${environmentLeases.metadata}, array[${key}, 'replacementLeaseId']::text[], to_jsonb(${input.replacementLeaseId}::text))
+      else ${environmentLeases.metadata} end`,
+  }).where(and(predecessor(input.lease, input.companyId), sql`${environmentLeases.metadata} ? ${key}`)).returning({ id: environmentLeases.id });
+  return Boolean(named);
+}
+
+/**
  * Retire a preserved lease after its replacement lease is recorded. The old
  * sandbox is not destroyed here: a provider that cannot start it may also be
  * slow to delete it, and that must not delay this run's first turn. The
  * `pending_cleanup` row hands the destroy to the existing cleanup sweep. The
  * write is guarded, so another owner's lease receives only the marker.
+ * Fork: a wake that ran the sandbox owes its stop also when no replacement
+ * comes, so that caller retires it first, without a replacement's name.
  */
 export async function retireReplacedReusableSandboxLease(input: {
   db: Db;
   lease: EnvironmentLease;
   companyId: string;
   heartbeatRunId: string;
-  replacementLeaseId: string;
+  replacementLeaseId?: string;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;

@@ -5,6 +5,8 @@ import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../reusable-sandbox-kept-marker.js";
+import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { liveWarmSessionOwnerRetryAt, persistedWarmLifecyclePolicy } from "./native-restart-recovery.js";
 import { sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 
@@ -48,6 +50,17 @@ export async function obsoleteBoxHoldsWarmSession(db: Db, box: Box): Promise<boo
       return { busy: 0, failed: 1 };
     });
   return own.busy > 0 || own.failed > 0;
+}
+
+/**
+ * Fork: whether a replaced box still has to stay for the last save of the warm session in it. The run that takes a new box
+ * makes that save. When its new box is refused, nobody does but the cleanup, which would end the session with the box. The
+ * same bound as for every other stop: a save that can't be made in that time doesn't keep the box running.
+ */
+export async function replacedBoxAwaitsSave(db: Db, box: Box & Pick<EnvironmentLease, "metadata">): Promise<boolean> {
+  const marker = box.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { recordedAt?: unknown } | undefined;
+  const since = typeof marker?.recordedAt === "string" ? Date.parse(marker.recordedAt) : Number.NaN;
+  return since + WARM_CLOSE_HOLD_MS > Date.now() && await obsoleteBoxHoldsWarmSession(db, box);
 }
 
 /**
