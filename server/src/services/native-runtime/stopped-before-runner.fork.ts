@@ -1,0 +1,61 @@
+import { and, eq, or } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
+import { PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
+import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
+import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
+
+const object = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/**
+ * Fork: this native run never asked for a Runner. The executor records its request before a backend can start, attach or adopt
+ * one, and a remote controller writes its journal before the first command. So a run with neither was still being prepared: it
+ * was sending or unpacking the pack, or it paused between two tries of that. Nothing of it can still work, and the conversation
+ * is as the run before it left it.
+ *
+ * A follow-up carries the process number of the run before it from its admission on. Exactly that number is not its own. A run
+ * that took over another controller's Runner, or whose Runner the provider starts itself as a task, is never proven here. Two
+ * others have a proof and a rule of their own and are left to them: one that waited for the turn before it to be saved
+ * (nativeRunOnlyWaitedForPredecessor), and one that no executor had claimed yet (personStartupStopDidNoProviderWork).
+ */
+export async function nativeRunAskedForNoRunner(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<boolean> {
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt, runtimeMode: heartbeatRuns.runtimeMode,
+    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
+    sessionIdAfter: heartbeatRuns.sessionIdAfter, result: heartbeatRuns.resultJson, profile: heartbeatRuns.runnerProfileJson,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  if (!run || run.runtimeMode !== "native" || run.sessionIdAfter !== null || object(run.result).firstTurnDispatchCommitted === true
+    || object(run.profile).nativeControllerRecovery != null) return false;
+  if ((run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
+    && !await carriesInheritedRunnerIdentity(db, run)) return false;
+  const ofRun = { companyId: input.companyId, runId: input.runId };
+  const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, ofRun.companyId), eq(heartbeatRunEvents.runId, ofRun.runId),
+    or(executionStartedEventPredicate(), eq(heartbeatRunEvents.eventType, PREDECESSOR_WAIT_ENDED)))).limit(1);
+  if (started) return false;
+  const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, ofRun.companyId), eq(nativeRunFinalizations.runId, ofRun.runId))).limit(1);
+  if (!coordinator || coordinator.attempt === 0) return false;
+  const [journal] = await db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, ofRun.companyId), eq(nativeRunnerCheckpoints.runId, ofRun.runId))).limit(1);
+  if (journal) return false;
+  const leases = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, ofRun.companyId), eq(environmentLeases.heartbeatRunId, ofRun.runId)));
+  return leases.every(lease => object(lease.metadata).runnerTaskLease !== true);
+}
+
+/**
+ * Fork: a person's acknowledged Stop ended the run, and it had asked for no Runner. A retry of the same run keeps the older rule:
+ * the hold that is recorded for it is also what gives its claim back (native-finalization-reconciler.ts names its owner ":resume:").
+ */
+export async function personStoppedBeforeRunner(db: Pick<Db, "select">, run: Parameters<typeof hasAcknowledgedNativeRunStopRequest>[0]): Promise<boolean> {
+  return run.status === "cancelled" && hasRecordedUserStopRequest(run) && hasAcknowledgedNativeRunStopRequest(run)
+    && !await retriesUnderItsOwnClaim(db, run) && await nativeRunAskedForNoRunner(db, { companyId: run.companyId, runId: run.id });
+}
+
+async function retriesUnderItsOwnClaim(db: Pick<Db, "select">, run: { id: string; companyId: string }): Promise<boolean> {
+  const [coordinator] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  return coordinator?.leaseOwner?.includes(":resume:") === true;
+}

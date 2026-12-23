@@ -3995,14 +3995,15 @@ export function heartbeatService(
       // A recovery whose reattach claim named a Runner that proved gone after the gate launches a
       // replacement with the environment resolved above. It never launches unchecked: the same fence
       // runs again under the final ownership locks first. A refusal fails like the gate's own refusal.
-      const admitReplacementRunnerLaunch = async () => {
+      const admitReplacementRunnerLaunch = async (fresh = false) => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
           enforceContinuationOwnership: automaticCrash || Boolean(saved),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
-        if (!admission.admitted) throw conflict(admission.reason);
+        // Fork: a Stop recorded since the gate ends a fresh launch as that Stop, not as a failure of the run.
+        if (!admission.admitted) throw fresh && admission.stopped ? new NativeCancellationPendingRecoveryError() : conflict(admission.reason);
       };
       // A fresh Runner gets the environment only after the gate, once its box is up (seconds on a stopped box).
       // Run the same fence again just before it is spawned: a change committed since the gate supersedes
@@ -4012,7 +4013,7 @@ export function heartbeatService(
       const admitFreshRunnerLaunch = runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery ? undefined : async () => {
         const first = freshRunnerLaunches++ === 0;
         try {
-          await admitReplacementRunnerLaunch();
+          await admitReplacementRunnerLaunch(true);
         } catch (error) {
           throw error instanceof ConfigurationSupersededFailure && first ? new ConfigurationSupersededFailure({ beforeRunnerLaunch: true }) : error;
         }
@@ -4702,7 +4703,7 @@ export function heartbeatService(
             executionControl,
             executionPhaseContext,
             dispatchResolvedInteractionContinuationWithAtomicGate,
-            admitReplacementRunnerLaunch,
+            admitReplacementRunnerLaunch: () => admitReplacementRunnerLaunch(),
             admitFreshRunnerLaunch,
           },
           output: {
