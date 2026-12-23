@@ -101,7 +101,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const stoppedFollower = failedBeforeTurn === null
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
   // Fork: a start that its controller never claimed had no Runner, so it needs no stop of its box. Everything below still refuses:
-  // a row of a set-up command, finished or not, a process, an event, a repository that is not in the save.
+  // a row of a set-up command, finished or not, a process, an event, an operation of another run that is still under way, a repository that is not in the save.
   const neverClaimed = input.retiredAttachmentOnly === true && await startNeverClaimed(tx, { companyId: workspace.companyId, runId });
   if (input.retiredAttachmentOnly && !neverClaimed) {
     const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
@@ -160,7 +160,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
       and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
-  if (beforeProviderTurn) {
+  // Fork: another run's save or set-up can still be writing. That this start had no Runner says nothing about it.
+  if (beforeProviderTurn || neverClaimed) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
       eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
       eq(workspaceOperations.status, "running"), sql`${workspaceOperations.heartbeatRunId} is distinct from ${runId}`)).limit(1);

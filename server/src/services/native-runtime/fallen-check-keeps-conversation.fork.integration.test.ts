@@ -5,7 +5,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -26,11 +26,17 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
     ["a task keeps folder and conversation when the provider is back soon", false, 0, null],
     ["a task keeps both when the provider stays down longer than the server waits", false, 30, null],
     ["a chat keeps both when the provider stays down longer than the server waits", true, 30, null],
+    // Before the cases that leave a waiting run behind: a server that shares its work takes those up as well.
+    ["a task keeps both on a server that shares its work", false, 30, null],
     ["a set-up command of that start still gives the folder up", false, 30, "echo made > provisioned.txt"],
     ["a set-up command still under way when the provider went down refuses too, and the rescue takes a full save", false, 0, "echo half > provisioned.txt; sleep 600"],
     ["so does a set-up command that left a process running", false, 30, "(sleep 30; echo late > provisioned.txt) >/dev/null 2>&1 &"],
-  ] as const)("%s", async (_label, chat, minutesDown, setUpCommand) => {
-    const t = await refusingSandboxTask(fixture, { agentFiles: true });
+    ["an operation of the run before that is still under way on the folder gives it up too", false, 30, "of the run before"],
+    ["an operation of the run before gives the folder up on a server that shares its work too", false, 30, "of the run before"],
+  ] as const)("%s", async (label, chat, minutesDown, command) => {
+    const operationBefore = command === "of the run before", setUpCommand = operationBefore ? null : command;
+    const t = await refusingSandboxTask(fixture, { agentFiles: true }), crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    if (label.includes("shares its work")) vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const manager = t.pluginWorkerManager as unknown as { call: Call }, original = manager.call;
     // Like the real plug-ins, a box resumed for one folder names that folder.
     t.provider.reopenRecordedFolder = true;
@@ -112,10 +118,13 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       expect((await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, third.id)))[0], "never claimed")
         .toMatchObject({ attempt: 0, controllerGeneration: 0, resultId: null });
 
+      // The save of the run before never said how it ended. Only its row tells that something may still write into the folder.
+      if (operationBefore) await t.db.insert(workspaceOperations).values({ companyId: t.companyId, executionWorkspaceId: (await space()).id,
+        heartbeatRunId: second.id, issueId: t.issueId, phase: "remote_workspace_snapshot", status: "running", startedAt: new Date() });
       if (minutesDown) await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
       if (minutesDown) await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutesDown * 60_000));
       const givenUp = async () => ((await space()).metadata as { remoteWorkspaceAbandonedEpochs?: unknown[] }).remoteWorkspaceAbandonedEpochs?.length ?? 0;
-      if (setUpCommand) { expect(await givenUp(), "a command may have written into the folder").toBe(1); return; }
+      if (command) { expect(await givenUp(), "something else may have written into the folder").toBe(1); return; }
       expect.soft(await givenUp(), "the folder was given up").toBe(0);
 
       // The provider is back; the server goes on by itself. These are its own passes, each wait it recorded taken as over.
@@ -141,6 +150,6 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       expect.soft(turns.map(turn => turn.before), "each turn knew every turn before it").toEqual(turns.map((_turn, n) => n));
       expect(launches.length, "a Runner was launched").toBeGreaterThan(0);
       expect(launches.every(launch => launch.generation > 0 && launch.attempt > 0), `each run was claimed before its Runner was launched: ${JSON.stringify(launches)}`).toBe(true);
-    } finally { manager.call = original; await t.close(); }
+    } finally { vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcessWork); manager.call = original; await t.close(); }
   }, 240_000);
 });
