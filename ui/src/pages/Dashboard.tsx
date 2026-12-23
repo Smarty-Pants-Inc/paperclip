@@ -30,6 +30,7 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSh
 import { ActivityRow } from "../components/ActivityRow";
 import { ActivityList } from "../components/ActivityList";
 import { timeAgo } from "../lib/timeAgo";
+import { isListedActivity } from "../lib/activity-format";
 import { cn, formatCents } from "../lib/utils";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
@@ -430,7 +431,7 @@ function DashboardContent() {
     () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),
     [recentIndexRows, mergedRecentSummaries],
   );
-  const recentActivity = useMemo(() => (activity ?? []).slice(0, 10), [activity]);
+  const recentActivity = useMemo(() => (activity ?? []).filter(isListedActivity).slice(0, 10), [activity]);
 
   useEffect(() => {
     for (const timer of activityAnimationTimersRef.current) {

@@ -224,6 +224,17 @@ const ENTITY_LABELS: Record<string, string> = {
   tool_application: "the app",
 };
 
+/**
+ * Fork: saved for a run that is still working on the task (the server's person-block.fork.ts), not for a reader. The
+ * status row of the same save already says that the person blocked the task.
+ */
+const UNLISTED_ACTIONS: ReadonlySet<string> = new Set(["issue.blocked_by_person"]);
+
+/** False for a saved record that a list of activity leaves out. The activity API and the audit export still return it. */
+export function isListedActivity(event: { action: string }): boolean {
+  return !UNLISTED_ACTIONS.has(event.action);
+}
+
 function readText(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }

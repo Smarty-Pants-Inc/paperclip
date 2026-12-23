@@ -20,7 +20,7 @@ import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
-import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
+import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb, isListedActivity } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
@@ -485,7 +485,7 @@ export function AuditFeed({
   const items = useMemo(() => {
     const pages = feed.data?.pages ?? [];
     const visible = hasBasicPage ? pages.filter((page) => page.accessTier !== "full") : pages;
-    return visible.flatMap((page) => page.items);
+    return visible.flatMap((page) => page.items).filter(isListedActivity);
   }, [feed.data, hasBasicPage]);
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
