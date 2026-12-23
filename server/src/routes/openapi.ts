@@ -4462,10 +4462,14 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Wake up an agent",
   description:
-    "User-initiated retries supply failedRunId with reason retry_failed_run. Paperclip derives the exact request and current authorization; a chat retry may return a durable queued/deferred receipt before a run exists. Caller task/comment markers and fresh-session overrides do not authorize replay.",
+    "User-initiated retries supply failedRunId with reason retry_failed_run. Paperclip derives the exact request and current authorization; a chat retry may return a durable queued/deferred receipt before a run exists. Caller task/comment markers and fresh-session overrides do not authorize replay. For a board caller, payload.commentId and payload.wakeCommentId must be UUID strings and payload.wakeCommentIds must be an array of UUID strings; a malformed comment reference is refused with 400 before any wake request or run is queued. An agent caller's comment markers are stripped before admission.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(wakeAgentSchema),
+    body: jsonBody(wakeAgentSchema.extend({
+      payload: z.record(z.string(), z.unknown()).nullable().optional().describe(
+        "Board callers must pass commentId and wakeCommentId as UUID strings, and wakeCommentIds as an array of UUID strings. A malformed comment reference is refused with 400 before anything is queued.",
+      ),
+    })),
   },
   responses: {
     202: r.ok(),
@@ -9100,8 +9104,10 @@ registry.registerPath({
   path: "/api/agents/{id}/heartbeat/invoke",
   tags: ["agents"],
   summary: "Invoke agent heartbeat",
+  description:
+    "For a board caller, payload.commentId and payload.wakeCommentId must be UUID strings and payload.wakeCommentIds must be an array of UUID strings; a malformed comment reference is refused with 400 before any wake request or run is queued. An agent caller's comment markers are stripped before admission.",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
 
 registry.registerPath({

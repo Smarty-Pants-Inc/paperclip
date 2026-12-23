@@ -1309,7 +1309,7 @@ describe("agent live run routes", () => {
       });
       const res = await requestApp(await createApp(fixture.db), url =>
         request(url).post(`/api/agents/${routeAgentId}/wakeup`).send({
-          ...retryBody, payload: { commentId: "forged-comment", wakeCommentIds: ["forged-comment"], conversationSessionGeneration: 999 },
+          ...retryBody, payload: { commentId: "00000000-0000-4000-8000-00000000f0f0", wakeCommentIds: ["00000000-0000-4000-8000-00000000f0f0"], conversationSessionGeneration: 999 },
         }));
       expect(res.status, JSON.stringify(res.body)).toBe(202);
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(routeAgentId, expect.objectContaining({
@@ -1404,7 +1404,7 @@ describe("agent live run routes", () => {
                 payload: {
                   issueId: "forged-issue",
                   taskKey: "forged-task",
-                  wakeCommentIds: ["forged-comment"],
+                  wakeCommentIds: ["00000000-0000-4000-8000-00000000f0f0"],
                   retryOfRunId: "forged-run",
                 },
                 idempotencyKey: "untrusted-idempotency-key",
@@ -1700,7 +1700,7 @@ describe("agent live run routes", () => {
               payload: {
                 issueId: "forged",
                 taskKey: "forged",
-                wakeCommentId: "forged",
+                wakeCommentId: "00000000-0000-4000-8000-00000000f0f0",
               },
             }),
       );
