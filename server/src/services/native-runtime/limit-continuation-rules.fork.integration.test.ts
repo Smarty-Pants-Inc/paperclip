@@ -124,8 +124,14 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect.soft(await presses(), "one withdrawal is told once").toHaveLength(1);
     await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
     await due(t); await due(t);
+    expect.soft(await turns(t)).toBe(before);
+    expect.soft(await continuation()).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+    // Recovery does not take the stopped task for a stranded one.
+    for (let pass = 0; pass < 2; pass++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await due(t);
+    }
     expect(await turns(t)).toBe(before);
-    expect(await continuation()).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
   }, 90_000);
 
   realProcessIt.each(LIMITS)("a comment on the task's page starts one turn, which hears where the last one stood: %s", async mode => {

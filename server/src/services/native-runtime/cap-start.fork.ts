@@ -151,8 +151,13 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   // The attempt then ends as one that a person stopped, so nothing else starts the task either.
   const [earlier] = await tx.select({ stop: personStopSql }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, source)));
   const stop = earlier?.stop ?? run.resultJson?.[STOPPED_BEFORE_START_KEY] as { userId?: string | null } | undefined;
-  if (stop) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-    ${JSON.stringify({ cancelledByActorType: "user", cancelledByUserId: stop.userId ?? null })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+  if (stop) {
+    const byPerson = { cancelledByActorType: "user", cancelledByUserId: stop.userId ?? null };
+    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+      ${JSON.stringify(byPerson)}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+    // The caller ends this attempt from the row it holds. Without the words there, recovery takes it for a stranded one and starts the task.
+    run.resultJson = { ...run.resultJson, ...byPerson };
+  }
   const ownsTask = !stop && prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
