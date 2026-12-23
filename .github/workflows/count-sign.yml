@@ -1,9 +1,10 @@
 name: Count sign
 
 # Judges a pull request's full run ("Count start" on the lines) when it has ended, and signs the result on its head.
-# It runs ci-count.mjs as it stands on fix-line, and reads the finished run's logs. It never checks out or runs a file of
-# the pull request. If the first look leaves something to read, or a job was cut off, the parts that hold it run once
-# more, and the end of that attempt starts this workflow again.
+# It runs ci-count.mjs and its list as they stand on fix-line, and reads the finished run's logs. It never checks out or
+# runs a file of the pull request, so one that changes the script, its list or a workflow is counted like any other.
+# If the first look leaves something to read, or a job was cut off, the parts that hold it run once more, and the end of
+# that attempt starts this workflow again.
 #
 # A signature belongs to the commit, so it also shows in any other pull request with the same head. That is why it signs only
 # if the pull request is open, still has the head that was counted, and goes to the line that the run was merged with.
@@ -68,8 +69,8 @@ jobs:
           pr="${TITLE#Count #}"
           [[ "$pr" =~ ^[0-9]+$ ]] || { echo "Not a count: $TITLE"; exit 0; }
           none() { echo "Nothing is signed: $1"; exit 0; }
-          gh api "$REPO/pulls/$pr" --jq '[.state, .head.sha, .base.ref, .changed_files] | @tsv' > pull
-          read -r open head line changed < pull
+          gh api "$REPO/pulls/$pr" --jq '[.state, .head.sha, .base.ref] | @tsv' > pull
+          read -r open head line < pull
           [[ "$open" == open ]] || none "#$pr is closed."
           [[ "$head" == "$HEAD_SHA" ]] || none "the head of #$pr moved to ${head:0:8}."
           [[ "$line" == fix-line || "$line" == future-line ]] || none "#$pr goes to $line, which is neither fix-line nor future-line."
@@ -82,14 +83,6 @@ jobs:
           where="$(gh api "$REPO/compare/$line...$tip?per_page=1" --jq .status)"
           [[ "$where" == identical || "$where" == behind ]] || none "run $RUN was merged with ${tip:0:8}, which is not on $line."
           { echo "pr=$pr"; echo "line=$line"; } >> "$GITHUB_OUTPUT"
-          # A change to a workflow, the count script or its list could make its own run look better than it is.
-          gh api --paginate "$REPO/pulls/$pr/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > files
-          # GitHub lists 3,000 files at most.
-          if [[ "$(wc -l < files)" -lt "$changed" ]]; then found='more files than GitHub lists'
-          else found="$(tr '\t' '\n' < files | grep -m1 -E '^(\.github/workflows/|scripts/ci/(ci-count\.mjs|known-reds\.json)$)' || true)"; fi
-          if [[ -n "$found" ]]; then
-            { echo 'todo=sign'; echo 'state=pending'; echo "text=run $RUN: count by hand, it changes $found"; } >> "$GITHUB_OUTPUT"; exit 0
-          fi
           suite="$(gh api "$REPO/actions/runs/$RUN/jobs?per_page=100" --jq '[.jobs[] | select((.name | startswith("suite / ")) and .conclusion != "skipped")] | length')"
           if [[ "$suite" == 0 ]]; then echo 'This head had its run before; nothing ran here.'; exit 0; fi
           # A run that starts again joins its pull request's group and would stop a newer one there.
@@ -142,12 +135,12 @@ jobs:
           key: line-reds-${{ hashFiles('line/scripts/ci/ci-count.mjs') }}-${{ github.run_id }}
 
       - name: Sign
-        if: steps.look.outputs.todo != ''
+        if: steps.look.outputs.todo == 'judge'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           APP: ${{ steps.app.outputs.app-slug }}
-          STATE: ${{ steps.judge.outputs.state || steps.look.outputs.state }}
-          TEXT: ${{ steps.judge.outputs.text || steps.look.outputs.text }}
+          STATE: ${{ steps.judge.outputs.state }}
+          TEXT: ${{ steps.judge.outputs.text }}
           URL: ${{ github.event.workflow_run.html_url }}
           PR: ${{ steps.look.outputs.pr }}
           LINE: ${{ steps.look.outputs.line }}
@@ -161,7 +154,6 @@ jobs:
             exit 0
           fi
           # The title is the status's text. Without a verdict the check stays in progress, so it is never green.
-          [[ -s report.md ]] || echo "$TEXT" > report.md
           head -c 65000 report.md | jq -Rs --arg title "${TEXT:0:139}" '{name: env.SIGN_CONTEXT, head_sha: env.HEAD_SHA, details_url: env.URL, output: {title: $title, summary: .}}
             + if env.STATE == "pending" then {status: "in_progress"} else {status: "completed", conclusion: env.STATE} end' > check.json
           # One check for each head: a later count resets the one that is there. If GitHub doesn't, a new one takes its place.
