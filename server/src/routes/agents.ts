@@ -181,7 +181,7 @@ import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer, maySetReservedRuns } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -5134,6 +5134,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const updated = await svc.rollbackConfigRevision(id, revisionId, {
       agentId: actor.agentId,
       userId: actor.actorType === "user" ? actor.actorId : null,
+      maySetReservedRuns: maySetReservedRuns(req), // Fork
     });
     if (!updated) {
       res.status(404).json({ error: "Revision not found" });
@@ -5286,6 +5287,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ...hireInput
     } = req.body;
 
+    let draftRuntimeConfig: unknown;
     if (setupAgentId) {
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("User identity required for agent setup");
@@ -5318,6 +5320,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(200).json({ agent: redactAgentRowForResponse(setupAgent), approval, idempotent: true });
         return;
       }
+      draftRuntimeConfig = setupAgent.runtimeConfig;
       if (hireInput.adapterConfig && agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig)
         === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig)) {
         hireInput.adapterConfig = restoreRedactedAgentEnv(hireInput.adapterConfig, setupAgent.adapterConfig);
@@ -5326,7 +5329,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
-    assertMaySetReservedRuns(req, hireInput.runtimeConfig); // Fork
+    // Fork: a draft keeps its number when the request leaves it out (modules/agent-lifecycle/adapters/records.ts).
+    if (asRecord(hireInput.runtimeConfig?.heartbeat)?.reservedRuns !== undefined) assertMaySetReservedRuns(req, hireInput.runtimeConfig, draftRuntimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
@@ -5523,7 +5527,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           lastHeartbeatAt: null,
         },
         {
-          ...(setupAgentId ? { setupAgentId } : {}),
+          ...(setupAgentId ? { setupAgentId, maySetReservedRuns: maySetReservedRuns(req) } : {}),
           createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
           createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
           interactionTexts: [JSON.stringify(req.body)],
@@ -6808,6 +6812,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const actor = getActorInfo(req);
     const updateOptions = {
       responsibleUserId: responsibleUserForAiRequest(req),
+      maySetReservedRuns: maySetReservedRuns(req), // Fork
       expectedConfigurationRevision,
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,

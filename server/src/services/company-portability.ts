@@ -5402,6 +5402,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       throw unprocessable("Safe import routes only allow create or skip actions.");
     }
 
+    const maySetReservedRuns = mode !== "agent_safe" && options?.dropReservedRuns !== true; // Fork
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);
@@ -5893,7 +5894,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             reportsTo: null,
             adapterType: normalizedAdapter.adapterType,
             adapterConfig: normalizedAdapter.adapterConfig,
-            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, mode === "agent_safe" || options?.dropReservedRuns === true, existingImportAgent?.runtimeConfig),
+            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, !maySetReservedRuns, existingImportAgent?.runtimeConfig),
             budgetMonthlyCents: manifestAgent.budgetMonthlyCents,
             permissions: manifestAgent.permissions,
             metadata: manifestAgent.metadata,
@@ -5918,12 +5919,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
             // The name was applied with the other renames before any write: leave it out of this patch.
             const { name: _renamedBefore, ...updatePatch } = patch;
+            // Fork: only a package that brings a number, and only with an admin of the server, changes the agent's.
+            const reservedRunsOption: [] | [{ maySetReservedRuns: true }] = maySetReservedRuns
+              && isPlainRecord(patch.runtimeConfig.heartbeat) && patch.runtimeConfig.heartbeat.reservedRuns !== undefined ? [{ maySetReservedRuns: true }] : [];
             let updated: Awaited<ReturnType<typeof updateImportedAgent>>;
             if (pauseAutomations && !options?.interactionTransaction) {
-              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, undefined, undefined, "import");
+              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, reservedRunsOption[0], undefined, "import");
             } else {
               if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
-              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch });
+              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch }, ...reservedRunsOption);
             }
             if (inboxReadBefore && updated && !await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId)) {
               warnings.push(`The inbox:read grant of replaced agent ${planAgent.existingAgentId} was removed because the import lifted its restriction: ${INBOX_READ_DROPPED_WARNING}`);

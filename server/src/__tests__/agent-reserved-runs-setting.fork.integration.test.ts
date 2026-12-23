@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, plugins, principalPermissionGrants, type Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -273,5 +273,39 @@ describe.skipIf(!support.supported)("who can reserve places for an agent", () =>
       target: { mode: "new_company", newCompanyName: "Copy" }, agents: "all", collisionStrategy: "rename" });
     expect(copied.status, JSON.stringify(copied.body).slice(0, 300)).toBe(403);
     expect(await count()).toBe(before);
+  }, 60_000);
+
+  it.each(["left out", "as it is saved"] as const)("lets a member finish a setup draft whose number an admin has set, with the number %s", async sent => {
+    const f = await company();
+    const setupId = randomUUID(), base = { name: "Mail 2", role: "engineer", adapterType: "process", adapterConfig: { command: "true" } };
+    const draft = await request(f.member).post(`/api/companies/${f.companyId}/agents`).send({ ...base, setupId, runtimeConfig: { heartbeat: f.heartbeat } });
+    expect(draft.status, JSON.stringify(draft.body).slice(0, 300)).toBe(201);
+    const set = await request(f.admin).patch(`/api/agents/${setupId}`).send({ runtimeConfig: { heartbeat: { ...f.heartbeat, reservedRuns: 4 } } });
+    expect(set.status, JSON.stringify(set.body).slice(0, 300)).toBe(200);
+    const finish = (heartbeat: object) => request(f.member).post(`/api/companies/${f.companyId}/agent-hires`)
+      .send({ ...base, setupAgentId: setupId, runtimeConfig: { heartbeat } });
+    for (const reservedRuns of [5, 0]) expect((await finish({ ...f.heartbeat, reservedRuns })).status, String(reservedRuns)).toBe(403);
+    const finished = await finish({ ...f.heartbeat, maxConcurrentRuns: 3, ...(sent === "left out" ? {} : { reservedRuns: 4 }) });
+    expect(finished.status, JSON.stringify(finished.body).slice(0, 300)).toBe(201);
+    expect(await f.saved(setupId)).toMatchObject({ maxConcurrentRuns: 3, reservedRuns: 4 });
+  }, 60_000);
+
+  it.each(["saves other settings", "goes back to an earlier version"] as const)("keeps the number that an admin sets while a member %s", async how => {
+    const f = await company(2);
+    const save = (maxConcurrentRuns: number) => request(f.member).patch(`/api/agents/${f.mail.id}`).send({ runtimeConfig: { heartbeat: { ...f.heartbeat, maxConcurrentRuns } } });
+    expect((await save(3)).status).toBe(200);
+    const earlier = (await request(f.admin).get(`/api/agents/${f.mail.id}/config-revisions`)).body[0].id as string;
+    expect((await save(4)).status).toBe(200);
+    // The admin's change is written, but not yet committed: the member's request has read the old number and waits for the row.
+    let answer!: Promise<request.Response>;
+    await db.transaction(async tx => {
+      await tx.update(agents).set({ runtimeConfig: { heartbeat: { ...f.heartbeat, maxConcurrentRuns: 4, reservedRuns: 6 } } }).where(eq(agents.id, f.mail.id));
+      answer = (how === "saves other settings" ? save(3) : request(f.member).post(`/api/agents/${f.mail.id}/config-revisions/${earlier}/rollback`)).then(response => response);
+      await expect.poll(async () => Number((await db.execute(sql`select count(*) as waiting from pg_stat_activity where datname = current_database()
+        and wait_event_type = 'Lock'`) as unknown as Array<{ waiting: string }>)[0]!.waiting), { timeout: 20_000 }).toBeGreaterThan(0);
+    });
+    const { status, body } = await answer;
+    expect(status, JSON.stringify(body).slice(0, 300)).toBe(200);
+    expect(await f.saved(f.mail.id)).toEqual({ ...f.heartbeat, maxConcurrentRuns: 3, reservedRuns: 6 });
   }, 60_000);
 });

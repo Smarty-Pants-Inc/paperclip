@@ -86,6 +86,8 @@ export interface UpdateAgentOptions {
   recordRevision?: RevisionMetadata;
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
+  /** Fork: an admin of the server saves this, so the runtimeConfig may bring another number of reserved places. */
+  maySetReservedRuns?: boolean;
   /** Instruction writer already classified bytes; managed-path adoption is not new input. */
   instructionEntryBindingOnly?: boolean;
   claudeLogin?: ClaudeLoginContext;
@@ -112,6 +114,8 @@ export interface CreateAgentOptions {
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
+  /** Fork: as in UpdateAgentOptions, for finishing a setup draft. */
+  maySetReservedRuns?: boolean;
   claudeLogin?: ClaudeLoginContext;
 }
 
@@ -247,8 +251,8 @@ function parseFiniteNumberLike(value: unknown): number | null {
 }
 
 /**
- * Fork: `next` with the reserved places (`heartbeat.reservedRuns`) of `saved`, for a write that no admin of the server makes:
- * an approval that is applied, a plug-in's manifest. It neither brings a number nor removes one.
+ * Fork: `next` with the reserved places (`heartbeat.reservedRuns`) of `saved`, for every write that no admin of the server
+ * makes. It neither brings a number nor removes one. `saved` is the row that the write has locked.
  */
 export function withSavedReservedRuns(next: Record<string, unknown>, saved?: unknown): Record<string, unknown> {
   const heartbeatOf = (config: unknown) => isPlainRecord(config) && isPlainRecord(config.heartbeat) ? config.heartbeat : {};
