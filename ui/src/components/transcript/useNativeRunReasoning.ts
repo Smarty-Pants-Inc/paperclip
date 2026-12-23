@@ -1,10 +1,11 @@
 import { useContext } from "react";
 import { QueryClient, QueryClientContext, useQueries, type UseQueryOptions } from "@tanstack/react-query";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import { errorRetryAfterMs } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunEventsToTranscript } from "./native-run-events";
 import { readTranscriptRequest } from "./read-transcript-request";
-import { historyReadTurn } from "./history-read-queue";
+import { historyReadTurn, holdHistoryReads } from "./history-read-queue";
 
 const PAGE_SIZE = 200;
 let detachedClient: QueryClient | undefined;
@@ -75,6 +76,10 @@ export function useNativeRunReasoning(source: NativeRunReasoningSource | undefin
           }
           if (page.length < PAGE_SIZE || cursor === afterSeq) break;
         }
+      } catch (error) {
+        const retryAfterMs = signal.aborted ? null : errorRetryAfterMs(error);
+        if (retryAfterMs !== null) holdHistoryReads(retryAfterMs);
+        throw error;
       } finally {
         release();
       }

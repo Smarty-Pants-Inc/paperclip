@@ -38,13 +38,15 @@ function grant() {
     reopen = setTimeout(grant, closedMs);
     return;
   }
-  while (reading < MAX_HISTORY_READS && waiting.length) {
-    let next = 0;
-    for (let index = 1; index < waiting.length; index += 1) {
-      const turn = waiting[index]!, best = waiting[next]!;
-      if (turn.newest > best.newest || (turn.newest === best.newest && turn.order < best.order)) next = index;
+  // A person's further reads wait for the person's own, so that Retry for many runs asks for a few at a time too.
+  while (reading < MAX_HISTORY_READS) {
+    let best: Turn | undefined;
+    for (const turn of waiting) {
+      if (!turn.byPerson && (!best || turn.newest > best.newest || (turn.newest === best.newest && turn.order < best.order))) best = turn;
     }
-    waiting.splice(next, 1)[0]!.begin();
+    if (!best) return;
+    waiting.splice(waiting.indexOf(best), 1);
+    best.begin();
   }
 }
 

@@ -282,3 +282,34 @@ it("reads the reasoning of 80 finished runs once each, though the server asks th
   expect(reads[3], "the one read that had failed is made again, once").toBe(2);
   expect(mostOpen, "reads at once").toBe(MAX_HISTORY_READS);
 });
+
+it("asks for a few runs at a time when a person presses Retry for thirty", async () => {
+  answer = () => ({ ms: 10, status: 500 });
+  await show(finishedRuns(30));
+  await pass(1_500);
+  expect(latest.errorsByRun.size).toBe(30);
+  mostOpen = 0;
+  answer = () => ({ ms: 1_000, rows: [1] });
+  await act(async () => latest.retry());
+  await pass(100);
+  const atOnce = mostOpen;
+  await pass(10_000);
+  console.log("retry for thirty", JSON.stringify({ atOnce, mostOpen, whole: latest.terminalHydratedRunIds.size }));
+  expect(atOnce).toBeLessThanOrEqual(MAX_HISTORY_READS);
+  expect(latest.errorsByRun.size).toBe(0);
+});
+
+it("holds reasoning reads too for the time a refusal of one names", async () => {
+  let refuse = true;
+  answer = () => refuse ? { ms: 10, status: 429, retryAfter: 30 } : { ms: 50, rows: [] };
+  function Reasoning({ runId }: { runId: string }) { useNativeRunReasoning({ companyId: "company", viewerId: "person", runId, read: true }); return null; }
+  await show([], finishedRuns(20).map(run => <Reasoning key={run.id} runId={run.id} />));
+  await pass(5_000);
+  console.log("refused reasoning", requests.length);
+  expect(requests).toHaveLength(MAX_HISTORY_READS);
+  refuse = false;
+  await pass(24_900);
+  expect(requests).toHaveLength(MAX_HISTORY_READS);
+  await pass(15_000);
+  expect(new Set(requests.map(request => request.run)).size).toBe(20);
+});
