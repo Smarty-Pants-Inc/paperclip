@@ -32,9 +32,18 @@ const db = createDb(process.env.DATABASE_URL!) as unknown as Db;
 await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) }),
   { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
+// A queue that is made in the mode in which servers share their work first waits for the table of plug-ins that index.ts keeps. This process has none.
+const mode = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+if (process.env.SERVER_PROCESS_SHARES_WORK) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
+if (process.env.SERVER_PROCESS_SHARES_WORK) {
+  if (mode !== undefined) process.env.PAPERCLIP_CROSS_PROCESS_WORK = mode;
+  const end = await (await import("../helpers/shared-server-work.fork.js")).startSharedServerWork(db, heartbeat, pluginWorkerManager, process.env.DATABASE_URL!);
+  process.on("message", (message: { endSharing?: boolean }) => { if (message.endSharing) void end().then(() => process.send!({ sharingEnded: true })); });
+}
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+process.on("message", (message: { endSharing: boolean } | Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+  if ("endSharing" in message) return;
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);

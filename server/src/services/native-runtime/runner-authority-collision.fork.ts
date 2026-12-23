@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -8,6 +8,7 @@ import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { personStoppedStart } from "./stopped-start.fork.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
@@ -104,6 +105,65 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
+/** Fork: a person's Stop ended the start of the run before this one, before there was a session. Its Runner stopped in order: it was told
+ * to open the conversation, to drain and to suspend, and nothing else. The conversation is as the run before it left it. Require that very
+ * run, directly before this one, on the same Runner, lease and session, without a turn, an event of work or a result. */
+async function stoppedStartIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId || typeof live.runId !== "string") return null;
+  const { companyId, agentId, issueId } = execution.binding, runId = live.runId;
+  const [before] = await db.select({ run: heartbeatRuns, phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
+    leaseOwner: nativeRunFinalizations.leaseOwner }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
+      ne(heartbeatRuns.id, execution.binding.runId))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (!before || before.run.id !== runId || !personStoppedStart(before.run) || before.run.resultJson?.providerStartEndedByStop !== true
+    || before.run.runtimeMode !== "native" || before.run.driverKind !== "pi_rpc"
+    || before.run.nativeSessionId !== prior.normalizedSessionId || before.run.runnerInstanceId !== prior.runnerInstanceId
+    || before.phase !== "terminal_failure" || before.resultId || before.leaseOwner) return null;
+  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
+  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
+  if (event || result) return null;
+  const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
+  if (!journal || journal.predecessor) return null;
+  const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
+  if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId
+    || identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== prior.normalizedSessionId) return null;
+  const commands = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
+  const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).map(key => JSON.parse(journal.records.get(key)!) as Record<string, unknown>)
+    .sort((a, b) => Number(a.controllerSeq) - Number(b.controllerSeq));
+  if (!commands || live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null
+    || live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length !== 0
+    || live.lastControllerCommandSeq !== sent.length || Object.keys(commands).length !== sent.length) return null;
+  // A close that was asked for twice drains twice.
+  if (sent.length < 3 || !sent.every((command, index) => {
+    const receipt = commands[String(command.commandId)], type = index === 0 ? "run.attach" : index === sent.length - 1 ? "runner.suspend" : "runner.drain";
+    return command.type === type && command.status === (index === 0 ? "failed" : "completed") && Number(command.controllerSeq) === index + 1
+      && receipt?.commandType === type && receipt.controllerSeq === index + 1 && receipt.status === command.status;
+  })) return null;
+  return identity;
+}
+
+/** Fork: another server than the one that ran the conversation's last turn asks the sandbox how that turn's Runner ended. Since then a start that
+ * a person's Stop ended has put its own state there, and the asked one lies in its archive. Returns that archived state, or null. */
+export async function stateBeforeStoppedStart(input: { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string;
+  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: Run }): Promise<Record<string, unknown> | null> {
+  const prior = Object.fromEntries(fields.map(key => [key, input.prior[key]])) as Record<(typeof fields)[number], string>;
+  if (input.live.runId === prior.runId || input.live.lifecycle !== "suspended" || !await stoppedStartIdentity(input.current, prior, input.live)) return null;
+  const archived = posix.join(posix.dirname(input.stateDirectory), "authority-epochs", `epoch-${keyOf(prior)}`, "runner-state.json");
+  const result = await input.runner.execute({ command: "node", args: ["-e", `
+const fs = require('node:fs'), stat = fs.lstatSync(process.argv[1]);
+if (!stat.isFile() || stat.size === 0 || stat.size > 16777216) process.exit(1);
+process.stdout.write(fs.readFileSync(process.argv[1], { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }).toString('base64'));
+`, archived], bypassSession: true, timeoutMs: 10_000 });
+  if (result.exitCode !== 0 || result.timedOut) return null;
+  try {
+    const state: Record<string, unknown> = JSON.parse(Buffer.from(result.stdout, "base64").toString("utf8"));
+    return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "suspended" && matches(state, prior) ? state : null;
+  } catch { return null; }
+}
+
 // Only after the stock script refuses two different regular copies. Use the same box and
 // filesystem. No state bytes in argv; check the source again after the decision. A link
 // that survived a lost reply is safe to finish only if it still names the same file.
@@ -184,7 +244,7 @@ export async function resolveRunnerAuthorityCollision(input: {
   if (!live || !archived || archived.state.lifecycle !== "suspended" || !matches(archived.state, prior) ||
       live.state.runId === prior.runId || !input.current) return null;
   const failed = live.state.lifecycle === "connecting" ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state);
+    : await failedAttachIdentity(input.current, prior, live.state) ?? await stoppedStartIdentity(input.current, prior, live.state);
   if (!failed) return null;
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);
