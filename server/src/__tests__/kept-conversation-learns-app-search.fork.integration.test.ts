@@ -11,7 +11,7 @@ import { issueService } from "../services/issues.js";
 import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
 import { SEARCH_TOOL } from "../services/native-runtime/assigned-mcp-tools.js";
 import { nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
-import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
+import { resolveNativeRuntimeMcpSnapshot, usableAppAssignment } from "../services/native-runtime/runtime-context.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
 import { settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -19,7 +19,7 @@ import { settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from
 // The real one, which one case lets fail once.
 vi.mock("../services/native-runtime/runtime-context.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../services/native-runtime/runtime-context.js")>();
-  return { ...actual, resolveNativeRuntimeMcpSnapshot: vi.fn(actual.resolveNativeRuntimeMcpSnapshot) };
+  return { ...actual, usableAppAssignment: vi.fn(actual.usableAppAssignment) };
 });
 
 describe.skipIf(!support.supported)("a kept conversation is told that its apps' tools are found by search now (fork)", () => {
@@ -184,7 +184,7 @@ describe.skipIf(!support.supported)("a kept conversation is told that its apps' 
     // What a database or a provider says about a failure can hold a secret. The log gets its class and code, nothing it says.
     const secret = `key-${randomUUID()}`;
     const failure = Object.assign(new TypeError(`Failed query: ${secret}`, { cause: Object.assign(new Error(secret), { code: "57014", detail: secret }) }), { params: [secret] });
-    vi.mocked(resolveNativeRuntimeMcpSnapshot).mockRejectedValueOnce(failure);
+    vi.mocked(usableAppAssignment).mockRejectedValueOnce(failure);
     const warn = vi.spyOn(logger, "warn");
     const second = await t.run();
     const logged = warn.mock.calls.filter(call => String(call[1]).startsWith("could not check whether the conversation knows"));
