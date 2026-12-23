@@ -13,6 +13,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { attentionService } from "../services/attention.js";
 import { buildPaperclipWakePayload, heartbeatService } from "../services/heartbeat.js";
 import { verifyBlockerStallWake, wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
+import { setupWaitEvidence } from "../services/setup-wait.fork.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 
@@ -76,13 +77,14 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(run).toMatchObject({ status: "queued" });
       const contextSnapshot = run!.contextSnapshot!;
       expect(await verifyBlockerStallWake(db, { companyId, issueId: parentId, contextSnapshot, requestedByActorType: "system" })).toBe(counts);
-      const prompt = renderPaperclipWakePrompt(await buildPaperclipWakePayload({ db, companyId, agentId, runId: run!.id, contextSnapshot }));
+      const payload = await buildPaperclipWakePayload({ db, companyId, agentId, runId: run!.id, contextSnapshot });
+      const prompt = renderPaperclipWakePrompt(payload);
       const feed = await attentionService(db).list(companyId, { userId, view: "all" });
       const cards = feed.items.filter(item => [item.subject.id, item.subject.metadata?.sourceIssueId, item.relatedIssue?.id].includes(childId));
       expect(prompt).toContain("## Stalled dependency");
-      return { prompt, card: cards.length > 0, says: cards.map(card => card.sourceKind === "recovery_action" ? card.subject.title : card.whyNow) };
+      return { prompt, payload, card: cards.length > 0, says: cards.map(card => card.sourceKind === "recovery_action" ? card.subject.title : card.whyNow) };
     };
-    return { companyId, childId, leaveBlocked, finish, wake, told };
+    return { companyId, childId, heartbeat, leaveBlocked, finish, wake, told };
   }
   type Stalled = Awaited<ReturnType<typeof stalledChild>>;
   const ASKS_AGAIN = /so users see it here|Ask a user to act/;
@@ -124,12 +126,55 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await stalledChild({ status: "active", ownerType: "board" }, readable);
     await f.wake();
     await f.finish();
-    const { prompt, card } = await f.told(false);
+    const { prompt, card, payload } = await f.told(false);
     expect(card).toBe(false);
     expect(prompt).toContain("is over");
     expect(prompt).not.toMatch(KNOWS);
     expect(prompt).not.toMatch(ASKS_AGAIN);
     expect(prompt).not.toMatch(/Retry the run|needs user input|waits for a user/);
+    // Nor does the wake's own data, which some prompt templates print, still hold the old instruction.
+    expect(JSON.stringify(payload)).not.toMatch(/Retry the run/);
+  });
+
+  it("does not call a stop over while the task is still blocked and its card is up", async () => {
+    const f = await stalledChild({ status: "active", ownerType: "board" });
+    await f.wake();
+    // The action is settled, not as "blocked", and the task stays blocked.
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.sourceIssueId, f.childId));
+    const { prompt, card, says, payload } = await f.told(false);
+    expect(card).toBe(true);
+    expect(prompt).not.toContain("is over");
+    expect(prompt).toMatch(KNOWS);
+    expect(prompt).toContain("Ship the migration");
+    expect(prompt.match(/the user's card says: (.*)/)?.[1]).toEqual(expect.toBeOneOf(says));
+    expect(JSON.stringify(payload)).not.toMatch(/Retry the run/);
+  });
+
+  it("wakes nobody while the server starts the stopped task again by itself, and tells of the card once it does not", async () => {
+    const f = await stalledChild({ status: "active", ownerType: "board" });
+    const failedAt = new Date(Date.now() - 5 * 60_000), workerId = randomUUID(), runId = randomUUID();
+    await db.insert(agents).values({ id: workerId, companyId: f.companyId, name: "Worker", status: "idle", role: "engineer", adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: workerId, issueId: f.childId, status: "failed", errorCode: "setup_failed",
+      error: "No machine of the requested size is available", contextSnapshot: { issueId: f.childId }, createdAt: failedAt, startedAt: failedAt, finishedAt: failedAt,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    await db.update(issues).set({ assigneeAgentId: workerId, blockedTransitionAt: failedAt }).where(eq(issues.id, f.childId));
+    await db.update(issueRecoveryActions).set({ kind: "stranded_assigned_issue", cause: "stranded_assigned_issue", nextAction: "The agent starts automatically.",
+      evidence: { latestRunId: runId, ...setupWaitEvidence({ missing: "computer", since: failedAt.toISOString(), personMessage: false }) } })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.childId));
+    const pass = () => wakeWaitersOfStalledIssues(db, f.heartbeat.wakeup, { companyId: f.companyId });
+    expect(await pass()).toMatchObject({ woken: 0, deferred: 1, failed: 0, retryAt: expect.any(Number) });
+    // Its agent is paused: nobody tries again, the person has a card, and the waiting agent hears of it.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, workerId));
+    expect(await pass()).toMatchObject({ woken: 1, failed: 0 });
+    const { prompt, card, says } = await f.told();
+    expect(card).toBe(true);
+    expect(prompt.match(/the user's card says: (.*)/)?.[1]).toEqual(expect.toBeOneOf(says));
+    // Back at work before the wake is delivered: nobody has to act any more.
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, workerId));
+    const back = await f.told();
+    expect(back.card).toBe(false);
+    expect(back.prompt).toContain("nobody has to act on it");
+    expect(back.prompt).not.toMatch(ASKS_AGAIN);
   });
 
   it.each([{ left: "open", leave: false }, { left: "blocked", leave: true }])("keeps to that for a task the agent may not read, left $left", async ({ leave }) => {

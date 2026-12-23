@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { issueRecoveryActions, type Db } from "@paperclipai/db";
-import { readSetupWait } from "../setup-wait.fork.js";
+import { readSetupWait, setupWaitLeftText } from "../setup-wait.fork.js";
 import { goesOnByItself } from "./assigned-work-invariant.js";
 import { assignedWorkSweep } from "./assigned-work-sweep.js";
 
@@ -18,4 +18,13 @@ export async function tasksWithQuietSetupWait(db: Db, companyId: string, issueId
   if (!waiting.length) return new Set();
   const tasks = await assignedWorkSweep(db, { enqueueWakeup: async () => null, now: () => now }).prefetchBatch(companyId, waiting);
   return new Set([...tasks].flatMap(([issueId, task]) => goesOnByItself(task.facts, now) ? [issueId] : []));
+}
+
+/** What the person's card for a task's open hold says, or null while the task goes on by itself and there is no card. */
+export async function openHoldCardText(db: Db, hold: { companyId: string; issueId: string; actionId: string; nextAction: string }): Promise<string | null> {
+  const [action] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+    .where(and(eq(issueRecoveryActions.companyId, hold.companyId), eq(issueRecoveryActions.id, hold.actionId)));
+  const wait = readSetupWait(action?.evidence);
+  if (!wait || wait.stoppedAt) return hold.nextAction;
+  return (await tasksWithQuietSetupWait(db, hold.companyId, [hold.issueId])).has(hold.issueId) ? null : setupWaitLeftText(wait);
 }

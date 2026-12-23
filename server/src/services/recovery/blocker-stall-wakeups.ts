@@ -308,7 +308,7 @@ async function waiterWorkspaceRefusesStart(db: Db, companyId: string,
  * or because nothing moves it.
  */
 async function userCardOf(db: Db, stall: StallRow): Promise<string | null> {
-  if (isPersonsCard(stall)) return stall.nextAction;
+  if (isPersonsCard(stall)) return (await import("./quiet-setup-wait.fork.js")).openHoldCardText(db, stall);
   const [task] = await db.select().from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
   if (task?.status !== "blocked") return null;
   const owner = task.unblockDescriptor?.owner;
@@ -316,6 +316,24 @@ async function userCardOf(db: Db, stall: StallRow): Promise<string | null> {
   const attention = (await issueService(db).listBlockerAttention(stall.companyId, [task])).get(task.id);
   if (!terminalBlockerRequiresAttention(attention)) return null;
   return attention.state === "needs_attention" ? "Needs human attention." : "Choose the next owner or action.";
+}
+
+/** Fork: a stop whose action is settled in another way than "blocked", while its task is still blocked. */
+async function stillBlocked(db: Db, companyId: string, issueId: string, action: NonNullable<Partial<IssueBlockerStalledWakeContext>["recoveryAction"]>): Promise<StallRow | null> {
+  const [task] = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
+    projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId }).from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.status, "blocked"), isNull(issues.hiddenAt)));
+  return task ? { ...task, companyId, actionId: action.id, kind: action.kind, cause: action.cause, status: "resolved", ownerType: action.ownerType,
+    ownerAgentId: null, makerIssueId: null, makerRunId: null, nextAction: "Find out what the task is blocked on." } : null;
+}
+
+/** Fork: the stopped tasks that the server starts again by itself. They have no card, and nobody has to act on them. */
+async function quietStalls(db: Db, stalls: readonly Pick<StallRow, "companyId" | "issueId">[]) {
+  const { tasksWithQuietSetupWait } = await import("./quiet-setup-wait.fork.js");
+  const quiet = new Set<string>();
+  for (const companyId of new Set(stalls.map(stall => stall.companyId)))
+    for (const id of await tasksWithQuietSetupWait(db, companyId, stalls.flatMap(stall => stall.companyId === companyId ? [stall.issueId] : []))) quiet.add(id);
+  return quiet;
 }
 
 /** Fork: a queued notice is as old as its wake. Tell of the stop, and of the user's card, as they are at delivery. */
@@ -416,9 +434,12 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   // Maker references have just the two IDs. Also recheck older full snapshots.
   if (!action || (action.ownerType && !(action.ownerType === "agent" && isAssignmentRefusal(action.cause)))) {
     if (!action || !issueId || !agentId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return snapshot ?? null;
-    // Fork: a stop that is over keeps its notice, told as over and with no card: the card went with it. Admission decides whether it still counts.
-    const [now] = await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1, false);
-    return now ? currentStallNotice(db, now, stall.relation === "blocker" ? "blocker" : "child", issueId, agentId) : { ...stall, userCard: null, over: true };
+    // Fork: a stop that is over keeps its notice, told as over and with no card and no old instruction: they went with it. Admission decides
+    // whether it still counts. A task that is still blocked has not ended its stop, although no action is open on it. One that goes on by itself has.
+    const relation = stall.relation === "blocker" ? "blocker" as const : "child" as const;
+    const now = (await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1, false))[0] ?? await stillBlocked(db, companyId, stall.stalledIssueId, action);
+    return now && !(await quietStalls(db, [now])).has(now.issueId) ? currentStallNotice(db, now, relation, issueId, agentId)
+      : { ...stall, recoveryAction: { ...action, nextAction: "The stop is over." }, userCard: null, over: true };
   }
   if (!issueId || !agentId || !runId || !stall?.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
   const [current] = await readStalls(db, { companyId, issueIds: [stall.stalledIssueId] }, 1);
@@ -502,8 +523,14 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     return gateInvokable.get(agentId)!;
   };
 
+  const quiet = await quietStalls(db, stalled);
   for (const stall of stalled) {
     result.stalls += 1;
+    if (quiet.has(stall.issueId)) {
+      result.deferred += 1;
+      retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+      continue;
+    }
     const cursorKey = `${stall.actionId}:${target ? `gate:${target.waiterId}` : opts.issueId ?? "*"}`;
     let after = waiterCursors.get(cursorKey) ?? null;
     let scanned = 0;
