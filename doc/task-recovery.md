@@ -173,6 +173,10 @@ task lock:
   starts, also when a gate has written its own reason into the wait. The first
   refusal stays as the record. A later one that leaves the task as it was is
   rolled back, so trying again adds no request, activity or comment.
+- The recovery callback makes the stopped run's log final once the save is
+  verified, whatever else refuses the message then. If that fails, admission asks
+  for the log again after each refusal for it, outside the task lock, and the next
+  pass starts the message.
 - A saved conversation that cannot be verified is not such a refusal. The message
   is handed back once, with one notice, and that stays also when the task did not
   change. The owner's next message then starts it, in a new conversation.

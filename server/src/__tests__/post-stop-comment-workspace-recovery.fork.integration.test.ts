@@ -8,18 +8,21 @@
 // writer; the system adoption of that save; the recovery worker's completion callback; the deferred-request passes.
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, budgetPolicies, companies, companyMemberships, createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, costEvents, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -49,7 +52,18 @@ describe("a person's message after a startup Stop starts a run once the task's r
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let runLogs: string | undefined;
+  // Object storage behind the real client, for logs that a native run left there. While it is away it refuses every request.
+  const storage = { ...createMaintenanceS3Boundary(), away: false };
   beforeAll(async () => {
+    const [serve] = storage.server.listeners("request") as Array<(req: IncomingMessage, res: ServerResponse) => void>;
+    storage.server.removeAllListeners("request").on("request", (req, res) => {
+      if (!storage.away) return serve!(req, res);
+      res.writeHead(403, { "content-type": "application/xml" }).end("<Error><Code>AccessDenied</Code></Error>");
+    });
+    await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
+    for (const [name, value] of Object.entries({ PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
+      PAPERCLIP_STORAGE_S3_BUCKET: "maintenance-test", PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${(storage.server.address() as AddressInfo).port}`,
+      AWS_ACCESS_KEY_ID: "owned-fixture", AWS_SECRET_ACCESS_KEY: "owned-fixture", AWS_SESSION_TOKEN: undefined })) vi.stubEnv(name, value);
     // Run logs of this suite go to a temporary directory (the local log store reads it once, on first use).
     runLogs = await mkdtemp(path.join(tmpdir(), "post-stop-run-logs-"));
     process.env.RUN_LOG_BASE_PATH = runLogs;
@@ -59,6 +73,7 @@ describe("a person's message after a startup Stop starts a run once the task's r
     closeProcessRunAdmission();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(async () => {
+    storage.away = false;
     await heartbeatService(db).drainActiveRunExecutions();
     await db.transaction(async tx => {
       await tx.execute(sql`set local client_min_messages = warning`);
@@ -70,6 +85,10 @@ describe("a person's message after a startup Stop starts a run once the task's r
     await db?.$client.end({ timeout: 5 });
     await database?.cleanup();
     if (runLogs) await rm(runLogs, { recursive: true, force: true });
+    storage.server.closeAllConnections();
+    await new Promise(resolve => storage.server.close(resolve));
+    vi.unstubAllEnvs();
+    expect(storage.snapshot().errors).toEqual([]);
   });
 
   function app(userId: string) {
@@ -417,7 +436,7 @@ describe("a person's message after a startup Stop starts a run once the task's r
       seq, eventType: "lifecycle", stream: "system", level: "info", createdAt: at,
       message: seq === 1 ? "run started" : "run cancelled before the first provider turn" })));
     const store = getRunLogStore();
-    const handle = await store.begin({ companyId: f.companyId, agentId: f.agentId, runId: f.runId, newRun: true });
+    const handle = await store.begin({ companyId: f.companyId, agentId: f.agentId, runId: f.runId, newRun: true, previousStore: "local_file" });
     await store.append(handle, { stream: "system", chunk: "[paperclip] Stop received before the first turn.\n", ts: at.toISOString() });
     const summary = await store.finalize(handle);
     await db.update(heartbeatRuns).set({ logStore: handle.store, logRef: handle.logRef }).where(eq(heartbeatRuns.id, f.runId));
@@ -543,9 +562,9 @@ describe("a person's message after a startup Stop starts a run once the task's r
 
   it("a stopped run whose native log cannot be made final yet keeps the message saved", async () => {
     const f = await stoppedPiStartup();
-    // Its native log was opened in object storage and its byte count is not recorded; this server has no object storage.
-    await db.update(heartbeatRuns).set({ logStore: "s3_segments", logRef: `${f.companyId}/${f.agentId}/${f.runId}` })
-      .where(eq(heartbeatRuns.id, f.runId));
+    // Its native log was opened in object storage and its byte count is not recorded; that storage is away.
+    await openLog(f);
+    storage.away = true;
     const { commentId, wakeId } = await savedWhileRepairing(f);
 
     await completeSave(f);
@@ -617,6 +636,12 @@ describe("a person's message after a startup Stop starts a run once the task's r
     sql`${activityLog.details}->>'reason' = 'saved_message_after_workspace_save'`));
   const dispatch = (f: Stopped, runId: string, expectedStatus: "queued" | "running" = "queued") => createPostgresRunDispatchAdapter(db)
     .cancelStaleQueuedRun({ companyId: f.companyId, runId, expectedStatus, now: new Date() });
+
+  /** The stopped run's native log as its executor left it: opened in object storage, its byte count not recorded. */
+  async function openLog(f: Stopped) {
+    await db.update(heartbeatRuns).set({ logStore: "s3_segments", logRef: `${f.companyId}/${f.agentId}/${f.runId}` }).where(eq(heartbeatRuns.id, f.runId));
+  }
+  const logIsFinal = async (f: Stopped) => (await db.select({ bytes: heartbeatRuns.logBytes }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.bytes !== null;
 
   /** A later run of the agent on this task has finished (the executor writes this run). The passes then release the
    * task's saved queue from it. */
@@ -1456,6 +1481,62 @@ describe("a person's message after a startup Stop starts a run once the task's r
         expect(started.map(run => run.status)).toEqual(["queued"]);
         expect(started[0]).toMatchObject({ wakeupRequestId: wakeId, contextSnapshot: { wakeCommentIds: [commentId], savedPersonDecision: { wakeId, status: "todo" } } });
         expect(await taskOf(f)).toMatchObject({ status: "todo" });
+      });
+    }
+  });
+
+  // The next run waits until the stopped run's log is final. The recovery callback asks for that log, and nothing calls it again
+  // for certain: whatever refused the message then, the passes alone start it once that is gone.
+  describe("the stopped run's log is not final when the save is verified", () => {
+    const BACKLOG = { status: "backlog" } as const;
+    type Out = "in_progress" | "in_review" | "message" | null;
+    const rows: Array<[name: string, chats: boolean[], step: { change?: Record<string, unknown>; pause?: "before" | "after"; out: Out; away?: true }]> = [];
+    for (const out of ["in_progress", "in_review"] as const) rows.push([`a person's block during the save, and later their move to ${out}`, [false, true], { change: BLOCK, out }]);
+    for (const [name, change] of [["a person's block", BLOCK], ["a person's move to the backlog", BACKLOG]] as const)
+      rows.push([`${name} during the save, and later their next message`, [true], { change, out: "message" }]);
+    for (const [name, pause] of [["block, then Pause", "after"], ["Pause, then block", "before"]] as const) {
+      rows.push([`${name}, the save, Resume, and later their move to in_progress`, [false, true], { change: BLOCK, pause, out: "in_progress" }]);
+      rows.push([`${name}, the save, Resume, and later their next message`, [true], { change: BLOCK, pause, out: "message" }]);
+    }
+    rows.push(["the first try to finish the log fails", [false, true], { out: null, away: true }],
+      ["the first try to finish the log fails during a Pause, then Resume", [false, true], { pause: "before", out: null, away: true }],
+      ["a person's block during the save, the first tries to finish the log fail, and later their move to in_progress", [false, true], { change: BLOCK, out: "in_progress", away: true }],
+      ["a person's block during the save, the first tries to finish the log fail, and later their next message", [true], { change: BLOCK, out: "message", away: true }]);
+
+    for (const [name, chats, { change, pause: paused, out, away }] of rows) for (const chat of chats) {
+      it(`${chat ? "in a chat" : "on a task"}, ${name}: one run starts with the message`, async () => {
+        const f = await stoppedPiStartup({ chat });
+        await openLog(f);
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        if (paused === "before") await pause(f);
+        if (change) await decide(f, change);
+        if (paused === "after") await pause(f);
+        storage.away = away === true;
+        await completeSave(f);
+        await passes(f);
+        if (paused) await resume(f);
+        // Trying again adds nothing. (The pass after a Pause takes its requests in turn by `updatedAt`.)
+        const standing = async () => ({ final: await logIsFinal(f), task: await taskOf(f), runs: await laterRuns(f),
+          requests: (await wakesOf(f)).map(({ updatedAt: _turn, ...row }) => row),
+          activity: (await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId))).length,
+          comments: (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).length });
+        const before = await standing();
+        expect(before).toMatchObject({ task: { status: change?.status ?? "blocked" }, runs: [] });
+        await passes(f);
+        expect(await standing()).toEqual(before);
+        storage.away = false;
+
+        const next = out === "message" ? await comment(f, PERSON, "Hello again?") : null;
+        if (out && !next) await decide(f, { status: out });
+        await passes(f);
+        await passes(f);
+        const started = await laterRuns(f);
+        expect(started.map(run => [run.status, run.wakeupRequestId, run.contextSnapshot?.wakeCommentIds])).toEqual([["queued", wakeId, [commentId]]]);
+        // The person's next message is still saved behind the first one.
+        if (next) expect((await wakesOf(f)).filter(row => row.status === "deferred_issue_execution").map(row => row.payload?.commentId)).toEqual([next]);
+        // The stopped run's log was final before that start, and right after the save unless that try failed.
+        expect([before.final, await logIsFinal(f)]).toEqual([!away, true]);
+        await expectRecordsKept(f, { [commentId]: "Only April, please.", ...(next ? { [next]: "Hello again?" } : {}) });
       });
     }
   });

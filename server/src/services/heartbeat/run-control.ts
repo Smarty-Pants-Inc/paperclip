@@ -1436,7 +1436,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function savedStopMessage(companyId: string, issueId: string, wake: typeof agentWakeupRequests.$inferSelect) {
     const decide = () => db.transaction(tx => savedStopMessageMayStart(tx as unknown as Db, { companyId, issueId, wake }));
     const message = await decide();
-    if (!message || message.start || message.reason !== "stopped_log_not_final") return message;
+    // Also when something else refuses the message first, such as a person's block: that can end later, without this callback.
+    if (!message || message.start) return message;
     await rebuildStoppedRunLog(db, companyId, message.stoppedRunId);
     return decide();
   }

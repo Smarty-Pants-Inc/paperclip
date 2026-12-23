@@ -73,7 +73,7 @@ import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
-import { keepsStartRefusal, liftForSavedStopMessage, savedStopMessageMayStart, type SavedStopMessage } from "../saved-stop-message.js";
+import { keepsStartRefusal, liftForSavedStopMessage, rebuildStoppedRunLog, savedStopMessageMayStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -7993,6 +7993,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               expectedStatus: "running", finishRecordedStop: true, errorCode: CAP_START_REFUSED,
             });
             await executeIssuePostCommitActions(db, issuePostCommitActions);
+            // The recovery callback tries once to make the stopped run's log final, and nothing calls it again for certain.
+            // So a saved message refused for that log asks for it here, whoever sent it, and the next pass starts it.
+            if (stopMessage && !stopMessage.start && stopMessage.reason === "stopped_log_not_final")
+              await rebuildStoppedRunLog(db, agent.companyId, stopMessage.stoppedRunId);
             // Agent-authored comments from either HTTP or plugin callers use
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.
