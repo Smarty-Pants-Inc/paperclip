@@ -379,6 +379,19 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     expect(await decidedBy(f)).toBe(w);
   }, 120_000);
 
+  it("keeps a later delivered answer over an earlier decision recorded only by its claim", async () => {
+    const { f, y, w, begun } = await waitingStarted("before");
+    expect(await decidedBy(f)).toBe(y);
+    // Only the deciding run lacks delivery history. Creation would put Y after W, but W delivered last.
+    await ctx.db.delete(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, f.companyId), eq(heartbeatRunEvents.runId, y)));
+    await end(f, w, begun, "W", "succeeded", async () => {
+      await recordNativeFinalizationFailure({ db: ctx.db, runId: w, error: new Error("native_finalization_interrupted"), projectRunStatus: true });
+      expect(await readCoordinator(w)).toMatchObject({ phase: "retryable_failure" });
+      await ctx.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, w));
+    });
+    expect(await decidedBy(f)).toBe(w);
+  }, 120_000);
+
   it.each(["after", "before"] as const)("retires the late finalizer of the run that worked first when the deciding run was made %s it", async made => {
     const { f, y, w, begun } = await waitingStarted(made);
     await end(f, w, begun, "W", "succeeded");

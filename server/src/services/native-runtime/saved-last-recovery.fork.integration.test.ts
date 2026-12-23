@@ -108,6 +108,23 @@ describeEmbeddedPostgres("the journal of the run that worked last", () => {
     expect((await archive())?.id).toBe(earlier);
   });
 
+  it.each([true, false])("does not let a restored claim at 9 move delivery 1 past delivery 4 (dated: %s)", async dated => {
+    const { scope: { companyId, issueId, agentId }, input, writer, binding, snapshot } = await seed();
+    await ctx.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, input.currentRunId));
+    const earlier = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ ...binding, id: earlier, status: "succeeded", createdAt: at(0), finishedAt: at(2),
+      runnerProfileJson: { sessionCheckpoint: snapshot(earlier) } });
+    await ctx.db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: earlier, phase: "committed", createdAt: at(9) });
+    await ctx.db.update(heartbeatRuns).set({ finishedAt: at(5) }).where(eq(heartbeatRuns.id, writer));
+    for (const [runId, second] of [[earlier, 1], [writer, 4]] as const) {
+      await ctx.db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.started", createdAt: at(second),
+        payload: dated ? { prpEvent: { emittedAt: at(second).toISOString() } } : {} });
+    }
+    const selected = await findNativeSessionResumeRun(ctx.db, { companyId, issueId, agentId, normalizedSessionId: input.normalizedSessionId,
+      beforeCreatedAt: at(5), includeProgressBarrier: true });
+    expect(selected?.id).toBe(writer);
+  });
+
   it.each(["before", "after"])("restores the stopped attachment made %s the run it inherited", async order => {
     const { scope: { companyId, issueId }, input, writer, binding, snapshot, journal } = await seed();
     const runId = randomUUID();

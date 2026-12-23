@@ -14,7 +14,9 @@ export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date 
   const emittedAt = sql`(jsonb_path_query_first(turn.payload,
     'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
     '{}'::jsonb, true) #>> '{}')::timestamptz`;
-  return sql<Date | null>`(select max(greatest(${lastClaimAt(run)},
+  // A coordinator restored after the delivery cannot have been its claim. Do not use it as a lower bound.
+  const claim = lastClaimAt(run);
+  return sql<Date | null>`(select max(greatest(case when ${claim} <= turn.created_at then ${claim} end,
       least(coalesce(${emittedAt}, turn.created_at), turn.created_at)))
     from ${heartbeatRunEvents} turn
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
@@ -35,6 +37,27 @@ export function recordedWorkAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | nul
 /** The order of runs. One without any such record counts from its end; null when that is missing too: it has no place. */
 export function lastWorkedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
   return sql<Date | null>`coalesce(${recordedWorkAt(run)}, ${run}.finished_at)`;
+}
+
+/**
+ * The order of STARTS, not of saved states: when each run was last claimed. An event that arrives late says nothing about
+ * which start came first. A start that failed before it left a claim record counts from its end; a run that has neither
+ * stands where it was made.
+ */
+export function lastStartedAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date> {
+  return sql<Date>`coalesce(${lastClaimAt(run)}, ${run}.finished_at, ${run}.created_at)`;
+}
+
+/**
+ * Whether a run of the query came after `runId`: it started later. A late event of an earlier run does not make it a
+ * follower. While either has not ended and has no claim record, the one made later came after.
+ */
+export function cameAfter(runId: string): SQL<boolean> {
+  const own = sql.raw("own");
+  return sql<boolean>`(select case when ${heartbeatRuns}.finished_at is not null and coalesce(${lastClaimAt(own)}, own.finished_at) is not null
+      then ${lastStartedAt()} > ${lastStartedAt(own)}
+      else (${heartbeatRuns}.created_at, ${heartbeatRuns}.id) > (own.created_at, own.id) end
+    from ${heartbeatRuns} own where own.company_id = ${heartbeatRuns}.company_id and own.id = ${runId}::uuid)`;
 }
 
 /** Offline preservation also reads old successful snapshots with no delivered-turn events. Their coordinator
