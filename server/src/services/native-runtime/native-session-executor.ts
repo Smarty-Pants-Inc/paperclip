@@ -22665,7 +22665,28 @@ function retiredAttachCheck(cut: RetiredAttachCut): string {
     (cut.markerSha256 ? check("runner-process.identity", cut.markerSha256) : "");
 }
 
-const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
+/**
+ * Fork: a sandbox that runs out of memory must not lose the Runner in the middle of a turn. The user's service manager
+ * stands at 100 and the Runner at 0, so the kernel can end either for a container's memory, and the Runner goes with its
+ * manager. This lowers both to -400, just before the script becomes the Runner; the provider process inherits it. The
+ * manager comes first, and the Runner follows only if that held: a Runner at -400 under a manager at 100 is worse off than
+ * one at 0, because the kernel then always takes the manager first. A lower score stays. Lowering needs `sudo -n`. Without
+ * it, or where anything can't be found, read or written, the Runner starts as before and nothing is printed.
+ *
+ * `toolScoreSource` is the staged code that raises each tool's own score. A pack without that code would hand -400 on to
+ * its tools, and then the kernel would end the sandbox's own services before a tool, so nothing is lowered for it.
+ */
+const REMOTE_RUNNER_OOM_SCORE = -400;
+const remoteRunnerOomScoreScript = (toolScoreSource: string) =>
+  `{ grep -rqsF oom_score_adj -- '${toolScoreSource.replaceAll("'", "'\\''")}' && unit="/user@$(id -u).service" && cgroup= && ` +
+  'while IFS= read -r line; do case "$line" in "0::"*"$unit/"*) cgroup=${line#0::} ;; esac; done < /proc/self/cgroup && test -n "$cgroup" && ' +
+  // The manager's own scope holds the manager and its PAM helper, nothing else.
+  "timeout 5 sudo -n sh -c '" +
+  `set -eu; lower() { read -r score < "/proc/$1/oom_score_adj"; test "$score" -le ${REMOTE_RUNNER_OOM_SCORE} || echo ${REMOTE_RUNNER_OOM_SCORE} > "/proc/$1/oom_score_adj"; }; ` +
+  'found=; while read -r pid; do lower "$pid"; found=1; done < "$1"; test -n "$found"; lower "$2"' +
+  `' lower-oom-score "/sys/fs/cgroup\${cgroup%%"$unit/"*}$unit/init.scope/cgroup.procs" "$$"; } </dev/null >/dev/null 2>&1 || :; `;
+
+const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut, toolScoreSource?: string) =>
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
@@ -22680,7 +22701,8 @@ const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
   'stderr_size=0; if test -f "$stderr_log"; then stderr_size=$(wc -c < "$stderr_log" | tr -d " "); fi; ' +
   `if test "\${stderr_size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES}; then mv -f -- "$stderr_log" "$stderr_log.1"; fi; ` +
   `( ( exec sh -c '${REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT}' paperclip-runner-stderr-trim "$pid" "$stderr_log" </dev/null >/dev/null 2>&1 ) & ); fi; ` +
-  'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
+  'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; ' +
+  (toolScoreSource ? remoteRunnerOomScoreScript(toolScoreSource) : "") + 'exec "$@" 2>>"$stderr_log"';
 
 export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
 
@@ -23411,6 +23433,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   runnerInstanceId: string;
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
+  /** Managed sandboxes only: the staged provider code that raises each tool's memory-killer score, read at launch. */
+  toolScoreSource?: () => string | undefined;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
   idleTurnFence?: () => IdleTurnLaunchFence | undefined;
   /** A follow-up's unsent attachment after its retired Runner's exit: rechecked under the claim at dispatch. */
@@ -23617,7 +23641,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             input.processIdentityPath,
             identityNonce,
             input.runnerInstanceId,
-            cut ? remoteRunnerChildLaunchScript(cut) : REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+            remoteRunnerChildLaunchScript(cut, input.toolScoreSource?.()),
             input.diagnosticsDirectory,
             input.remoteBinary,
             ...remoteArgs,
@@ -27600,6 +27624,8 @@ async function createRunnerdBackendWithinSessionClaim(
           diagnosticsDirectory: posix.join(remoteSessionRoot!, "diagnostics"),
           runnerInstanceId: stagedRecovery?.targetIdentity.runnerInstanceId ?? effectiveRunnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
+          toolScoreSource: () => remoteTarget.transport === "sandbox" && input.execution.provider.kind === "pi_rpc" && activeRemoteProviderPackRoot
+            ? posix.join(activeRemoteProviderPackRoot, "dist/cli") : undefined,
           idleTurnFence: () => savedIdleProof?.dispatch,
           // With a granted receipt the launch always goes through its fence; without host preparation's proof it refuses.
           retiredAttachFence: () => unsentAttachPending()
