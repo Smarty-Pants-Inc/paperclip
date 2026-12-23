@@ -17,7 +17,7 @@ export async function writeSetupFailure<T extends Written>(runId: string, write:
     catch (error) {
       const cause = { runId, attempt, attempts: ATTEMPTS, sqlState: postgresErrorCode(error), errorName: error instanceof Error ? error.name : typeof error };
       if (attempt >= ATTEMPTS) {
-        logger.error({ ...cause, err: error }, "a failed start could not end its run; the sweep of lost runs ends it");
+        logger.error(cause, "a failed start could not end its run; the sweep of lost runs ends it");
         return { run: null, updated: false, unwritten: true };
       }
       logger.warn(cause, "a failed start could not end its run yet; trying again");

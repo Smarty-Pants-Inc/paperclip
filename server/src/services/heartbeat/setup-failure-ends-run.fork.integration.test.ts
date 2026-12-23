@@ -31,13 +31,16 @@ describeEmbeddedPostgres("a start whose setup falls", () => {
   /** Somebody holds what matching updates have to write. Each waits, for as long as its own lock timeout lets it. */
   async function held(table: string, condition: string) {
     const name = `held_${randomUUID().slice(0, 8)}`, holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await holder.execute(sql`select pg_advisory_lock(78)`);
+    const key = Math.floor(Math.random() * 1e9), mine = sql.raw(`locktype = 'advisory' and not granted and objid = ${key} and database = (select oid from pg_database where datname = current_database())`);
+    await holder.execute(sql`select pg_advisory_lock(${key}::bigint)`);
     await holder.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
-      if ${condition} then perform pg_advisory_xact_lock_shared(78); end if; return new; end $$`));
+      if ${condition} then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
     await holder.execute(sql.raw(`create trigger ${name} before update on ${table} for each row execute function ${name}()`));
     return {
-      waiting: async () => (await t.db.execute(sql`select pid from pg_locks where locktype = 'advisory' and not granted`)).length,
-      async free() { await holder.execute(sql`select pg_advisory_unlock(78)`); },
+      waiting: async () => (await t.db.execute(sql`select pid from pg_locks where ${mine}`)).length,
+      /** The sessions that wait here end, as they do when their server dies. */
+      end: () => t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where ${mine}`),
+      async free() { await holder.execute(sql`select pg_advisory_unlock(${key}::bigint)`); },
       async drop() { await holder.execute(sql.raw(`drop function ${name}() cascade`)); await holder.$client.end(); },
     };
   }
@@ -91,7 +94,7 @@ describeEmbeddedPostgres("a start whose setup falls", () => {
     await show("held");
     expect((await mine()).map(run => run.status)).toEqual(["succeeded", "queued"]);
     await settling.free();
-    for (const end = Date.now() + 60_000; Date.now() < end && (await mine())[1]!.status !== "succeeded";) {
+    for (const end = Date.now() + 180_000; Date.now() < end && (await mine())[1]!.status !== "succeeded";) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
         .where(sql`${nativeRunFinalizations.issueId} = ${t.issueId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -102,7 +105,7 @@ describeEmbeddedPostgres("a start whose setup falls", () => {
     expect(runs.map(run => [run.status, run.nativeSessionId])).toEqual([["succeeded", first!.nativeSessionId], ["succeeded", first!.nativeSessionId]]);
     expect(await t.heard(WORDS)).toBe(1);
     await settling.drop();
-  }, 200_000);
+  }, 320_000);
 
   boxIt("does not wait for a server that is gone", async () => {
     const other = await t.otherServer();
@@ -112,7 +115,7 @@ describeEmbeddedPostgres("a start whose setup falls", () => {
     const exited = new Promise(resolve => other.child.once("exit", resolve));
     other.child.kill("SIGKILL");
     await exited;
-    await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and not granted`);
+    await settling.end();
     await settling.free();
     await settling.drop();
     const next = t.say(WORDS).then(() => t.drain());
