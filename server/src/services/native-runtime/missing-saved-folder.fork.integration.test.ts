@@ -22,6 +22,7 @@ import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { getStorageService } from "../../storage/index.js";
 import { remoteWorkspaceSnapshotRetentionService } from "../remote-workspace-snapshot-retention.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "../remote-workspace-snapshot-storage.js";
 import { taskRepositoryRelativePath } from "../execution-workspace-repositories.js";
 import { projectRepositoryIdentity } from "../managed-project-checkout-name.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -367,16 +368,23 @@ exec $own "$@"
     return { newest, older, own };
   }
 
-  boxIt.each([["the next older save is there", 0], ["the next older save is damaged", 1], ["the next older save is to be deleted", 1],
+  boxIt.each([["the next older save is there", 0], ["the next older save is damaged", 1],
+    ["the next older save is damaged, and only the server's cache has it whole", 1], ["the next older save is to be deleted", 1],
     ["its owner gave the next older save up", 1]] as const)("goes on from an older save of the folder, once, and says so: %s", async (how, taken) => {
     await withRepositories("main.git", "second.git");
     const { newest, older, own } = await savedFourTimes(), expected = older[taken]!, next = older[0]!;
     await takeAway(newest.objectKey!);
-    if (how.endsWith("damaged")) {
+    const cached = how.endsWith("cache has it whole");
+    /** Opens the next older save as a start does. */
+    const open = async () => loadWorkspaceSnapshotArchive({ storage: getStorageService(), targetPath: join(directory, randomUUID()),
+      reference: (await getWorkspaceSnapshot(t.db, { companyId: t.companyId, workspaceId: next.executionWorkspaceId, snapshotId: next.id }))! });
+    if (cached) await open();
+    if (how.includes("damaged")) {
       const bytes = Buffer.from(await (await fetch(objectUrl(next.objectKey!))).arrayBuffer());
       bytes[bytes.length >> 1]! ^= 1;
       expect((await fetch(objectUrl(next.objectKey!), { method: "PUT", body: bytes })).status).toBe(200);
     }
+    if (cached) await open();
     if (how.endsWith("deleted")) await t.db.update(executionWorkspaceSnapshots).set({ status: "delete_requested" }).where(eq(executionWorkspaceSnapshots.id, next.id));
     if (how.endsWith("up")) await t.db.update(executionWorkspaceSnapshots).set({ metadata: { ...next.metadata, retirementActivityId: randomUUID() } }).where(eq(executionWorkspaceSnapshots.id, next.id));
     expect(expected.status).toBe("superseded"); expect(expected.deleteAfter).not.toBeNull();
@@ -410,8 +418,18 @@ exec $own "$@"
     expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ snapshotId: newest.id, objectKey: newest.objectKey, older: { snapshotId: expected.id } }]);
     expect(await recorded(newest.id)).toEqual([expect.objectContaining({ objectKey: newest.objectKey, setAside: true, olderSnapshotId: expected.id })]);
 
+    // A later start of a server that has nothing in its cache opens the same save.
+    if (cached) {
+      await configureWorkspaceSnapshotArchiveCacheForTests(getStorageService(), { clear: true });
+      await expect(open()).rejects.toThrow("remote_workspace_snapshot_object_hash_mismatch");
+      await removeBox();
+      await t.say("Check April again."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+      expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+      expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in February\n");
+    }
+
     // From here on it is an ordinary task, and its next save comes after the older one.
-    await writeFile(join(path, "draft.txt"), "written again\n");
+    await writeFile(join(await folder(), "draft.txt"), "written again\n");
     await t.say("Check June."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
     const { snapshotId } = await authority();
     expect((await snapshots()).find(row => row.id === snapshotId)).toMatchObject({ parentSnapshotId: expected.id, status: "committed" });

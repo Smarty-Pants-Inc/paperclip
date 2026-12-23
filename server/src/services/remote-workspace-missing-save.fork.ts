@@ -73,8 +73,9 @@ export async function isThereAfterAll(storage: StorageService, saved: SavedFolde
 /** What an archive that isn't whole ends with. An outage, a refusal or a full disk says nothing about the archive. */
 const NOT_WHOLE = /^remote_workspace_snapshot_(?!download_stalled)[a-z_]+$/u;
 /**
- * The newest older save of the same folder that is in the store and whole. It is read to its end before anything is given up for
- * it; the start then finds it in the server's cache. One that is to be deleted, or that its owner gave up, isn't taken.
+ * The newest older save of the same folder that is in the store and whole. The store's own bytes are read to their end before
+ * anything is given up for it: a copy in the server's cache can be whole when the store's is damaged, and a later start would find
+ * only that one. A save that is to be deleted, or that its owner gave up, isn't taken.
  */
 export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<{ id: string; savedAt: Date } | null> {
   const older = await db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots)
@@ -85,9 +86,8 @@ export async function findOlderSave(db: Db, storage: StorageService, missing: Sa
     const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-older-"));
     try {
       const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
-      // The cache can hold an archive that the store has lost, and the store itself has to be the right one.
       if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) continue;
-      await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: path.join(scratch, "workspace.pcws"), temporaryParent: scratch });
+      await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: path.join(scratch, "workspace.pcws"), temporaryParent: scratch, bypassCache: true });
       return save;
     } catch (error) {
       if (!(error instanceof HttpError && error.status === 404) && !(error instanceof Error && NOT_WHOLE.test(error.message))) throw error;
