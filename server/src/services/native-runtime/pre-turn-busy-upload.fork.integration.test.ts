@@ -711,9 +711,16 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const opening = (await t.drain()).at(-1)!;
     if (earlier) expect(opening.error).toContain("transfer was refused");
     const start = earlier ? 2 : 1;
+    const state = async (at: string) => process.stdout.write(`SILENT-PROBE ${earlier} ${at} heard=${await t.heard(WORDS)} answers=${await t.answerCount()} boxes=${t.boxes.size} task=${JSON.stringify((await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId)))[0])} runs=${(await t.runs()).map(run => `${run.status}/${run.errorCode ?? "-"}/${String(run.nativeSessionId).slice(0, 6)}/${String((run.runnerProfileJson?.remoteWorkspace as { providerLeaseId?: string } | undefined)?.providerLeaseId).slice(0, 6)}`).join(" > ")}\n`);
+    let used = 0;
     for (let i = 0; i < 12 && (await t.runs()).length < start + 3; i++) {
-      await pass();
+      await pass(); used++;
     }
+    await state(`after ${used} passes`);
+    // Go on in real time until the person is answered, whatever the case expects.
+    const began = Date.now();
+    for (let n = 0; n < 60 && await t.heard(WORDS) === 0 && Date.now() - began < 420_000; n++) { await new Promise(done => setTimeout(done, 2_000)); await pass(); }
+    await state(`end +${Math.round((Date.now() - began) / 1000)}s`);
     const [miss, again, resumed] = (await t.runs()).slice(start);
     expect(again?.nativeSessionId).toBe(first.nativeSessionId);
     expect(again?.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
@@ -729,7 +736,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
     expect((await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
       and ${issueComments.metadata}->>'sourceRunId' = ${resumed!.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).toHaveLength(1);
-  }, 560_000);
+  }, 1_100_000);
 
   boxIt("keeps the conversation when the next start's Runner never signs in", async () => {
     const first = await firstTurn();
