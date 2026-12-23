@@ -183,7 +183,7 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await hours();
     expect(await t.heard(WORDS), "nor had the first Retry").toBe(0);
     const [says] = await card();
-    const date = /^The files saved on (.+) UTC could not be put back into a sandbox, so no agent work started\. Press Retry to continue without them, in a new conversation\. That save is kept\.$/.exec(says ?? "")?.[1];
+    const date = /^The files saved on (.+) UTC could not be put back into a sandbox, so no agent work started\. Press Retry to continue without them, in a new conversation, or send a message to try them again\. That save is kept\.$/.exec(says ?? "")?.[1];
     expect(date, `${says}\n${await seen()}`).toMatch(/^[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}$/);
     // The test's clock moves the stored times back, before the card is written and after it.
     const [{ savedAt }] = await t.db.select({ savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, save!.id)) as [{ savedAt: Date }];
@@ -206,6 +206,40 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect(last.status, runs).toBe("succeeded");
     expect(folder(last).workspaceId).not.toBe(folder(first).workspaceId);
     expect((await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, save!.id)))[0], "that save is kept").toMatchObject({ status: "committed", objectKey: save!.objectKey });
+  }, 300_000);
+
+  /** No box takes the saved files, neither for the message nor for the first Retry. */
+  async function retryFailedToo() {
+    const first = await firstTurn();
+    releaseStopsBox();
+    t.provider.resume = () => "expired";
+    const working = refuse((method, params) => method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws"));
+    await t.say(WORDS);
+    await anHour();
+    await press();
+    await anHour();
+    expect(await t.heard(WORDS), await seen()).toBe(0);
+    expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction)).toEqual([expect.stringContaining("Press Retry to continue without them")]);
+    return { first, working };
+  }
+
+  // What the card offers besides Retry.
+  boxIt("goes on from the saved files with a message once a box takes them, although the next Retry would leave them", async () => {
+    const { first, working } = await retryFailedToo();
+    working();
+    await t.say(MORE);
+    await expectSameConversation(first, await answered(MORE), [0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  // The task can have two saves. A start that could not open the older one says nothing about the newer.
+  boxIt("goes on from the save at Retry when the starts before could not open another one", async () => {
+    const { first, working } = await retryFailedToo();
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{remoteWorkspaceRestore,snapshotId}', to_jsonb(${randomUUID()}::text))` })
+      .where(sql`${heartbeatRuns.companyId} = ${t.companyId} and ${heartbeatRuns.errorCode} = 'remote_workspace_restore_failed'`);
+    working();
+    await press();
+    await expectSameConversation(first, await answered(WORDS), [0, 1]);
   }, 300_000);
 
   // The start before had run the task's set-up command, and its box gave out no file until the server had used up its tries to save them.
@@ -332,7 +366,7 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect((await t.runs())[2], await seen()).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
     expect((await notices()).filter(body => body.includes("continuing from the last save"))).toEqual([]);
     const asks = (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction);
-    expect(asks, "a card asks the person").toEqual([expect.stringContaining("Press Retry")]);
+    expect(asks, "a card asks the person").toEqual([expect.stringMatching(/Press Retry to continue without them, in a new conversation\. That save is kept\.$/)]);
     // That Retry does not try the same save again.
     await press();
     await anHour();
