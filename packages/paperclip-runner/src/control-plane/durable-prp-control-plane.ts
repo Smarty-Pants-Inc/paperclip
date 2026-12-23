@@ -4452,6 +4452,12 @@ export class DurablePrpControlPlane {
     ).length;
   }
 
+  /** Fork: whether the Runner that is connected now hears a Stop while it starts a provider; null while none is connected. */
+  runnerHearsStopDuringStart(): boolean | null {
+    const connected = [...this.#connections].filter(connection => connection.secureChannel !== null);
+    return connected.length === 0 ? null : connected.every(connection => connection.startStopVersion === 1);
+  }
+
   /**
    * Milliseconds since the last authenticated Runner connection closed, or
    * null when a Runner is connected or has never authenticated.
