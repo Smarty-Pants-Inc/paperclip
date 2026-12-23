@@ -275,7 +275,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
+    resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | undefined } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -360,7 +360,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
-      const unavailable = provider.resume?.();
+      const unavailable = provider.resume?.(id);
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };

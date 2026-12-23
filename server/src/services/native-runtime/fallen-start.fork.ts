@@ -1,6 +1,7 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -29,4 +30,28 @@ export async function fellOpeningConversation(db: Pick<Db, "select">, input: {
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
   return !event && !result;
+}
+
+/** The orders that end a Runner, in the order the controller gives them. */
+export const ENDING_ORDERS = ["runner.drain", "runner.suspend"];
+
+/** Fork: a fallen start that ended in order is saved like any other, so the copy a new box is filled from holds its
+ * Runner state beside the untouched conversation. Its own journal belongs to that copy, not the last good turn's. A turn
+ * that came after the fallen start is not in that copy. */
+export async function savedFallenStart(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; normalizedSessionId: string; goodRunId: string; runnerInstanceId: string | null;
+}) {
+  const { companyId, issueId } = input;
+  const [saved] = await db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId),
+      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+      sql`${heartbeatRuns.startedAt} > (select good.finished_at from heartbeat_runs good where good.company_id = ${companyId} and good.id = ${input.goodRunId})`))
+    .where(and(eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.status, "current")));
+  if (!saved || saved.runId === input.goodRunId || !input.runnerInstanceId
+    || !await fellOpeningConversation(db, { ...input, runId: saved.runId, runnerInstanceId: input.runnerInstanceId })) return null;
+  const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: saved.runId });
+  if (!journal || journal.predecessor) return null;
+  const commands = [...journal.records].filter(([part]) => part.startsWith("command:")).map(([, value]) => JSON.parse(value) as { type?: string; status?: string });
+  return commands.length === 3 && commands.every(({ type, status }) => type === "run.attach" ? status === "failed"
+    : ENDING_ORDERS.includes(type ?? "") && status === "completed") ? journal : null;
 }
