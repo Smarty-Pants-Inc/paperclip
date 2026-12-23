@@ -617,7 +617,11 @@ claim is checked like any other save. If it shows none, nothing is deleted:
 a store with versions can still have an earlier one.
 
 Retention uses committed producer notifications and actual deadlines;
-pinned history and an empty queue do not cause recurring scans. Deletion fences
+pinned history and an empty queue do not cause recurring scans. If
+PostgreSQL commits a deletion but its reply is lost, cleanup reads back
+the deleted row. It revisits any parent or imported save that row held
+without waiting for another event, and clears the replacement's matching
+refusal count. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 

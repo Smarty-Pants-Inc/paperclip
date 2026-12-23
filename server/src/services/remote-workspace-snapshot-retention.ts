@@ -705,6 +705,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
       const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed)!;
+      let removed: Snapshot | void;
       let release = false as Verdict["release"];
       test.because = null;
       try {
@@ -720,8 +721,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           // object may be gone, and a workspace's current save, which must count as committed again.
           const verdict: Verdict = pin && (row.status === "committed" || row.status === "superseded" && pin.kind !== "workspace")
             ? { release: true, shown: null } : await releaseTest(tx, storage, checks, row, test);
-          release = verdict.release;
-          if (!release) {
+          if (!verdict.release) {
             await keep(tx, preview, row, verdict);
             return null;
           }
@@ -748,61 +748,56 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
         // The preview must take this second look too: even a successful read can lose its replacement.
-        const deleted = await transact(async tx => {
+        removed = await transact(async tx => {
           const current = await readForChange(tx, preview, scope);
-          if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
+          if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return;
           const keys = objectKeys(current);
           // Keep the claim and the verified successor locked through object I/O.
           const verdict = await releaseTest(tx, storage, checks, current, test);
-          release = verdict.release;
-          if (!release) {
+          if (!verdict.release) {
             await keep(tx, preview, current, verdict);
-            return false;
+            return;
           }
           const pin = await pinned(tx, current, preview?.released);
           if (pin) {
             await hold(tx, preview, current, pin, verdict.shown);
             result.pinned++;
-            return false;
+            return;
           }
-          if (preview) {
-            preview.remove(current);
-            return true;
+          if (preview) preview.remove(current);
+          else {
+            await abortSnapshotAttemptUploads(storage, current.companyId, keys, signal);
+            for (const key of keys) {
+              signal?.throwIfAborted();
+              await storage.deleteObject(current.companyId, key, { signal, allVersions: true });
+              if ((await storage.headObject(current.companyId, key, { signal })).exists) throw new Error("snapshot_object_still_present");
+            }
+            await tx.update(snapshot).set({ status: "deleted", deleteAfter: null, lastError: null, updatedAt: at }).where(scope);
           }
-          await abortSnapshotAttemptUploads(storage, current.companyId, keys, signal);
-          for (const key of keys) {
-            signal?.throwIfAborted();
-            await storage.deleteObject(current.companyId, key, { signal, allVersions: true });
-            if ((await storage.headObject(current.companyId, key, { signal })).exists) throw new Error("snapshot_object_still_present");
-          }
-          await tx.update(snapshot).set({ status: "deleted", deleteAfter: null, lastError: null, updatedAt: at }).where(scope);
-          return true;
+          // Remember only the proof used for the final write, even if its COMMIT reply is lost.
+          release = verdict.release;
+          return current;
         });
-        if (!deleted) continue;
-        // A parent inspected earlier in this page can now lose its last pin.
-        // Revisit it once instead of waiting for an unrelated execution event.
-        if (claimed.parentSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
-          && claimed.metadata.importedWorkspaceChildren.length > 0) rescanRequested = true;
-        if (preview) {
-          listed = { saves: listed.saves + 1, bytes: listed.bytes + (claimed.byteSize ?? 0) };
-          wouldClaim.push({ ...describe(claimed), byteSize: claimed.byteSize });
-        } else result.deleted++;
-        if (typeof release === "object") await checks.forgetRefusals(release);
       } catch (error) {
         if (signal?.aborted) throw error;
-        result.failed++;
         const errorCode = cleanupErrorCode(error);
-        failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
+        const failed = () => {
+          result.failed++;
+          failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
+        };
         // A known refusal is a verdict. A failed step leaves a gap in the list.
         if (preview) {
+          failed();
           stopPreview(error);
           return { ...result, truncated: false };
         }
         // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
         // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
-        await db.transaction(async tx => {
-          const row = await readForChange(tx, preview, scope);
-          if (!row || row.status === "deleted") return;
+        removed = await db.transaction(async tx => {
+          const row = await readForChange(tx, null, scope);
+          // A lost acknowledgement isn't a rollback. Finish the same bookkeeping as on a clean commit.
+          if (row?.status === "deleted") return row;
+          if (!row) return;
           const due = deletionDeadline(row, at) <= at;
           // Unfinished uploads also cost LIST and DELETE requests. Stop them on the same schedule,
           // but never read one back or turn its claim into a published save.
@@ -813,7 +808,17 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           }
           await change(tx, preview, row, { lastError: "snapshot_cleanup_failed", ...(due && retry?.retryAt != null ? { deleteAfter: new Date(retry.retryAt) } : {}) });
         });
+        if (!removed) failed();
       }
+      if (!removed) continue;
+      // A parent or imported child may have lost its last pin, even if the page omitted it entirely.
+      if (removed.parentSnapshotId || Array.isArray(removed.metadata?.importedWorkspaceChildren)
+        && removed.metadata.importedWorkspaceChildren.length > 0) rescanRequested = true;
+      if (preview) {
+        listed = { saves: listed.saves + 1, bytes: listed.bytes + (removed.byteSize ?? 0) };
+        wouldClaim.push({ ...describe(removed), byteSize: removed.byteSize });
+      } else if (release) result.deleted++;
+      if (typeof release === "object") await checks.forgetRefusals(release);
     }
     if (wouldClaim.length) logger.info({ mode, attempt: previewTries + 1, wouldClaim }, "remote workspace snapshot retention preview");
     if (!result.truncated) {

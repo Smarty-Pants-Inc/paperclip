@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, aroundEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { agents, companies, createDb, executionWorkspaceSnapshots as snapshots, heartbeatRuns, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { startMaintenancePostgresProxy } from "../__tests__/helpers/maintenance/postgres-proxy.js";
 import { createMaintenanceS3Boundary } from "../__tests__/helpers/maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server-harness.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
@@ -99,10 +100,10 @@ async function asked(saves: Record<string, Saved>, work: () => Promise<unknown>)
 }
 
 /** One cleanup process with the operator's settings, a full pass for each time. Gives back its log. */
-async function cleanUp(mode: "on" | "dry-run", times: Date[] = [LATER], excludedWorkspaces: string[] = []) {
+async function cleanUp(mode: "on" | "dry-run", times: Date[] = [LATER], excludedWorkspaces: string[] = [], databaseUrl = pg.connectionString) {
   const log = await new Promise<string>((resolve, reject) => {
     cleanup = execFile(process.execPath, ["--import", tsxLoader, workerPath, JSON.stringify({ endpoint, bucket: "maintenance-test", times })],
-      { maxBuffer: 16 * 1024 * 1024, env: { ...process.env, NODE_ENV: "production", PAPERCLIP_HOME: root, DATABASE_URL: pg.connectionString,
+      { maxBuffer: 16 * 1024 * 1024, env: { ...process.env, NODE_ENV: "production", PAPERCLIP_HOME: root, DATABASE_URL: databaseUrl,
         PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION: mode,
         ...(excludedWorkspaces.length ? { PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_WORKSPACES: excludedWorkspaces.join(",") } : {}) } },
       (error, stdout, stderr) => error && !cleanup?.killed ? reject(new Error(`${error.message}\n${stderr}`)) : resolve(stdout));
@@ -234,6 +235,64 @@ it("ends an incomplete preview after six attempts even if new work keeps waking 
     .toEqual([...after(...TRIES.slice(1)).map(time => time.toISOString()), null]);
   expect(listedIn(log)).toEqual([]);
   expect(await ledger()).toEqual(before);
+}, 90_000);
+
+it("does not park a new future deadline behind a pin on a stale page", async () => {
+  const { older, newer } = await pair(), retry = after(15)[0]!, agentId = randomUUID();
+  await db.insert(agents).values({ id: agentId, companyId, name: "TEST worker", adapterType: "paperclip_runner" });
+  during.get = async key => {
+    if (key !== newer.objectKey || !await canBeReplaced(older)) return;
+    during.get = undefined;
+    // While this worker is reading without locks, a retry moves the deadline and a run pins the save.
+    await db.transaction(async tx => {
+      await tx.update(snapshots).set({ deleteAfter: retry, lastError: "snapshot_cleanup_failed" }).where(eq(snapshots.id, older.id));
+      await tx.insert(heartbeatRuns).values({ companyId, agentId, runtimeMode: "native", status: "queued",
+        runnerProfileJson: { remoteWorkspace: { workspaceId: older.workspaceId, snapshotId: older.id } } });
+    });
+  };
+  await cleanUp("on");
+  expect(await row(older)).toMatchObject({ status: "superseded", deleteAfter: retry, lastError: "snapshot_cleanup_failed" });
+  expect((await row(older)).metadata?.retentionDueAt).toBeUndefined();
+  await cleanUp("on", [retry]);
+  expect(await row(older)).toMatchObject({ deleteAfter: null, metadata: {
+    retentionPin: { kind: "run" }, retentionDueAt: retry.toISOString(),
+  } });
+  expect(await isStored(older)).toBe(true);
+}, 60_000);
+
+it("releases an imported save in the same pass when PostgreSQL's deletion COMMIT reply is lost", async () => {
+  const nested = await pair();
+  const outer = await pair({ metadata: { importedWorkspaceChildren: [{ workspaceId: nested.older.workspaceId, snapshotId: nested.older.id }] } });
+  // Park the import behind its parent. The replacement fails once, then recovers, so the deletion
+  // must also finish that replacement's retry record.
+  const bytes = await stored(outer.newer);
+  await damage(outer.newer);
+  await cleanUp("on");
+  await put(outer.newer, bytes);
+  await cleanUp("on", after(15));
+  const before = await row(outer.newer), due = (await row(outer.older)).deleteAfter!;
+  expect(due).toBeInstanceOf(Date);
+  expect(await row(nested.older)).toMatchObject({ deleteAfter: null,
+    metadata: { retentionPin: { kind: "import", snapshotId: outer.older.id } } });
+
+  let armed = false, lost = 0;
+  const proxy = await startMaintenancePostgresProxy(pg.connectionString, false, () => {
+    if (!armed) return false;
+    armed = false; lost++;
+    return true;
+  });
+  during.deleted = async key => { if (key === outer.older.objectKey) armed = true; };
+  try {
+    // One wake. There are no other deadlines to rescue a missed rescan.
+    await cleanUp("on", [due], [], proxy.url);
+    expect(lost).toBe(1);
+    expect(proxy.errors).toEqual([]);
+  } finally { await proxy.stop(); }
+  for (const saved of [outer.older, nested.older]) {
+    expect([(await row(saved)).status, await isStored(saved)]).toEqual(["deleted", false]);
+  }
+  expect(before.metadata?.restoreRefusal).toMatchObject({ count: 1 });
+  expect((await row(outer.newer)).metadata?.restoreRefusal).toBeUndefined();
 }, 90_000);
 
 it("does not let an outage of the store cost a try or the older save's deadline", async () => {
