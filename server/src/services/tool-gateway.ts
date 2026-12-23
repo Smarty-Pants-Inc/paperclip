@@ -309,7 +309,7 @@ import {
   type ToolRuntimeSlotView,
 } from "./tool-runtime-supervisor.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
+import { unresolvedRecoveryToolInvocation, MCP_SESSION_EXPIRED_MESSAGE } from "./recovery-effect-receipts.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
   createPaperclipCloudConnector,
@@ -10694,7 +10694,7 @@ export function createToolGatewayService(
         }
         throw new ToolGatewayHttpError(
           502,
-          sessionExpired ? "Remote MCP session expired. Retry the action explicitly to start a new session." : "Remote MCP server returned an HTTP error",
+          sessionExpired ? MCP_SESSION_EXPIRED_MESSAGE : "Remote MCP server returned an HTTP error",
           "mcp_remote_status",
           {
             status: response.status,

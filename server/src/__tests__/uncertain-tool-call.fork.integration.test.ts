@@ -16,11 +16,11 @@ import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 const support = await getEmbeddedPostgresTestSupport();
 const FENCED = "recovery_effect_outcome_unresolved";
 
-/** What the MCP server does with one `tools/call`: an HTTP status, an answer, or nothing at all. */
+/** What the MCP server does with one `tools/call`, which it has carried out by then: an HTTP status, an answer, or nothing at all. */
 type Answer = number | "ok" | "silence" | "rpc_error" | "scope";
 
-/** A real MCP server on loopback that keeps its sessions in memory, as a restarted one loses them. */
-async function mcpServer() {
+/** A real MCP server on loopback that keeps its sessions in memory, as a restarted one loses them. `sessions: false` gives none out. */
+async function mcpServer(keepsSessions = true) {
   let sessions = new Set<string>();
   let answer: Answer = "ok", handshake = true;
   const calls: Array<{ name: string; arguments: unknown }> = [];
@@ -38,13 +38,13 @@ async function mcpServer() {
       const id = randomUUID();
       sessions.add(id);
       return json(200, { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} },
-        serverInfo: { name: "fixture", version: "1" } } }, { "mcp-session-id": id });
+        serverInfo: { name: "fixture", version: "1" } } }, keepsSessions ? { "mcp-session-id": id } : {});
     }
     if (rpc.method !== "tools/call") { res.writeHead(202).end(); return; }
-    if (!sessions.has(String(req.headers["mcp-session-id"]))) return json(404, { error: "Session not found" });
+    if (keepsSessions && !sessions.has(String(req.headers["mcp-session-id"]))) return json(404, { error: "Session not found" });
+    calls.push(rpc.params!);
     if (typeof answer === "number") return json(answer, { error: "refused" });
     if (answer === "scope") return json(403, { error: "refused" }, { "www-authenticate": 'Bearer error="insufficient_scope"' });
-    calls.push(rpc.params!);
     if (answer === "silence") return;
     if (answer === "rpc_error") return json(200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32603, message: "internal error" } });
     json(200, { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "done" }] } });
@@ -82,9 +82,9 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
 
   /** A task whose agent holds one connection with one tool. */
   async function task(input: {
-    toolName?: string; risk?: "write" | "destructive"; annotations?: Record<string, unknown>; config?: Record<string, unknown>; host?: string;
+    toolName?: string; risk?: "write" | "destructive"; annotations?: Record<string, unknown>; config?: Record<string, unknown>; host?: string; sessions?: boolean;
   } = {}) {
-    remote = await mcpServer();
+    remote = await mcpServer(input.sessions);
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const risk = input.risk ?? "write", toolName = input.toolName ?? "save_note";
     await db.insert(companies).values({ id: companyId, name: "Uncertain", issuePrefix: `UN${companyId.slice(0, 5).toUpperCase()}` });
@@ -158,7 +158,7 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
     expect(notes()).toEqual(["before the restart", "another", "lost"]);
   });
 
-  it("judges a save of a run from before this rule by its log line: refused (404), no handshake, no connection, or nothing that proves it", async () => {
+  it("judges a save of a run from before this rule by its log line: session gone (404), no handshake, no connection, or nothing that proves it", async () => {
     const { companyId, agentId, issueId, connection, run } = await task({ toolName: "retain" });
     /** The row and the log line as the server before this change wrote them. */
     const earlierSave = async (...attempts: Array<{ response?: Record<string, unknown>; error: Record<string, unknown> }>) => {
@@ -178,34 +178,40 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
       await earlier.fail();
       return earlier;
     };
-    const refusal = { response: { httpStatus: 404, contentType: "application/json", bodySizeBytes: 31, upstreamRequestId: null },
-      error: { message: "Remote MCP server returned an HTTP error" } };
+    const answered = (httpStatus: number, message: string) => ({ response: { httpStatus, contentType: "application/json", bodySizeBytes: 31, upstreamRequestId: null }, error: { message } });
+    const sessionGone = answered(404, "Remote MCP session expired. Retry the action explicitly to start a new session.");
     const noHandshake = { error: { name: "McpHttpInitializationError", message: "Remote MCP server rejected initialization with HTTP 503" } };
     const noConnection = { error: { name: "TypeError", message: "fetch failed", cause: { name: "Error", message: "connect ECONNREFUSED", code: "ECONNREFUSED", stack: null, cause: null } } };
-    for (const attempt of [refusal, noHandshake, noConnection]) {
+    for (const attempt of [sessionGone, noHandshake, noConnection]) {
       const earlier = await earlierSave(attempt), next = await run(earlier.id);
       await expect(next.call("a note")).resolves.toMatchObject({ status: "completed" });
       await next.fail();
     }
-    // Tried twice under one row: only the second try was refused.
-    const cut = await earlierSave({ error: { message: "read ECONNRESET", code: "ECONNRESET" } }, refusal);
-    await expect((await run(cut.id)).call("another note")).rejects.toMatchObject(fenced);
+    // Tried twice under one row: only the second try met no session. And any other 4xx says nothing about what was done before it.
+    const cut = { error: { message: "read ECONNRESET", code: "ECONNRESET" } }, refused = "Remote MCP server returned an HTTP error";
+    for (const attempts of [[cut, sessionGone], [answered(404, refused)], [answered(400, refused)]]) {
+      const earlier = await earlierSave(...attempts), next = await run(earlier.id);
+      await expect(next.call("another note")).rejects.toMatchObject(fenced);
+      await db.delete(toolInvocations).where(eq(toolInvocations.runId, earlier.id));
+      await next.fail();
+    }
     expect(notes()).toEqual(["a note", "a note", "a note"]);
   });
 
-  it.each([400, 401, 403, "scope", 404, 413, 422, 429] as const)("does not hold back a call after a refusal with HTTP 4xx (%s)", async status => {
-    const { continued } = await task();
-    const { next } = await continued(status);
-    await expect(next.call("earlier")).resolves.toMatchObject({ status: "completed" });
-  });
+  it.each([400, 401, 403, "scope", 408, 409, 410, 413, 422, 429, 500, 502, 503, "rpc_error"] as const)(
+    "holds back a call after a server that had saved the note and then answered %s: the note is there once", async answer => {
+      const { continued } = await task();
+      const { next } = await continued(answer);
+      await expect(next.call("earlier")).rejects.toMatchObject(fenced);
+      await expect(next.call("other words")).rejects.toMatchObject(fenced);
+      expect(notes()).toEqual(["earlier"]);
+    });
 
-  it.each([408, 409, 500, 502, 503, "rpc_error"] as const)("holds back a call after an answer that leaves the outcome open (%s)", async answer => {
-    const { continued } = await task();
-    const { next } = await continued(answer);
-    remote.calls.length = 0;
+  it("holds back a call after a 404 of a server that keeps no sessions: it names no lost session", async () => {
+    const { continued } = await task({ sessions: false });
+    const { next } = await continued(404);
     await expect(next.call("earlier")).rejects.toMatchObject(fenced);
-    await expect(next.call("other words")).rejects.toMatchObject(fenced);
-    expect(notes()).toEqual([]);
+    expect(notes()).toEqual(["earlier"]);
   });
 
   it.each(["127.0.0.1", "localhost"])("does not hold back a call after a connection that was never opened (%s)", async host => {
@@ -247,14 +253,21 @@ describe.skipIf(!support.supported)("a call of a continued run after an earlier 
     expect(notes()).toEqual(["lost"]);
   });
 
-  it.each([[404, false], [503, true]] as const)("judges a call that a person had approved by the server's answer too (HTTP %i, held: %s)", async (status, held) => {
+  it.each([["a lost session", false], [400, true], [503, true]] as const)("judges a call that a person had approved by the server's answer too (%s, held: %s)", async (answer, held) => {
     const { companyId, connection, run, gateway } = await task();
     const [policy] = await db.insert(toolPolicies).values({ companyId, name: "Ask first", policyType: "require_approval",
       selectors: { connectionId: connection.id }, priority: 10 }).returning();
     const first = await run();
     await expect(first.call("earlier")).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
-    remote.answers(status);
+    if (typeof answer === "number") remote.answers(answer);
+    else {
+      // The session was opened by a call of another tool of this agent, and the server has restarted since.
+      await db.update(toolPolicies).set({ enabled: false }).where(eq(toolPolicies.id, policy!.id));
+      await first.call("before the restart");
+      await db.update(toolPolicies).set({ enabled: true }).where(eq(toolPolicies.id, policy!.id));
+      remote.restart();
+    }
     await expect(gateway.approveActionRequest({ companyId, actionRequestId: request!.id, actor: { userId: "reviewer" } }))
       .resolves.toMatchObject({ status: "failed" });
     await first.fail();

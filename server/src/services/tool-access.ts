@@ -4469,6 +4469,9 @@ export function toolAccessService(
           credentialSecretRefs: grantIdentity
             ? connection.credentialSecretRefs
             : credentialSecretRefs,
+          // Fork: whoever let writes here be repeated vouched for the connection as it was (tool-access/repeatable-writes.fork.ts).
+          config: sql`${toolConnections.config} - 'repeatableWrites'`,
+          transportConfig: sql`${toolConnections.transportConfig} - 'repeatableWrites'`,
           lastError: null,
           updatedAt,
         })
