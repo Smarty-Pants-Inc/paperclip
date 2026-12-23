@@ -51,7 +51,7 @@ class RouteErrorBoundaryInner extends Component<RouteErrorBoundaryInnerProps, Ro
 
   // A delayed retry must not reload a page the user has since moved to.
   private cancelPendingReload(): void {
-    if (this.state.reloading) cancelPendingChunkLoadReload();
+    if (this.state.reloading) cancelPendingChunkLoadReload(this.state.error);
   }
 
   private stopWaiting(): void {

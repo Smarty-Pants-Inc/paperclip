@@ -78,7 +78,7 @@ test("an open chat outlives a restart of the server, with what the person wrote"
     await page.reload();
     await expect(waiting(page)).toBeVisible();
     await expect(page.getByText("This page opens again by itself. You don’t need to reload it.")).toBeVisible();
-    await expect(page.getByText("Your messages are saved, and so is what you were typing.")).toBeVisible();
+    await expect(page.getByText("Your messages are saved, and so is the one you were typing.")).toBeVisible();
     expect(page.url()).toBe(address);
     await shot(page, "waiting-page");
     await page.waitForTimeout(6_000);
@@ -200,6 +200,43 @@ test("a waiting message that is being edited keeps its new text over a reload", 
     await page.waitForTimeout(2_000);
     await expect(page.getByText("Editing queued message")).toHaveCount(0);
     await expect(composer(page)).toHaveText("");
+  } finally { await door.close(); await f.restore(); }
+});
+
+test("two tabs that edit two waiting messages keep their own", async ({ page, context, request, baseURL }) => {
+  const f = await setup(request), door = await frontDoor(new URL(baseURL!));
+  try {
+    await page.goto(`${door.origin}${f.route}`);
+    await expect(composer(page)).toBeVisible({ timeout: 30_000 });
+    await send(page, { action: "hold" });
+    await expect(page.getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    await send(page, "Book the small room.");
+    await send(page, "Order the lunch.");
+    await expect(page.getByRole("button", { name: "Edit message" })).toHaveCount(2, { timeout: 20_000 });
+    const second = await context.newPage();
+    await second.goto(`${door.origin}${f.route}`);
+    const edit = async (tab: Page, message: string, which: 0 | 1, words: string) => {
+      await tab.bringToFront();
+      const line = tab.getByTestId("task-chat-scroller").getByText(message);
+      await expect(line).toBeVisible({ timeout: 30_000 });
+      await expect(tab.getByRole("button", { name: "Edit message" })).toHaveCount(2, { timeout: 20_000 });
+      await line.hover();
+      await tab.getByRole("button", { name: "Edit message" }).nth(which).click();
+      await expect(composer(tab)).toContainText(message);
+      await composer(tab).press("ControlOrMeta+a");
+      await composer(tab).pressSequentially(words);
+    };
+    await edit(page, "Book the small room.", 0, "Book the large room.");
+    await edit(second, "Order the lunch.", 1, "Order the dinner.");
+    // One gives up; the other still has its text after a reload.
+    await second.getByRole("button", { name: "Cancel" }).click();
+    await page.reload();
+    await expect(page.getByText("Editing queued message")).toBeVisible({ timeout: 40_000 });
+    await expect(composer(page)).toHaveText("Book the large room.");
+    await second.reload();
+    await expect(composer(second)).toBeVisible({ timeout: 30_000 });
+    await second.waitForTimeout(2_000);
+    await expect(second.getByText("Editing queued message")).toHaveCount(0);
   } finally { await door.close(); await f.restore(); }
 });
 

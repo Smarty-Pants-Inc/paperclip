@@ -1382,6 +1382,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [queuedEdit, setQueuedEdit] = useState<{
     commentId: string;
     body: string;
+    original?: string;
     revision: string;
     stale?: boolean;
   } | null>(null);

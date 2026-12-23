@@ -6,7 +6,7 @@ export const SERVER_AWAY_TEXT = {
   title: "We’ll be right back",
   soon: "This page opens again by itself. You don’t need to reload it.",
   long: "This is taking longer than usual. We keep trying, and this page opens as soon as we’re back.",
-  saved: "Your messages are saved, and so is what you were typing.",
+  saved: "Your messages are saved, and so is the one you were typing.",
 };
 // A page also reloads itself for a new version, in a moment. Say nothing of being away until it takes longer.
 export const SERVER_AWAY_AFTER_MS = 2_000;

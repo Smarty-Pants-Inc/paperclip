@@ -97,6 +97,21 @@ it("a window whose code is missing reloads the page only while the person has it
   act(() => { root.unmount(); });
 });
 
+it("goes on waiting for an open window's missing code when the page beside it is left", async () => {
+  const Page = missing(), Dialog = missing(), root = createRoot(container);
+  const show = (page: boolean) => act(async () => { root.render(<>
+    {page ? <RouteErrorBoundary><Page /></RouteErrorBoundary> : null}
+    <DeferredOverlay requested title="New task" onClose={() => {}}><Dialog /></DeferredOverlay>
+  </>); });
+  await show(true);
+  await pass(SERVER_ASK_MS);
+  await show(false);
+  up = true;
+  await pass(SERVER_ASK_MS);
+  expect(reload).toHaveBeenCalledTimes(1);
+  act(() => { root.unmount(); });
+});
+
 // All but the words is as the makers' own tests of the two boundaries ask for it.
 it.each(boundaries)("%s waits its time before each further reload, and reports the error once when they are used up", async (_name, around) => {
   up = true;

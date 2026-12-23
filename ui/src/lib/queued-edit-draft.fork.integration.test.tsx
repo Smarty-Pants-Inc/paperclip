@@ -13,10 +13,10 @@ let root: Root | null = null;
 beforeEach(() => { vi.useFakeTimers(); localStorage.clear(); sessionStorage.clear(); });
 afterEach(() => { if (root) act(() => root!.unmount()); root = null; vi.useRealTimers(); });
 
-const Editor = ({ draftKey, edit, body }: { draftKey: string; edit: QueuedEdit | null; body: string }) => { useKeptQueuedEdit(draftKey, edit, body); return null; };
-const show = (draftKey: string, edit: QueuedEdit | null, body = edit?.body ?? "") => {
+const Editor = ({ draftKey, edit, body, sending }: { draftKey: string; edit: QueuedEdit | null; body: string; sending: boolean }) => { useKeptQueuedEdit(draftKey, edit, body, sending); return null; };
+const show = (draftKey: string, edit: QueuedEdit | null, body = edit?.body ?? "", sending = false) => {
   root ??= createRoot(document.createElement("div"));
-  act(() => { root!.render(<Editor draftKey={draftKey} edit={edit} body={body} />); });
+  act(() => { root!.render(<Editor draftKey={draftKey} edit={edit} body={body} sending={sending} />); });
 };
 const close = () => { act(() => root!.unmount()); root = null; };
 /** The page goes away without React hearing of it, as in a reload. */
@@ -33,7 +33,7 @@ it.each(["paperclip:issue-comment-draft:t1", "paperclip:agent-chat-draft:c1:u1:a
   // The page is back. While it cannot tell what became of the message, nothing is decided and nothing forgotten.
   expect(keptQueuedEdit(key, null, none)).toBeUndefined();
   expect(keptQueuedEdit(key, null, () => ({ body: edit.body }))).toBeUndefined();
-  expect(keptQueuedEdit(key, waiting("m1", edit.body), none)).toEqual({ commentId: "m1", body: "Book the large room, with", revision: "r2" });
+  expect(keptQueuedEdit(key, waiting("m1", edit.body), none)).toEqual({ commentId: "m1", body: "Book the large room, with", original: edit.body, revision: "r2" });
   expect(loadDraft(key)).toBe("My own draft");
 });
 
@@ -50,7 +50,37 @@ it("keeps the text a moment after the last key, and when the person goes to anot
 it.each([{ consumedByRunId: "run" }, { steeredIntoRunId: "run" }, { deletedAt: new Date() }])("keeps the text as one to send anew when the message is gone meanwhile: %o", what => {
   show("k", edit, "typed");
   reload();
-  expect(keptQueuedEdit("k", null, () => ({ body: edit.body, ...what }))).toEqual({ commentId: "m1", body: "typed", revision: "", stale: true });
+  expect(keptQueuedEdit("k", null, () => ({ body: edit.body, ...what }))).toEqual({ commentId: "m1", body: "typed", original: edit.body, revision: "", stale: true });
+});
+
+it("overwrites no correction that the person made elsewhere meanwhile, however often the page is reloaded", () => {
+  show("k", edit, "typed");
+  reload();
+  const again = keptQueuedEdit("k", waiting("m1", "Book no room.", "r9"), none)!;
+  expect(again).toEqual({ commentId: "m1", body: "typed", original: edit.body, revision: "", stale: true });
+  close();
+  show("k", again);
+  show("k", again, "typed on");
+  reload();
+  expect(keptQueuedEdit("k", waiting("m1", "Book no room.", "r9"), none)).toMatchObject({ body: "typed on", stale: true });
+});
+
+it("keeps the text, not the empty box, while the edit is being saved", async () => {
+  show("k", edit, "typed");
+  show("k", edit, "", true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(DRAFT_DEBOUNCE_MS * 2); });
+  reload();
+  expect(keptQueuedEdit("k", waiting("m1", edit.body), none)?.body).toBe("typed");
+  // It was refused: the box has the text again, and the person goes on.
+  show("k", edit, "typed and more");
+  reload();
+  expect(keptQueuedEdit("k", waiting("m1", edit.body), none)?.body).toBe("typed and more");
+});
+
+it("belongs to this tab alone", () => {
+  show("paperclip:issue-comment-draft:t1", edit, "typed");
+  reload();
+  expect(Object.keys(localStorage)).toEqual([]);
 });
 
 it("opens nothing when the message already says the same", () => {

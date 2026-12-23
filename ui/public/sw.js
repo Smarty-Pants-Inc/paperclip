@@ -100,7 +100,7 @@ function serverAwayNavigationResponse() {
 <div class="paperclip-offline-message">
 <h1 id="away-title">We’ll be right back</h1>
 <p id="away-text" role="status">This page opens again by itself. You don’t need to reload it.</p>
-<p>Your messages are saved, and so is what you were typing.</p>
+<p>Your messages are saved, and so is the one you were typing.</p>
 </div>
 </main>
 <script>

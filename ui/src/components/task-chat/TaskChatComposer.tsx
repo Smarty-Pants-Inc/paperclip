@@ -222,7 +222,7 @@ interface TaskChatComposerProps {
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
-  queuedEdit?: { commentId: string; body: string; stale?: boolean } | null;
+  queuedEdit?: { commentId: string; body: string; original?: string; stale?: boolean } | null;
   onSaveQueuedEdit?: (commentId: string, body: string) => Promise<void>;
   onCancelQueuedEdit?: () => void;
   pause?: TaskComposerPause | null;
@@ -644,7 +644,7 @@ export function TaskChatComposer({
   queuedEditRef.current = queuedEdit;
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
-  useKeptQueuedEdit(draftKey, queuedEdit, body);
+  useKeptQueuedEdit(draftKey, queuedEdit, body, submitting);
 
   useLayoutEffect(() => {
     setTakeoverBusy(false);
