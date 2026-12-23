@@ -44,7 +44,7 @@ export const boxSupported = process.platform === "linux" && existsSync(defaultCa
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
-async function sealPack(root: string, shared: string) {
+async function sealPack(root: string, shared: string, modelArgs: readonly string[] | null) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -56,24 +56,32 @@ async function sealPack(root: string, shared: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { basename, dirname, join } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
-const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
+const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify({ ...entry, at: Date.now() }) + "\\n");
 // As Pi keeps it: one folder for each session, named as the session's own folder in the box.
 const state = process.env.PAPERCLIP_PI_RUNTIME_DIR, home = join(state, "pi-sessions", basename(dirname(state)));
 const transcript = join(home, "session.jsonl");
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+// Only the first turn of the whole task is held. The stand-in keeps its own count in the box, and would hold again in a new one.
+const modelArgs = existsSync(shared + "/hold-next") ? ["--hold-turn", "--held-output", "--held-output-count", "20"] : ${JSON.stringify(modelArgs)};
+const heldBefore = Boolean(modelArgs?.includes("--hold-first-durable-turn")) && existsSync(shared + "/held-turn");
+const holds = !heldBefore && Boolean(modelArgs?.some(arg => arg.startsWith("--hold-")));
+let folder;
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
-  "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+  ...(heldBefore ? null : modelArgs) ?? ["--terminal-result-file", shared + "/result.json"], "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
 let thread = lines()[0]?.id;
+// As Pi's driver does it: the turn that a person's Stop ends is a completed one, not an interrupted one.
+let personStopped = false;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+  if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
 });
@@ -93,10 +101,18 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
+  folder = params?.cwd ?? folder;
   if (method === "turn/start") {
+    // A held turn leaves a file in the task's folder; each turn notes what it finds there.
+    const files = folder && existsSync(folder) ? readdirSync(folder).filter(name => name.endsWith(".txt")) : undefined;
+    if (holds && !existsSync(shared + "/held-turn")) {
+      writeFileSync(shared + "/held-turn", ""); rmSync(shared + "/hold-next", { force: true });
+      if (folder) writeFileSync(join(folder, "march.txt"), "Written before the Stop.");
+    }
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
-    log({ event: "turn", thread, text, before });
+    log({ event: "turn", thread, text, before, files, folder });
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -115,20 +131,20 @@ child.on("exit", code => process.exit(code ?? 0));
   return root;
 }
 
-/** Everything in this box but its first process and the provider's: a stop leaves nothing alive, and keeps the files. */
-function killAll(pid: number) {
+/** The processes in this box but its first one and the provider's. */
+function inBox(pid: number) {
   const space = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/pid`); } catch { return null; } };
   const inside = (id: string) => { try { return Number(/^NSpid:.*\t(\d+)$/m.exec(readFileSync(`/proc/${id}/status`, "utf8"))?.[1]); } catch { return 0; } };
   const own = space(pid);
-  if (!own || own === space(process.pid)) return;
-  for (let left = true; left;) {
-    left = false;
-    for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && space(id) === own && inside(id) > 2) {
-      left = true;
-      try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
-    }
-  }
+  if (!own || own === space(process.pid)) return [];
+  return readdirSync("/proc").filter(id => /^\d+$/.test(id) && space(id) === own && inside(id) > 2).map(Number);
 }
+function signalAll(ids: number[], signal: "SIGKILL" | "SIGSTOP") {
+  for (const id of ids) try { process.kill(id, signal); } catch { /* already gone */ }
+  return ids.length;
+}
+/** A stop leaves nothing alive, and keeps the files. */
+function killAll(pid: number) { while (signalAll(inBox(pid), "SIGKILL")); }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }) {
   const files = join(root, "files");
@@ -168,7 +184,7 @@ createServer(outer => {
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
   const run = (request: object) => runBoxCommand(commands, request);
-  return { pid, outside, run, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
+  return { pid, outside, run, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), hang: () => { const ids = inBox(pid); signalAll(ids, "SIGSTOP"); return ids; }, cut: () => { for (const end of sockets) end.destroy(); }, async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -199,7 +215,9 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>) {
+export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>,
+  /** Options for the stand-in model server, in place of the result it reports: the turn then ends as the server ends it. */
+  { modelArgs = null }: { modelArgs?: readonly string[] | null } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -209,13 +227,16 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
   const tls = { key: await readFile(join(root, "k")), cert: await readFile(join(root, "c")) };
   await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
-  const pack = await sealPack(join(root, "pack"), shared);
+  const pack = await sealPack(join(root, "pack"), shared, modelArgs);
 
   const boxes = new Map<string, Box>();
+  /** When a sandbox was stopped, and when one that had been stopped was started again. */
+  const stops: { box: string; at: number }[] = [], restarted = new Map<string, string>(), asleep = new Set<string>();
   let loseNextSave = false;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
+    if (asleep.has(id)) throw new Error("boat_sandbox_stopped");
     return box;
   };
   async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
@@ -268,14 +289,19 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
-      return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: HOME } } : { providerLeaseId: null, metadata: { expired: true } };
+      asleep.delete(id);
+      if (stops.some(stop => stop.box === id && stop.at > Date.parse(restarted.get(id) ?? "1970-01-01"))) restarted.set(id, new Date().toISOString());
+      // As the real providers do it: the folder that was asked for, when one was.
+      return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: params.requestedCwd ?? HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
-      boxOf(id).halt();
+      boxes.get(id)?.halt();
+      stops.push({ box: id, at: Date.now() });
       return { state: "stopped", providerLeaseId: id };
     }
-    if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentInspectLease") return boxes.has(id) ? { state: asleep.has(id) ? "stopped" : "active", providerLeaseId: id, files: "whole",
+      ...(restarted.has(id) ? { lastReboot: { at: restarted.get(id), reason: "resume", observedAt: new Date().toISOString() } } : {}) } : { state: "absent", providerLeaseId: id };
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);
@@ -320,7 +346,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -328,18 +354,29 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   }
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, companyId, issueId, startController,
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; files?: string[]; folder?: string; at: number }) : [];
+  return { db, companyId, issueId, owner, startController, stops,
+    openedAt: async () => (await model()).filter(e => e.event !== "turn").map(({ at }) => at),
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
     stopRunner: () => { for (const box of boxes.values()) box.halt(); },
+    /** The sandboxes are shut down: nothing can start in one before it is resumed. They keep their files. */
+    shutDown: () => {
+      for (const [id, box] of boxes) { box.halt(); box.cut(); asleep.add(id); stops.push({ box: id, at: Date.now() }); }
+    },
+    /** The Runner and its provider stand still, and keep their connections. The box itself still answers its provider. */
+    hangRunner: () => [...boxes.values()].flatMap(box => box.hang()),
     async loseBox() {
       for (const [id, box] of boxes) { boxes.delete(id); await box.stop(); }
     },
+    /** The next model process holds its turn open until it is stopped. */
+    holdNext: () => writeFile(join(shared, "hold-next"), ""),
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),
+    /** Each turn as the model got it: the words, and the text files in the task's folder. */
+    heard: async () => (await model()).filter(e => e.event === "turn"),
     async close() {
       for (const worker of controllers) worker.kill("SIGKILL");
       for (const box of boxes.values()) await box.stop();

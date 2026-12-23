@@ -26,6 +26,7 @@ import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun,
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
+import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -152,7 +153,8 @@ const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.inte
  *
  * A start that went back and failed before its turn left the cut turn as the newest one. The next start decides again here, also
  * when the server kept the session for it. "given_up": nothing opens that conversation any more. "again": the newest turn was not
- * cut but answered and lost, a start went back behind it (goBackToLastSavedTurn), and the next one may do so once more.
+ * cut but answered and lost, a start went back behind it (goBackToLastSavedTurn), and the next one may do so once more. Or a person
+ * stopped it, and it ended by itself and is saved (stopped-turn-end.fork.ts): the conversation simply goes on.
  */
 export async function crashedTurn(db: Db, input: Session & { runId: string; context: Record<string, unknown>; lease: EnvironmentLease; environment: Environment;
   target: AdapterExecutionTarget | null | undefined; inspect?: Inspect; signal?: AbortSignal }): Promise<Awaited<ReturnType<typeof lastSavedTurn>> & { cutRunId: string } | "given_up" | "again" | null> {
@@ -179,7 +181,8 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   // A save that was refused stays refused. Another failure gets one more try. Then the message is answered in a new conversation.
   if (tries.length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
     || !await actsForTheSamePerson(db, input, cut.actedFor)) return no;
-  if (cut.turn !== "turn.started") return tries.length && !kept ? "again" : null;
+  if (cut.turn !== "turn.started") return !kept && (tries.length
+    || await stoppedTurnEndedAndSaved(db, { companyId, issueId, sessionId, runId: cut.id, providerLeaseId: lease.providerLeaseId })) ? "again" : null;
   if (!cut.startedAt || !["failed", "interrupted", "timed_out", "cancelled"].includes(cut.status)) return no;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, cut.id)));
   if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no;
