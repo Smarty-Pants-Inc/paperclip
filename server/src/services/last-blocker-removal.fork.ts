@@ -150,13 +150,30 @@ export async function invalidateDependencyBlock(tx: Db, issue: BlockedTask, acto
     action: "kept_task_blocked", details: retired ?? {} });
 }
 
+/** Somebody else than the assigned agent says what else the task waits for. The status and the blockers can stay as they
+ * are, and the route publishes the edit after commit. The entry counts for as long as an action stands on the task.
+ * True when a failed run still holds the task for its next attempt: like Blocked said again, this takes the task from it. */
+export async function recordUnblockAction(tx: Db, issue: BlockedTask & Pick<typeof issues.$inferSelect, "executionRunId">,
+  actor: { userId?: string | null; agentId?: string | null }): Promise<boolean> {
+  const actorId = actor.agentId ?? actor.userId;
+  if (!actorId || actor.agentId === issue.assigneeAgentId || !await runSinceKept(tx, issue, "action")) return false;
+  await tx.insert(activityLog).values({ companyId: issue.companyId, entityType: "issue", entityId: issue.id,
+    actorType: actor.agentId ? "agent" : "user", actorId, agentId: actor.agentId,
+    action: "kept_task_blocked", details: { unblockDescriptor: true } });
+  if (!issue.executionRunId) return false;
+  const [failed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+    eq(heartbeatRuns.id, issue.executionRunId), inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted"])));
+  return failed !== undefined;
+}
+
 /** A run that failed since the last such decision can still go on. The status, and the time of the block, don't say
  * that somebody has decided again. */
-async function runSinceKept(tx: Db, issue: BlockedTask) {
+async function runSinceKept(tx: Db, issue: BlockedTask, kind: "block" | "action" = "block") {
   const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, issue.companyId), or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id)),
     sql`not exists (select 1 from ${activityLog} kept where kept.company_id = ${issue.companyId} and kept.entity_type = 'issue'
-      and kept.entity_id = ${issue.id} and kept.action = 'kept_task_blocked' and kept.created_at > ${heartbeatRuns.createdAt})`)).limit(1);
+      and kept.entity_id = ${issue.id} and kept.action = 'kept_task_blocked' and kept.created_at > ${heartbeatRuns.createdAt}
+      and (kept.details->'unblockDescriptor' is not null) = ${kind === "action"})`)).limit(1);
   return run !== undefined;
 }
 

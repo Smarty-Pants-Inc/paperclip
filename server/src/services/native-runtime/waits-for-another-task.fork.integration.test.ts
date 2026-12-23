@@ -98,21 +98,28 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
   const openAndBlock = async () => { await say({ status: "todo" }); await say({ status: "blocked" }); };
   // While the status is Blocked already, saying so again changes neither the status nor the time of the block.
   const blockAgain = () => say({ status: "blocked" });
+  // Nor does an action that somebody enters on the task: what else it waits for.
+  const unblockDescriptor = { owner: "board", action: "Wait for the bank." };
+  const enterAction = () => say({ unblockDescriptor });
 
   boxIt.each([
     ["sets it to Blocked after the other task was done", "after", openAndBlock],
     ["sets it to Blocked before the other task is done", "before", openAndBlock],
     ["says Blocked once more after the other task was done", "after", blockAgain],
     ["says Blocked once more before the other task is done", "before", blockAgain],
-  ] as const)("stays where it is when a person %s", async (_, when, decide) => {
+    ["enters another action after the other task was done", "after", enterAction],
+    ["enters another action before the other task is done", "before", enterAction],
+    ["enters another action beside the task that it waits for", "before", (otherTask: string) => say({ status: "blocked", blockedByIssueIds: [otherTask], unblockDescriptor })],
+    ["enters another action, and then names the task that it waits for", "before", async (otherTask: string) => { await enterAction(); await say({ status: "blocked", blockedByIssueIds: [otherTask] }); }],
+  ] as const)("stays where it is when a person %s", async (_, when, decide: (otherTask: string) => Promise<unknown>) => {
     const { failed, otherTask } = await failedStart();
     if (when === "before") {
       await waiting();
-      await decide();
+      await decide(otherTask);
       await finish(otherTask);
     } else {
       await issueService(t.db).update(otherTask, { status: "done" });
-      await decide();
+      await decide(otherTask);
       await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId });
     }
     for (const minutes of [0, 0, 1, 5, 65]) await pass(minutes);
@@ -123,10 +130,15 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
       and ${agentWakeupRequests.status} in ('queued', 'claimed') and ${agentWakeupRequests.runId} is distinct from ${failed.id}`)).toEqual([]);
   }, 300_000);
 
-  boxIt("goes on when a person says Blocked once more and names the task that it waits for", async () => {
+  boxIt.each([
+    ["a person says Blocked once more and names the task that it waits for", (otherTask: string) => say({ status: "blocked", blockedByIssueIds: [otherTask] })],
+    ["a person enters another action and takes it back", async () => { await enterAction(); await say({ unblockDescriptor: null }); }],
+    ["the agent itself has entered an action", () => issueService(t.db).update(t.issueId, { actorAgentId: t.agentId,
+      unblockDescriptor: { owner: { agentId: t.agentId }, action: "Wait for March." } } as never)],
+  ] as const)("goes on when %s", async (_, decide: (otherTask: string) => Promise<unknown>) => {
     const { otherTask } = await failedStart();
     await waiting();
-    await say({ status: "blocked", blockedByIssueIds: [otherTask] });
+    await decide(otherTask);
     await pass(65);
     expect(await t.runs()).toHaveLength(2);
     expect(await checks()).toContainEqual(expect.objectContaining({ kind: "dependency_wait" }));

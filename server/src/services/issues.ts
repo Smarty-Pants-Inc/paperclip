@@ -100,7 +100,7 @@ import {
   pendingFileSaveIssueIds,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
-import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { invalidateDependencyBlock, recordUnblockAction, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -14371,6 +14371,10 @@ export function issueService(db: Db) {
         }
         if (receiptExisting.status === "blocked" && issueData.status === "blocked" && !blockedByIssueIds?.length) {
           await invalidateDependencyBlock(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId });
+        }
+        if (receiptExisting.status === "blocked" && issueData.unblockDescriptor &&
+            await recordUnblockAction(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId })) {
+          Object.assign(patch, { checkoutRunId: null, executionRunId: null, executionAgentNameKey: null, executionLockedAt: null });
         }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior

@@ -1702,14 +1702,23 @@ async function finishedSinceBlocked(tx: Db, issue: typeof issues.$inferSelect, b
   return finished !== undefined;
 }
 
-/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for. The status and the
- * time of the block can both be unchanged by that. */
+/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or said what else
+ * it waits for and that still stands. The status and the time of the block can both be unchanged by that. */
 async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
   const names = sql<boolean>`coalesce(jsonb_typeof(${activityLog.details}->'blockedByIssueIds') = 'array'
     and ${activityLog.details}->'blockedByIssueIds' <> '[]'::jsonb, false)`;
+  const action = sql`jsonb_typeof(${activityLog.details}->'unblockDescriptor') in ('object', 'boolean')`;
+  const sinceRun = and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issue.id), gt(activityLog.createdAt, run.createdAt));
+  // The other tasks can't bring that action about, also when somebody names them again beside it.
+  if (issue.unblockDescriptor) {
+    const [entered] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(sinceRun, action,
+      inArray(activityLog.action, ["kept_task_blocked", "issue.updated"]), or(eq(activityLog.actorType, "user"),
+        and(eq(activityLog.actorType, "agent"), sql`${activityLog.agentId} is distinct from ${issue.assigneeAgentId}`)))).limit(1);
+    if (entered) return true;
+  }
   const blocks = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId, names }).from(activityLog).where(and(
-    eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
-    gt(activityLog.createdAt, run.createdAt), or(eq(activityLog.action, "kept_task_blocked"),
+    sinceRun, or(and(eq(activityLog.action, "kept_task_blocked"), sql`(${action}) is not true`),
       and(eq(activityLog.action, "issue.updated"), blockedStatusDetailsSql(activityLog.details))),
     or(inArray(activityLog.actorType, ["user", "agent"]), names))).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(20);
   // The agent's own Blocked is the wait it goes on from, as in every other wake for a finished task.
