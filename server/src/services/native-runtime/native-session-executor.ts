@@ -19774,6 +19774,12 @@ async function executePaperclipNativeSessionAttempt(
           && !input.restartRecovery && !scheduledResumeContinuation && !activeAtFailure && !startupUnsettled
           && !existingWarmSession && !remoteWarmRecovery && turnStartedAtMs === null
           && !runBeforeWrite?.resultJson?.firstTurnDispatchCommitted && !recoveryEvidence.providerEventsExist;
+        console.info("PROBE264 decision", JSON.stringify({ attempt, phase, failureCode, sourceFailureCode,
+          hadStartup: !!startupAtFailure, published: !!startupAtFailure?.sessionPublished, mayPrecede: !!startupAtFailure?.providerWorkMayPrecede,
+          restart: !!input.restartRecovery, scheduled: !!scheduledResumeContinuation, active: !!activeAtFailure, unsettled: !!startupUnsettled,
+          warm: !!existingWarmSession, remoteWarm: !!remoteWarmRecovery, started: turnStartedAtMs !== null,
+          committed: !!runBeforeWrite?.resultJson?.firstTurnDispatchCommitted, providerEvents: !!recoveryEvidence.providerEventsExist,
+          transfer: transferRetryAfterMs(error) ?? null, before: !!beforeFirstTurn }));
         if (!piSignInWait && beforeFirstTurn && phase === "terminal_failure" && failureCode === "runner_ingress_startup_failed"
           && input.execution.provider.kind === "pi_rpc" && input.runnerExecutionTarget?.kind === "remote"
           && input.runnerExecutionTarget.transport === "sandbox" && failedRunnerSignIn(error)
