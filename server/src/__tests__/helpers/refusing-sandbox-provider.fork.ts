@@ -364,6 +364,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
+      // A box that is gone is reported so, as the real provider does. It is not an error.
+      if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
