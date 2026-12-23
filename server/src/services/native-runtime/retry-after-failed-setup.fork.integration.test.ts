@@ -240,8 +240,18 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     return { first, working };
   }
 
+  /** The leases that one transaction wrote more than once to take a stopped sandbox. A second write checks the lease's foreign keys again, and waits there with the
+   * lease in hand. The failing start's own end holds one of those rows and waits for the lease: PostgreSQL then ends one of the two. */
+  async function takenWithTwoWrites() {
+    await t.db.execute(sql.raw("create table lease_writes (xact bigint not null, lease uuid not null)"));
+    await t.db.execute(sql.raw(`create function note_lease_write() returns trigger language plpgsql as $$
+      begin if new.status = 'pending_cleanup' then insert into lease_writes values (txid_current(), new.id); end if; return null; end $$`));
+    await t.db.execute(sql.raw("create trigger note_lease_write after update on environment_leases for each row execute function note_lease_write()"));
+    return async () => (await t.db.execute(sql.raw("select lease from lease_writes group by xact, lease having count(*) > 1"))).length;
+  }
+
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
-    const { first, working } = await unsavedFolder();
+    const { first, working } = await unsavedFolder(), takenTwice = await takenWithTwoWrites();
     const failedStart = async () => (await t.runs()).find(run => run.status === "failed" && run.runtimeMode === "legacy");
     for (let n = 0; n < 12 && !(await failedStart()); n++) await fiveMinutesLater();
     const failed = await failedStart();
@@ -257,6 +267,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(await newSessionNotes(next!)).toEqual([LOST]);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
     expect(await t.heard(WORDS)).toBe(1);
+    expect(await takenTwice(), "leases written twice to take their sandbox").toBe(0);
   }, 240_000);
 
   boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
