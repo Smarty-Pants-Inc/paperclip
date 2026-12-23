@@ -115,7 +115,7 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
       };
     };
     const endedAgo = (ms: number) => h.db.update(issues).set({ completedAt: new Date(Date.now() - ms) }).where(eq(issues.id, blockerId));
-    return { companyId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, toldOfCancellation, openWorkspace, endedAgo, strandedPass, state };
+    return { companyId, agentId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, toldOfCancellation, openWorkspace, endedAgo, strandedPass, state };
   }
   const waiting = { status: "in_progress", cards: [], holds: [] };
   const oneTurn = [{ status: "succeeded", stdoutExcerpt: expect.stringContaining("task-turn") }];
@@ -230,6 +230,30 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     // The end of that turn also opened and withdrew a request to the agent itself.
     expect({ ...now, holds: now.holds.filter(hold => hold.status === "active") }).toEqual(boardHold(last));
     expect(await resumes(cancelledId)).toEqual([]);
+  });
+
+  it("reaches the board at once when the dependency is cancelled and a person has paused its agent", async () => {
+    const { agentId, blockerId, patch, runs, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
+    const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    await h.db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, agentId));
+    await patch(blockerId, { status: "cancelled" });
+    expect(await strandedPass()).toMatchObject({ escalated: 1 });
+    expect(await state()).toEqual(boardHold(cancelledId));
+    expect((await runs()).at(-1)!.id).toBe(cancelledId);
+  });
+
+  it("reaches the board at once when the turn that would tell the agent of the cancellation cannot be set up", async () => {
+    const { agentId, blockerId, patch, runs, heartbeat, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
+    await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    await h.db.update(agents).set({ adapterConfig: { command: "/no/such/program", args: [], cwd: process.cwd() } }).where(eq(agents.id, agentId));
+    await patch(blockerId, { status: "cancelled" });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect((await runs()).filter(run => run.contextSnapshot?.wakeReason === "issue_blocker_stalled")).toMatchObject([{ status: "failed" }]);
+    // The first check after it, without another try and without a wait.
+    if ((await state()).status !== "blocked") expect(await strandedPass()).toMatchObject({ escalated: 1 });
+    const now = await state();
+    expect({ ...now, holds: now.holds.filter(hold => hold.status === "active") }).toEqual(boardHold((await runs()).at(-1)!.id));
   });
 
   it.each([

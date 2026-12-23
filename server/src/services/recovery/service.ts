@@ -5710,11 +5710,14 @@ export function recoveryService(
         continue;
       }
 
-      // Fork: the agent was told that a task it waits for was cancelled, and the task still waits for it. No finished work
-      // can go on from here, so the board gets the task now, as it does when the gate cancels a wake for this reason.
-      if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.contextSnapshot?.source === BLOCKER_CANCELLED_WAKE_SOURCE &&
+      // Fork: the agent was told that a task it waits for was cancelled, or its turn for that failed, and the task still waits
+      // for it. Nothing can go on from here, so the board gets the task now, as it does when the gate cancels a wake for this reason.
+      // After a failed turn the newest run can be its continuation, which the gate has cancelled for this reason.
+      const refusedAfterwards = latestRun?.status === "cancelled" && latestRun.errorCode === "issue_dependencies_blocked";
+      if (issue.status === "in_progress" && latestRun && (refusedAfterwards || (["succeeded", "failed", "timed_out"].includes(latestRun.status) &&
+        latestRun.contextSnapshot?.source === BLOCKER_CANCELLED_WAKE_SOURCE)) &&
         !issue.monitorNextCheckAt && !(await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) &&
-        await waitsForCancelledDependency(issue) && !(await waiterHasPersonHold(db, issue.companyId, issue.id)) &&
+        await waitsForCancelledDependency(issue, refusedAfterwards) && !(await waiterHasPersonHold(db, issue.companyId, issue.id)) &&
         personStopOutcome(latestRun.resultJson) !== "pending" &&
         (await readChatControlRecoveryStop(db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: latestRun.id })).kind === "clear") {
         const updated = await escalateStrandedAssignedIssue({
@@ -7206,11 +7209,15 @@ export function recoveryService(
     return result;
   }
 
-  async function waitsForCancelledDependency(issue: RecoveryIssue) {
+  /** `told`: only if the agent also had a turn since that cancellation in which it was told of one. */
+  async function waitsForCancelledDependency(issue: RecoveryIssue, told: boolean) {
     const [cancelled] = await db.select({ id: issues.id }).from(issueRelations)
       .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
       .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
-        eq(issueRelations.type, "blocks"), eq(issues.status, "cancelled"))).limit(1);
+        eq(issueRelations.type, "blocks"), eq(issues.status, "cancelled"),
+        told ? sql`exists (select 1 from heartbeat_runs told where told.company_id = ${issue.companyId}
+          and (told.context_snapshot->>'issueId') = ${issue.id} and told.context_snapshot->>'source' = ${BLOCKER_CANCELLED_WAKE_SOURCE}
+          and told.finished_at is not null and told.created_at >= ${issues.cancelledAt})` : undefined)).limit(1);
     return Boolean(cancelled);
   }
 

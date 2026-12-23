@@ -250,6 +250,20 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     });
   });
 
+  it("shows the card at once when the waiting task's agent is paused, and tells the agent once it is back", async () => {
+    const f = await seed();
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    await h.db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, f.workerId));
+    await f.patch(f.issueB, { status: "cancelled" });
+    expect(await f.runs()).toEqual([]);
+    expect((await f.blockerCards()).map((item) => [item.subject.id, item.whyNow]))
+      .toContainEqual([f.issueB, expect.stringMatching(/needs human attention/i)]);
+    await h.db.update(agents).set({ status: "idle", pauseReason: null }).where(eq(agents.id, f.workerId));
+    await later(f, 30);
+    await sweep(f);
+    expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded"]);
+  }, 60_000);
+
   /** The waiter's turns that were told about a cancelled blocker. */
   const told = (runs: (typeof heartbeatRuns.$inferSelect)[]) => runs.filter((run) =>
     (run.contextSnapshot as Record<string, any>)?.blockerStall?.cancelledBlocker);
