@@ -8,22 +8,31 @@ import { requestedRunCancellation } from "../run-cancellation.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
+import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
-export function beforeCapTurn(run: Run) {
-  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && Boolean(run.retryOfRunId) &&
-    run.contextSnapshot?.livenessContinuationSourceRunId === run.retryOfRunId && run.resultJson?.firstTurnDispatchCommitted !== true;
+/** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
+export const CAP_START_RETRY_KEY = "capStartRetryOfRunId";
+
+/** The run whose cap this attempt continues, until its first turn is reserved. Both links name the direct
+ * predecessor, so a copy of this context in a later run binds nothing. */
+function capSource(run: Run): string | null {
+  const context = run.contextSnapshot, source = context?.livenessContinuationSourceRunId;
+  if (!run.retryOfRunId || typeof source !== "string" || run.resultJson?.firstTurnDispatchCommitted === true) return null;
+  const link = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE ? source : context?.[CAP_START_RETRY_KEY];
+  return link === run.retryOfRunId ? source : null;
 }
+export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
 
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
  * or reverse a later task decision. Only the original owner can restore its wait. */
 export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
-  const source = run.retryOfRunId, issueId = run.issueId;
-  if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
+  const source = capSource(run), issueId = run.issueId;
+  if (!source || !issueId) return "ordinary";
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
@@ -42,7 +51,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
       sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
-  const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id || id === source);
+  const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
   const [{ issueService, listIssueDependencyReadinessMap, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup, getExecutionBlocker }] = await Promise.all([
@@ -148,10 +157,18 @@ async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
 
 /** A terminal attempt that never reserved the turn cannot lend its cap
  * authority to a replacement, regardless of the scheduler's retry reason. */
-export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">,
-  reconciliationActionId?: string | null) {
-  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
+export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">
+  & Partial<Pick<Run, "contextSnapshot">>, reconciliationActionId?: string | null) {
+  if (!candidate.scheduledRetryReason || !candidate.issueId) return false;
   const issueId = candidate.issueId;
+  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE) {
+    // The second try has its own retry reason. Only its key says that it still carries a cap.
+    // Every other retry passes here too, so read the key from the row. Ask the database only for a row without its context.
+    const keyed = candidate.contextSnapshot !== undefined ? Boolean(candidate.contextSnapshot?.[CAP_START_RETRY_KEY]) :
+      (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
+        eq(heartbeatRuns.id, candidate.id), sql`${heartbeatRuns.contextSnapshot} ? ${CAP_START_RETRY_KEY}`))).length > 0;
+    if (!keyed) return false;
+  }
   return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
@@ -162,7 +179,13 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     // took over. It may not enqueue, but no longer owns a status change.
     if (!["cancelled", "failed", "interrupted", "timed_out"].includes(run.status) ||
       await hasNewerIssueRun(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id })) return true;
-    const result = await capStart(tx as unknown as Db, run, "contention");
+    // The server recorded that this start did no provider work and that the next attempt takes a fresh box.
+    // While nothing else waits on the task, the continuation keeps that second try, as any other run does.
+    // It has no third one: recovery's own next run knows nothing of the cap and would start over a later decision.
+    const freshBoxNext = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.status === "failed" &&
+      readPredecessorRetirementFallback(run.resultJson) !== null;
+    const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
+    if (result === "quiet") return false;
     if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
     return true;

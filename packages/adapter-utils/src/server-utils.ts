@@ -855,6 +855,8 @@ type PaperclipWakePayload = {
   documentReviewContext: PaperclipWakeDocumentReviewContext | null;
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
+  /** Fork: the server's own sentence about a Runner lost in the middle of the turn this wake continues. */
+  runnerLost: string | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
   interactionId: string | null;
   sourceRunId: string | null;
@@ -1834,6 +1836,7 @@ export function normalizePaperclipWakePayload(
   const livenessContinuation = normalizePaperclipWakeLivenessContinuation(
     payload.livenessContinuation,
   );
+  const runnerLost = asString(payload.runnerLost, "").replace(/\s+/g, " ").trim().slice(0, 1_500) || null;
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
@@ -1911,6 +1914,7 @@ export function normalizePaperclipWakePayload(
     !documentReviewContext &&
     !dispositionRepair &&
     !livenessContinuation &&
+    !runnerLost &&
     !taskWatchdog &&
     !checkboxSelection &&
     !questionResponse &&
@@ -1964,6 +1968,7 @@ export function normalizePaperclipWakePayload(
     annotationDeltas,
     dispositionRepair,
     livenessContinuation,
+    runnerLost,
     taskWatchdog,
     interactionId: asString(payload.interactionId, "").trim() || null,
     sourceRunId: asString(payload.sourceRunId, "").trim() || null,
@@ -2646,6 +2651,7 @@ function renderPaperclipWakePromptBody(
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),
+    ...(normalized.runnerLost ? [`- previous turn failed: ${normalized.runnerLost}`] : []),
     `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${normalized.issue.title}` : ""}`,
     ...(hasWakeCommentBatch
       ? [
@@ -4301,6 +4307,25 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+export async function syncPersistentSkillLinks(
+  skillsHome: string,
+  availableEntries: PaperclipSkillEntry[],
+  desiredSkills: string[],
+) {
+  const desired = new Set([...resolveLegacyPaperclipDesiredSkillNames({}, availableEntries), ...desiredSkills]);
+  await fs.mkdir(skillsHome, { recursive: true });
+  const installed = await readInstalledSkillTargets(skillsHome);
+  for (const entry of availableEntries) {
+    if (isPaperclipSkillSourceMissing(entry)) continue;
+    const target = path.join(skillsHome, entry.runtimeName);
+    if (desired.has(entry.key)) {
+      await ensurePaperclipSkillSymlink(entry.source, target);
+    } else if (installed.get(entry.runtimeName)?.targetPath === entry.source) {
+      await fs.unlink(target).catch(() => {});
+    }
+  }
+}
+
 export function buildPersistentSkillSnapshot(
   options: PersistentSkillSnapshotOptions,
 ): AdapterSkillSnapshot {
@@ -4442,7 +4467,8 @@ function normalizeConfiguredPaperclipRuntimeSkills(
       asString(entry.name, ""),
     ).trim();
     const source = asString(entry.source, "").trim();
-    if (!key || !runtimeName || !source) continue;
+    // A cold listing carries the pinned name and version before any directory exists.
+    if (!key || !runtimeName || (!source && entry.sourceStatus !== "missing")) continue;
     out.push({
       key,
       runtimeName,

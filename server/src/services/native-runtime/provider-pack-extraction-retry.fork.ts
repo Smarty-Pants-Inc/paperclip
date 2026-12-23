@@ -36,12 +36,16 @@ const DISK_EXCHANGED = "Directory renamed before its status could be extracted";
 /** Runs `replace` (delete the target, send, unpack), and again only when tar itself reported the failure. While the disk is
  * exchanged a delete can fail too ("Directory not empty"), so after such a first try rm's own failure counts the same; the very
  * first delete keeps its own rule. A command that timed out, was killed or whose end is unknown may still be at work, so
- * nothing is started beside it. */
+ * nothing is started beside it.
+ *
+ * The run ends with the first try's failure when a later delete fails. The server takes a failed delete as final and starts
+ * nothing after it; here it is only what the exchanged disk left behind, and a later run puts the pack in. */
 export async function retryFailedProviderPackExtraction(input: {
   targetPath: string;
   signal?: AbortSignal;
   replace: () => Promise<void>;
 }): Promise<void> {
+  let first: Error | undefined;
   for (let attempt = 1; ; attempt++) {
     try {
       return await input.replace();
@@ -49,12 +53,13 @@ export async function retryFailedProviderPackExtraction(input: {
       const failed = error instanceof Error ? answers.get(error) : undefined;
       if (!failed) throw error;
       const { step, answer: { exitCode, timedOut, stderr = "" } } = failed;
+      first ??= error as Error;
       const again = !timedOut && (step === "unpack" ? exitCode === TAR_FAILED : attempt > 1 && exitCode === RM_FAILED);
       const retryInMs = again ? PROVIDER_PACK_EXTRACTION_PAUSES_MS[attempt - 1] ?? null : null;
       logger.warn({ pack: posix.basename(input.targetPath), attempt, step, exitCode, timedOut, retryInMs,
         stderrBytes: Buffer.byteLength(stderr), diskExchanged: stderr.split(DISK_EXCHANGED).length - 1 },
       "Provider pack could not be replaced in the sandbox");
-      if (retryInMs === null) throw error;
+      if (retryInMs === null) throw step === "delete" ? first : error;
       // A cancelled pause ends with Node's own AbortError. The run is stored as cancelled by the signal's reason, so that goes out.
       await sleep(retryInMs, undefined, { signal: input.signal }).catch((failure: unknown) => { input.signal?.throwIfAborted(); throw failure; });
       input.signal?.throwIfAborted();
