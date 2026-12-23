@@ -12,6 +12,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
+import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -332,6 +333,27 @@ export async function sandboxAwaitingReplacement(db: Db, scope: { companyId: str
       isNotNull(environmentLeases.providerLeaseId)))
     .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id)).limit(1);
   return last?.awaiting ? { id: last.id } : null;
+}
+
+/**
+ * Fork: that sandbox holds the only copy of a turn, so it is tried once more before the task goes on without it. Its marker, the
+ * stop it still owes and an earlier stop's receipt are taken back in one write, which makes it an ordinary sandbox of the task: a
+ * wake that fails marks it again. Never while a cleanup works on it, nor one that is destroyed or has a replacement.
+ */
+export async function takeBackSandboxAwaitingReplacement(db: Db, lease: EnvironmentLease): Promise<EnvironmentLease | null> {
+  const [back] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+    status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
+    metadata: sql`(${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text - ${SANDBOX_STOP_AND_RETAIN_KEY}::text
+      - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
+      - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
+      - 'pendingCleanupRetryCapWarned')`,
+  }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
+    reusableSandboxRetiredSql(), sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'replacementLeaseId' is null`,
+    sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+    sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'destroyed'`,
+    sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup'])`,
+    sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`)).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+  return back ? { ...lease, status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, metadata: back.metadata } : null;
 }
 
 /** Fork: name the new lease on a predecessor that was marked before anybody asked for one. Only an absent name is filled in. */

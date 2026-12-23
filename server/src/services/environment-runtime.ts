@@ -25,6 +25,7 @@ import {
   keepReplacedReusableSandboxLease,
   nameReusableSandboxReplacement,
   sandboxAwaitingReplacement,
+  takeBackSandboxAwaitingReplacement,
   retireReplacedReusableSandboxLease,
   sandboxSeenDestroyed,
   reusableSandboxKeptAfterReplacement,
@@ -2452,20 +2453,25 @@ function createSandboxEnvironmentDriver(
           input.agentId !== null
           ? findReusableSandboxLeaseId({ config: storedConfig, leases: reusableExistingLeases })
           : null;
-        const reusableLease = reusableProviderLeaseId
+        const ownLease = reusableProviderLeaseId
           ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
           : null;
-        // Fork: this run's new sandbox replaces the one it can't wake, or the one an earlier run gave up without getting a new one.
-        const awaiting = canReuseSandboxLease && !reusableLease
+        // Fork: the sandbox an earlier run gave up without getting a new one. With the only copy of a turn in it, it is tried once
+        // more. Otherwise this run's new sandbox is its replacement.
+        const awaiting = canReuseSandboxLease && !ownLease
           ? await sandboxAwaitingReplacement(db, { companyId: input.companyId, environmentId: input.environment.id, agentId: input.agentId!,
               executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId })
           : null;
-        const awaitingLease = awaiting && await environmentsSvc.getLeaseById(awaiting.id);
-        const replacedLease = reusableLease ?? (awaitingLease && reusableSandboxLeaseScopeMatches({
-          lease: awaitingLease, companyId: input.companyId, environmentId: input.environment.id,
+        const lastLease = awaiting && await environmentsSvc.getLeaseById(awaiting.id);
+        const awaitingLease = lastLease && reusableSandboxLeaseScopeMatches({
+          lease: lastLease, companyId: input.companyId, environmentId: input.environment.id,
           executionWorkspaceId: input.executionWorkspaceId, issueId: input.issueId, agentId: input.agentId,
           adapterType: input.adapterType, provider: parsed.config.provider, config: providerConfigForLease, leaseFingerprint,
-        }) ? awaitingLease : null);
+        }) ? lastLease : null;
+        const reusableLease = ownLease ?? (awaitingLease && input.adapterType === "paperclip_runner"
+          && await replacedSandboxUnsaved(db, awaitingLease) && (await filterUnprotectedReusableCandidates([awaitingLease])).length
+          ? await takeBackSandboxAwaitingReplacement(db, awaitingLease) : null);
+        const replacedLease = reusableLease ?? awaitingLease;
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;

@@ -126,12 +126,34 @@ describeEmbeddedPostgres("a sandbox that a wake started for nothing", () => {
       await cleanUp();
       expect.soft(there()).toBe(stays);
       expect.soft(t.running.size, "no sandbox costs money").toBe(0);
-      // The provider makes sandboxes again. A saved conversation goes on in the new one.
+      // The provider makes sandboxes again. A saved conversation goes on in the new one. The only copy of a turn is asked for
+      // once more; it is still "expired", and the cleanup puts it down again.
       await goesOn(t, options.newestSaved);
+      await cleanUp();
       expect(t.running.size, "one sandbox costs money").toBe(1);
       expect.soft(there()).toBe(stays);
     } finally { await t.close(); }
   }, 240_000);
+
+  boxIt.each([["before the cleanup", false, false], ["after the cleanup has stopped it", true, false], ["after it was put away", true, true]] as const)(
+    "is tried once more, and knows the turn that is only in it, when the next message comes %s", async (_when, cleaned, cannotStop) => {
+      const { t, lease, box, cleanUp } = await wokenForNothing({ newestSaved: false, cannotStop, newRefused: true });
+      try {
+        if (cleaned) {
+          await cleanUp();
+          expect(t.running.size).toBe(0);
+        }
+        // Its wake succeeds this time, and its save is still refused.
+        t.provider.resume = undefined;
+        await goesOn(t, true);
+        expect((await t.turns()).at(-1)!.before, "it knows both turns before").toBe(2);
+        expect([...t.boxes.keys()], "in the same sandbox").toEqual([box]);
+        // It is an ordinary sandbox again: the cleanup leaves it alone.
+        await cleanUp(false);
+        expect([...t.running]).toEqual([box]);
+        expect(reusableSandboxRetired(await lease())).toBe(false);
+      } finally { await t.close(); }
+    }, 240_000);
 
   boxIt("goes with its last save to the next message, when that comes before the cleanup", async () => {
     const { t, there, lease, cleanUp } = await wokenForNothing({ newestSaved: true, cannotStop: false, newRefused: true });
