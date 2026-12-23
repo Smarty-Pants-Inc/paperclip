@@ -157,9 +157,13 @@ The writer starts with the ordinary short timer and segment threshold. Only at a
 recoverable output, from a batch started at rest, can it hold that write. If nothing joins it before it finishes, the next
 idle start uses the ordinary rules again. Otherwise the segment boundaries have shifted: a cut at 1 MiB can now leave
 two partial segments where one would do. Keep subsequent bursts together and let the journal split the bytes. At 256 KiB
-or more, count the quiet interval from the later of the last record and upload completion. Start writing at 4 MiB
-rather than waiting for the writer to fill up. At 32 MiB pending across writers, release delayed batches and use the
-ordinary clock. This leaves half the process allowance for new output while uploads finish. The oldest deadline still applies.
+or more, count the quiet interval from the later of the last record and upload completion. Start writing at 2 MiB.
+If the next record would take a waiting batch over that threshold, write the batch first to avoid an extra segment.
+During an upload, arrivals do not queue more size-triggered writes. When it finishes, check the waiting bytes again
+and write immediately if they reach the threshold. This is a trigger, not a batch size limit.
+At 32 MiB pending across writers, release delayed batches and use the ordinary clock. A busy writer remembers that
+release until it can write, even if the total falls again. This leaves half the process allowance for new output
+while uploads finish. The oldest deadline still applies.
 After a gap, a new diagnostic or a burst that cannot have a full short interval before the deadline can release the old batch first.
 
 **Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them, that both
@@ -172,7 +176,7 @@ Defaults and fixed safeguards:
 | Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
 | Dirty batch deadline of an unwatched run (fork) | As above, or `PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS`, 1 to 30 seconds |
 | Segment target | 1 MiB |
-| Background burst threshold (fork) | 256 KiB for quiet detection, 4 MiB write trigger, 32 MiB process pressure trigger |
+| Background burst threshold (fork) | 256 KiB for quiet detection, 2 MiB write trigger, 32 MiB process pressure trigger |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
 | Additional waiting admission | 8 MiB / 32 calls per process |

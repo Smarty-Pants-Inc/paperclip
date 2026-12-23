@@ -12,10 +12,10 @@ import { notFound } from "../errors.js";
 const MAX_SEGMENT_BYTES = 1024 * 1024;
 // A short timer may be skipped only for a small batch of committed rows.
 const MAX_WAITING_BYTES = 256 * 1024;
-// Leave half the writer and process allowances for input arriving during uploads.
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
 const MAX_PROCESS_BYTES = 64 * MAX_SEGMENT_BYTES;
-const BACKGROUND_CUT_BYTES = 4 * MAX_SEGMENT_BYTES;
+// Leave room for input arriving during uploads. A journal append shares one deadline across all its segments.
+const BACKGROUND_CUT_BYTES = 2 * MAX_SEGMENT_BYTES;
 const BACKGROUND_HIGH_WATER = MAX_PROCESS_BYTES / 2;
 const MAX_READ_BYTES = 4 * MAX_SEGMENT_BYTES;
 const ALIGN_WINDOW_BYTES = 32_000;
@@ -69,6 +69,8 @@ interface WriterState {
   lastActivity?: number;
   /** At least one admission in the batch needs the short clock. */
   shortPending: boolean;
+  /** Release the waiting batch after the active upload, even if process pressure has since subsided. */
+  releasePending?: boolean;
   background?: RunLogBeginInput["background"];
   stopWatching?: () => void;
   flushing?: Promise<void>;
@@ -124,6 +126,15 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   function schedule(state: WriterState) {
     if (state.closed || state.failure || state.flushing || !state.pending.length)
       return;
+    // pendingBytes includes the active upload. Only measure a postponed batch here, once the
+    // upload has finished, or every arrival above the cut queues another flush behind it.
+    if (state.coalescing) {
+      const cut = unwatched(state) ? BACKGROUND_CUT_BYTES : segmentBytes;
+      if (state.releasePending || state.pendingBytes - state.publishingSpanBytes >= cut) {
+        void flush(state).catch(() => undefined);
+        return;
+      }
+    }
     const now = Date.now();
     const delayed = state.coalescing && mayWait(state);
     const deadline = (state.waitingSince ?? now) + (backgroundFlushMs ?? flushMs);
@@ -197,6 +208,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     const batch = state.pending.splice(0);
     state.waitingSince = undefined;
     state.shortPending = false;
+    state.releasePending = false;
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
     const offset = state.writer.head.end;
     state.flushing = (async () => {
@@ -329,7 +341,12 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       if (state.coalescing && state.pending.length && !state.flushing && mayWait(state)) {
         const freshBurst = now - state.lastActivity! >= flushMs;
         const nearDeadline = now + flushMs > state.waitingSince! + backgroundFlushMs!;
-        if (state.startedIdle && freshBurst && (!rowBacked || nearDeadline)) void flush(state).catch(() => undefined);
+        // Don't start a third segment for the crossing record: its extra PUTs can
+        // consume the append deadline on a slow store. It starts the next batch instead.
+        const crossesCut = state.pendingBytes - state.publishingSpanBytes + bytes.length > BACKGROUND_CUT_BYTES;
+        if (crossesCut || (state.startedIdle && freshBurst && (!rowBacked || nearDeadline))) {
+          void flush(state).catch(() => undefined);
+        }
       }
       state.pendingBytes += bytes.length;
       totalPendingBytes += bytes.length;
@@ -358,17 +375,16 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         }),
       ).finally(finishIdle);
       // Before a short tick is skipped, use exactly the same cuts as the regular writer, uploads included.
-      // After that, crossing a segment can split a single burst into two writes, each with a partial segment.
-      // Keep the burst together, but start writing well before the hard admission limit.
-      const cut = state.coalescing && unwatched(state) ? BACKGROUND_CUT_BYTES : segmentBytes;
-      if (state.pendingBytes - state.publishingSpanBytes >= cut) void flush(state).catch(() => undefined);
+      if (!state.coalescing && state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
       else schedule(state);
       // Release already postponed writes on the crossing, not just the writer that
       // crossed it. Fresh batches keep their ordinary short tick under pressure.
       if (backgroundFlushMs !== undefined && totalPendingBytes >= BACKGROUND_HIGH_WATER &&
           totalPendingBytes - bytes.length < BACKGROUND_HIGH_WATER) {
         for (const writer of writers.values()) {
-          if (writer.coalescing && writer.pending.length) void flush(writer).catch(() => undefined);
+          if (!writer.coalescing || !writer.pending.length) continue;
+          writer.releasePending = true;
+          schedule(writer);
         }
       }
       return { committed, waits };
