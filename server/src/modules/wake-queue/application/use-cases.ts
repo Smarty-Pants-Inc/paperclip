@@ -381,9 +381,12 @@ async function runReleaseDrain(
 
     // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
     // it saved for the next pass: neither promoted nor cancelled.
-    if (await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
+    const refusal = await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
       agentId: workingCandidate.agentId, wakeId: workingCandidate.id, payload: workingCandidate.payload,
-      activePauseHold: pauseHold.activePauseHold })) {
+      activePauseHold: pauseHold.activePauseHold });
+    // Later messages must not jump a conversation waiting for its owner.
+    if (refusal === "saved_session_unverified") return { outcome: { kind: "released" }, postCommitEffects };
+    if (refusal) {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }

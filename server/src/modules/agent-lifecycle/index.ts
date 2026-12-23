@@ -4,7 +4,6 @@ import { hireApprovalService as approvalRecords, type HireDecisionTarget } from 
 import { agents, companies } from "@paperclipai/db";
 import { and, asc, desc, eq, gt, inArray, lte, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import type { ApprovalResolutionHooks } from "../../lib/approval-records.js";
 import type { LifecycleEffects } from "./adapters/effects.js";
 export type { LifecycleEffects } from "./adapters/effects.js";
 import { updateAgentConfiguration } from "./adapters/configuration.js";
@@ -113,9 +112,8 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
     if (result) scheduleAgentLifecycle(db, id);
     return result ? records.getById(id) : null;
   }
-  async function decideHire(target: HireDecisionTarget, decision: "approved" | "rejected", userId: string, note?: string | null, hooks?: ApprovalResolutionHooks) {
-    // Fork: delegated approval decisions pass transaction hooks through hire decisions.
-    const result = await approvalRecords(db, effects).decide(target, decision, userId, note, hooks);
+  async function decideHire(target: HireDecisionTarget, decision: "approved" | "rejected", userId: string, note?: string | null) {
+    const result = await approvalRecords(db, effects).decide(target, decision, userId, note);
     if (result?.hireApprovedAgentId) scheduleAgentLifecycle(db, result.hireApprovedAgentId);
     return result;
   }
@@ -132,8 +130,8 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       scheduleAgentLifecycle(db, agent.id);
       return agent;
     },
-    approveHire: (target: HireDecisionTarget, userId = "board", note?: string | null, hooks?: ApprovalResolutionHooks) => decideHire(target, "approved", userId, note, hooks),
-    rejectHire: (target: HireDecisionTarget, userId = "board", note?: string | null, hooks?: ApprovalResolutionHooks) => decideHire(target, "rejected", userId, note, hooks),
+    approveHire: (target: HireDecisionTarget, userId = "board", note?: string | null) => decideHire(target, "approved", userId, note),
+    rejectHire: (target: HireDecisionTarget, userId = "board", note?: string | null) => decideHire(target, "rejected", userId, note),
     async updateConfiguration(id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
       const existing = await records.getById(id);
       if (!existing) return null;

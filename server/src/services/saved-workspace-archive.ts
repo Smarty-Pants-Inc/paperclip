@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
-import type { Readable } from "node:stream";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createInflateRaw } from "node:zlib";
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
-import { getWorkspaceSnapshot, openWorkspaceSnapshotRanges } from "./remote-workspace-snapshot-storage.js";
+import { COMPRESSED_ARCHIVE_ROW_BYTES, COMPRESSED_ARCHIVE_TOTAL_BYTES, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, expandedWorkspaceArchiveBytes,
+  WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_HEAD_BYTES, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+import { getWorkspaceSnapshot, openWorkspaceSnapshotRanges, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
-const ARCHIVE_MAGIC = Buffer.from("PCWS1\n");
-const ARCHIVE_SCHEMA = "paperclip.remote-workspace-archive.v1";
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_INDEX_ENTRIES = 500_000;
 const INDEX_ENTRY_BYTES = 256;
@@ -50,6 +52,8 @@ async function withIndexBuildSlot<T>(work: () => Promise<T>, signal?: AbortSigna
 
 export type SavedArchiveEntry = {
   path: string; name: string; type: "directory" | "file" | "symlink"; size: number; sha256: string | null; offset: number;
+  /** The length of a compressed file in the archive. Absent when the file is stored as it is. */
+  deflatedSize?: number;
 };
 
 export interface SavedWorkspaceArchive {
@@ -59,6 +63,7 @@ export interface SavedWorkspaceArchive {
   entry(relativePath: string): SavedArchiveEntry | undefined;
   children(relativePath: string): readonly SavedArchiveEntry[];
   cachedIndexBytes(): number;
+  /** The file's own bytes, expanded. The caller checks them against `sha256` before it shows them. */
   read(entry: SavedArchiveEntry, start: number, length: number, signal?: AbortSignal): Promise<Readable>;
   close(): void;
 }
@@ -75,13 +80,16 @@ const unsafePath = (relative: unknown) => typeof relative !== "string" || !relat
   || relative.startsWith("/") || /[\\\u0000-\u001f\u007f]/u.test(relative)
   || relative.split("/").some(part => !part || part === "." || part === "..");
 
-function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: number): ArchiveIndex {
+async function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: number,
+  readTable: ((files: number) => Promise<Buffer>) | null): Promise<ArchiveIndex> {
   let manifest: { schema?: unknown; entries?: unknown };
   try { manifest = JSON.parse(manifestBytes.toString("utf8")); } catch { invalid("manifest_mismatch"); }
-  if (manifest.schema !== ARCHIVE_SCHEMA || !Array.isArray(manifest.entries)) invalid("manifest_mismatch");
+  if (manifest.schema !== WORKSPACE_ARCHIVE_FORMAT || !Array.isArray(manifest.entries)) invalid("manifest_mismatch");
   if (manifest.entries.length > maxEntries) invalid("entry_limit");
   const entries = new Map<string, SavedArchiveEntry>(), children = new Map<string, SavedArchiveEntry[]>([["", []]]);
-  let offset = ARCHIVE_MAGIC.length + 4 + manifestBytes.length;
+  const table = await readTable?.((manifest.entries as Array<{ type?: unknown } | null>).filter(entry => entry?.type === "file").length);
+  let offset = WORKSPACE_ARCHIVE_HEAD_BYTES + manifestBytes.length + (table?.length ?? 0), row = COMPRESSED_ARCHIVE_TOTAL_BYTES;
+  let expanded = 0n;
   for (const raw of manifest.entries as Array<Record<string, unknown>>) {
     const relative = raw?.path;
     if (unsafePath(relative) || entries.has(relative as string)) invalid("invalid_entry");
@@ -94,7 +102,14 @@ function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: num
       }
       entry = { path: entryPath, name: entryPath.slice(parent ? parent.length + 1 : 0), type: "file", size: raw.size as number,
         sha256: raw.sha256 as string, offset };
-      offset += entry.size;
+      if (table) {
+        const stored = table.readUIntBE(row + 1, COMPRESSED_ARCHIVE_ROW_BYTES - 1);
+        if (table[row] === 1 && stored && entry.size) entry.deflatedSize = stored;
+        else if (table[row] !== 0 || stored !== entry.size) invalid("invalid_file");
+        row += COMPRESSED_ARCHIVE_ROW_BYTES;
+        expanded += BigInt(entry.size);
+      }
+      offset += entry.deflatedSize ?? entry.size;
     } else if (raw.type === "directory" || raw.type === "symlink") {
       entry = { path: entryPath, name: entryPath.slice(parent ? parent.length + 1 : 0), type: raw.type, size: 0, sha256: null, offset: 0 };
       if (raw.type === "directory") children.set(entryPath, []);
@@ -102,7 +117,7 @@ function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: num
     entries.set(entryPath, entry);
     children.get(parent)!.push(entry);
   }
-  if (!Number.isSafeInteger(offset) || offset !== archiveBytes) invalid("size_mismatch");
+  if (!Number.isSafeInteger(offset) || offset !== archiveBytes || table && table.readBigUInt64BE(0) !== expanded) invalid("size_mismatch");
   for (const list of children.values()) list.sort((a, b) => a.name.localeCompare(b.name));
   return { entries, children, charge: manifestBytes.length + entries.size * INDEX_ENTRY_BYTES };
 }
@@ -119,6 +134,42 @@ async function readAll(stream: Readable, limit: number): Promise<Buffer> {
     }
   } finally { stream.destroy(); }
   return Buffer.concat(chunks);
+}
+
+/** Expands one compressed file, never past its listed size, and yields the asked part of it. */
+async function* expandFile(stored: Readable, entry: SavedArchiveEntry, start: number, length: number) {
+  const inflate = createInflateRaw(), settled = pipeline(stored, inflate).catch(() => undefined);
+  let position = 0;
+  try {
+    for await (const chunk of inflate as AsyncIterable<Buffer>) {
+      if (position + chunk.length > entry.size) invalid("file_size_exceeded");
+      const part = chunk.subarray(Math.max(0, start - position), Math.max(0, start + length - position));
+      position += chunk.length;
+      if (part.length) yield part;
+      if (position >= start + length && start + length < entry.size) return;
+    }
+    if (position !== entry.size || inflate.bytesWritten !== entry.deflatedSize) invalid("file_hash_mismatch");
+  } catch (error) {
+    if (/^Z_/.test(String((error as { code?: unknown } | null)?.code))) invalid("file_hash_mismatch");
+    throw error;
+  } finally { inflate.destroy(); await settled; }
+}
+
+/**
+ * The size that the limits of an extracted save count: exactly the stored size that the same folder has in the
+ * first format, encryption included. So both formats get the same answer at every limit.
+ */
+export async function savedWorkspaceExpandedBytes(storage: StorageService, saved: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<number> {
+  if (saved.format !== COMPRESSED_WORKSPACE_ARCHIVE_FORMAT) return saved.byteSize;
+  const ranges = await openWorkspaceSnapshotRanges({ storage, reference: saved, signal });
+  try {
+    const expanded = saved.byteSize - ranges.plaintextBytes + await expandedWorkspaceArchiveBytes(ranges.plaintextBytes,
+      async (start, length) => readAll(await ranges.read(start, length, signal), length));
+    // The sandbox wrote the total. The rows and a file that grows add far less than an eighth, so a larger object
+    // does not hold what it says: refuse it before it is downloaded into scratch reserved for the smaller size.
+    if (saved.byteSize > expanded + expanded / 8) invalid("size_mismatch");
+    return expanded;
+  } finally { ranges.close(); }
 }
 
 export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageService = getStorageService(), options: {
@@ -160,17 +211,22 @@ export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageServic
           continue;
         }
         const build = withIndexBuildSlot(async () => {
-          const prefixLength = ARCHIVE_MAGIC.length + 4;
+          const prefixLength = WORKSPACE_ARCHIVE_HEAD_BYTES;
           if (ranges.plaintextBytes < prefixLength) invalid("truncated");
           const prefix = await readAll(await ranges.read(0, prefixLength, input.signal), prefixLength);
-          if (!prefix.subarray(0, ARCHIVE_MAGIC.length).equals(ARCHIVE_MAGIC)) invalid("invalid_header");
-          const manifestSize = prefix.readUInt32BE(ARCHIVE_MAGIC.length);
+          const format = workspaceArchiveFormat(prefix);
+          if (!format) invalid("invalid_header");
+          const manifestSize = prefix.readUInt32BE(prefixLength - 4);
           if (manifestSize > MAX_MANIFEST_BYTES || prefixLength + manifestSize > ranges.plaintextBytes) invalid("manifest_too_large");
           const manifest = await readAll(await ranges.read(prefixLength, manifestSize, input.signal), manifestSize);
           if (manifest.length !== manifestSize || createHash("sha256").update(manifest).digest("hex") !== saved.manifestDigest) {
             invalid("manifest_mismatch");
           }
-          return buildIndex(manifest, ranges.plaintextBytes, maxEntries);
+          return buildIndex(manifest, ranges.plaintextBytes, maxEntries, format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT ? async files => {
+            const start = prefixLength + manifestSize, length = COMPRESSED_ARCHIVE_TOTAL_BYTES + COMPRESSED_ARCHIVE_ROW_BYTES * files;
+            if (start + length > ranges.plaintextBytes) invalid("size_mismatch");
+            return readAll(await ranges.read(start, length, input.signal), length);
+          } : null);
         }, input.signal);
         building.set(key, build);
         try { index = await build; remember(key, index); }
@@ -185,9 +241,10 @@ export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageServic
         entry: relativePath => built.entries.get(relativePath),
         children: relativePath => built.children.get(relativePath) ?? [],
         cachedIndexBytes: () => cachedBytes,
-        read: (entry, start, length, signal) => {
+        read: async (entry, start, length, signal) => {
           if (entry.type !== "file" || start < 0 || length < 0 || start + length > entry.size) invalid("range_invalid");
-          return ranges.read(entry.offset + start, length, signal);
+          if (entry.deflatedSize === undefined) return ranges.read(entry.offset + start, length, signal);
+          return Readable.from(expandFile(await ranges.read(entry.offset, entry.deflatedSize, signal), entry, start, length), { objectMode: false });
         },
         close: () => ranges.close(),
       };

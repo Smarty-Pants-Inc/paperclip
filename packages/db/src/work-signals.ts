@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { workSignalDebug } from "./work-signal-debug.js";
 
@@ -6,7 +7,10 @@ import { workSignalDebug } from "./work-signal-debug.js";
 // commit-bound PostgreSQL notifications during controller replacement. No SQL
 // triggers, tables, timers, or query replay. Only registered work fetches an XID.
 type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => void;
-type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>; xid?: Promise<string>; uncertain: boolean };
+type Transaction = {
+  topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>;
+  xid?: Promise<string>; statementPid?: number; uncertain: boolean;
+};
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
   reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean;
   notificationDefaults?: NotificationDefaults };
@@ -84,6 +88,18 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
     publishDatabaseWorkSettled(connection, topic, hint);
     return;
   }
+  registerIntent(context.scope, state, topic, hint);
+  if (!state.xid) {
+    state.xid = (connection as Connection).execute(sql`select pg_current_xact_id()::text as xid`)
+      .then((rows: { xid: string }[]) => rows[0]!.xid);
+  }
+  // Keep a failed acquisition distinguishable from an uncertain queue write.
+  try { await state.xid; }
+  catch (error) { state.xid = undefined; throw error; }
+  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
+}
+
+function registerIntent(scope: Scope, state: Transaction, topic: string, hint?: string) {
   state.topics.add(topic);
   // Broad invalidation dominates scoped hints, regardless of their order or
   // nested savepoint. Settlement and uncertain-outcome reconciliation use the
@@ -96,16 +112,62 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
     if (!hints) state.hints.set(topic, hints = new Set());
     hints.add(hint);
   }
-  context.scope.transactions.add(state);
-  publish(context.scope, topic, "intent", state.hints.get(topic));
-  if (!state.xid) {
-    state.xid = (connection as Connection).execute(sql`select pg_current_xact_id()::text as xid`)
-      .then((rows: { xid: string }[]) => rows[0]!.xid);
+  scope.transactions.add(state);
+  publish(scope, topic, "intent", state.hints.get(topic));
+}
+
+/** For hints about existing work, not queue inserts. The caller must include the
+ * payloads in the guarded write itself. Return the driver's pending query
+ * directly, without an async wrapper or a prepared retry. Bind backendPid
+ * as text and require a matching pg_backend_pid() before writing. A pooler
+ * may give the driver a synthetic PID; that must take the XID path instead. */
+export async function withDatabaseWorkStatement<T extends postgres.Row[]>(
+  owner: object, hints: readonly (readonly [string, string])[],
+  execute: (payloads: string[], backendPid: { toString(): string }) => postgres.PendingQuery<T>,
+): Promise<postgres.RowList<T>> {
+  const context = contexts.get(owner);
+  if (!context) return execute([], { toString: () => "0" });
+  if (context.transaction) throw new Error("Expected an autocommit work statement");
+  const { scope } = context;
+  const state: Transaction = { topics: new Set(), hints: new Map(), unscoped: new Set(), uncertain: false };
+  const pending = new Map<string, PendingNotification>();
+  try {
+    for (const [topic, hint] of hints) {
+      if (!scope.commitBoundProducer) registerIntent(scope, state, topic, hint);
+      if (notifies(scope, topic)) notifyAtCommit({ scope, pending }, topic, hint);
+    }
+    // In postgres.js 3.4.9 Connection.execute sets Query.state before Bind
+    // serializes text parameters. Capture just that PID, never the query or
+    // the rest of the connection state. Missing identity fails closed in SQL.
+    let query: postgres.PendingQuery<T>;
+    const pidOfQuery = () => {
+      const pid = (query as { state?: { pid: number } | null })?.state?.pid;
+      return pid && Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff ? pid : undefined;
+    };
+    let boundPid: number | undefined;
+    query = execute(notificationPayloads(scope, pending), {
+      toString() {
+        boundPid ??= pidOfQuery();
+        return String(boundPid ?? 0);
+      },
+    });
+    try {
+      return await query;
+    } catch (error) {
+      // A server error aborts the statement. Losing the socket does not.
+      const pid = boundPid ?? pidOfQuery();
+      if (pid && !(error instanceof postgres.PostgresError)) {
+        state.statementPid = pid;
+        state.uncertain = true;
+      }
+      throw error;
+    }
+  } finally {
+    // As with an explicit transaction, wake now so consumers reconcile.
+    // Pending remains true across that wake until the final invalidation.
+    if (!state.uncertain) scope.transactions.delete(state);
+    for (const [topic, hint] of hints) publish(scope, topic, "settled", new Set([hint]));
   }
-  // Keep a failed acquisition distinguishable from an uncertain queue write.
-  try { await state.xid; }
-  catch (error) { state.xid = undefined; throw error; }
-  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
 }
 
 export function useCommitBoundDatabaseWorkSignals(owner: object): void {
@@ -168,11 +230,15 @@ function mergeNotification(scope: Scope, pending: Map<string, PendingNotificatio
   else for (const hint of notification.hints) existing.hints.add(hint);
 }
 
-async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>): Promise<void> {
-  if (pending.size === 0) return;
-  const payloads = [...pending].flatMap(([topic, { hints, unscoped, batch }]) =>
+function notificationPayloads(scope: Scope, pending: Map<string, PendingNotification>) {
+  return [...pending].flatMap(([topic, { hints, unscoped, batch }]) =>
     unscoped || hints.size === 0 ? [notification(scope, topic)]
       : batch ? batch.chunks.map(chunk => hintedNotification(scope, topic, chunk)) : hintedNotifications(scope, topic, hints));
+}
+
+async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>): Promise<void> {
+  if (pending.size === 0) return;
+  const payloads = notificationPayloads(scope, pending);
   await connection.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
     from jsonb_array_elements_text(${JSON.stringify(payloads)}::jsonb) as notification(payload)`);
 }
@@ -273,6 +339,21 @@ export async function batchDatabaseWorkOnCommit(connection: object, topic: strin
   if (!context.transaction) throw new Error("Database work must be registered inside a transaction");
   appendBatch(context.scope, topic, pendingNotification(context, topic), items);
 }
+// Fork: a batch whose publisher writes nothing else goes out as one autocommit statement, not BEGIN, pg_notify, COMMIT.
+// One statement is one implicit transaction, so every notification it sends (a batch can split into several)
+// commits together, in the same order, from the same payload code as batchDatabaseWorkOnCommit. Inside a transaction
+// it still waits for that transaction's commit.
+export async function publishDatabaseWorkBatch(connection: object, topic: string, items: readonly string[]): Promise<void> {
+  const context = contexts.get(connection);
+  if (!context?.scope.receiver || items.length === 0 || context.scope.topics?.get(topic)?.payload !== "batch") return;
+  if (context.transaction) {
+    appendBatch(context.scope, topic, pendingNotification(context, topic), items);
+    return;
+  }
+  const pending = new Map<string, PendingNotification>();
+  appendBatch(context.scope, topic, pendingNotification({ scope: context.scope, pending }, topic), items);
+  await flushNotifications(connection as Connection, context.scope, pending);
+}
 /**
  * A commit-bound hint to other server processes, sent on the transaction's own connection. Unlike
  * signalDatabaseWork it registers no local intent, so a failed transaction leaves nothing to reconcile
@@ -366,16 +447,31 @@ export async function reconcileDatabaseWork(owner: object, topic: string): Promi
   const scope = contexts.get(owner)?.scope;
   if (!scope) return;
   for (const state of [...scope.transactions]) {
-    if (!state.uncertain || !state.topics.has(topic) || !state.xid) continue;
-    const xid = await state.xid;
-    const rows = await scope.root.execute(sql`select pg_xact_status(${xid}::xid8) as status`);
-    if (rows[0]?.status === "in progress") continue;
-    if (!rows.length || ![null, "committed", "aborted"].includes(rows[0].status)) {
-      throw new Error("Unexpected database transaction status");
+    if (!state.uncertain || !state.topics.has(topic)) continue;
+    let status: string | null;
+    if (state.statementPid !== undefined) {
+      // A direct PostgreSQL backend can commit after its client has gone.
+      // Wait for exit, not an idle sample: a queued write may not yet have
+      // reached the lock. PID reuse can only delay this check.
+      const [row] = await scope.root.execute(sql`select exists (
+        select from pg_catalog.pg_stat_activity where pid = ${state.statementPid}::int
+      ) as present`);
+      if (row?.present !== false) continue;
+      status = "backend exited";
+    } else {
+      if (!state.xid) continue;
+      const xid = await state.xid;
+      const rows = await scope.root.execute(sql`select pg_xact_status(${xid}::xid8) as status`);
+      if (rows[0]?.status === "in progress") continue;
+      if (!rows.length || ![null, "committed", "aborted"].includes(rows[0].status)) {
+        throw new Error("Unexpected database transaction status");
+      }
+      status = rows[0].status;
     }
-    scope.transactions.delete(state);
+    // Several topics can race to reconcile the same write.
+    if (!scope.transactions.delete(state)) continue;
     for (const affected of state.topics) {
-      if (workSignalDebug.enabled) workSignalDebug.event(affected, "uncertain_settled", { status: rows[0]?.status ?? null });
+      if (workSignalDebug.enabled) workSignalDebug.event(affected, "uncertain_settled", { status });
       publish(scope, affected, "settled", state.hints.get(affected));
     }
   }

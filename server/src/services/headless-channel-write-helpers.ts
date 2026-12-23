@@ -21,6 +21,7 @@ import {
   type CreateChannelInput,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
   logActivity,
@@ -458,6 +459,16 @@ export async function ensureChannel(
 
   if (existingChannel && !opts.allowUpdateExisting) {
     return existingChannel;
+  }
+
+  if (input.visibility === "private" && newPrivateRootsDisabled()) {
+    // The channel or its ancestor may have opened since the path check. Hold the privacy we rely on until commit.
+    const paths = collectChannelAndAncestorPaths([normalizedPath]);
+    const [standing] = await dbOrTx.select({ id: channels.id }).from(channels)
+      .where(and(eq(channels.companyId, companyId), inArray(channels.path, paths),
+        isNull(channels.archivedAt), eq(channels.visibility, "private")))
+      .orderBy(channels.path).limit(1).for("no key update");
+    if (!standing) assertNewPrivateRootAllowed("channel");
   }
 
   let existing = existingChannel;

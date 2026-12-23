@@ -1,5 +1,6 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { endPrimaryAgentLinksFor, onPrimaryAgentLinkMembershipChanged } from "./primary-agent-links.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -8,6 +9,7 @@ import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notificat
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { retireConnectionIntentGrants } from "./tool-access/connection-intent-policies.js"; // Fork: member departure revokes personal grants.
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -29,8 +31,6 @@ import {
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
-import { APPROVALS_DECIDE_PERMISSION } from "./approvals-decide-grant.js";
-// Fork: approvals:decide is a person's own delegation to their current main agent; generic grant setters never write it.
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -296,6 +296,7 @@ export function accessService(db: Db) {
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
         .orderBy(companySecrets.id).for("update", { noWait: true });
     }
+    await retireConnectionIntentGrants(tx, companyId, grantIds); // Fork: identify affected agents before removing delegations.
     await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const removedDelegations = grantIds.length === 0 ? [] : await tx
       .delete(connectionGrantDelegations)
@@ -643,6 +644,9 @@ export function accessService(db: Db) {
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
       });
+      if (existing.principalType === "user" && existing.status !== nextStatus) {
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
+      }
       const updated = await tx
         .update(companyMemberships)
         .set({
@@ -849,6 +853,8 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      // The person's primary agent links in this company end with the membership; a later return never restores them.
+      await endPrimaryAgentLinksFor(tx as unknown as Db, companyId, existing.principalId, "membership_ended");
 
       return {
         member: archived,
@@ -964,6 +970,9 @@ export function accessService(db: Db) {
           .update(companyMemberships)
           .set({ status: "archived", updatedAt: now })
           .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)));
+        for (const membership of toArchive) {
+          await endPrimaryAgentLinksFor(tx as unknown as Db, membership.companyId, userId, "membership_ended");
+        }
         await tx
           .delete(principalPermissionGrants)
           .where(
@@ -991,6 +1000,8 @@ export function accessService(db: Db) {
                 updatedAt: new Date(),
               })
               .where(eq(companyMemberships.id, existingMembership.id));
+            // Restored access advances the person's link history, as every membership change does; an end stays.
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
           }
           continue;
         }
@@ -1033,6 +1044,9 @@ export function accessService(db: Db) {
             await notifyChatCompanyAuthorityChange(tx, { companyId });
           }
           await dropInboxReadOnReactivation(tx as unknown as Db, { companyId, principalType, principalId, previousStatus: existing.status, nextStatus: status });
+          if (principalType === "user" && existing.status !== status) {
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, principalId, status);
+          }
           const updated = await tx
             .update(companyMemberships)
             .set({ status, membershipRole, updatedAt: new Date() })
@@ -1071,12 +1085,9 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
-    // Fork: approvals:decide is personal, so invitation, plugin and generic grant writers never carry it.
-    const keptGrants = grants.filter((grant) =>
-      grant.permissionKey !== APPROVALS_DECIDE_PERMISSION);
-    await assertInboxReadGrantScopes(db, companyId, keptGrants);
+    await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
-      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, keptGrants);
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1086,9 +1097,9 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.principalId, principalId),
           ),
         );
-      if (keptGrants.length === 0) return;
+      if (grants.length === 0) return;
       await tx.insert(principalPermissionGrants).values(
-        keptGrants.map((grant) => ({
+        grants.map((grant) => ({
           companyId,
           principalType,
           principalId,
@@ -1297,6 +1308,9 @@ export function accessService(db: Db) {
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
       });
+      if (existing.principalType === "user" && existing.status !== nextStatus) {
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
+      }
       return tx
         .update(companyMemberships)
         .set({
