@@ -461,6 +461,7 @@ export function AgentDetail() {
   const [runsDirty, setRunsDirty] = useState(false);
   const configDirty = formDirty || runsDirty;
   const [savedRuns, setSavedRuns] = useState<SavedRuns | null>(null);
+  const [readableConfigOf, setReadableConfigOf] = useState<string | null>(null);
   const [configSaving, setConfigSaving] = useState(false);
   const [configSaveVersion, setConfigSaveVersion] = useState(0);
   const onConfigSaved = useCallback(() => setConfigSaveVersion(value => value + 1), []);
@@ -1462,13 +1463,14 @@ export function AgentDetail() {
         <AgentRevisionsTab agent={agent} companyId={resolvedCompanyId ?? undefined} />
       )}
 
-      {/* Fork: the link of a run that waits for its agent opens this view, so the limit comes first. */}
-      {activeView === "advanced" && <RunsAtOncePanel key={agent.id} agent={agent} mayGuarantee={canUseProviderTrace}
+      {/* Fork: the link of a run that waits for its agent opens this view, so the limit comes first.
+          Who may not read the configuration below may not change the limit either, so the panel comes with it. */}
+      {activeView === "advanced" && readableConfigOf === agent.id && <RunsAtOncePanel key={agent.id} agent={agent} mayGuarantee={canUseProviderTrace}
         busy={configSaving} onDirtyChange={setRunsDirty} onSaved={setSavedRuns} />}
 
       {activeView === "advanced" && (
         <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading configuration…</p>}>
-          <AgentAdvancedTab key={agent.id} agent={agent} onDirtyChange={setConfigDirty} onSavingChange={setConfigSaving} savedRuns={savedRuns}
+          <AgentAdvancedTab key={agent.id} agent={agent} onDirtyChange={setConfigDirty} onSavingChange={setConfigSaving} savedRuns={savedRuns} onLoaded={setReadableConfigOf}
             onSaved={updated => {
               const record = { ...agent, ...updated };
               const nextRef = agentPageRef(record);

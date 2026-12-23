@@ -35,6 +35,8 @@ export interface AgentAdvancedTabProps {
   onSavingChange?: (saving: boolean) => void;
   /** Fork: what the panel "Runs at once" above this text saved last, null before its first save; undefined without a panel. */
   savedRuns?: SavedRuns | null;
+  /** Fork: the configuration could be read, so this person may see and change it. */
+  onLoaded?: (agentId: string) => void;
 }
 
 export function AgentAdvancedTab(props: AgentAdvancedTabProps) {
@@ -47,6 +49,8 @@ export function AgentAdvancedTab(props: AgentAdvancedTabProps) {
   useEffect(() => {
     if (!initial && query.data && !query.isFetching) setInitial(query.data);
   }, [initial, query.data, query.isFetching]);
+  const { agent: { id: agentId }, onLoaded } = props;
+  useEffect(() => { if (initial) onLoaded?.(agentId); }, [initial, agentId, onLoaded]);
   if (!initial) {
     if (query.error) return <div role="alert" className="space-y-3 text-sm">
       <p>{describeError(query.error).body}</p>

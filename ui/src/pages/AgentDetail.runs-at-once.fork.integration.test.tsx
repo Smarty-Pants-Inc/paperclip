@@ -27,7 +27,7 @@ Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList;
 let root: Root | undefined;
 afterEach(() => { flushSync(() => root?.unmount()); vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = ""; });
 
-function open(access: { source: string; isInstanceAdmin: boolean }) {
+function open(access: { source: string; isInstanceAdmin: boolean }, viewer = false) {
   const agent = { id: agentId, companyId, name: "Mail", urlKey: "mail", role: "engineer", title: null, icon: null, status: "idle", reportsTo: null, capabilities: null,
     adapterType: "codex_local", adapterConfig: { model: "gpt-5" }, runtimeConfig: { heartbeat: { enabled: false, maxConcurrentRuns: 5, reservedRuns: 2 } }, defaultEnvironmentId: null,
     budgetMonthlyCents: 0, spentMonthlyCents: 0, pauseReason: null, pausedAt: null, permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
@@ -48,6 +48,7 @@ function open(access: { source: string; isInstanceAdmin: boolean }) {
     }
     if (path.endsWith("/agents/mail-copy")) return Response.json({ ...agent, ...created.at(-1), id: "00000000-0000-4000-8000-0000000000a2", urlKey: "mail-copy" });
     if (/\/agents\/(mail|[0-9a-f-]{36})$/.test(path)) return Response.json(agent);
+    if (viewer && path.endsWith("/configuration")) return Response.json({ error: "Missing permission: agents:create" }, { status: 403 });
     if (path.endsWith("/configuration")) return Response.json({ ...agent, configurationRevision: `r${revision}` });
     if (path.endsWith("/instructions-bundle")) return Response.json({ mode: "managed", rootPath: "/a", managedRootPath: "/a", entryFile: "AGENTS.md", editable: true, warnings: [], files: [] });
     if (path.endsWith("/skills")) return Response.json({ adapterType: "codex_local", supported: true, mode: "ephemeral", desiredSkills: [], entries: [], warnings: [] });
@@ -191,4 +192,11 @@ it("duplicates the agent with its other settings, but without its guaranteed run
   await vi.waitFor(() => expect(f.created).toHaveLength(1), 10_000);
   expect(f.created[0]!.runtimeConfig).toEqual({ heartbeat: { enabled: false, maxConcurrentRuns: 5 } });
   expect(heartbeat(f.agent)).toEqual({ enabled: false, maxConcurrentRuns: 5, reservedRuns: 2 });
+}, 40_000);
+
+it("shows no panel to a viewer, who may not read the configuration below it either", async () => {
+  const f = open({ source: "session", isInstanceAdmin: false }, true);
+  await vi.waitFor(() => expect(f.container.querySelector('[role="alert"]')?.textContent).toContain("Missing permission: agents:create"), 10_000);
+  expect(f.container.querySelector('[aria-label="Runs at once"]')).toBeNull();
+  expect(f.field("Maximum")).toBeNull();
 }, 40_000);
