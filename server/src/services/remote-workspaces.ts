@@ -59,7 +59,7 @@ import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/nati
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { retainedWorkspaceEpochs } from "./remote-workspace-epoch-abandonment.js";
 import { assertCompleteFolder, captureRetainedFolder } from "./remote-workspace-folder-recovery.js";
-import { pinFolderCheck, unpinFolderCheck, warnMissingLateFiles, assertPendingFolderCheck, compareRemoteFolder, comparisonMatches, folderBinding, folderCheckSource,
+import { pinFolderCheck, unpinFolderCheck, warnMissingLateFiles, assertPendingFolderCheck, compareRemoteFolder, folderBinding, folderCheckSource,
   pendingFolderCheck, reservationFolderCheck, type FolderCheck, type FolderComparison, type PriorTarget } from "./remote-workspace-folder-check.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
@@ -642,7 +642,6 @@ export async function prepareRemoteWorkspace(input: {
   // A cancelled writer handed over the right to start, not proof that the old disk
   // was pristine. Do this before any restore, checkout, or command on the new root.
   let owed: FolderCheck | null = null;
-  let comparison: FolderComparison | null = null;
   let fallback: "gone" | "unavailable" | undefined;
   try { owed = pendingFolderCheck(input.workspace, initial); }
   catch (error) {
@@ -654,11 +653,9 @@ export async function prepareRemoteWorkspace(input: {
     const source = () => folderCheckSource({ db: input.db, owed: check, sameAllocation, target, lease: input.lease,
       resolvePriorTarget: input.resolvePriorTarget });
     if (sameAllocation) {
-      const local = await source();
-      comparison = local.forceCapture ? null : await compareRemoteFolder(input.workspace, initial, local.target, local.lease);
-      // The live folder is already here. A changing log or unreadable file
-      // must not block a turn that can fix it. Transfer the full-save duty
-      // with the writer below, regardless of the quick check's verdict.
+      // Validate the lease binding only. This live root transfers to the
+      // next writer for a full save regardless of its current contents.
+      await source();
     } else {
       const result = await captureRetainedFolder({ db: input.db, runtime: input.environmentRuntime, workspace: input.workspace,
         storage: input.storage, runId: input.runId, owed: check, assertOwned: input.assertOwned, source });
@@ -912,13 +909,6 @@ export async function prepareRemoteWorkspace(input: {
     if (!sameAllocation && initial.snapshotId !== current.snapshotId) throw new Error("remote_workspace_authority_changed");
     if (!fallback) assertPendingFolderCheck(workspace, current, owed);
     else if (taskId) await warnMissingLateFiles(tx as unknown as Db, workspace.companyId, taskId, workspace.id, owed?.epoch ?? current.epoch);
-    if (comparison) {
-      if (!comparisonMatches(workspace, current, comparison)) throw new Error("remote_workspace_folder_binding_changed");
-      await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
-        action: "workspace.folder_verified", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
-        details: { snapshotId: current.snapshotId, epoch: current.epoch, sourceRunId: owed!.runId,
-          sourceLeaseId: comparison.location.leaseId, acrossStop: comparison.stopped } });
-    }
     // The same run can retry with a different allocation and stale preparation
     // input. Its controller lease alone cannot replace already-published dirty files.
     if (current.dirty && current.location && (current.location.environmentId !== input.lease.environmentId

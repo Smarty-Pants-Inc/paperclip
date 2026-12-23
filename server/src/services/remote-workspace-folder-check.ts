@@ -153,8 +153,8 @@ export async function folderCheckSource(input: {
     eq(environmentLeases.heartbeatRunId, runId)));
   if (input.sameAllocation && !lease && input.lease.companyId === companyId && input.lease.environmentId === location.environmentId
     && input.lease.providerLeaseId === location.providerLeaseId && input.lease.status === "active") {
-    // No historical lease means no quick match. Keep the live root for the final capture.
-    return { lease: input.lease, target: input.target, forceCapture: true };
+    // The active lease still identifies this live root for the final capture.
+    return { lease: input.lease, target: input.target };
   }
   if (lease && (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") {
     const { hasRemoteTerminationReceipt } = await import("./remote-execution-termination.js");

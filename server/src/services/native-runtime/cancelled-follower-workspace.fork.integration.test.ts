@@ -415,19 +415,30 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
       .where(eq(environmentLeases.id, old!.id));
   }
 
-  it.each([false, true])("on the same box ctime catches a restored mtime only without a stop (stopped: %s)", async reboot => {
-    const f = await warmFollowUpStoppedWhileStarting({ beforeHandOff: true, sameSizeOldTime: true });
-    if (reboot) await stopped(f);
+  async function useLiveFolderAndSave(f: FollowUp, contents: string) {
     const { next, prepare } = await anotherBox(f, true);
     const resumed = await prepare();
-    expect(await fs.readFile(path.join(resumed.remoteRoot, "notes.txt"), "utf8")).toBe("step 2\n");
-    const actions = await db.select({ action: activityLog.action }).from(activityLog).where(eq(activityLog.runId, next));
-    // Without a stop ctime distinguishes the edit. A restart hides it from
-    // the quick check, but neither verdict can replace the full final save.
-    expect(actions.some(row => row.action === "workspace.folder_verified")).toBe(reboot);
-    expect(resumed.reference.snapshotId).toBe(f.saved!.snapshotId);
+    expect(resumed.remoteRoot).toBe(f.remoteRoot);
+    expect(await fs.readFile(path.join(resumed.remoteRoot, "notes.txt"), "utf8")).toBe(contents);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, ids.issue))).toHaveLength(0);
     const saved = await saveRemoteWorkspace({ db, storage, workspace: resumed.workspace, runId: next,
       lease: resumed.lease, target: { ...f.oldBox, leaseId: resumed.lease.id }, assertOwned: async () => undefined });
+    const restored = await (await anotherBox(f)).prepare();
+    expect(restored.reference.snapshotId).toBe(saved.snapshotId);
+    expect(await fs.readFile(path.join(restored.remoteRoot, "notes.txt"), "utf8")).toBe(contents);
+    return saved;
+  }
+
+  it.each([false, true])("the cut-off writer's final save sees a restored mtime edit only without a stop (stopped: %s)", async reboot => {
+    const f = await warmFollowUpStoppedWhileStarting({ beforeHandOff: true, sameSizeOldTime: true });
+    if (reboot) await stopped(f);
+    const [source] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.runId));
+    const ended = await saveRemoteWorkspace({ db, storage, workspace: await workspace(f.workspaceId), runId: f.runId,
+      lease: source as EnvironmentLease, target: f.oldBox, assertOwned: async () => undefined });
+    // Only the interrupted writer's save can use this shortcut. After a
+    // restart it misses the edit, but the live turn's full save keeps it.
+    expect(ended.snapshotId === f.saved!.snapshotId).toBe(reboot);
+    const saved = await useLiveFolderAndSave(f, "step 2\n");
     expect(saved.snapshotId).not.toBe(f.saved!.snapshotId);
   }, 60_000);
 
@@ -440,7 +451,6 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
       target: { ...f.oldBox, leaseId: resumed.lease.id }, assertOwned: async () => undefined });
     const actions = await db.select({ action: activityLog.action }).from(activityLog).where(eq(activityLog.runId, next));
     expect(actions).toContainEqual({ action: "workspace.snapshot_skipped_unchanged" });
-    expect(actions).not.toContainEqual({ action: "workspace.folder_verified" });
   }, 60_000);
 
   it("saves by content before moving off a stopped box even when size and mtime match", async () => {
@@ -473,33 +483,23 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     expect(await nativeWorkspaceExportPendingForLease(db, old!)).toBe(false);
   }, 60_000);
 
-  it("checks a readable unchanged folder without a hold or another capture", async () => {
+  it("opens an unchanged live folder without a hold or a missing-files warning", async () => {
     const f = await warmFollowUpStoppedWhileStarting({ oldMtime: true });
     await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true });
     expect((await holds(f.runId)).blocker).toBeNull();
-    const { next, prepare } = await anotherBox(f, true);
-    const restored = await prepare();
-    expect(await fs.readFile(path.join(restored.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
-    const actions = await db.select({ action: activityLog.action }).from(activityLog).where(eq(activityLog.runId, next));
-    expect(actions).toContainEqual({ action: "workspace.folder_verified" });
-    expect(actions).not.toContainEqual({ action: "workspace.snapshot_saved" });
-    expect(actions).not.toContainEqual({ action: "workspace.snapshot_skipped_unchanged" });
+    const saved = await useLiveFolderAndSave(f, "step 1\n");
+    expect(saved.snapshotId).toBe(f.saved!.snapshotId);
   }, 60_000);
 
-  it("uses whole seconds on a remounted disk after a stop and wake", async () => {
+  it("keeps the live file and its next save after a remount changes subsecond times", async () => {
     const f = await warmFollowUpStoppedWhileStarting({ beforeHandOff: true, oldMtime: true });
     await stopped(f);
     const disk = f.remoteRoot + "-stopped";
     await fs.rename(f.remoteRoot, disk);
     await fs.cp(disk, f.remoteRoot, { recursive: true, preserveTimestamps: true });
     await fs.utimes(path.join(f.remoteRoot, "notes.txt"), 1_700_000_000, 1_700_000_000.5);
-    const { next, prepare } = await anotherBox(f, true);
-    const restored = await prepare();
-    expect(await fs.readFile(path.join(restored.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
-    expect(restored.reference.snapshotId).toBe(f.saved!.snapshotId);
-    const actions = await db.select({ action: activityLog.action }).from(activityLog).where(eq(activityLog.runId, next));
-    expect(actions).toContainEqual({ action: "workspace.folder_verified" });
-    expect(actions).not.toContainEqual({ action: "workspace.snapshot_skipped_unchanged" });
+    const saved = await useLiveFolderAndSave(f, "step 1\n");
+    expect(saved.snapshotId).toBe(f.saved!.snapshotId);
   }, 60_000);
 
   it("does a full capture when the saved folder has no comparison record from an older server", async () => {

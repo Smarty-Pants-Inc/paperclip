@@ -499,12 +499,12 @@ A start that ended before doing work can release its writer without proving
 that an older process stopped writing. For a reused folder,
 `remoteWorkspaceFolderCheck` binds the outstanding check to the original
 workspace, writer, epoch, snapshot, lease, allocation and directory. The next
-preparation checks that source **before** using the folder or restoring on
-another allocation. A verified restore by the interrupted start itself does
-not need this check.
+preparation checks that source before restoring on another allocation.
+On the same allocation it transfers the obligation without walking the tree.
+A verified restore by the interrupted start itself needs no comparison.
 
 `remoteWorkspaceSavedTree` records a stable capture's metadata digest, not
-part of the archive identity. On the same allocation the check compares
+part of the archive identity. The interrupted writer's final save compares
 paths, sizes and modification times in whole seconds, plus nanosecond change
 times only without a stop. A file modified within two seconds of capture or
 during it, unreadable files, or a missing comparison cannot prove equality.
