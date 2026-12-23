@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
@@ -69,7 +69,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const tips = source.filter(lease => !Object.hasOwn(lease.metadata ?? {}, "reusableLeaseSuccessor"));
     if (tips.length !== 1) return false;
     const lease = tips[0]!;
-    if (!retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id))) return false;
+    const predecessors = retiredReusableLeasePredecessors(lease, source.filter(row => row.id !== lease.id));
+    if (!predecessors) return false;
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     // Done retires the reusable lease even when the provider stops rather than destroys the sandbox.
     const obsoleteStopped = lease.status === "expired"
@@ -81,7 +82,31 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
       )).limit(1)).length;
     const destroyed = ["expired", "failed"].includes(lease.status) && hasRemoteTerminationReceipt(lease)
       && termination?.state === "destroyed";
-    const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
+    let stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
+    // Fork: a warm close can publish its final save after its box has been
+    // handed over. The stopped follower inherited the earlier stamp, not the
+    // final one. Only its own undelivered attach permits reading the direct
+    // predecessor's current publication on that exact handoff.
+    const previous = predecessors[0];
+    if (stamp && stamp.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
+        lease.issueId && previous.issueId === lease.issueId && stamp.normalizedSessionId === input.normalizedSessionId &&
+        stamp.runnerInstanceId === input.manifest.runnerInstanceId
+        // Also when the follower's box was given up since: its end is confirmed as well, and the proof below is the same.
+        && (destroyed || obsoleteStopped || await settledRestoreHoldRetiresSource(db, lease))) {
+      const final = readNativeHarnessBackupStamp(previous.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
+      if (!final || final.sessionScopeSha256 !== stamp.sessionScopeSha256 || final.manifestSha256 !== input.manifestSha256 ||
+          Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)) return false;
+      const { preTurnFailure } = await import("./pre-turn-session.js");
+      const proof = await preTurnFailure(db, { companyId: input.companyId, issueId: lease.issueId, runId: lease.heartbeatRunId });
+      if (!proof || !("retiredLeases" in proof) || proof.inherited !== previous.heartbeatRunId ||
+          !proof.retiredLeases.some(row => row.id === lease.id) || proof.sessionId !== input.normalizedSessionId) return false;
+      const [saved] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+        eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, lease.issueId),
+        eq(nativeHarnessBackups.runId, previous.heartbeatRunId), eq(nativeHarnessBackups.status, "current"),
+        eq(nativeHarnessBackups.scopeDigest, final.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, input.manifestSha256)));
+      if (!saved) return false;
+      stamp = final;
+    }
     if (!stamp || stamp.manifestSha256 !== input.manifestSha256
       || stamp.normalizedSessionId !== input.normalizedSessionId
       || stamp.runnerInstanceId !== input.manifest.runnerInstanceId) return false;

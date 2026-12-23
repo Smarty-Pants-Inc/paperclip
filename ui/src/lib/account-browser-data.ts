@@ -378,7 +378,7 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
   await deleting;
 }
 
-function sessionUserId(session: unknown): string | null {
+export function sessionUserId(session: unknown): string | null {
   if (!session || typeof session !== "object") return null;
   const value = session as { user?: { id?: unknown } | null; session?: { userId?: unknown } | null };
   const id = value.user?.id ?? value.session?.userId;

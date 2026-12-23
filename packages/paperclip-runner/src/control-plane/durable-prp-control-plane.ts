@@ -406,11 +406,14 @@ export interface DurablePrpControlPlaneOptions {
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
   /**
-   * Fork: asked before the full event window gives up its event at `sourceSeq` for the next one. While the reader still needs
-   * it, return a promise that settles when it is worth asking again: the next event is neither committed nor acknowledged
-   * until then, so the Runner keeps it. Null gives the event up.
+   * Fork: asked before the new event `sourceSeq` is committed; `evictedSourceSeq` names the one that the full event window gives
+   * up for it, or is null while there is room. When the consumer cannot take the event yet, or the one given up is still needed, return a
+   * promise that settles when it is worth asking again: the new event is neither committed nor acknowledged until then, so the
+   * Runner keeps it. The results of commands pass a held event. Null commits the event.
    */
-  holdEventEviction?: (sourceSeq: number) => Promise<void> | null;
+  holdEvent?: (sourceSeq: number, evictedSourceSeq: number | null) => Promise<void> | null;
+  /** Fork: called right before the journal of one run is replaced by the next run's: the last look at its events. */
+  beforeRunRotation?: () => void;
   /**
    * Resolve a saved input that has no durable result. Return null to keep it
    * pending. `admission` says whether this controller instance dispatched the
@@ -459,6 +462,8 @@ export interface DurablePrpCheckpoint {
   readonly records: ReadonlyMap<string, string>;
   /** Atomic write set relative to the last successful callback for this run. */
   readonly changedRecords: ReadonlyMap<string, string>;
+  /** A delivery or duplicate-result save still wakes recovery even without a header write. */
+  readonly deliveryChanged?: boolean;
   readonly removedRecords: readonly string[];
   /** First write for a run, or retry after a failed write, replaces the checkpoint atomically. */
   readonly reset: boolean;
@@ -662,6 +667,8 @@ interface IncrementalCheckpointSnapshot {
   readonly maxEventSourceSeq: number;
   readonly headerJson: string;
   readonly cursorJson: string;
+  readonly delivery: DeliverySnapshot;
+  readonly deliveryRevision: number;
   readonly ackedSourceSeq: number;
   readonly replayDeliveries: number;
   readonly recoveryEvidence: DurablePrpCheckpoint["recoveryEvidence"];
@@ -715,6 +722,14 @@ function computeSnapshotDelta(current: IncrementalCheckpointSnapshot, previous?:
   const written: CheckpointRecord[] = [];
   if (reset) {
     const records = materializeSnapshotRecords(current, written);
+    // A retry can reset an already captured delta. Refresh the rollback copy
+    // from that same snapshot, never from the possibly newer working store.
+    if (current.deliveryRevision > 0) {
+      const header = JSON.parse(current.headerJson) as CheckpointHeader;
+      header.state.commandDeliveryCounts = current.delivery.commandDeliveryCounts;
+      header.state.duplicateCommandResults = current.delivery.duplicateCommandResults;
+      records.set("header", JSON.stringify(header));
+    }
     return { changedRecords: new Map(records), removedRecords: [], reset: true, records, written };
   }
   const changedRecords = new Map<string, string>();
@@ -757,6 +772,7 @@ function buildCheckpointWithDelta(
       return materialized();
     },
     changedRecords: delta.changedRecords,
+    deliveryChanged: previous !== undefined && snapshot.deliveryRevision !== previous.deliveryRevision,
     removedRecords: delta.removedRecords,
     reset: delta.reset,
     recoveryEvidence: snapshot.recoveryEvidence,
@@ -831,6 +847,75 @@ function detectEventArrayDelta(
     }
   }
   return null;
+}
+
+type DeliverySnapshot = Pick<StoredCoreState, "commandDeliveryCounts" | "duplicateCommandResults"> & {
+  cursor: Record<string, unknown>;
+};
+
+// Snapshot once, not once per event. Only infer deliveries for commands still in
+// the journal: eviction can leave gaps and a restored run can have custom IDs.
+function captureDelivery(state: StoredCoreState, includeInCursor = true): DeliverySnapshot {
+  const commandDeliveryCounts = { ...state.commandDeliveryCounts };
+  const { duplicateCommandResults } = state;
+  // While the header alone is current (for example, the first welcome),
+  // leave the cursor untouched. Once dispatch moves ahead, keep it current.
+  const ids = Object.keys(commandDeliveryCounts);
+  if (!includeInCursor || (!ids.length && !duplicateCommandResults)) {
+    return { commandDeliveryCounts, duplicateCommandResults, cursor: {} };
+  }
+  // A previous release can leave holes. Zero in the exceptions means absent,
+  // not a stored count. Only use this shorthand for exact, positive counts.
+  const last = state.commands.findLastIndex(command => Object.hasOwn(commandDeliveryCounts, command.commandId));
+  const exceptions: [string, number][] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i <= last; ++i) {
+    const { commandId } = state.commands[i]!;
+    if (!Object.hasOwn(commandDeliveryCounts, commandId)) {
+      exceptions.push([commandId, 0]);
+      continue;
+    }
+    const count = commandDeliveryCounts[commandId]!;
+    if (!Number.isSafeInteger(count) || count <= 0) break;
+    seen.add(commandId);
+    if (count !== 1) exceptions.push([commandId, count]);
+  }
+  const cursor = seen.size === ids.length
+    ? { deliveredThrough: state.commands[last]?.controllerSeq ?? 0,
+        ...(exceptions.length ? { deliveryExceptions: Object.fromEntries(exceptions) } : {}), duplicateCommandResults }
+    : { commandDeliveryCounts, duplicateCommandResults };
+  return { commandDeliveryCounts, duplicateCommandResults, cursor };
+}
+
+function serializeCursor(state: StoredCoreState, eventCount: number, delivery: DeliverySnapshot): string {
+  return JSON.stringify({ ackedSourceSeq: state.ackedSourceSeq, replayDeliveries: state.replayDeliveries,
+    commandCount: state.commands.length, eventCount, ...delivery.cursor });
+}
+
+function restoreDelivery(state: StoredCoreState, cursor: Record<string, unknown>): void {
+  const { deliveredThrough, deliveryExceptions, commandDeliveryCounts, duplicateCommandResults } = cursor;
+  if (deliveredThrough === undefined && commandDeliveryCounts === undefined
+      && duplicateCommandResults === undefined && deliveryExceptions === undefined) return;
+  const invalid = () => new Error("native_runner_checkpoint_invalid");
+  if (typeof duplicateCommandResults !== "number" || !Number.isSafeInteger(duplicateCommandResults)
+      || duplicateCommandResults < 0) throw invalid();
+  state.duplicateCommandResults = duplicateCommandResults;
+  if (commandDeliveryCounts !== undefined) {
+    if (deliveredThrough !== undefined || deliveryExceptions !== undefined || !isRecord(commandDeliveryCounts)) throw invalid();
+    state.commandDeliveryCounts = commandDeliveryCounts as Record<string, number>;
+    return;
+  }
+  if (typeof deliveredThrough !== "number" || !Number.isSafeInteger(deliveredThrough) || deliveredThrough < 0
+      || (deliveryExceptions !== undefined && !isRecord(deliveryExceptions))) throw invalid();
+  const delivered = state.commands.filter(command => command.controllerSeq <= deliveredThrough);
+  if ((delivered.at(-1)?.controllerSeq ?? 0) !== deliveredThrough) throw invalid();
+  const counts = Object.fromEntries(delivered.map(command => [command.commandId, 1]));
+  for (const [id, count] of Object.entries(deliveryExceptions ?? {})) {
+    if (!Object.hasOwn(counts, id) || typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw invalid();
+    if (count === 0) delete counts[id];
+    else counts[id] = count;
+  }
+  state.commandDeliveryCounts = counts;
 }
 
 function serializeCheckpointHeader(
@@ -1085,8 +1170,7 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
     }
   }
   records.set("header", headerJson);
-  records.set("cursor", JSON.stringify({ ackedSourceSeq: state.ackedSourceSeq, replayDeliveries: state.replayDeliveries,
-    commandCount: commands.length, eventCount: recoveryEventCount }));
+  records.set("cursor", serializeCursor(state, recoveryEventCount, captureDelivery(state)));
   return {
     runnerVersion, runnerDigest, runId, records,
     ...(cache ? { changedRecords: records, removedRecords: [], reset: true } : checkpointChanges(records, runId)),
@@ -1247,6 +1331,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     || state.committedEvents.some((event, index) => eventKeys[index] !== `event:${event.sourceSeq}`)) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  if (v2) restoreDelivery(state, cursor);
   return { state, runnerVersion: header.runnerVersion, runnerDigest: header.runnerDigest };
 }
 
@@ -1294,7 +1379,8 @@ export function inspectUnclaimedBootstrapCheckpoint(
   } catch { return null; }
 }
 
-function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach"): boolean {
   const history = state.bootstrapHistory;
   const matches = (candidate: DurableRecoveryIdentity | undefined) => candidate !== undefined
     && (Object.keys(expected) as Array<keyof DurableRecoveryIdentity>).every(key => candidate[key] === expected[key]);
@@ -1309,17 +1395,22 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
       || state.replayDeliveries !== 0 || state.duplicateCommandResults !== 0
-      || state.commands.length < 2 || state.commands[0]?.type !== "run.prepare"
-      || state.commands[1]?.type !== "session.open"
-      || state.commands.some(command => command.status !== "pending" || command.result !== null));
+      || state.commands.some(command => command.status !== "pending" || command.result !== null)
+      // Fork: the retired follower must have only an undelivered attach and optional shutdown commands.
+      // The original bootstrap check never admits an attach.
+      || (opening === "attach"
+        ? state.commands[0]?.type !== "run.attach" || Object.keys(state.commandDeliveryCounts).length !== 0 ||
+          state.commands.slice(1).some(command => !["runner.drain", "runner.suspend", "runner.shutdown"].includes(command.type))
+        : state.commands.length < 2 || state.commands[0]?.type !== "run.prepare" || state.commands[1]?.type !== "session.open"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(
   records: ReadonlyMap<string, string>, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach" = "prepare",
 ): boolean {
   try {
     if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
-    return isUnauthenticatedBootstrapState(checkpointState(records).state, expected);
+    return isUnauthenticatedBootstrapState(checkpointState(records).state, expected, opening);
   } catch { return false; }
 }
 
@@ -2793,6 +2884,7 @@ class DurableCoreStore {
   #externallyPersisted = false;
   #headerDirty = true;
   #commandsDirty = true;
+  #deliveryRevision = 0;
   #eventsFullRebuild = true;
   #eventDeltas: StoreEventDelta[] = [];
   #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
@@ -2939,13 +3031,20 @@ class DurableCoreStore {
     this.#headerDirty = true;
   }
 
+  saveDelivery(): void {
+    ++this.#deliveryRevision;
+    this.save({ eventsUnchanged: true, commandsUnchanged: true, headerUnchanged: true });
+  }
+
   consumeCheckpointDirty(): {
+    deliveryRevision: number;
     header: boolean;
     commands: boolean;
     eventsFullRebuild: boolean;
     eventDeltas: readonly StoreEventDelta[];
   } {
     const result = {
+      deliveryRevision: this.#deliveryRevision,
       header: this.#headerDirty,
       commands: this.#commandsDirty,
       eventsFullRebuild: this.#eventsFullRebuild,
@@ -3328,8 +3427,13 @@ class AuthorityConnection {
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
-  /** Fork: it closed while an event waited for the reader. That event and every later one stay with the Runner. */
+  /** Fork: it closed while an event was held (holdEvent). That event and every later one stay with the Runner. */
   eventsLeftWithRunner = false;
+  /** Fork: an event is held, and every frame that arrived behind it waits as well. */
+  eventHeld = false;
+  /** Fork: events and command results that have arrived and wait for their turn, in order. */
+  readonly arrivedEvents = new Set<Record<string, unknown>>();
+  readonly arrivedResults = new Set<Record<string, unknown>>();
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
@@ -3433,7 +3537,8 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
-  readonly #holdEventEviction?: DurablePrpControlPlaneOptions["holdEventEviction"];
+  readonly #holdEvent?: DurablePrpControlPlaneOptions["holdEvent"];
+  readonly #beforeRunRotation?: DurablePrpControlPlaneOptions["beforeRunRotation"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
@@ -3515,7 +3620,8 @@ export class DurablePrpControlPlane {
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
-    this.#holdEventEviction = options.holdEventEviction;
+    this.#holdEvent = options.holdEvent;
+    this.#beforeRunRotation = options.beforeRunRotation;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
     this.#onCommandJournalFull = options.onCommandJournalFull;
@@ -3674,12 +3780,8 @@ export class DurablePrpControlPlane {
       const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
       const cmdSection = this.#buildCommandSection(state.commands);
       const evtSection = this.#buildEventSection(state.committedEvents);
-      const cursorJson = JSON.stringify({
-        ackedSourceSeq: state.ackedSourceSeq,
-        replayDeliveries: state.replayDeliveries,
-        commandCount: state.commands.length,
-        eventCount: evtSection.events.size,
-      });
+      const delivery = captureDelivery(state, dirty.deliveryRevision > 0);
+      const cursorJson = serializeCursor(state, evtSection.events.size, delivery);
       const snapshot: IncrementalCheckpointSnapshot = {
         runnerVersion,
         runnerDigest,
@@ -3693,6 +3795,8 @@ export class DurablePrpControlPlane {
         latestUsage: evtSection.latestUsage,
         maxEventSourceSeq: evtSection.maxEventSourceSeq,
         headerJson,
+        delivery,
+        deliveryRevision: dirty.deliveryRevision,
         cursorJson,
         ackedSourceSeq: state.ackedSourceSeq,
         replayDeliveries: state.replayDeliveries,
@@ -3819,17 +3923,14 @@ export class DurablePrpControlPlane {
       }
     }
 
-    const cursorJson = (state.ackedSourceSeq === prev.ackedSourceSeq
+    const delivery = dirty.deliveryRevision !== prev.deliveryRevision || headerDirty
+      ? captureDelivery(state, dirty.deliveryRevision > 0) : prev.delivery;
+    const cursorJson = (delivery === prev.delivery && state.ackedSourceSeq === prev.ackedSourceSeq
       && state.replayDeliveries === prev.replayDeliveries
       && state.commands.length === prev.commandEntries.length
       && events.size === prev.events.size)
       ? prev.cursorJson
-      : JSON.stringify({
-        ackedSourceSeq: state.ackedSourceSeq,
-        replayDeliveries: state.replayDeliveries,
-        commandCount: state.commands.length,
-        eventCount: events.size,
-      });
+      : serializeCursor(state, events.size, delivery);
 
     const snapshot: IncrementalCheckpointSnapshot = {
       runnerVersion,
@@ -3844,6 +3945,8 @@ export class DurablePrpControlPlane {
       latestUsage,
       maxEventSourceSeq,
       headerJson,
+      delivery,
+      deliveryRevision: dirty.deliveryRevision,
       cursorJson,
       ackedSourceSeq: state.ackedSourceSeq,
       replayDeliveries: state.replayDeliveries,
@@ -3904,6 +4007,8 @@ export class DurablePrpControlPlane {
     }
     return {
       ...headerState,
+      commandDeliveryCounts: snapshot.delivery.commandDeliveryCounts,
+      duplicateCommandResults: snapshot.delivery.duplicateCommandResults,
       ...(runAttachTemplate !== undefined ? { runAttachTemplate } : {}),
       ...(staged ? { stagedRunAttachment: staged } : {}),
       ackedSourceSeq: snapshot.ackedSourceSeq,
@@ -4336,9 +4441,11 @@ export class DurablePrpControlPlane {
     this.#server = null;
     this.#port = null;
     if (server !== null) {
-      await new Promise<void>((resolveClose) =>
-        server.close(() => resolveClose()),
-      );
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        // Fork: a socket that was accepted and has not signed in yet is in no list of connections; it would keep the listener open for ever.
+        server.closeAllConnections();
+      });
     }
   }
 
@@ -4526,6 +4633,7 @@ export class DurablePrpControlPlane {
       this.#semanticInputSourceRunId ??= this.#identity.runId;
     }
     this.disconnectActiveRunner();
+    this.#beforeRunRotation?.();
     const leases = Object.fromEntries(
       Object.entries(this.#store.state.leases).map(([key, lease]) => [
         key,
@@ -4558,9 +4666,30 @@ export class DurablePrpControlPlane {
     return queued === undefined ? null : Math.max(queued.queuedAt, this.#inboundFrameSettledAt);
   }
 
-  /** Fork: a command result that keeps its place in the Runner's order has arrived and waits behind that Runner's events. */
-  commandResultWaitsBehindEvents(): boolean {
-    return this.#queuedCommandResults.size > 0;
+  /** Fork: whether an event of the connected Runner is held (holdEvent), and with it everything behind it. */
+  get holdsEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.eventHeld;
+  }
+
+  /** Fork: whether events of the connected Runner have arrived that are not committed yet, held or not. */
+  get hasUncommittedEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.arrivedEvents.size > 0;
+  }
+
+  /** Fork: the events of these types that have arrived and are not committed yet, in order: only the Runner keeps them so far. */
+  arrivedEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
+    const connection = this.#eventOwner;
+    if (connection === null || connection.isClosed) return [];
+    const arrived: ReturnType<DurablePrpControlPlane["arrivedEvents"]> = [];
+    for (const envelope of connection.arrivedEvents) {
+      const payload = envelope.payload;
+      if (!isRecord(payload) || !eventTypes.has(String(payload.eventType)) || envelope.runId !== this.#identity.runId) continue;
+      const validated = validatePrpEvent(payload);
+      if (!validated.ok || validated.event.sourceSeq <= this.#store.state.ackedSourceSeq) continue;
+      const { sourceSeq, sourceEventId, eventType, priority } = validated.event;
+      arrived.push({ sourceSeq, sourceEventId, eventType, priority, envelope });
+    }
+    return arrived;
   }
 
   committedEventProgressAt(): number | null {
@@ -5150,6 +5279,11 @@ export class DurablePrpControlPlane {
           }
           this.#noteCommandFrame(decrypted);
           if (decrypted.kind === "command_result" && this.#answerOnArrival(connection, decrypted)) return;
+          // Fork: what waits behind a held event stays in sight.
+          if (decrypted.kind === "command_result") {
+            if (this.#answerPastHeldEvent(connection, decrypted)) return;
+            connection.arrivedResults.add(decrypted);
+          } else if (decrypted.kind === "event") connection.arrivedEvents.add(decrypted);
           frame = { decrypted };
         } else {
           undecryptedFrames += 1;
@@ -5166,7 +5300,8 @@ export class DurablePrpControlPlane {
         processing = processing
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
-            : this.#handleDecryptedFrame(connection, frame.decrypted))
+            // Fork: unless it was answered past a held event.
+            : this.#handleArrivedFrame(connection, frame.decrypted))
           .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
           .catch(() => connection.close())
           .finally(() => {
@@ -5257,6 +5392,30 @@ export class DurablePrpControlPlane {
     if (envelope.kind === "lease_renew") this.#renewLease(connection, envelope);
   }
 
+  /** Fork: a frame that was decrypted on arrival has its turn, unless it was a result answered past a held event. */
+  async #handleArrivedFrame(connection: AuthorityConnection, envelope: Record<string, unknown>): Promise<void> {
+    if (envelope.kind === "command_result" && !connection.arrivedResults.delete(envelope)) return;
+    try {
+      await this.#handleDecryptedFrame(connection, envelope);
+    } finally {
+      connection.arrivedEvents.delete(envelope);
+    }
+  }
+
+  /**
+   * Fork: while an event is held, a command's result does not wait with it: the one who sent the command may be the one the
+   * event waits for. The events ahead of the result stay unacknowledged. Only the result that moves the Runner to its next run
+   * keeps its place: it says that the Runner's outbox is acknowledged.
+   */
+  #answerPastHeldEvent(connection: AuthorityConnection, envelope: Record<string, unknown>): boolean {
+    if (!connection.eventHeld || connection.replayOnly || this.#store.state.warmTransition !== undefined) return false;
+    const commandId = isRecord(envelope.payload) ? envelope.payload.commandId : undefined;
+    const command = this.#store.state.commands.find(candidate => candidate.commandId === commandId);
+    if (command === undefined || (command.type === "run.attach" && command.payload.paperclipNextAuthority !== undefined)) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
   #answerOnArrival(
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
@@ -5269,17 +5428,24 @@ export class DurablePrpControlPlane {
       this.#store.state.warmTransition !== undefined ||
       !answersAheadOfEvents(this.#store.state.commands.find(command => command.commandId === commandId), result)
     ) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
+  // Fork: the end of #answerOnArrival, shared with #answerPastHeldEvent.
+  #answerNow(connection: AuthorityConnection, envelope: Record<string, unknown>): void {
+    let deferredCheckpoint = false;
     try {
       this.#store.assertWritable();
       if (!this.#admitEnvelopeVersion(connection, envelope) || !this.#admitAuthenticatedFrame(connection)
-        || connection.lease === null) return true;
-      this.#commandResult(connection, envelope);
+        || connection.lease === null) return;
+      ({ deferredCheckpoint } = this.#commandResult(connection, envelope));
     } catch {
       connection.close();
-      return true;
+      return;
     }
-    void this.flushCheckpoint().catch(() => connection.close());
-    return true;
+    if (deferredCheckpoint) this.#readableStateChanged();
+    else void this.flushCheckpoint().catch(() => connection.close());
   }
 
   #admitEnvelopeVersion(
@@ -5968,6 +6134,7 @@ export class DurablePrpControlPlane {
         return;
       }
       if (transition.phase === "prepared") {
+        this.#beforeRunRotation?.();
         const candidate = initialCoreState(transition.receipt.newIdentity);
         candidate.bootstrapHistory = this.#store.state.bootstrapHistory
           ? { ...structuredClone(this.#store.state.bootstrapHistory), adopted: true } : undefined;
@@ -6194,7 +6361,7 @@ export class DurablePrpControlPlane {
     }
     this.#store.state.commandDeliveryCounts[command.commandId] =
       (this.#store.state.commandDeliveryCounts[command.commandId] ?? 0) + 1;
-    this.#store.save({ eventsUnchanged: true, commandsUnchanged: true });
+    this.#store.saveDelivery();
     this.#sendJson(connection,
       this.#controlEnvelope(
         connection,
@@ -6292,7 +6459,7 @@ export class DurablePrpControlPlane {
         return { deferredCheckpoint: false };
       }
       this.#store.state.duplicateCommandResults += 1;
-      this.#store.save();
+      this.#store.saveDelivery();
       this.#ackTerminalCommandResult(connection, command);
       this.#releaseServingLifecycle(connection, command);
       if (!this.#isTerminalLifecycleCommand(command) || connection.terminalLifecycleCommandId === null) {
@@ -6620,7 +6787,7 @@ export class DurablePrpControlPlane {
     // Keep every unpaired semantic input as a durable close/restart fence.
     // Decide capacity before the business callback: exhaustion cannot commit
     // a new external effect whose local evidence would then be discarded.
-    // Fork: a loop, because a reader that has not taken the event yet makes the next one wait (holdEventEviction).
+    // Fork: a loop, because the event waits for as long as the consumer has no room or still needs the oldest one (holdEvent).
     for (;;) {
       const eventToEvict =
         existing === undefined &&
@@ -6631,9 +6798,19 @@ export class DurablePrpControlPlane {
         connection.close();
         return;
       }
-      const held = eventToEvict === null ? null
-        : this.#holdEventEviction?.(this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
-      if (held === null) break;
+      const held = existing !== undefined ? null
+        : this.#holdEvent?.(sourceSeq, eventToEvict === null ? null : this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
+      if (held === null) {
+        connection.eventHeld = false;
+        break;
+      }
+      // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them before their
+      // checkpoint is written. What is held begins where those end, so first them.
+      await this.#acknowledgeDeferredEvents(connection);
+      connection.eventHeld = true;
+      for (const result of connection.arrivedResults) {
+        if (this.#answerPastHeldEvent(connection, result)) connection.arrivedResults.delete(result);
+      }
       await Promise.race([held, connection.whenClosed]);
       if (connection.isClosed) {
         connection.eventsLeftWithRunner = true;

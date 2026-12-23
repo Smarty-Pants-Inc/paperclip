@@ -1,6 +1,6 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
-import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -105,6 +105,8 @@ import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-contr
 import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
+import { readPredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
+import { transferRetryAt } from "../native-runtime/transfer-retry-at.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
 import type { createHeartbeatRunState } from "./run-state.js";
@@ -702,7 +704,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       transientRecovery?.errorFamily === "transient_upstream"
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
-    const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    // Fork: keep the existing lane, attempt cap and all later deadlines.
+    // Only the start time of an already eligible retry can move.
+    const transfer = interruptedPreparationLane ? readPredecessorRetirementFallback(run.resultJson)?.transferRetryAfterMs : undefined;
+    const transientRetryNotBefore = transfer !== undefined
+      ? transferRetryAt({ failedAt: run.finishedAt ?? now, runId: run.id, attempt: nextAttempt, retryAfterMs: transfer })
+      : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -932,6 +939,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
+    delete retryContextSnapshot[CAP_START_RETRY_KEY];
+    if (beforeCapTurn(run)) retryContextSnapshot[CAP_START_RETRY_KEY] = run.id;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,

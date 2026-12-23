@@ -145,14 +145,23 @@ const packageRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
 const MAX_NOTIFICATION_COUNT = 2_048;
 const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
-// Fork: a Runner's backlog fills at most half of the notification queue and waits for the driver to read. The other half
-// stays free for what is not replayed: live events, tool-call barriers and synthesized terminals.
-const REPLAY_SLICE_COUNT = MAX_NOTIFICATION_COUNT / 2;
-const REPLAY_SLICE_BYTES = MAX_NOTIFICATION_BYTES / 2;
-// Fork: how many events the driver has read stay in the journal behind an unread backlog, for a transcript still being written.
-const REPLAY_KEPT_READ_EVENTS = 1_024;
-// Fork: how often a commit that waits for the driver looks again on its own; the driver's reads wake it at once.
-const REPLAY_HOLD_RECHECK_MS = 250;
+// Fork: how much of a live stream may lie unread before the next event waits. An event is measured as the Runner sent it until it
+// is mapped, and a notification can carry its text three times.
+const LIVE_UNREAD_COUNT = 1_792;
+const LIVE_UNREAD_BYTES = 2.5 * 1024 * 1024;
+// Fork: and how much of a turn whose successor is asked for may, until its end is here (#awaitEarlierTurn): about what the Runner's
+// outbox holds, 16 MiB, with every text twice.
+const ENDING_UNREAD_COUNT = 16_384;
+const ENDING_UNREAD_BYTES = 32 * 1024 * 1024;
+// Fork: how many events of a backlog stay in the journal although the consumer of the run's events has asked for the next one:
+// it can have 256 streamed ones still on their way to the transcript.
+const KEPT_EVENT_MARGIN = 1_024;
+// Fork: how many events the control plane's journal holds, and how many of them the first ones of a turn may need (#hasRoomForStart).
+const JOURNAL_EVENTS = 4_096;
+const START_EVENTS = 64;
+// Fork: how many events must have become free before a held one is woken, and how often it looks again on its own.
+const HELD_EVENT_WAKE_STEP = 256;
+const HELD_EVENT_RECHECK_MS = 250;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
 export const ADOPTED_RUNNER_POLL_MS = (() => {
@@ -1086,6 +1095,27 @@ function runnerdPriorTurnTerminals(
 
 
 const TURN_START_AFTER_END_EVENTS = 64;
+/** Fork: the events that runnerdRecoveredTurnTerminal reads the end of a turn from. */
+const TURN_END_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled", "session.reconciled", "run.terminal",
+]);
+const REQUEST_END_EVENT_TYPES: ReadonlySet<string> = new Set(["runtime_request.resolved", "runtime_request.cancelled", "runtime_request.expired"]);
+
+/** Fork: the first turn that ends in these events, by the same reading as runnerdRecoveredTurnTerminal. */
+function firstTurnEnding(events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[]): string | null {
+  let reconciledTurnId: string | null = null;
+  for (const event of events) {
+    const payload = record(record(event.envelope.payload).payload);
+    let ended: unknown = null;
+    if (event.eventType === "turn.started") reconciledTurnId = null;
+    else if (event.eventType === "session.reconciled") {
+      reconciledTurnId = typeof payload.previousProviderTurnId === "string" && payload.activeProviderTurnId == null ? payload.previousProviderTurnId : null;
+    } else if (event.eventType === "run.terminal") ended = reconciledTurnId;
+    else if (TURN_END_EVENT_TYPES.has(event.eventType)) ended = payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id;
+    if (typeof ended === "string" && ended.length > 0) return ended;
+  }
+  return null;
+}
 
 export function createRunnerdTurnStartCursor(runId: string | undefined, activeTurnId: string, boundTurnId: string) {
   let scannedSourceSeq = 0;
@@ -1655,7 +1685,7 @@ const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
-type CloseTimingStep = "exitProbe" | "barrierExitProbe" | "retainProbe" | "adoptedExitProbe" | "lateProofRead";
+type CloseTimingStep = "exitProbe" | "barrierExitProbe" | "retainProbe" | "adoptedExitProbe" | "settledExitProbe" | "lateProofRead";
 type CloseTimings = Record<string, number>;
 
 async function closeStepWithin<T>(
@@ -2203,6 +2233,15 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   onDiagnostic?: (message: string) => void;
   /** After a close that settled: the step durations in ms (stop, drain, suspend, probes, checkpoint, release, total). Numbers only. */
   onCloseTimings?: (timings: Readonly<Record<string, number>>) => void;
+  /** Fork: the receipt of a close that ended the session in good order: the Runner durably suspended, everything it owed was
+   * delivered, its checkpoint, where the control plane keeps one, was then saved as settled, and its process is proven gone.
+   * Without such a checkpoint the state must stay in the caller's own state directory. A crash stop, whose processes are only
+   * proven gone, a refused stop, a Runner that is still seen or cannot be probed, and a failed checkpoint give none. */
+  onCloseSettled?: () => void;
+  /** Fork: a close that gives no such receipt, and leaves no checkpoint to save again, still found the Runner's process gone.
+   * The session is over, but its last save may be older. A refused stop, a released Runner, and one that is still seen or
+   * cannot be probed give none. */
+  onRunnerGone?: () => void;
   /** Each release, retire_controller and checkpoint wait of a close, in order, with its phase name and milliseconds. Timing only. */
   onCloseWait?: (wait: RunnerCloseWaitTiming) => void;
   /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
@@ -2244,6 +2283,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    * lost before the transcript commits what the driver made of it.
    */
   applicationFrontier?: () => Promise<RunnerApplicationFrontier | null>;
+  /**
+   * Fork, exact reattach only: the source event ids of the Runner's events after `sourceSeq` that the run's own transcript holds.
+   * Asked only when that transcript is ahead of the restored journal: a streamed event is in no checkpoint, so a controller that was
+   * lost before the Runner had its receipt leaves it in the transcript alone, and the Runner sends it again.
+   */
+  appliedRunnerEvents?: (afterSourceSeq: number) => Promise<readonly string[]>;
   /**
    * Exact reattach only: which of the given agent message item ids of one
    * provider turn the run's own transcript already holds any completion record
@@ -2472,9 +2517,10 @@ export function resolveRunnerdSessionIdentity(input: unknown): {
   };
 }
 
+// Fork: sourceSeq and ofBacklog.
 type NotificationQueueEntry =
-  | { kind: "notification"; value: CodexRpcNotification; bytes: number; sourceSeq?: number }
-  | { kind: "control"; dispatch(): void; bytes: number; sourceSeq?: number };
+  | { kind: "notification"; value: CodexRpcNotification; bytes: number; sourceSeq?: number; ofBacklog?: true }
+  | { kind: "control"; dispatch(): void; bytes: number; sourceSeq?: number; ofBacklog?: true };
 
 class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   #values: NotificationQueueEntry[] = [];
@@ -2488,16 +2534,38 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   #bytes = 0;
   #closed = false;
   #error: Error | null = null;
-  /** Fork: told once when the reader has made room for another slice of a backlog. */
-  #onRoom: (() => void) | null = null;
+  /** Fork: the last Runner event of the backlog that a Runner brought with its last sign-in. */
+  readonly #backlogThrough: () => number;
+  /** Fork: the queued entries of a backlog, and those that came in behind them. Neither they nor their bytes count towards the bound. */
+  #backlog = 0;
+  #backlogBytes = 0;
+  #longBacklog = false;
   /** Fork: the Runner event of the entry the reader holds; it asks for the next one when it has mapped it. */
   #reading: number | undefined;
+  /** Fork: told whenever the reader asks for the next entry. */
+  onRead: (() => void) | null = null;
 
-  /** Fork: whether another event of a backlog may be pushed. When not, `onRoom` runs once the reader has read half a slice. */
-  roomForReplay(onRoom: () => void): boolean {
-    if (this.#values.length < REPLAY_SLICE_COUNT && this.#bytes < REPLAY_SLICE_BYTES) return true;
-    this.#onRoom = onRoom;
-    return false;
+  /** Fork: the last Runner event that was let in because there was room for it (#holdEvent). */
+  readonly #admittedThrough: () => number;
+
+  constructor(backlogThrough: () => number = () => 0, admittedThrough: () => number = () => 0) {
+    this.#backlogThrough = backlogThrough;
+    this.#admittedThrough = admittedThrough;
+  }
+
+  /** Fork: what counts towards the bound. */
+  get live(): { count: number; bytes: number } {
+    return { count: this.#values.length - this.#backlog, bytes: this.#bytes };
+  }
+
+  /** Fork: whether entries of a backlog are still queued. */
+  get holdsBacklog(): boolean {
+    return this.#backlog > 0;
+  }
+
+  /** Fork: whether the backlog still queued was once more than a driver may leave unread of a live stream. */
+  get holdsLongBacklog(): boolean {
+    return this.#longBacklog;
   }
 
   /** Fork: the oldest Runner event the reader has not mapped yet, or undefined when it holds and queues none. */
@@ -2519,21 +2587,35 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
 
   #push(entry: NotificationQueueEntry): void {
     if (this.#closed) return;
-    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES) {
-      throw new Error("PRP provider notification queue bound exceeded");
+    // Fork: the events of a live stream that the driver leaves unread wait with the Runner (#liveStreamIsFull), so one that was let
+    // in has its place; the bound is for all that comes without having waited. A backlog is there at once, however fast the
+    // driver is; the control plane's event window and the Runner's outbox bound it, and what comes in behind it waits with it.
+    if (this.#backlog > 0 || (entry.sourceSeq !== undefined && entry.sourceSeq <= this.#backlogThrough())) {
+      entry.ofBacklog = true;
+      this.#backlog += 1;
+      this.#backlogBytes += entry.bytes;
+      this.#longBacklog ||= this.#backlog > MAX_NOTIFICATION_COUNT || this.#backlogBytes > MAX_NOTIFICATION_BYTES;
+    } else {
+      if ((entry.sourceSeq === undefined || entry.sourceSeq > this.#admittedThrough())
+        && (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES)) {
+        throw new Error("PRP provider notification queue bound exceeded");
+      }
+      this.#bytes += entry.bytes;
     }
     this.#values.push(entry);
-    this.#bytes += entry.bytes;
     this.#waiters.shift()?.();
   }
 
   close(error?: Error): void {
     if (this.#closed) return;
+    // Fork: what is dropped here stays unread.
+    this.#reading = this.oldestSourceSeq();
     this.#closed = true;
     this.#error = error ?? null;
     this.#values = [];
     this.#bytes = 0;
-    this.#onRoom = null;
+    this.#backlog = 0;
+    this.#backlogBytes = 0;
     for (const wake of this.#waiters.splice(0)) wake();
   }
 
@@ -2541,18 +2623,18 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
     return {
       next: async () => {
         this.#consumed = true;
-        this.#reading = undefined;
+        if (!this.#closed) this.#reading = undefined;
+        this.onRead?.();
         for (;;) {
           if (this.#error !== null) throw this.#error;
           if (this.#closed) return { value: undefined, done: true };
           const queued = this.#values.shift();
           if (queued !== undefined) {
-            this.#bytes -= queued.bytes;
-            if (this.#onRoom !== null && this.#values.length <= REPLAY_SLICE_COUNT / 2 && this.#bytes <= REPLAY_SLICE_BYTES / 2) {
-              const onRoom = this.#onRoom;
-              this.#onRoom = null;
-              onRoom();
-            }
+            if (queued.ofBacklog) {
+              this.#backlog -= 1;
+              this.#backlogBytes -= queued.bytes;
+              if (this.#backlog === 0) this.#longBacklog = false;
+            } else this.#bytes -= queued.bytes;
             if (queued.kind === "control") {
               // The consumer asks for next only after mapping the previous
               // notification. Start the request here without awaiting the
@@ -2569,7 +2651,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
       // A consumer that stops reading no longer maps what it is handed.
       return: async () => {
         this.#consumed = false;
-        this.#reading = undefined;
+        if (!this.#closed) this.#reading = undefined;
         return { value: undefined, done: true };
       },
     };
@@ -4668,7 +4750,8 @@ export function parseAcpxTurnControlCapabilities(
 class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
-  readonly #queue = new NotificationQueue();
+  // Fork: it is told how far the Runner's backlog reaches.
+  readonly #queue = new NotificationQueue(() => this.#hasReader ? this.#core?.replayedThroughSourceSeq ?? 0 : 0, () => this.#admittedThroughSourceSeq);
   readonly #startedAt = new Date().toISOString();
   readonly #evidence: CapabilityRunnerdProcessEvidence;
   #handler: CodexServerRequestHandler = async () => ({
@@ -4704,11 +4787,26 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pumpRetryMs = 0;
   #stopFollowingCore: (() => void) | null = null;
   #eventSourceSeq = 0;
-  /** Fork: a backlog is being delivered: from a reattach, or a reconnect that brings one, until the driver was handed everything. */
-  #replaying = false;
-  /** Fork: a recovery step waits for an event at the end of the backlog, so the rest is taken into memory instead of left with the Runner. */
-  #wholeBacklogWanted = false;
-  readonly #replayReaders = createStateChangeWaiterSet();
+  /** Fork: the event that has to be read and kept before the next one is committed, or null: a live stream has to be read (#holdEvent). */
+  #heldForSourceSeq: number | null = null;
+  /** Fork: the last live event that was let in (#holdEvent). */
+  #admittedThroughSourceSeq = 0;
+  /** Fork: the size of events that are committed and not in the driver's queue yet. */
+  readonly #eventBytes = new WeakMap<object, number>();
+  readonly #heldEventWaiters = createStateChangeWaiterSet();
+  /**
+   * Fork: somebody reads, or will: the notifications were asked for once, or a conversation is taken over, whose driver asks for them
+   * when it has its session. Nothing waits for a reader who may never come (#holdEvent).
+   */
+  #hasReader = false;
+  /** Fork: a turn/start is at work, and the turn before it has not ended here yet ("ending"), or the Runner is asked ("asked"). */
+  #startingTurn: "ending" | "asked" | null = null;
+  /** Fork: the last turn whose end was mapped. */
+  #endedTurnId = "";
+  /** Fork: the next run is being attached. */
+  #leavingRun = false;
+  /** Fork: the oldest Runner event with something in the driver's hands that the transcript has not kept yet. */
+  #oldestUnkeptSourceSeq: () => number | undefined = () => undefined;
   #eventIdentity: DurableRecoveryIdentity | null = null;
   #sourceRecoveryIdentity: DurableRecoveryIdentity | null = null;
   // The event identity this transport's core started under while a later run
@@ -4732,6 +4830,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   } | null = null;
   /** The Runner event an exact reattach resumed at, with what the transcript holds of it. */
   #appliedFrontierDelivery: CodexRunnerDelivery | null = null;
+  /** Fork: the streamed events the transcript held before its last one when it was ahead of this journal. Their numbers alone say nothing: another Runner counts from 1 again. */
+  #appliedAheadOfJournal: { through: number; sourceEventIds: ReadonlySet<string> } | null = null;
   /** The Runner's ACK when an exact reattach resumed before it: the events through it are delivered again. */
   #redeliveredThroughSourceSeq: number | null = null;
   /** The Runner's ACK when an exact reattach resumed after it: the reattached turn's unrecorded agent messages through it are delivered again. */
@@ -4869,6 +4969,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #closeTimings: CloseTimings = {};
   #retainUnsettledRemoteRunner = false;
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
+  #closeSettledReported = false;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
   #shutdownSettled = false;
   #closeFinished = false;
@@ -4934,6 +5035,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #bridgedRuntimeInputs = new Map<string, { durableTurnId: string; permission?: boolean }>();
 
   constructor(readonly options: CapabilityRunnerdCodexTransportOptions) {
+    // Fork: a read can be what a held event waits for.
+    this.#queue.onRead = () => {
+      this.#hasReader = true;
+      this.#wakeHeldEvent();
+    };
     this.#authorityRunId = options.recoveryLaunch ? () => {
       const owner = options.authorityRunId;
       if (typeof owner !== "string" || !owner.trim()) throw new Error("native_runner_recovery_launch_requirements_invalid");
@@ -5338,8 +5444,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : null;
       if (activeProviderTurnId !== null && this.#recoveryTurnBindingPending) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
-      if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
-      const recoveredTurns: Array<Record<string, unknown>> =
+      // Fork: the answer can be ahead of the stream, which names the active turn where it starts: not before all that has arrived is mapped.
+      if (activeProviderTurnId !== null && (this.#recoveryTurnBindingPending || this.#allArrivedIsMapped())) this.#turnId = activeProviderTurnId;
+      // Fork: let, see endingUnread.
+      let recoveredTurns: Array<Record<string, unknown>> =
         activeProviderTurnId === null
           ? []
           : [{ id: activeProviderTurnId, status: "inProgress" }];
@@ -5348,17 +5456,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const recoveryDeadline = Date.now() + 5_000;
         let terminal: RunnerdRecoveredTurnTerminal | null = null;
         // Fork: the turn ended while no controller was attached, so its terminal is at the end of the Runner's backlog.
-        this.#wholeBacklogWanted = true;
-        try {
-          while (Date.now() < recoveryDeadline || this.#backlogStillArriving(recoveryDeadline)) {
-            this.#throwIfFailed();
-            this.#pumpEvents();
-            terminal = this.#core ? runnerdTurnOutcome(this.#core.store.state, this.#turnId)?.terminal ?? null : null;
-            if (terminal !== null) break;
-            await new Promise((resolveWait) => setTimeout(resolveWait, 10));
-          }
-        } finally {
-          this.#wholeBacklogWanted = false;
+        while (Date.now() < recoveryDeadline || this.#backlogStillArriving(recoveryDeadline)) {
+          this.#throwIfFailed();
+          this.#pumpEvents();
+          terminal = this.#core ? runnerdTurnOutcome(this.#core.store.state, this.#turnId)?.terminal ?? null : null;
+          if (terminal !== null) break;
+          if (this.#core?.holdsEvents && this.#turnEndingUnread() !== null) break;
+          await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
         if (terminal !== null) {
           if (this.#recoveryTurnBindingPending) this.#settledStoppedTurns.add(this.#turnId);
@@ -5366,7 +5470,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           endedProviderTurnId = this.#turnId;
         }
       }
-      if (restoreRuntimeRequests && activeProviderTurnId !== null) {
+      // Fork: with a long backlog the driver is told of the thread only as far as it will read: the first turn whose end is still
+      // unread is the running one, and its end comes in its place. Told of the end here, the driver would settle the turn at once
+      // and take the rest of it for history.
+      const endingUnread = this.#turnEndingUnread();
+      if (restoreRuntimeRequests && activeProviderTurnId !== null && endingUnread === null) {
         this.#restoredRuntimeRequests = liveAcpxRuntimeRequests(snapshot, this.#threadId, activeProviderTurnId, this.#durableTurnId);
         for (const request of this.#restoredRuntimeRequests) {
           this.#bridgedRuntimeInputs.set(String(request.id), {
@@ -5382,11 +5490,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // adopt the later accepted turn instead of submitting it again. Items
       // remain lazy and fail closed if their start left the retained window.
       const priorTerminals = runnerdPriorTurnTerminals(
-        this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, this.#turnId);
+        this.#core?.store.state.committedEvents ?? [], this.#core?.store.state.identity.runId, activeProviderTurnId ?? this.#turnId); // Fork: as above.
       recoveredTurns.unshift(...priorTerminals.values());
       // Only the turn this controller's checkpoint names, live or just ended.
       // A different live turn has not been accepted by the driver yet.
-      const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
+      // Fork: or the one whose end is unread.
+      const reattachedTurnId = endingUnread ?? activeProviderTurnId ?? endedProviderTurnId;
+      if (endingUnread !== null) {
+        const from = recoveredTurns.findIndex(turn => turn.id === endingUnread);
+        recoveredTurns = [...(from < 0 ? recoveredTurns.filter(turn => turn.status !== "inProgress") : recoveredTurns.slice(0, from)),
+          { id: endingUnread, status: "inProgress" }];
+        if (this.#recoveryTurnBindingPending) this.#turnId = endingUnread;
+      }
       await this.#redeliverUnrecordedTurnItems(
         reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
       this.#recoveryTurnBindingPending = false;
@@ -5487,8 +5602,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const clock = this.#admissionClock ?? new RunnerStallLedger();
     const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
     let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
+    // Fork: more events than that are waited for as long as a part of the Runner's backlog is missing and none is held.
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
-      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      && (this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2 || this.#backlogIsMissing()) && !core.holdsEvents) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
@@ -5534,6 +5650,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         open.delete(payload.requestId);
       }
     }
+    // Fork: one that was settled in the part of a backlog that is not committed yet is not open.
+    for (const event of core.arrivedEvents(REQUEST_END_EVENT_TYPES)) open.delete(String(record(record(event.envelope.payload).payload).requestId));
     for (const [requestId, event] of open) {
       const request = record(record(record(event.envelope.payload).payload).request);
       const method = typeof record(request.origin).method === "string" ? String(record(request.origin).method) : "";
@@ -5594,6 +5712,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           quiesceForWarmAttach: true,
         },
         deadline,
+        // Fork: nothing of this attachment has been sent yet. A detached controller gets no answer any more.
+        "detach",
       ),
       onBlocked: (blockers) => this.#diagnostic(`warm attachment awaiting quiescence: ${JSON.stringify(blockers)}`),
     });
@@ -5607,6 +5727,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const exitProbe = { nextAdoptedProbeAt: Date.now() + 250 };
     while (Date.now() < deadline) {
       this.#throwIfFailed();
+      // Fork: the Runner belongs to the next controller; it does not come back to this one.
+      if (this.#controllerDetachedForRestart) throw new Error("runnerd transport closed while waiting for the warm Runner");
       const connectionCount = core.activeRunnerConnectionCount();
       if (connectionCount === 1) {
         if (reportedReconnectWait) {
@@ -5884,7 +6006,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.#closed || this.#failure !== null) throw new NativeRunnerClosedBeforeAttachmentError();
       this.#assertStartupOpen();
       return this.#attachRun(input, earlyClaim);
-    }).finally(() => { this.#attachmentOperation = null; });
+    }).finally(() => { this.#attachmentOperation = null; this.#leavingRun = false; }); // Fork: #leavingRun.
     this.#attachmentOperation = operation;
     return operation;
   }
@@ -5927,6 +6049,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
+    // Fork: nothing of the old run is held from here on (#holdEvent).
+    this.#leavingRun = true;
+    this.#heldEventWaiters.notify();
     try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
     if (earlyClaim) {
       await earlyClaim;
@@ -6129,8 +6254,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
-      // Fork: rotation drops the prior run's journal. Hand the driver what is left of its backlog in one pass first.
-      if (this.#replaying && this.#pumpActive) this.#deliverCommittedEvents(true);
       core.rotateRunIdentity(desired, runAttachTemplate);
       this.#restartConnection = connection;
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
@@ -6516,6 +6639,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw error;
     }
     await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
+    void this.#reportRunnerGone();
   }
 
   async settleCancelledTurn(input: { turnId: string; reason: string }) {
@@ -6693,17 +6817,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // A close that failed, or a detach that leaves the runner alive, keeps
       // the claim: its provider may still read the snapshot.
       if (!this.#runnerStopRefused) this.#skillsOwner?.release();
+      void this.#reportRunnerGone();
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
+      let controllerRetired = true;
       try { await this.#retireControllerForRecovery(deadline); }
       catch (retirementError) {
+        controllerRetired = false;
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
       this.#failedCloseCheckpoint = this.#pendingCloseCheckpointRetry;
       this.#pendingCloseCheckpointRetry = null;
+      // Fork: a controller that may still write this session's journal keeps the next one waiting, also without a Runner.
+      if (controllerRetired) void this.#reportRunnerGone();
       throw error;
     }
+  }
+
+  /** Fork: for onRunnerGone. The close does not wait for the probe, and nothing here changes it. */
+  async #reportRunnerGone(): Promise<void> {
+    if (!this.options.onRunnerGone || this.#closeSettledReported || this.#runnerStopRefused || this.#releaseEpisode || this.#failedCloseCheckpoint) return;
+    try {
+      if (await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "settledExitProbe")) this.options.onRunnerGone();
+    } catch { /* a probe that fails proves nothing */ }
   }
 
   /**
@@ -6748,6 +6885,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   async #closeAndSettle(): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
+    // Fork: nobody reads on, and the next run takes over only a Runner whose outbox is empty: nothing is held any more.
+    this.#heldEventWaiters.notify();
     const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
     const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
@@ -7084,6 +7223,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       suspensionState = null;
       this.#diagnostic("runner suspension proven from its durable state after an earlier close could not read it");
     };
+    // Fork: for onCloseSettled. A Runner without a control-plane checkpoint keeps the conversation in its own suspended state,
+    // unless that state lies in this transport's temporary directory, which the close removes.
+    let suspendedStateSaved = this.#controlPlaneCheckpoint === null && !this.#ownsRoot
+      && !(adoptedRunner && !this.#adoptedRunnerAuthenticated);
     const finishClose = async (finishDeadline: number) => {
       // A lost local runnerd cannot suspend, and its provider and tools were
       // re-parented when it died. When runnerd's own lineage journal proves
@@ -7123,10 +7266,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         rmSync(this.#root, { recursive: true, force: true });
       }
       this.#publish();
+      if (this.options.onCloseSettled && runnerSettled && suspendedStateSaved) {
+        // A suspended Runner can still live: an adopted one has no handle to wait on, and its stop signal can fail to arrive.
+        try {
+          if (await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "settledExitProbe")) {
+            this.#closeSettledReported = true;
+            this.options.onCloseSettled();
+          }
+        } catch { /* a receipt never changes the close, and a probe that fails gives none */ }
+      }
     };
-    const checkpoint = adoptedRunner && !this.#adoptedRunnerAuthenticated
+    const saveCheckpoint = adoptedRunner && !this.#adoptedRunnerAuthenticated
       ? null
       : this.#controlPlaneCheckpoint;
+    const checkpoint: typeof saveCheckpoint = saveCheckpoint && (async settlement => {
+      await saveCheckpoint(settlement);
+      if (settlement === "settled") suspendedStateSaved = true;
+    });
     const release = this.#controlPlaneRelease;
     let checkpointFailed = false;
     let releaseFailed = false;
@@ -7650,7 +7806,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      holdEventEviction: (sourceSeq) => this.#holdEventEviction(sourceSeq),
+      holdEvent: (sourceSeq, evictedSourceSeq) => this.#holdEvent(sourceSeq, evictedSourceSeq),
+      beforeRunRotation: () => this.#deliverLeftRun(),
       onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
@@ -7821,6 +7978,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   async #resume(): Promise<void> {
+    this.#hasReader = true; // Fork
     const work = () => this.#withAdmissionClock(() => this.#withStartupSteps("resume", () => this.#resumeWork()));
     return this.options.measureOperation ? this.options.measureOperation("runner.transport.resume", work) : work();
   }
@@ -8224,7 +8382,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      holdEventEviction: (sourceSeq) => this.#holdEventEviction(sourceSeq),
+      holdEvent: (sourceSeq, evictedSourceSeq) => this.#holdEvent(sourceSeq, evictedSourceSeq),
+      beforeRunRotation: () => this.#deliverLeftRun(),
       onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
@@ -8462,18 +8621,34 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
           1
         : core.store.state.ackedSourceSeq;
-    if (warmRecovery === null && exactAuthority && runAttachment === null &&
+    // Fork: also for a run that began with a run.attach; its identity event is then taken here and not with the whole run after it.
+    const attachedAs = committedEvents[runAttachment?.providerIdentityEventIndex ?? -1];
+    let resumesAtTranscript = runAttachment === null;
+    if (warmRecovery === null && exactAuthority && (runAttachment === null || attachedAs !== undefined) &&
       !sourceAttachmentTarget && this.options.applicationFrontier) {
-      this.#resumeFromApplicationFrontier(committedEvents, await this.options.applicationFrontier());
+      const fromAttachment = this.#eventSourceSeq, acknowledged = this.#eventSourceSeq = core.store.state.ackedSourceSeq;
+      const frontier = await this.options.applicationFrontier();
+      this.#resumeFromApplicationFrontier(committedEvents, frontier);
+      if (frontier !== null && frontier.sourceSeq > acknowledged && this.options.appliedRunnerEvents) {
+        this.#appliedAheadOfJournal = { through: frontier.sourceSeq, sourceEventIds: new Set(await this.options.appliedRunnerEvents(acknowledged)) };
+        this.#appliedFrontierDelivery = { ...frontier, committed: frontier.committed.map(output => ({ ...output })) };
+      }
+      if (attachedAs !== undefined) {
+        // A transcript that names no event of this journal says nothing: then the run is delivered again as a whole. One that is
+        // ahead of this journal, whose checkpoint keeps no streamed event, has all that the journal holds.
+        resumesAtTranscript = this.#redeliveredThroughSourceSeq !== null || (frontier !== null && frontier.sourceSeq > acknowledged);
+        if (resumesAtTranscript) this.#applyProviderIdentityEvent(attachedAs);
+        else this.#eventSourceSeq = fromAttachment;
+      }
     }
-    this.#replaying = true;
     // One decision: when the frontier does not deliver the acknowledged
     // events again, delivery resumes after the ACK, and only the reattached
     // turn's agent messages the transcript lacks are delivered again.
+    // Fork: also after a run.attach, and there before the transcript's last event too: such a run was delivered again as a whole.
     this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && runAttachment === null &&
+      warmRecovery === null && exactAuthority && resumesAtTranscript &&
       !sourceAttachmentTarget && this.options.recordedTurnItemIds &&
-      this.#redeliveredThroughSourceSeq === null
+      (this.#redeliveredThroughSourceSeq === null || attachedAs !== undefined)
         ? this.#eventSourceSeq
         : null;
     const adoptedProviderIdentityIndex =
@@ -9167,7 +9342,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // turn.start and its start-event and snapshot waits share one deadline, so
     // they share one stopped-time clock (chaos t05: a 61 s freeze failed a
     // 30 s turn.start before the Runner or its sidecar could answer).
-    const work = () => this.#withAdmissionClock(() => this.#startTurnWork(params));
+    // Fork: #startingTurn.
+    const work = async () => {
+      this.#startingTurn = "ending";
+      try {
+        return await this.#withAdmissionClock(() => this.#startTurnWork(params));
+      } finally {
+        this.#startingTurn = null;
+      }
+    };
     return this.options.measureOperation ? this.options.measureOperation("runner.transport.turn_start", work, {inputBytes:Buffer.byteLength(JSON.stringify(params)), tokenDataAvailable:false}) : work();
   }
 
@@ -9276,7 +9459,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("Explicit skill inputs are supported only by Codex");
     }
     const pendingTurnId = `turn_lab_${randomUUID().replaceAll("-", "")}`;
-    this.#turnId = pendingTurnId;
+    // Fork: what is still to come of the turn before this one is mapped under that turn's identity: when its end is not here yet, the
+    // identity changes only where the stream says that the new turn starts.
+    if (await this.#awaitEarlierTurn(commandDeadline)) commandDeadline = this.#waitNow() + turnStartTimeoutMs;
+    this.#startingTurn = "asked";
+    if (this.#earlierTurnHasEnded()) this.#turnId = pendingTurnId;
     const responseEpoch = ++this.#turnStartResponseEpoch;
     this.#turnStartAdmission?.resolve(false);
     let resolveAdmission!: (accepted: boolean) => void;
@@ -9412,7 +9599,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               snapshot, expectedProviderTurnId, acceptingProviderPid,
               acceptingProviderStartedAt, acceptingCommandSeq,
             })) {
-              this.#turnId = expectedProviderTurnId;
+              if (!this.#core?.holdsEvents) this.#turnId = expectedProviderTurnId; // Fork: what is held is still the turn's before.
               this.#observedTurnStartEpoch = responseEpoch;
               this.#diagnostic(
                 "provider turn start outlived its bound; adopting the durably accepted active provider turn",
@@ -9429,7 +9616,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.options.measureOperation) await this.options.measureOperation("runner.transport.started_event", waitForStarted);
       else await waitForStarted();
       responseReady = true;
-      return { turn: { id: this.#turnId, status: "inProgress" } };
+      return { turn: { id: expectedProviderTurnId, status: "inProgress" } }; // Fork: see the adoption above.
     } finally {
       if (!responseReady) {
         resolveAdmission(false);
@@ -9496,7 +9683,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     type: string,
     payload: Record<string, unknown>,
     deadline?: number,
-    abortOnClose = false,
+    abortOnClose: boolean | "detach" = false,
   ): Promise<Record<string, unknown>> {
     this.#freshRecoveryThreadRead = null;
     this.#freshRunAttachSnapshot = null;
@@ -9588,23 +9775,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     expectedEventType?: "harness.ready" | "session.started" | "session.resumed",
     deadline = this.#waitNow() + 30_000,
   ): Promise<void> {
-    // Fork: a relaunched Runner reports its resumed session after the backlog it restored.
-    this.#wholeBacklogWanted = expectedEventType !== undefined;
-    try {
-      await this.#waitForProviderIdentityEvent(expectedEventType, deadline);
-    } finally {
-      this.#wholeBacklogWanted = false;
-    }
-  }
-
-  async #waitForProviderIdentityEvent(
-    expectedEventType: "harness.ready" | "session.started" | "session.resumed" | undefined,
-    deadline: number,
-  ): Promise<void> {
     for (;;) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed during provider startup");
       this.#pumpEvents();
+      // Fork: a relaunched Runner reports its resumed session behind the backlog it restored, which may be held.
+      if (expectedEventType !== undefined && this.#providerIdentityEventType !== expectedEventType) {
+        const reported = this.#core?.arrivedEvents(new Set([expectedEventType])).at(-1);
+        if (reported !== undefined) this.#applyProviderIdentityEvent(reported);
+      }
       if (
         this.#threadId.length > 0 &&
         (this.#checkpointProviderIdentityExpectation !== null ||
@@ -9704,7 +9883,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pumpEvents(): void {
     const remaining = this.#deliverCommittedEvents();
     if (remaining === "next_task") this.#wakePump();
-    this.#replayReaders.notify();
+    this.#wakeHeldEvent();
     this.#retryPumpWhile(
       remaining === "held" ||
         this.#pendingTraceRehydrations.length > 0 ||
@@ -9723,6 +9902,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * acknowledged event follows. A transcript frontier this journal does not
    * hold, or holds under another event, came from another journal or has left
    * the window: resume after the ACK.
+   * Fork: one that is only missing here (no checkpoint keeps a streamed event, and one that was read and kept can have left the
+   * window) does not take those after it along. It is the newest the transcript names, so none after it is in there: delivery
+   * resumes with the first of them that the journal holds.
    */
   #resumeFromApplicationFrontier(
     committedEvents: readonly DurableRecoveryCommittedEvent[],
@@ -9738,7 +9920,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return;
     }
     const applied = committedEvents.find(event => event.sourceSeq === frontier.sourceSeq);
-    if (applied?.sourceEventId !== frontier.sourceEventId) return;
+    if (applied !== undefined && applied.sourceEventId !== frontier.sourceEventId) return;
     // The events delivered again belong to the provider turn the Runner last
     // started before them, which the transcript already holds. A checkpoint
     // saved before that start does not name it; bind it as its start did.
@@ -9913,10 +10095,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /**
    * Returns what a later pass still has to deliver: nothing, events held
    * behind a gate, or events that only had to wait for the next task.
-   * Fork: or a backlog that waits for the driver to read ("unread"); the driver's reads start the next pass, no timer does.
-   * `wholeBacklog` delivers it in this pass whether or not the driver reads.
+   * Fork: `leavingRun` passes the gate of a call that is still being mapped: the journal is about to be replaced.
    */
-  #deliverCommittedEvents(wholeBacklog = false): "none" | "held" | "next_task" | "unread" {
+  #deliverCommittedEvents(leavingRun = false): "none" | "held" | "next_task" {
     const core = this.#core;
     // The controller may activate its new epoch before attachRun observes the
     // confirmed handoff. Never consume either epoch with the other's cursor.
@@ -9932,7 +10113,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // events bypass the trace-only cadence; visible delivery itself stays eager.
     this.#flushPendingTraceRehydrations(traceSourceSeq !== this.#traceRefreshSourceSeq);
     this.#traceRefreshSourceSeq = traceSourceSeq;
-    if (this.#eventSourceSeq < core.replayedThroughSourceSeq) this.#replaying = true;
     for (;;) {
       const deferredEvent =
         !this.#recoveryTurnBindingPending &&
@@ -9946,10 +10126,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         if (this.#deferredTurnStartEvents.length > 0) return "held";
         this.#settleRestoredStoppedTurn(core, null);
-        if (this.#eventSourceSeq >= core.replayedThroughSourceSeq) this.#replaying = false;
         return "none";
       }
-      if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
+      if (!leavingRun && this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, Math.min(event.sourceSeq - 1, core.recoveredSourceSeq));
@@ -9975,17 +10154,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // not notifications rehydrated with an empty/stale turn identity.
         // Identity events still advance startup; command results are consumed
         // independently, so session.snapshot cannot deadlock behind this gate.
-        // Fork: a replayed backlog is bounded by the Runner's own outbox instead.
-        if (this.#deferredTurnStartEvents.length >= 4_096 && !this.#replaying) {
+        // Fork: a backlog, and what comes in behind it, is bounded by the control plane's window instead.
+        if (this.#deferredTurnStartEvents.length >= 4_096 && this.#deferredTurnStartEvents[0]!.sourceSeq > core.replayedThroughSourceSeq) {
           throw new Error("recovery produced too many events before its turn binding");
         }
         this.#eventSourceSeq = event.sourceSeq;
         this.#deferredTurnStartEvents.push(structuredClone(event));
         continue;
-      }
-      if (this.#replaying && !wholeBacklog && !this.#recoveryTurnBindingPending
-        && !this.#queue.roomForReplay(() => { this.#wakePump(); this.#replayReaders.notify(); })) {
-        return "unread";
       }
       const eventPayload = record(event.envelope.payload).payload;
       const turnStartWhileCommandResultPending =
@@ -10007,7 +10182,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             this.#expectedProviderTurnId === null &&
             this.#deferredTurnStartEvents.length > 0))
       ) {
-        if (this.#deferredTurnStartEvents.length >= 4_096 && !this.#replaying) {
+        if (this.#deferredTurnStartEvents.length >= 4_096) {
           throw new Error(
             "turn/start produced too many events before its durable command result",
           );
@@ -10039,6 +10214,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // full, new events replace its prefix without increasing its length.
       if (fromDeferredQueue) this.#deferredTurnStartEvents.shift();
       else this.#eventSourceSeq = event.sourceSeq;
+      // Fork: the last one the transcript names comes again, as it does when the journal holds it; the driver tells what is there of it.
+      if (this.#appliedAheadOfJournal !== null && event.sourceSeq < this.#appliedAheadOfJournal.through
+        && (event.eventType === "item.delta" || event.eventType === "usage.reported")
+        && this.#appliedAheadOfJournal.sourceEventIds.has(event.sourceEventId)) continue;
       const paperclipDelivery = fromDeferredQueue && this.#unrecordedTurnItemDeliveries.has(event)
         ? undefined : this.#runnerDelivery(event);
       if (event.eventType === "semantic_tool.input" && paperclipDelivery) this.#redeliverSettledTerminalCall(event, paperclipDelivery);
@@ -10313,12 +10492,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           }
           if (typeof providerTurnId === "string" && providerTurnId.length > 0) {
             this.#turnId = providerTurnId;
+            this.#endedTurnId = ""; // Fork
             this.#deliveredProviderTurnStarts.add(providerTurnId);
             if (this.#turnStartResponsePending) {
               this.#observedTurnStartEpoch = this.#turnStartResponseEpoch;
             }
           }
         }
+        if (method === "turn/completed") this.#endedTurnId = String(record(params.turn).id ?? params.turnId); // Fork
         this.#queue.push(withRunnerDelivery({
           method,
           params,
@@ -10373,44 +10554,164 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  /** Fork: the last Runner event the driver has mapped, with every event before it. */
-  #driverReadThrough(): number {
+  /** Fork: the last Runner event that is safe, with every event before it: the driver has mapped it, and what it became is kept. */
+  #keptThroughSourceSeq(): number {
     const unread = this.#queue.oldestSourceSeq()
       ?? this.#deferredTurnStartEvents.find(event => !this.#unrecordedTurnItemDeliveries.has(event))?.sourceSeq;
-    return unread === undefined ? this.#eventSourceSeq : unread - 1;
+    return Math.min(unread === undefined ? this.#eventSourceSeq : unread - 1, (this.#oldestUnkeptSourceSeq() ?? Infinity) - 1);
   }
 
   /**
-   * Fork: during a replay the journal keeps every event the driver has not read. The next event then waits uncommitted, so the
-   * Runner keeps it too, and a controller that replaces this one misses nothing. When something behind the backlog must get
-   * through first (a command's result, a stop, a recovery step), the unread events are taken into memory instead: at most
-   * what the Runner's outbox held.
+   * Fork: one rule decides what the Runner may forget. An event of a backlog leaves the journal, and so makes room for the next
+   * one to be acknowledged, once the driver has mapped it and the run's transcript has kept what it became. Until then the next
+   * event waits uncommitted: the Runner keeps it, and a controller that takes over finds everything here or there.
+   * An event of a live stream waits as well while the driver has as much of the stream unread as its queue may hold: nobody reads
+   * before the driver has its session, and in the middle of a turn a Runner sends thousands of small streamed pieces in that time.
+   * There are three exceptions. The Runner goes to its next run, and before that tells of the end of its turn, only when its whole
+   * outbox is acknowledged, and a driver may read only after that. So the unread rest is held in memory while the next run is
+   * attached: at most what the outbox held. The same goes for the next turn (#awaitEarlierTurn), up to ENDING_UNREAD_BYTES. And a
+   * driver that closes the session reads no further.
    */
-  #holdEventEviction(sourceSeq: number): Promise<void> | null {
+  #holdEvent(nextSourceSeq: number, evictedSourceSeq: number | null): Promise<void> | null {
     const core = this.#core;
     if (core === null || (this.#closed && !this.#controllerDetachedForRestart) || !this.#eventIdentity
-      || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity)
-      || !(this.#replaying || this.#eventSourceSeq < core.replayedThroughSourceSeq)) return null;
-    const readThrough = this.#driverReadThrough();
-    if (sourceSeq + REPLAY_KEPT_READ_EVENTS <= readThrough
-      || readThrough >= (core.store.state.committedEvents.at(-1)?.sourceSeq ?? 0)) return null;
-    if (this.#failure === null && !this.#closed && (this.#wholeBacklogWanted || core.commandResultWaitsBehindEvents())) {
-      this.#takeCommittedEvents(core);
-      if (sourceSeq <= this.#eventSourceSeq) return null;
+      || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity) || !this.#hasReader) return null;
+    if (!this.#leavingRun && this.#startingTurn !== "asked" && this.#liveStreamIsFull(core)) {
+      this.#heldForSourceSeq = null;
+      return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);
     }
-    return this.#replayReaders.wait(REPLAY_HOLD_RECHECK_MS);
+    this.#admittedThroughSourceSeq = nextSourceSeq;
+    const sourceSeq = evictedSourceSeq;
+    if (sourceSeq === null) return null;
+    const live = sourceSeq > core.replayedThroughSourceSeq && !this.#queue.holdsBacklog;
+    // Events can arrive faster than the pump's task comes round; an event is mapped before it leaves the journal.
+    if (sourceSeq > this.#eventSourceSeq && this.#pumpActive) {
+      if (this.#leavingRun) this.#deliverLeftRun();
+      else this.#pumpEventsSafely();
+    }
+    if (live && (sourceSeq <= this.#eventSourceSeq || this.#startingTurn === null)) return null;
+    if (sourceSeq <= this.#eventSourceSeq && (sourceSeq + KEPT_EVENT_MARGIN <= this.#keptThroughSourceSeq() || this.#leavingRun)) return null;
+    this.#heldForSourceSeq = sourceSeq;
+    return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);
   }
 
-  /** Fork: move the committed events not delivered yet behind the deferred ones, in order. */
-  #takeCommittedEvents(core: DurablePrpControlPlane): void {
-    this.#pumpEventsSafely();
-    if (this.#failure !== null || this.#recoveryTurnBindingPending) return;
-    for (const event of core.store.state.committedEvents) {
-      if (event.sourceSeq <= this.#eventSourceSeq) continue;
-      if (event.sourceSeq > Math.max(this.#eventSourceSeq, core.recoveredSourceSeq) + 1) return;
-      this.#eventSourceSeq = event.sourceSeq;
-      this.#deferredTurnStartEvents.push(structuredClone(event));
+  /** Fork: whether the driver has as much of a live stream unread as its queue may hold, wherever it lies: queued, deferred or only committed. */
+  #liveStreamIsFull(core: DurablePrpControlPlane): boolean {
+    // The rest of a backlog comes before anything live, and mostly the driver has read everything: then there is nothing to measure.
+    if (this.#failure !== null || core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq
+      || this.#queue.live.count + this.#deferredTurnStartEvents.length + core.store.state.ackedSourceSeq - this.#eventSourceSeq < 2) return false;
+    const full = () => {
+      let { count, bytes } = this.#queue.live;
+      const add = (event: DurableRecoveryCommittedEvent) => {
+        if (event.sourceSeq <= core.replayedThroughSourceSeq) return;
+        let size = this.#eventBytes.get(event);
+        if (size === undefined) this.#eventBytes.set(event, size = Buffer.byteLength(JSON.stringify(record(event.envelope.payload).payload ?? null)));
+        count += 1;
+        bytes += size;
+      };
+      this.#deferredTurnStartEvents.forEach(add);
+      const committed = core.store.state.committedEvents;
+      for (let index = committed.length - 1; index >= 0 && committed[index]!.sourceSeq > this.#eventSourceSeq; index -= 1) add(committed[index]!);
+      const most = this.#mostUnread();
+      return count >= most.count || bytes >= most.bytes;
+    };
+    if (!full()) return false;
+    // Perhaps only the pump's task has not come round yet.
+    if (this.#pumpActive) this.#pumpEventsSafely();
+    return this.#failure === null && full();
+  }
+
+  #mostUnread(): { count: number; bytes: number } {
+    return this.#startingTurn === null ? { count: LIVE_UNREAD_COUNT, bytes: LIVE_UNREAD_BYTES } : { count: ENDING_UNREAD_COUNT, bytes: ENDING_UNREAD_BYTES };
+  }
+
+  #wakeHeldEvent(): void {
+    if (this.#heldEventWaiters.size === 0) return;
+    if (this.#heldForSourceSeq === null) {
+      const { count, bytes } = this.#queue.live, most = this.#mostUnread();
+      if (count <= most.count / 2 && bytes <= most.bytes / 2) this.#heldEventWaiters.notify();
+    } else if (this.#heldForSourceSeq + KEPT_EVENT_MARGIN + HELD_EVENT_WAKE_STEP <= this.#keptThroughSourceSeq()) this.#heldEventWaiters.notify();
+  }
+
+  /** Fork: the driver tells which Runner event the oldest thing it made names that the transcript has not kept yet. */
+  followTranscript(oldestUnkept: () => number | undefined): () => void {
+    this.#oldestUnkeptSourceSeq = oldestUnkept;
+    return () => this.#wakeHeldEvent();
+  }
+
+  /** Fork: the journal of the run this Runner leaves is about to be replaced: hand on what is left in it, under that run's identity. */
+  #deliverLeftRun(): void {
+    if (!this.#pumpActive) return;
+    try {
+      this.#deliverCommittedEvents(true);
+    } catch (error) {
+      this.#failTransport(new Error(`provider_transport_failed: ${error instanceof Error ? error.message : String(error)}`));
     }
+  }
+
+  /** Fork: whether events of the backlog that the Runner announced at its last sign-in are still to come, connected or not. */
+  #backlogIsMissing(): boolean {
+    return this.#core !== null && this.#core.store.state.ackedSourceSeq < this.#core.replayedThroughSourceSeq;
+  }
+
+  /**
+   * Fork: the first turn that ends in what the driver has not read, when that is more than its queue would hold of a live stream,
+   * or null. A shorter backlog is all there when the driver looks, so its turns are told as they are.
+   */
+  #turnEndingUnread(): string | null {
+    const core = this.#core;
+    if (core === null) return null;
+    let bytes = 0;
+    if (!core.holdsEvents && !this.#queue.holdsLongBacklog && this.#deferredTurnStartEvents.length <= MAX_NOTIFICATION_COUNT
+      && !this.#deferredTurnStartEvents.some(event => (bytes += Buffer.byteLength(JSON.stringify(record(event.envelope.payload).payload ?? null))) > MAX_NOTIFICATION_BYTES)) return null;
+    const unreadFrom = this.#queue.oldestSourceSeq() ?? this.#deferredTurnStartEvents[0]?.sourceSeq ?? this.#eventSourceSeq + 1;
+    return firstTurnEnding([...core.store.state.committedEvents.filter(event => event.sourceSeq >= unreadFrom), ...core.arrivedEvents(TURN_END_EVENT_TYPES)]);
+  }
+
+  /**
+   * Fork: before the next turn is asked for: wait until the Runner's backlog, and what was held of a live stream, is here and mapped;
+   * whether there was anything to wait for. The caller may read only when the turn has started, so what was held does not wait for
+   * a reader now. And the Runner takes the end of a turn from its provider, without which it starts no other, only when all before
+   * it is acknowledged: so that end is waited for as well, for as long as events come in. When the rest of the turn is more than
+   * may lie unread, or a backlog more than the journal holds, only a reader helps, and without one no turn is started.
+   */
+  async #awaitEarlierTurn(deadline: number): Promise<boolean> {
+    const core = this.#core, from = Date.now();
+    const unread = () => this.#backlogIsMissing() || core?.holdsEvents === true;
+    const endIsMissing = unread() && runnerdTurnOutcome(core!.store.state, this.#turnId) === null;
+    const waits = () => unread() || !this.#hasRoomForStart()
+      || (endIsMissing && this.#endedTurnId !== this.#turnId && Date.now() - Math.max(from, core!.committedEventProgressAt() ?? 0) < 5_000);
+    const waited = waits();
+    this.#heldEventWaiters.notify();
+    while (waits()) {
+      this.#assertStartupOpen();
+      this.#throwIfFailed();
+      if (this.#waitNow() >= deadline)
+        throw new Error("native_turn_start_backlog_unread: the driver has not read the Runner's backlog of the turn before this one");
+      await this.#waitForStateChange(Math.min(250, deadline - this.#waitNow()));
+    }
+    this.#pumpEventsSafely();
+    this.#throwIfFailed();
+    return waited;
+  }
+
+  /** Fork: whether the first events of a turn that starts now find room in the journal although a backlog is unread (#holdEvent). */
+  #hasRoomForStart(): boolean {
+    const events = this.#core?.store.state.committedEvents ?? [], leaves = events[events.length + START_EVENTS - JOURNAL_EVENTS]?.sourceSeq;
+    return leaves === undefined || !this.#hasReader || (leaves > this.#core!.replayedThroughSourceSeq && !this.#queue.holdsBacklog)
+      || leaves + KEPT_EVENT_MARGIN <= this.#keptThroughSourceSeq();
+  }
+
+  /** Fork: whether nothing more can come of the turn that the stream is in: its end is mapped, or known with all that has arrived. */
+  #earlierTurnHasEnded(): boolean {
+    if (this.#turnId.length === 0 || this.#endedTurnId === this.#turnId) return true;
+    return this.#core !== null && this.#allArrivedIsMapped() && runnerdTurnOutcome(this.#core.store.state, this.#turnId) !== null;
+  }
+
+  /** Fork: whether every event that has arrived is committed and mapped. */
+  #allArrivedIsMapped(): boolean {
+    return this.#core !== null && !this.#core.hasUncommittedEvents && this.#deferredTurnStartEvents.length === 0
+      && this.#eventSourceSeq >= this.#core.store.state.ackedSourceSeq;
   }
 
   /** Fork: whether the Runner's backlog is still being committed: past `deadline`, for as long as it advances and within the replay extension. */
@@ -10439,7 +10740,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } });
   }
 
-  #applyProviderIdentityEvent(event: DurableRecoveryCommittedEvent): void {
+  // Fork: also for an event that has only arrived.
+  #applyProviderIdentityEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">): void {
     if (
       event.eventType !== "harness.ready" &&
       event.eventType !== "session.started" &&
