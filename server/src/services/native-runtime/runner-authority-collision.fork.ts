@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -21,6 +22,19 @@ type Run = { db: Db; execution: NativeExecutionInput };
 /** Every state a Runner writes for itself. */
 const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
 
+async function isRunning(db: Db, { binding }: NativeExecutionInput, prior: DurableRecoveryIdentity) {
+  const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId), eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.status, "running")));
+  return !!current;
+}
+/** The failed start's own identity, when it is the one in the live state and on the same Runner, workspace and session as A. */
+function sameRunner(header: string | null | undefined, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+  const identity = inspectDurablePrpCheckpointHeader(header ?? "");
+  return identity && matches(live, identity) && identity.runnerInstanceId === prior.runnerInstanceId &&
+    identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
+}
+
 /** A start that failed before any turn gives way to the next start of the same saved conversation, whoever begins it:
  * the server's own repeat, a Retry or a person's message. The live state only names the failed run B. B's own rows and
  * journal prove the failed attach, on the same Runner, workspace and session as A. A Runner that ended in order shows it
@@ -30,16 +44,12 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   const { companyId, issueId, agentId, runId: currentRunId } = execution.binding, runId = live.runId;
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
       typeof runId !== "string" || runId === prior.runId || runId === currentRunId) return null;
-  const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-    eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeSessionId, prior.normalizedSessionId),
-    eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.status, "running")));
-  if (!current || !await fellOpeningConversation(db, { companyId, issueId, agentId, runId, normalizedSessionId: prior.normalizedSessionId,
+  if (!await isRunning(db, execution, prior) || !await fellOpeningConversation(db, { companyId, issueId, agentId, runId, normalizedSessionId: prior.normalizedSessionId,
     runnerInstanceId: prior.runnerInstanceId })) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor || journal.workCommandIds.length !== 1) return null;
-  const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
-  if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId ||
-      identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== prior.normalizedSessionId) return null;
+  const identity = sameRunner(journal.records.get("header"), prior, live);
+  if (!identity || identity.runId !== runId) return null;
   const receipts = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
   if (!receipts || live.compactedThroughControllerSeq !== 0 || live.warmTransition != null || !Array.isArray(live.outbox)) return null;
   // The journal holds every command before it is sent. After the failed attach only the orders to end may follow.
@@ -63,6 +73,24 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   if (open.some(value => !commands.some((command, index) => index > 0 && command.commandId === value.commandId)) ||
       live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType))) return null;
   return await gone(runId) ? identity : null;
+}
+
+/** Fork: B's Runner wrote its first state and ended before it listened, because its port was taken. No order and no
+ * connection ever reached it. B's own rows prove that; the box must say that no process of it is left. */
+async function neverListenedIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>,
+  gone: (runId: string) => Promise<boolean>) {
+  const { companyId, issueId, agentId, runId: currentRunId } = execution.binding, runId = live.runId;
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId ||
+      typeof runId !== "string" || !isUuidLike(runId) || runId === prior.runId || runId === currentRunId ||
+      live.lastConnectionProtocolVersion != null || live.ackedSourceSeq !== 0 || live.compactedThroughControllerSeq !== 0 ||
+      live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null || live.warmTransition != null ||
+      !Array.isArray(live.outbox) || live.outbox.some(entry => entry?.eventType !== "runner.reconciled") ||
+      !live.processedCommands || Object.keys(live.processedCommands).length || !await isRunning(db, execution, prior)) return null;
+  const binding = { companyId, agentId, issueId, runId };
+  const { preTurnFailure } = await import("./pre-turn-session.js");
+  if ((await preTurnFailure(db, binding))?.detail?.runnerExitedBeforeSessionOpen !== true) return null;
+  const identity = sameRunner(await loadNativeRunnerCheckpointHeader(db, binding), prior, live);
+  return identity && await gone(runId) ? identity : null;
 }
 
 // Fork: unlike the suspended crash above, this Runner was stopped while
@@ -194,10 +222,11 @@ export async function resolveRunnerAuthorityCollision(input: {
       live.state.runId === prior.runId || !input.current) return null;
   // Fork: a Runner that lost its server is connecting again too. Only one that never got a command was stopped at sign-in.
   const session = posix.dirname(posix.dirname(sourcePath));
+  const gone = (runId: string) => sandboxRunRunnerGone({ runner, runId, runnerInstanceId: prior.runnerInstanceId,
+    runtimeRoot: posix.dirname(posix.dirname(session)), sessionDirectory: posix.basename(session) });
   const failed = live.state.lifecycle === "connecting" && live.state.lastControllerCommandSeq === 0
-    ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state, runId => sandboxRunRunnerGone({ runner, runId, runnerInstanceId: prior.runnerInstanceId,
-      runtimeRoot: posix.dirname(posix.dirname(session)), sessionDirectory: posix.basename(session) }));
+    ? await stoppedSignInIdentity(input.current, prior, live.state) ?? await neverListenedIdentity(input.current, prior, live.state, gone)
+    : await failedAttachIdentity(input.current, prior, live.state, gone);
   if (!failed) return null;
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination, input.current.execution.binding.runId);
