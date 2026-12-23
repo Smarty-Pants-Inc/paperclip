@@ -24,9 +24,9 @@
  * without three finished runs that can be read gives no verdict at all: an unread result is never a green one. Every command
  * of a failed job has to account for its own exit: a known red in one never covers a start that failed in another.
  *
- * Usage: node scripts/ci/ci-count.mjs --run ID [--repo OWNER/REPO] [--pr N] [--line BRANCH] [--base REF] [--root CHECKOUT] [--out FILE] [--post CONTEXT] [--store DIR]
+ * Usage: node scripts/ci/ci-count.mjs --run ID [--repo OWNER/REPO] [--pr N] [--line BRANCH] [--base REF] [--root CHECKOUT] [--out FILE] [--store DIR]
  * --store keeps what the line's runs show, one file for each run: each is about 25 logs, and GitHub limits the requests an hour.
- * Needs `gh` with a token that may read Actions; --post also needs statuses: write.
+ * Needs `gh` with a token that may read Actions. It writes nothing on GitHub: count-sign.yml on `master` signs.
  */
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -425,7 +425,7 @@ async function lineRuns(repo, line, run, { created_at: start, end }) {
 
 async function main() {
   const { values } = parseArgs({ options: { run: { type: 'string' }, repo: { type: 'string', default: process.env.GITHUB_REPOSITORY },
-    pr: { type: 'string' }, base: { type: 'string', default: '' }, line: { type: 'string' }, out: { type: 'string' }, post: { type: 'string' }, store: { type: 'string' },
+    pr: { type: 'string' }, base: { type: 'string', default: '' }, line: { type: 'string' }, out: { type: 'string' }, store: { type: 'string' },
     root: { type: 'string', default: fileURLToPath(new URL('../..', import.meta.url)) },
     known: { type: 'string', default: fileURLToPath(new URL('./known-reds.json', import.meta.url)) } } });
   const known = checkKnown(JSON.parse(readFileSync(values.known, 'utf8')));
@@ -467,11 +467,6 @@ async function main() {
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   if (values.out) writeFileSync(values.out, JSON.stringify({ line: status, ...verdict, again: verdict.again.map((name) => jobs.get(name)?.id) }, null, 1));
-  if (values.post && values.pr) {
-    const now = (await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '.head.sha'])).trim();
-    if (now !== head || held !== head) { console.log(`The head is ${now.slice(0, 8)}, and the run ${held === head ? 'stands on' : 'does not hold'} ${head.slice(0, 8)}; nothing posted.`); return; }
-    await gh(['-X', 'POST', `repos/${repo}/statuses/${head}`, '-f', `state=${verdict.state}`, '-f', `context=${values.post}`, '-f', `description=${status}`]);
-  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

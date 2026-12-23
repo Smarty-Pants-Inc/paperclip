@@ -72,7 +72,6 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-      statuses: write # only the count job asks for it, for its shadow; every job that runs tests keeps the suite's read-only token
     uses: ./.github/workflows/fix-line-ci.yml
     with:
       pr: ${{ format('{0}', github.event.pull_request.number) }}

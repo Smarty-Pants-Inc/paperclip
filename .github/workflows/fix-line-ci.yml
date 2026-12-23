@@ -2211,12 +2211,11 @@ jobs:
           NODE
 
   # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what the line's last
-  # three finished runs of this workflow show too, and says what is left in the run's summary. It runs the change's own copy
-  # of the script, so it only ever writes the shadow, `ci-count-shadow`, and nothing waits for that. The status that counts
-  # comes from count-sign.yml on `master`, which runs the line's script when this run has ended.
+  # three finished runs of this workflow show too, and says what is left in the run's summary. Only for a run that a person
+  # started. A run from count-start.yml is counted by count-sign.yml on `master` when it has ended, with the line's script.
   count_own_reds:
     name: Count of own reds
-    if: ${{ always() && !cancelled() && needs.gate.result == 'success' }}
+    if: ${{ always() && !cancelled() && needs.gate.result == 'success' && github.event_name == 'workflow_dispatch' }}
     needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -2224,7 +2223,6 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2243,5 +2241,5 @@ jobs:
           RUN: ${{ github.run_id }}
         run: |
           args=(--run "$RUN" --store line-reds)
-          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post ci-count-shadow); fi
+          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR"); fi
           node scripts/ci/ci-count.mjs "${args[@]}"
