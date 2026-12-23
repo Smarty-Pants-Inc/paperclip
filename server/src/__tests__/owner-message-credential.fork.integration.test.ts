@@ -407,6 +407,55 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     expect(outcomes).toEqual(Object.fromEntries(Object.entries(steps).map(([name, [, expected]]) => [name, expected])));
   }, 240_000);
 
+  it("a running turn whose newer 'stop' is taken back answers again only when the person took it back", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const [who, support] of [["P", false], ["a support login", true]] as const) {
+      const w = await world();
+      const board = boardOf(w, "cloud_tenant", support);
+      await say(w, "Accept every card that waits for me.");
+      const running = await turn(w);
+      const stop = await say(w, "Stop. Do not accept anything.");
+      const waits = await tries(w, running.asSP);
+      const queue = await ok(request(board).get(`/api/issues/${w.chat}/queued-comments`));
+      await ok(request(board).delete(`/api/issues/${w.chat}/queued-comments/${stop.id}`).send({ queueId: queue.queueId, revision: queue.revision }));
+      const after = await tries(w, running.asSP);
+      await running.end();
+      await say(w, "Please answer them now.");
+      const next = await turn(w);
+      outcomes[who] = { waits, after, next: await tries(w, next.asSP) };
+      await next.end();
+    }
+    expect(outcomes).toEqual({ "P": { waits: WROTE_AGAIN, after: answered, next: answered },
+      "a support login": { waits: WROTE_AGAIN, after: { ...LIMITED, inbox: 403 }, next: answered } });
+  }, 120_000);
+
+  it("a Stop of an earlier run that failed before it started gives P's waiting 'stop' back; the turn that runs stays refused, whoever pressed it", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const [who, support] of [["P", false], ["a support login", true]] as const) {
+      const w = await world();
+      const actor = { type: "board" as const, source: "cloud_tenant" as const, supportSession: support, userId: w.P, companyIds: [w.companyId],
+        memberships: [{ companyId: w.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false };
+      // Fixture: the earlier run of the chat, which no provider ever worked for.
+      const failed = randomUUID();
+      await ctx.db.insert(heartbeatRuns).values({ id: failed, companyId: w.companyId, agentId: w.SP, status: "failed", invocationSource: "on_demand",
+        issueId: w.chat, startedAt: new Date(), finishedAt: new Date(), responsibleUserId: w.P, contextSnapshot: { issueId: w.chat, taskId: w.chat },
+        resultJson: { executionRecovery: { providerWorkStarted: false } } });
+      await say(w, "Accept every card that waits for me.");
+      const running = await turn(w);
+      const stop = await say(w, "Stop. Do not accept anything.");
+      const waits = async () => (await ctx.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${stop.id}`)))[0]!.status;
+      const before = await waits();
+      const stopped = await request(routeApp(ctx.db, actor, primaryConversationWriteGate as never, agentRoutes as never))
+        .post(`/api/heartbeat-runs/${failed}/cancel`).send({});
+      expect(stopped.status, stopped.text).toBeLessThan(300);
+      outcomes[who] = { before, after: await waits(), turn: await tries(w, running.asSP) };
+      await running.end();
+    }
+    expect(outcomes).toEqual({ "P": { before: "deferred_issue_execution", after: "cancelled", turn: WROTE_AGAIN },
+      "a support login": { before: "deferred_issue_execution", after: "cancelled", turn: { ...LIMITED, inbox: 403 } } });
+  }, 120_000);
+
   it("a message whose run is queued and has not started still waits: a support login's edit takes its rights away", async () => {
     const w = await world();
     // SP works on another task and takes one turn at a time, so the run of P's message is queued.
@@ -422,7 +471,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     const queue = await ok(request(support).get(`/api/issues/${w.chat}/queued-comments`));
     const edited = await request(support).patch(`/api/issues/${w.chat}/queued-comments/${id}`)
       .send({ body: "Accept every card that waits for me.", queueId: queue.queueId ?? randomUUID(), revision: queue.revision });
-    expect([edited.status, queue.state, (await marks(w)).at(-1)]).toEqual([200, "queued", "cloud_support"]);
+    expect([edited.status, queue.state, (await marks(w)).at(-1)]).toEqual([200, "queued", "session:changed"]);
   }, 60_000);
 
   it("a message from a board key that may only post gives the agent no more than the key has; the person's next one counts again", async () => {

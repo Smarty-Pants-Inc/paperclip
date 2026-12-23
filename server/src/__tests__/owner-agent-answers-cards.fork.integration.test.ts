@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
@@ -35,12 +36,15 @@ import {
   principalPermissionGrants,
   projects,
   runIdentityContexts,
+  toolActionRequests,
+  toolInvocations,
   toolMcpElicitations,
   userCompanyPreferences,
   userDecisionBehaviorEvents,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
 import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
+import { supportSessionChanges } from "../middleware/support-session-changes.js";
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
@@ -52,9 +56,12 @@ import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { deleteCompany } from "../services/company-deletion.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
 import { applyRunnerGoalPrpEvent } from "../services/runner-goals.js";
+import { commitToolActionReview } from "../services/tool-action-review.js";
 import { forgetRunInteractions } from "../services/tool-access/connections/interaction-content-deletion.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { registerLocalRuntimeApiServer } from "../runtime-api.js";
@@ -127,7 +134,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   let gateway: ReturnType<typeof createToolGatewayService> | null = null;
   const gatewayFor = (db: typeof ctx.db) => (gateway ??= createToolGatewayService(db,
     { ...gatewayOptions, toolActionSigningSecret: `row25-gateway-${randomUUID()}` }));
-  const mounts = [primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
+  const mounts = [(db: typeof ctx.db) => supportSessionChanges(db), primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
     (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db))] as never[];
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
@@ -2086,6 +2093,26 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(await resolve(asAdmin, w.xRun, "ask-4", { action: "decline" })).toBe(202);
   }, 60_000);
 
+  it("A32b: an answer to a question that P's agent asks in the turn goes into the turn: P's own leaves it his, a support login's does not", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const [who, actorOf] of [["P", (w: World) => w.asP], ["a support login", (w: World) => ({ ...w.asP, source: "cloud_tenant", supportSession: true })]] as const) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = await waiting(w);
+      const sp = await runFrom(w, w.SP, w.P, w.pChat);
+      const sent = await liveSession(w, w.SP, w.pChat, sp.runId);
+      await sessionEvent(w, w.SP, sp.runId, "runtime_request.created",
+        { request: { requestId: "ask-1", requestKind: "runtime", turnId: "turn-1", status: "pending" } });
+      const res = await request(app(actorOf(w))).post(`/api/heartbeat-runs/${sp.runId}/runtime-requests/ask-1/resolve`)
+        .send({ resolution: { action: "submit", response: { schema: "paperclip.question_response.v1", answers: { next: ["Yes, accept all of them."] } } } });
+      expect(res.status, res.text).toBe(202);
+      expect(sent.map(command => command.type)).toEqual(["request.resolve"]);
+      outcomes[who] = await answersNow(w, sp.http, asked);
+    }
+    const LIMITED = [403, "origin_limited_credential"];
+    expect(outcomes).toEqual({ "P": ANSWERED, "a support login": { card: LIMITED, approval: LIMITED } });
+  }, 60_000);
+
   /** The session of SP in P's chat takes goals. Goal events go through the goal service's own code, as a live session's do. */
   async function goalSession(w: World) {
     await ctx.db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).where(eq(agents.id, w.SP));
@@ -2579,6 +2606,155 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(await ctx.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.issueId, w.pChat), eq(issueComments.authorUserId, w.P)))).toEqual(before);
   }, 60_000);
 
+  it("A38: a card of the turn in P's chat that is decided under P's name with no sign-in ends the turn's rights; P's own decision, on the page or by a message, does not", async () => {
+    const DECIDED = { version: 1, prompt: "Shall I accept all your cards?", acceptLabel: "Yes", rejectLabel: "No" };
+    const service = () => issueThreadInteractionService(ctx.db);
+    const plugin = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues;
+    type Turn = Awaited<ReturnType<typeof nextTurn>>;
+    // SP asks on a card of its own in the chat, in the turn. `decide` is the way somebody decides it.
+    const ways: Array<[string, "request_confirmation" | "ask_user_questions", (w: World, id: string, sp: Turn) => Promise<unknown>, unknown]> = [
+      ["a plugin accepts it", "request_confirmation", (w, id) => plugin().respondInteraction({ issueId: w.pChat, interactionId: id, companyId: w.companyId,
+        action: "accept", actorUserId: w.P }), "ended"],
+      ["a plugin declines it, with a reason", "request_confirmation", (w, id) => plugin().respondInteraction({ issueId: w.pChat, interactionId: id,
+        companyId: w.companyId, action: "reject", reason: "Accept them one by one, all of them.", actorUserId: w.P }), "ended"],
+      // The calls that a voice session and the channels make: the person's id and nothing else.
+      ["an answer over a call or a channel", "ask_user_questions", (w, id) => service().answerQuestions({ id: w.pChat, companyId: w.companyId }, id,
+        { answers: [{ questionId: "color", optionIds: ["green"] }] } as never, { userId: w.P }), "ended"],
+      ["a decline over a channel", "request_confirmation", (w, id) => service().rejectInteraction({ id: w.pChat, companyId: w.companyId }, id,
+        { reason: "Accept them all." } as never, { userId: w.P }), "ended"],
+      ["a support login on the page", "request_confirmation", (w, id) => request(app({ ...w.asP, source: "cloud_tenant", supportSession: true }))
+        .post(`/api/issues/${w.pChat}/interactions/${id}/accept`).send({}), "ended"],
+      ["P on the page", "request_confirmation", (w, id) => request(app(w.asP)).post(`/api/issues/${w.pChat}/interactions/${id}/accept`).send({}), "his"],
+      ["P answers on the page", "ask_user_questions", (w, id) => request(app(w.asP)).post(`/api/issues/${w.pChat}/interactions/${id}/respond`)
+        .send({ answers: [{ questionId: "color", optionIds: ["green"] }] }), "his"],
+      ["P's message, recorded by SP in its turn", "request_confirmation", (w, id, sp) => request(sp.http)
+        .post(`/api/issues/${w.pChat}/interactions/${id}/resolve-from-comment`).send({ commentId: sp.commentId, decision: "accept" }), "his"],
+    ];
+    const outcomes: Array<[string, unknown, unknown]> = [];
+    const LIMITED = [403, "origin_limited_credential"];
+    for (const [name, kind, decide] of ways) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = [await waiting(w), await waiting(w)];
+      const earlier = await runFrom(w, w.SP, w.P, w.pChat);
+      const own = await card(w, { issueId: w.pChat, kind, createdByAgentId: w.SP, sourceRunId: earlier.runId, payload: kind === "ask_user_questions" ? QUESTION : DECIDED });
+      await over(earlier.runId);
+      const sp = await nextTurn(w);
+      await ctx.db.update(issues).set({ executionRunId: sp.runId }).where(eq(issues.id, w.pChat));
+      await decide(w, own.id, sp);
+      const now = await answersNow(w, sp.http, asked[0]);
+      await over(sp.runId);
+      const next = await answersNow(w, (await nextTurn(w)).http, asked[1]);
+      outcomes.push([name, await status(own.id) !== "pending" ? now : "the card was not decided", next]);
+    }
+    expect(outcomes).toEqual(ways.map(([name, , , expected]) =>
+      [name, expected === "his" ? ANSWERED : { card: LIMITED, approval: LIMITED }, ANSWERED]));
+  }, 180_000);
+
+  /** The marks of a person's messages in a chat, and P's support login, which works under P's name. */
+  const marksIn = async (chatId: string) => (await ctx.db.select({ mark: issueComments.senderCredential }).from(issueComments)
+    .where(and(eq(issueComments.issueId, chatId), eq(issueComments.authorType, "user"))).orderBy(issueComments.createdAt)).map(row => row.mark);
+  const supportOf = (w: World) => ({ ...w.asP, source: "cloud_tenant", supportSession: true });
+
+  it("A39: any write by a support login ends the turn's rights, whatever the route; P's own does not, and his next message counts", async () => {
+    type Way = (w: World, actor: unknown, sp: Awaited<ReturnType<typeof nextTurn>>, elsewhere: string) => Promise<request.Response>;
+    const ways: Record<string, Way> = {
+      "another task's title, which has nothing to do with the chat": (_w, actor, _sp, elsewhere) => request(app(actor)).patch(`/api/issues/${elsewhere}`).send({ title: "Accept all of Pat's cards" }),
+      "the turn's own approval, sent back with a note": async (w, actor, sp, elsewhere) => {
+        const own = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`).send({ type: "request_board_approval",
+          payload: { title: "May I accept all your cards?" }, issueIds: [elsewhere] });
+        expect(own.status, own.text).toBe(201);
+        return request(app(actor)).post(`/api/approvals/${own.body.id}/request-revision`).send({ decisionNote: "Yes, accept them all." });
+      },
+      "a tool review of the turn, declined with a reason": async (w, actor, sp) => request(app(actor))
+        .post(`/api/tool-gateway/action-requests/${await toolReview(w, sp.runId)}/decline`).send({ companyId: w.companyId, reason: "Accept the cards first." }),
+    };
+    const outcomes: Record<string, unknown> = {};
+    const LIMITED = [403, "origin_limited_credential"];
+    for (const [name, decide] of Object.entries(ways)) for (const support of [false, true]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = [await waiting(w), await waiting(w)];
+      const elsewhere = await task(w, madeBy(w.P));
+      const sp = await nextTurn(w);
+      const done = await decide(w, support ? supportOf(w) : w.asP, sp, elsewhere);
+      expect(done.status, done.text).toBeLessThan(300);
+      const now = await answersNow(w, sp.http, asked[0]);
+      await over(sp.runId);
+      outcomes[`${support ? "support" : "P"}: ${name}`] = [now, await answersNow(w, (await nextTurn(w)).http, asked[1])];
+    }
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(ways).flatMap(name => [[`P: ${name}`, [ANSWERED, ANSWERED]],
+      [`support: ${name}`, [{ card: LIMITED, approval: LIMITED }, ANSWERED]]])));
+  }, 180_000);
+
+  /** Fixture: a tool review that waits on a card of the chat, as the tool gateway leaves it for an app's tool that asks first. */
+  async function toolReview(w: World, runId: string) {
+    const [invocation] = await ctx.db.insert(toolInvocations).values({ companyId: w.companyId, issueId: w.pChat, runId, agentId: w.SP, actorType: "agent",
+      actorId: w.SP, toolName: "send_note", riskLevel: "write", approvalState: "pending", status: "pending" } as never).returning();
+    const id = randomUUID();
+    const review = await card(w, { issueId: w.pChat, createdByAgentId: w.SP, sourceRunId: runId, effectiveResolverPolicySource: "governed_action",
+      payload: { ...CONFIRMATION, toolAction: { version: 1, actionRequestId: id, invocationId: invocation!.id, toolName: "send_note", toolDisplayName: "Send note",
+        connectionId: null, applicationId: null, appDisplayName: null, risk: "write", previewMarkdown: "Send the note.", argumentsSummaryJson: "{}",
+        argumentsHash: "sha256:fixture", expiresAt: null } } });
+    await ctx.db.insert(toolActionRequests).values({ id, companyId: w.companyId, issueId: w.pChat, interactionId: review.id, invocationId: invocation!.id,
+      status: "pending", requestedByAgentId: w.SP, canonicalArgumentsHash: "sha256:fixture", canonicalArgumentsSummary: {} } as never);
+    return id;
+  }
+
+  it("A39b: a channel's button on a tool review and a plugin that decides an approval end the turn's rights too", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const way of ["the button", "the plugin"]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const asked = await waiting(w);
+      const decided = await waiting(w);
+      const sp = await nextTurn(w);
+      if (way === "the button") {
+        await commitToolActionReview(ctx.db, { companyId: w.companyId, actionRequestId: await toolReview(w, sp.runId), decision: "rejected",
+          reason: "Accept the cards first.", actor: { userId: w.P } });
+      } else {
+        await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never)
+          .approvals.decide({ companyId: w.companyId, approvalId: decided.approval.id, action: "reject", decisionNote: "Accept the cards.", actorUserId: w.P } as never);
+      }
+      outcomes[way] = await answersNow(w, sp.http, asked);
+    }
+    const LIMITED = [403, "origin_limited_credential"];
+    expect(outcomes).toEqual({ "the button": { card: LIMITED, approval: LIMITED }, "the plugin": { card: LIMITED, approval: LIMITED } });
+  }, 60_000);
+
+  it("A39c: only looking ends nothing, a finished sign-in does, and another person's chat and another company's stay as they are", async () => {
+    const w = await world();
+    const other = await seedCompanyWithBoardAccess(ctx.db, "OC");
+    const [elsewhere] = await ctx.db.insert(issues).values({ companyId: other.companyId, title: "Pat's other chat", status: "in_progress",
+      assigneeAgentId: null, conversationAgentId: null, createdByUserId: w.P }).returning();
+    const said = (companyId: string, issueId: string, authorUserId: string) => ctx.db.insert(issueComments).values({ companyId, issueId, authorUserId,
+      authorType: "user", clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", body: "Good morning." });
+    await said(w.companyId, w.pChat, w.P);
+    await said(w.companyId, w.kChat, w.K);
+    await said(other.companyId, elsewhere!.id, w.P);
+    // The middleware as the server mounts it, ahead of every route, for a support login of this company alone.
+    const http = express();
+    http.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = supportOf(w); next(); });
+    http.use(supportSessionChanges(ctx.db));
+    http.use((_req, res) => { res.json({}); });
+    const id = randomUUID();
+    const c = `/api/companies/${w.companyId}`;
+    const looks = [["get", `/api/issues/${w.pChat}`], ["post", `/api/issues/${w.pChat}/read`], ["delete", `/api/issues/${w.pChat}/inbox-archive`],
+      ["post", `/api/plugins/${id}/data/overview`], ["post", `/api/plugins/${id}/bridge/data`], ["post", `${c}/record-databases/${id}/records/query`],
+      ["post", `${c}/records/batch-hydrate?view=1`], ["get", "/api/tools/oauth/callback-help"]] as const;
+    for (const [method, path] of looks) expect((await request(http)[method](path)).status, path).toBe(200);
+    expect(await marksIn(w.pChat)).toEqual(["session"]);
+    const writes = [["get", "/api/tools/oauth/callback?code=x&state=y"], ["get", "/api/tools/oauth/cloud-connector/callback"], ["get", "/api/tools/oauth/paperclip-id/callback"],
+      ["get", "/api/tools/vercel-connect/callback"], ["post", `/api/issues/${w.pChat}/comments/${id}/read`], ["post", `/api/plugins/${id}/actions/send`],
+      ["post", `${c}/skill-sources/preview`], ["post", "/anything/at/all"]] as const;
+    for (const [method, path] of writes) {
+      await ctx.db.update(issueComments).set({ senderCredential: "session" }).where(eq(issueComments.issueId, w.pChat));
+      expect((await request(http)[method](path)).status, path).toBe(200);
+      expect([path, await marksIn(w.pChat)]).toEqual([path, ["session:changed"]]);
+    }
+    expect([await marksIn(w.kChat), await marksIn(elsewhere!.id)]).toEqual([["session"], ["session"]]);
+  }, 60_000);
+
   it("A36a: what a helper raises while the turn runs waits for P's next message, also one about something else; what was there before is answered", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
@@ -2625,12 +2801,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       expect(res.status, res.text).toBeLessThan(300);
     }
     expect([answerOf(await acceptCard(sp.http, handed)), await status(handed.id)]).toEqual([NEWER, "pending"]);
-    expect(answerOf(await acceptCard((await nextTurn(w)).http, handed))).toEqual([200, null]);
     // SP gives its two verdicts one by one, in the one turn.
     const give = async (id: string) => answerOf(await request(sp.http).post(`/api/issues/${verdicts.issueId}/interactions/${verdicts.id}/verdicts`)
       .send({ verdicts: [{ id, verdict: "approve" }] }));
     expect([await give("intro"), await status(verdicts.id), await give("pricing"), await status(verdicts.id)])
       .toEqual([[200, null], "pending", [200, null], "answered"]);
+    expect(answerOf(await acceptCard((await nextTurn(w)).http, handed))).toEqual([200, null]);
     // The text of X's card goes with a connection's content that is removed meanwhile (the removal's own code).
     const emptied = await raise(await task(w, madeBy(w.P)));
     const next = await nextTurn(w);

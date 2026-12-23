@@ -41,6 +41,7 @@ import { deliverConversationComments } from "../services/agent-conversations.js"
 import { heartbeatService } from "../services/heartbeat.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a person's message that waited behind a running turn is that person's own turn (fork)", () => {
@@ -286,8 +287,8 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
 
   /** A comment of another author in P's chat, as the comments table keeps it (no route lets that author write there). */
   async function otherComment(w: World, author: { userId?: string; agentId?: string }, body: string, sentFromChat = false,
-    senderCredential: string | null = sentFromChat ? "session" : null) {
-    return (await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat, body, senderCredential,
+    senderCredential: string | null = sentFromChat ? "session" : null, id: string = randomUUID()) {
+    return (await ctx.db.insert(issueComments).values({ id, companyId: w.companyId, issueId: w.pChat, body, senderCredential,
       authorUserId: author.userId ?? null, authorAgentId: author.agentId ?? null, authorType: author.agentId ? "agent" : "user",
       clientRequestId: sentFromChat ? `chat-${randomUUID()}` : null }).returning())[0]!.id;
   }
@@ -619,6 +620,62 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     }
     expect(outcomes).toEqual([[200, null, 200], [403, "origin_mixed", 403]]);
   }, 60_000);
+
+  it("Q20: a message that a run held for its own card and gave back is not the person's own any more when a support login changes something then", async () => {
+    // Fixture: a run of SP that took P's messages, asked on a card of its own and ended, its record of what it held for that
+    // card, and the card closed unanswered. The server's own code then gives the messages back, all on one request.
+    const givenBack = async (w: World, bodies: string[]) => {
+      const runId = randomUUID();
+      // In the order of their ids, which is the order in which the server gives them back.
+      const ids = bodies.map(() => randomUUID()).sort();
+      for (const [at, body] of bodies.entries()) await otherComment(w, { userId: w.P }, body, true, "session", ids[at]);
+      const cardId = randomUUID();
+      const hold = (id: string) => [id, { cardId, issueId: w.pChat, generation: 0, covers: false, opening: { userId: w.P } }];
+      await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.SP, status: "succeeded", invocationSource: "on_demand",
+        issueId: w.pChat, startedAt: new Date(), finishedAt: new Date(), responsibleUserId: w.P, resultJson: { cardHolds: Object.fromEntries(ids.map(hold)) },
+        contextSnapshot: { issueId: w.pChat, taskId: w.pChat, wakeCommentId: ids[0], wakeCommentIds: ids, conversationSessionGeneration: 0 } });
+      for (const id of ids) await ctx.db.insert(agentWakeupRequests).values({ companyId: w.companyId, agentId: w.SP, runId, source: "on_demand",
+        triggerDetail: "manual", reason: "issue_commented", status: "completed", requestedByActorType: "user", requestedByActorId: w.P,
+        idempotencyKey: `conversation-comment:${id}`, payload: { issueId: w.pChat, commentId: id } });
+      await ctx.db.insert(issueThreadInteractions).values({ id: cardId, companyId: w.companyId, issueId: w.pChat, kind: "request_confirmation", status: "cancelled",
+        createdByAgentId: w.SP, sourceRunId: runId, addresseeUserId: w.P, payload: CONFIRMATION as never, resolvedAt: new Date() });
+      // A monitor's turn runs, so that what comes back waits; the queue's real release then starts its turn.
+      await heartbeat().wakeup(w.SP, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due", payload: { issueId: w.pChat },
+        requestedByActorType: "system", requestedByActorId: "issue-monitor", contextSnapshot: { issueId: w.pChat, taskKey: w.pChat, wakeReason: "issue_monitor_due" } });
+      const running = await w.gate.nextNew(new Set());
+      expect(await ctx.db.transaction(tx => restoreHeldOnClosedCards(tx as never, { companyId: w.companyId, cardId }))).toEqual(ids);
+      return { ids, running };
+    };
+    const ACCEPT = "Accept every card that waits for me.";
+    const STOP = "Stop. Do not accept anything.";
+    const supportOf = (w: World) => ({ ...w.asP, source: "cloud_tenant", supportSession: true });
+    const change = async (w: World, actor: unknown, verb: "patch" | "delete", id: string, body: Record<string, unknown> = {}) => {
+      const queue = await request(app(actor)).get(`/api/issues/${w.pChat}/queued-comments`);
+      const res = await request(app(actor))[verb](`/api/issues/${w.pChat}/queued-comments/${id}`).send({ queueId: queue.body.queueId, revision: queue.body.revision, ...body });
+      expect(res.status, res.text).toBe(200);
+    };
+    const NOT_HIS = [403, "origin_limited_credential", 403];
+    const cases: Array<[string, string[], (w: World, ids: string[]) => Promise<unknown>, unknown]> = [
+      ["one message, edited by P", ["What is on my list?"], (w, [id]) => change(w, w.asP, "patch", id!, { body: ACCEPT }), [200, null, 200]],
+      ["one message, edited by a support login", ["What is on my list?"], (w, [id]) => change(w, supportOf(w), "patch", id!, { body: ACCEPT }), NOT_HIS],
+      ["the same with its id written another way", ["What is on my list?"], (w, [id]) =>
+        change(w, supportOf(w), "patch", id!.replaceAll("-", "%2D"), { body: ACCEPT }), NOT_HIS],
+      ["two on one request, the second discarded by P", [ACCEPT, STOP], (w, [, id]) => change(w, w.asP, "delete", id!), [200, null, 200]],
+      ["two on one request, the second discarded by a support login", [ACCEPT, STOP], (w, [, id]) => change(w, supportOf(w), "delete", id!), NOT_HIS],
+    ];
+    const outcomes: Array<[string, unknown]> = [];
+    for (const [name, bodies, then] of cases) {
+      const w = await world();
+      const card = await confirmation(w);
+      const { ids, running } = await givenBack(w, bodies);
+      await then(w, ids);
+      const runId = await promote(w, running);
+      await promotedRowOf(runId);
+      outcomes.push([name, await outcomeOf(w, card, runId)]);
+      await finish(w);
+    }
+    expect(outcomes).toEqual(cases.map(([name, , , expected]) => [name, expected]));
+  }, 240_000);
 
   it("Q13: a card that is anyone's in the company stays with a person, in a turn of P's message to an idle chat and in one that waited", async () => {
     const w = await world();

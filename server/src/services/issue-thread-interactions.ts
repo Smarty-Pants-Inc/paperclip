@@ -9,6 +9,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
+import { beforeCardDecision } from "./message-credential.js";
 import { recordCardOwner, withoutOwnerRecord } from "./owner-answer-record.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
@@ -231,6 +232,8 @@ type InteractionActor = {
   agentId?: string | null;
   runId?: string | null;
   userId?: string | null;
+  /** Fork: the kind of sign-in that decides under the person's name (message-credential.ts); none when the caller knows only the id. */
+  credential?: string | null;
   systemId?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
@@ -2668,7 +2671,7 @@ function claimIdMatches(claimId: string) {
   return sql`${issueThreadInteractions.result} ->> 'claimId' = ${claimId}`;
 }
 
-export function issueThreadInteractionService(
+function interactionService(
   db: Db,
   opts: IssueThreadInteractionServiceOptions = {},
 ) {
@@ -6291,7 +6294,7 @@ export function issueThreadInteractionService(
           // Accepting suggest_tasks only creates follow-up issues; it does not
           // approve code state or move the source workspace forward, so the
           // workspace_finalize gate (PAPA-440) does not apply here.
-          return issueThreadInteractionService(db).acceptSuggestedTasks(
+          return interactionService(db).acceptSuggestedTasks(
             issue,
             interactionId,
             data,
@@ -6622,7 +6625,7 @@ export function issueThreadInteractionService(
       assertInteractionResolutionAllowed(current, actor);
       switch (current.kind) {
         case "suggest_tasks":
-          return issueThreadInteractionService(db).rejectSuggestedTasks(
+          return interactionService(db).rejectSuggestedTasks(
             issue,
             interactionId,
             data,
@@ -8154,6 +8157,34 @@ export function issueThreadInteractionService(
       const cancelled = hydrateInteraction(updated);
       await emitInteractionResolvedTelemetry(db, cancelled);
       return cancelled;
+    },
+  };
+}
+
+/**
+ * Fork: the card service, where every decision of a card goes through one of the eight below, whoever calls. Each first ends
+ * the marks of the chat when it is made under a person's name with no sign-in that may answer (beforeCardDecision).
+ */
+export function issueThreadInteractionService(db: Db, opts: IssueThreadInteractionServiceOptions = {}) {
+  const service = interactionService(db, opts);
+  const decided = <Issue extends { id: string; companyId: string }, Input, Rest extends unknown[], Result>(
+    decide: (issue: Issue, interactionId: string, input: Input, actor: InteractionActor, ...rest: Rest) => Promise<Result>,
+  ) => async (issue: Issue, interactionId: string, input: Input, actor: InteractionActor, ...rest: Rest): Promise<Result> => {
+    await beforeCardDecision(db, actor, issue);
+    return decide(issue, interactionId, input, actor, ...rest);
+  };
+  return {
+    ...service,
+    acceptInteraction: decided(service.acceptInteraction),
+    rejectInteraction: decided(service.rejectInteraction),
+    answerQuestions: decided(service.answerQuestions),
+    submitItemVerdicts: decided(service.submitItemVerdicts),
+    submitDecisionView: decided(service.submitDecisionView),
+    skipInteraction: decided(service.skipInteraction),
+    cancelQuestions: decided(service.cancelQuestions),
+    dismissInteraction: async (...[issue, interactionId, actor, ...rest]: Parameters<typeof service.dismissInteraction>) => {
+      await beforeCardDecision(db, actor, issue);
+      return service.dismissInteraction(issue, interactionId, actor, ...rest);
     },
   };
 }

@@ -4070,7 +4070,7 @@ export function issueRoutes(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
-      actor: { agentId?: string | null; userId?: string | null };
+      actor: { agentId?: string | null; userId?: string | null; credential?: string | null };
     }) => Promise<unknown>;
     approveToolActionRequest?: (input: {
       rememberAction?: boolean;
@@ -4078,7 +4078,7 @@ export function issueRoutes(
       issueId: string;
       interactionId: string;
       actionRequestId: string;
-      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean };
+      actor: { agentId?: string | null; userId?: string | null; supportSession?: boolean; credential?: string | null };
     }) => Promise<unknown>;
     approveSecretProposal?: (input: {
       companyId: string;
@@ -21342,6 +21342,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            credential: messageCredentialOf(req.actor),
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
           },
         });
@@ -21402,7 +21403,7 @@ export function issueRoutes(
           authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           suggestedTaskEffectsAuthorized,
@@ -21439,6 +21440,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            credential: messageCredentialOf(req.actor),
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
           },
         });
@@ -21692,6 +21694,7 @@ export function issueRoutes(
           actor: {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            credential: messageCredentialOf(req.actor),
           },
         });
         res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
@@ -21747,7 +21750,7 @@ export function issueRoutes(
         {
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
@@ -21845,7 +21848,7 @@ export function issueRoutes(
         {
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
@@ -21960,7 +21963,7 @@ export function issueRoutes(
           {
             agentId: actor.agentId,
             runId: actor.runId,
-            userId: actor.actorType === "user" ? actor.actorId : null,
+            userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
             resolverPolicyRestriction:
               resolutionAuthorization.resolverPolicyRestriction,
             ...(ownerResolution?.actorFields ?? {}),
@@ -22063,7 +22066,7 @@ export function issueRoutes(
         {
           agentId: actor.agentId,
           runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
@@ -22139,7 +22142,7 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const interaction = await issueThreadInteractionService(db).dismissInteraction(
         issue, req.params.interactionId as string,
-        { userId: actor.actorType === "user" ? actor.actorId : null },
+        { userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined },
         async (tx) => enqueueOwnQuestionDismissalWake(tx, {
           companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
         }),
@@ -22188,7 +22191,7 @@ export function issueRoutes(
       ).skipInteraction(issue, interactionId, req.body, {
         agentId: actor.agentId,
         runId: actor.runId,
-        userId: actor.actorType === "user" ? actor.actorId : null,
+        userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
       });
 
       await logActivity(db, {
@@ -22272,7 +22275,7 @@ export function issueRoutes(
         req.body,
         {
           agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId: actor.actorType === "user" ? actor.actorId : null, credential: messageCredentialOf(req.actor) ?? undefined,
         },
         {
           afterResolveInTransaction: async (tx, resolved) => {
@@ -24490,7 +24493,7 @@ export function issueRoutes(
       });
 
       // Fork: before the file is there, so that no turn reads it as the person's own (message-credential.ts).
-      if (parsedMeta.data.issueCommentId) await beforeChatChange(db, req.actor, issue, parsedMeta.data.issueCommentId);
+      if (parsedMeta.data.issueCommentId) await beforeChatChange(db, req.actor, issue);
       let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
       try {
         attachment = await svc.createAttachment({
@@ -24683,7 +24686,7 @@ export function issueRoutes(
       return;
 
     // Fork: a file taken from a message changes it too (message-credential.ts).
-    if (attachment.issueCommentId) await beforeChatChange(db, req.actor, issue, attachment.issueCommentId);
+    if (attachment.issueCommentId) await beforeChatChange(db, req.actor, issue);
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
     const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });

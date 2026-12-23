@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/db";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { assertHumanToolReviewResolution } from "./issue-thread-interaction-resolution.js";
+import { beforeCardDecision } from "./message-credential.js";
 import { emitConnectionInvoked } from "./connector-telemetry.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import {
@@ -31,7 +32,8 @@ export async function commitToolActionReview(
     decision: "approved" | "rejected";
     rememberAction?: boolean;
     reason?: string;
-    actor: { agentId?: string | null; userId?: string | null };
+    /** `credential`: the kind of sign-in that decides (message-credential.ts); none when the caller knows only the id. */
+    actor: { agentId?: string | null; userId?: string | null; credential?: string | null };
   },
 ) {
   if (input.actor.agentId || !input.actor.userId)
@@ -143,6 +145,8 @@ export async function commitToolActionReview(
       if (interaction.status !== "pending")
         throw conflict("This review has already been resolved");
     }
+    // Fork: the review's card is written here, not by the card service.
+    if (issue) await beforeCardDecision(tx as unknown as Db, input.actor, issue);
     const now = new Date();
     if (interaction && issue) await notifyChatRunMilestones(tx, interaction);
     await notifyToolReviewChange(tx, current.companyId);
