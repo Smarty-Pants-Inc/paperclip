@@ -85,12 +85,13 @@ export function homeLeftOutAgentNotice(paths: HomeLeftOut, here: boolean, until:
   const list = paths.map(({ path, again }) => `- \`~/${path}\` (${again ? "can be fetched again" : "only copy"})`).join("\n");
   return `## Your home directory\n\nIt is larger than what can be saved with this conversation. ${here
     ? "These are only in this sandbox. Put what you need later into the files of your task or a repository:"
-    : `You are in a new sandbox, and these did not come along. ${until ? `The old sandbox is kept, stopped, until ${until}:` : "The old sandbox is gone:"}`}\n\n${list}`;
+    : `You are in a new sandbox, and these did not come along. ${until ? `The old sandbox should still be there, stopped, until ${until}:` : "The old sandbox is gone:"}`}\n\n${list}`;
 }
 
+/** "Should": this is said while the old sandbox is still being stopped, and its provider can have a shorter time of its own. */
 export function homeLeftOutPersonNotice(count: number, until: string | null): string {
   return `The agent continues in a new sandbox. Its home directory was too large to be saved as a whole, so ${count === 1 ? "one part of it" : `${count} parts of it`} did not come along. ${
-    until ? `The old sandbox is kept until ${until}.` : "The old sandbox is gone."} Ask the agent what is missing. Your conversation and the task's files are complete.`;
+    until ? `The old sandbox should still be there until ${until}.` : "The old sandbox is gone."} Ask the agent what is missing. Your conversation and the task's files are complete.`;
 }
 
 /**
