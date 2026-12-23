@@ -4713,6 +4713,25 @@ export function parseAcpxTurnControlCapabilities(
   return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };
 }
 
+// Older workers report staging refusals as text. These exact messages are
+// not permission to retry, nor evidence that the remote process stopped.
+const STAGING_UPLOAD_FAILURES = new Set([
+  "Boat signed upload failed",
+  "Boat signed upload failed: the transfer was refused",
+  "Boat signed upload failed: deadline reached",
+  "Boat private staging upload failed.",
+]);
+
+export function isRunnerStageUploadFailure(message: string): boolean {
+  return STAGING_UPLOAD_FAILURES.has(message);
+}
+
+export function isRunnerIngressUploadFailure(error: unknown): boolean {
+  return error instanceof Error && error.cause instanceof Error
+    && error.message === `runner_ingress_unavailable: runnerd process failed: ${error.cause.message}`
+    && isRunnerStageUploadFailure(error.cause.message);
+}
+
 class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
@@ -7294,10 +7313,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             // A rejected staging upload ends this handle, not the inherited
             // sandbox identity. Record the owner's retirement decision so the
             // next controller still verifies the remote stop. Never signal here.
-            const cause = this.#failure?.cause;
-            if (!this.#startupComplete && this.#lostRunnerHandle === handle && cause instanceof Error
-              && this.#failure?.message === `runner_ingress_unavailable: runnerd process failed: ${cause.message}`
-              && /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/.test(cause.message)) {
+            if (!this.#startupComplete && this.#lostRunnerHandle === handle && isRunnerIngressUploadFailure(this.#failure)) {
               await this.#authorizeRunnerStop();
             }
             return;

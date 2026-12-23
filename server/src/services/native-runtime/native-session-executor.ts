@@ -342,6 +342,7 @@ import {
   inspectDurablePrpCheckpointHeader,
   inspectDurablePrpCheckpointRunner,
   revertUnattachedRelaunchRotation,
+  isRunnerIngressUploadFailure,
   inspectStagedRunAttachmentHeader,
   inspectRetainedRunInstructions,
   inspectWarmRunTransition,
@@ -13720,12 +13721,9 @@ export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDisk
 // A staging refusal reaches a resumed turn through two startup wrappers. Do
 // not infer an exit from the middle wrapper, or trust a quoted error alone.
 function refusedRecoveryUpload(error: unknown): boolean {
-  if (!(error instanceof Error) || !(error.cause instanceof Error) || !(error.cause.cause instanceof Error)) return false;
-  const ingress = error.cause;
-  const upload = error.cause.cause.message;
-  return error.message === `native_session_recovery_failed: Error: ${ingress.message}`
-    && ingress.message === `runner_ingress_unavailable: runnerd process failed: ${upload}`
-    && /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/.test(upload);
+  return error instanceof Error && error.cause instanceof Error
+    && error.message === `native_session_recovery_failed: Error: ${error.cause.message}`
+    && isRunnerIngressUploadFailure(error.cause);
 }
 
 function classifyNativeSessionFailure(

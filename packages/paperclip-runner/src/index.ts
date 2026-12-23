@@ -114,6 +114,8 @@ export * from "./drivers/runner-tool-bridge.js";
 export {
   createRunnerdCodexTransport,
   revertUnattachedRelaunchRotation,
+  isRunnerStageUploadFailure,
+  isRunnerIngressUploadFailure,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
   NativeEnvironmentProbeInterruptedError,
