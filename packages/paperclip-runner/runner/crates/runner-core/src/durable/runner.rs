@@ -2544,7 +2544,7 @@ fn process_command_watching_for_stop<E: CommandExecutor>(
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             executor.watch_for_stop(stop.clone());
             let identity = state.clone();
-            return thread::scope(|scope| {
+            let outcome = thread::scope(|scope| {
                 scope.spawn(|| {
                     transport.hold_until_closed(&done, |message| {
                         let ends_this = message.get("kind").and_then(Value::as_str)
@@ -2565,6 +2565,10 @@ fn process_command_watching_for_stop<E: CommandExecutor>(
                 let _running = running;
                 process_command(state, store, config, executor, command)
             });
+            // A command that starts nothing (it is sent again, or refused) leaves its signal with the executor, and a stop
+            // can still have raised it. The next start is another command's: it gets a signal that nobody raises.
+            executor.watch_for_stop(std::sync::Arc::default());
+            return outcome;
         }
     }
     let _ = (transport, connection, cold);

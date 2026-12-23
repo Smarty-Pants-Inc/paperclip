@@ -1945,6 +1945,7 @@ mod tests {
     include!("tests/ack_release_poll.rs");
     include!("tests/exit_reason.rs");
     include!("tests/indeterminate_terminal_ack.rs");
+    include!("tests/late_start_stop.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
 
