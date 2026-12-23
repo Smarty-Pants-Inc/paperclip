@@ -94,7 +94,8 @@ export async function hydrateAndRedactHeartbeatRun<
 }
 
 const ROWS_PER_PART = 25;
-const MASK_WITHOUT_PAUSE_MS = 10;
+const MASK_AT_LEAST_MS = 10;
+const MASK_AT_MOST_MS = 100;
 let maskingBefore: Promise<void> = Promise.resolve();
 
 /**
@@ -110,12 +111,16 @@ async function maskInTurn<T, R>(rows: readonly T[], signal: AbortSignal | undefi
   await before;
   try {
     const masked: R[] = [];
-    let workingSince = -Infinity;
+    let workingSince = -Infinity, mayWork = 0;
     for (let start = 0; start < rows.length; start += ROWS_PER_PART) {
-      if (performance.now() - workingSince > MASK_WITHOUT_PAUSE_MS) {
+      if (performance.now() - workingSince > mayWork) {
+        const pausedAt = performance.now();
         await letOthersWork();
         signal?.throwIfAborted();
         workingSince = performance.now();
+        // As long as the others just had. With a fixed short time, a busy server gave this work next to nothing, and all
+        // that wait in line with it became late together.
+        mayWork = Math.min(MASK_AT_MOST_MS, Math.max(MASK_AT_LEAST_MS, workingSince - pausedAt));
       }
       masked.push(...mask(rows.slice(start, start + ROWS_PER_PART)));
     }

@@ -177,4 +177,24 @@ const support = await getEmbeddedPostgresTestSupport();
     console.log("small behind six large", JSON.stringify({ ready, ms }));
     expect(ready.indexOf("small"), "large answers that were ready before the small one").toBeLessThan(2);
   }, 60_000);
+
+  it("gives a large answer about as much time as everything else on a busy server", async () => {
+    // Everything else: 40 ms of work in each turn of the server, as long as the answer is masked.
+    let others = 0, began = 0, ended = 0;
+    const work = () => {
+      if (ended) return;
+      const until = performance.now() + 40;
+      while (performance.now() < until);
+      others += 40;
+      setImmediate(work);
+    };
+    masked.onRow = () => {
+      if (masked.runs.length === 1) { began = performance.now(); setImmediate(work); }
+      if (masked.runs.length === ROWS) ended = performance.now();
+    };
+    expect((await (await events(0)).json() as unknown[]).length).toBe(ROWS);
+    const own = ended - began - others;
+    console.log("busy server", JSON.stringify({ own: Math.round(own), others }));
+    expect(others, "ms for others while the answer was masked").toBeLessThan(own * 2 + 80);
+  });
 });
