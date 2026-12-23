@@ -13717,6 +13717,17 @@ export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDisk
   return nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
 }
 
+// A staging refusal reaches a resumed turn through two startup wrappers. Do
+// not infer an exit from the middle wrapper, or trust a quoted error alone.
+function refusedRecoveryUpload(error: unknown): boolean {
+  if (!(error instanceof Error) || !(error.cause instanceof Error) || !(error.cause.cause instanceof Error)) return false;
+  const ingress = error.cause;
+  const upload = error.cause.cause.message;
+  return error.message === `native_session_recovery_failed: Error: ${ingress.message}`
+    && ingress.message === `runner_ingress_unavailable: runnerd process failed: ${upload}`
+    && /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/.test(upload);
+}
+
 function classifyNativeSessionFailure(
   error: unknown,
 ):
@@ -13960,6 +13971,7 @@ function classifyNativeSessionFailure(
   if (/native_event_replay_conflict/i.test(message)) {
     return "native_event_replay_conflict";
   }
+  if (refusedRecoveryUpload(error)) return "native_session_interrupted";
   if (
     !/\brunner_process_termination_unconfirmed\b/i.test(message) &&
     /native_runner_process_exited|runnerd exited|runnerd? process failed/i.test(
