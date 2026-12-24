@@ -268,18 +268,21 @@ export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
     + "Files that run did not save or push are not included. Its completed actions stay recorded and are not repeated.";
 }
 
-/** A save refused by the workspace's own Git state on every try. A person cannot repair that state inside the
- * sandbox, so a person's Retry (or the Retry their message asks for) saves once more and, refused again,
- * continues from the last saved state (R53). */
-export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "unsupported_git_setting" | null {
+/** A save refused by the workspace's own state on every try: its Git state, or a file whose rights keep the save
+ * from reading it. A person cannot repair that state inside the sandbox, so a person's Retry (or the Retry their
+ * message asks for) saves once more and, refused again, continues from the last saved state (R53). */
+export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "unsupported_git_setting" | "unreadable_file" | null {
   const label = state?.failure?.cause?.label;
   return state?.state === "exhausted" && state.failure?.retryClass === "user_action_required" && !state.freshAttemptRunId
-    && (label === "git_operation_in_progress" || label === "unsupported_git_setting") ? label : null;
+    && (label === "git_operation_in_progress" || label === "unsupported_git_setting" || label === "unreadable_file") ? label : null;
 }
 
-/** The exact cause of a Git-state save refusal, in plain words. */
+/** The exact cause of such a save refusal, in plain words. */
 export function gitStateSaveRestCauseText(state: SystemRecoveryState) {
-  return gitStateSaveRest(state) === "git_operation_in_progress"
+  const rest = gitStateSaveRest(state);
+  if (rest === "unreadable_file")
+    return "Saving the agent's files stopped because the workspace has a file or folder that the save is not allowed to read.";
+  return rest === "git_operation_in_progress"
     ? "Saving the agent's files stopped because a Git operation (such as a merge or rebase) was still in progress in the workspace."
     : "Saving the agent's files stopped because a Git repository in the workspace has a setting or file that the save does not carry"
       + (state.failure?.refusal ? `: ${state.failure.refusal}.` : ".");
