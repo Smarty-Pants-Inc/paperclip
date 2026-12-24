@@ -131,13 +131,13 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     // What the Runner gives the provider, by its own builder.
     const text = JSON.stringify(saved
       ? buildNativeModelEnvelope(selected.nativeExecution, { resumedSession: true }) : buildNativeModelEnvelope(selected.nativeExecution));
-    return { execution: selected.nativeExecution, sessionId: selected.nativeExecution.session.normalizedSessionId!, sourceId: source?.id ?? null,
+    return { execution: selected.nativeExecution, leaseId: lease!.id, sessionId: selected.nativeExecution.session.normalizedSessionId!, sourceId: source?.id ?? null,
       state: (saved?.lineage?.[0]?.nickname ?? null) as string | null, thread: (saved?.providerSessionId ?? null) as string | null, text };
   }
 
   /** The turn runs and ends through the control plane port and the finalizer; a stop and a loss write what heartbeat writes. */
   async function end(f: Fixture, runId: string, begun: Awaited<ReturnType<typeof start>>, nickname: string, how: End,
-    beforeFinalizing?: () => Promise<unknown>, runnerSkewMs = 0) {
+    beforeFinalizing?: () => Promise<unknown>, runnerSkewMs = 0, bufferStart = false) {
     const db = ctx.db, { companyId, agentId, issueId } = f, row = await readRun(runId), adapterType = "paperclip_runner";
     const runner = row.runnerInstanceId!, { sessionId, execution } = begun, providerSessionId = begun.thread ?? `provider-${sessionId}`;
     const identity = { companyId, agentId, issueId, runId, sessionId };
@@ -158,8 +158,12 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
       schema: "paperclip.prp.event.v2", schemaVersion: 2, sourceEventId: `${runner}:${runId}:${seq}`, sourceInstanceId: runner, sourceSeq: seq,
       sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn", eventType, priority: 0, emittedAt, payload }); };
     await append(begun.thread ? "session.resumed" : "session.started", { providerSessionId });
-    await append("turn.started", {});
-    await append("turn.accepted", {});
+    const bufferedAt = bufferStart ? new Date(Date.now() + runnerSkewMs).toISOString() : undefined;
+    const deliverStart = async () => {
+      await append("turn.started", {}, bufferedAt);
+      await append("turn.accepted", {}, bufferedAt);
+    };
+    if (!bufferStart) await deliverStart();
     const lineage = [{ threadId: providerSessionId, providerSessionId, parentThreadId: null, depth: 0, nickname, role: null, status: "completed" as const }];
     if (how === "succeeded" || how === "failed") {
       const failed = how === "failed";
@@ -199,7 +203,10 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     // The dead Runner's final event may be observed or delivered long after its last turn.
     if (how === "lost unsaved") {
       const interruptedAt = new Date().toISOString();
-      return (observedLate: boolean) => append("turn.interrupted", { status: "interrupted" }, observedLate ? undefined : interruptedAt);
+      return async (observedLate: boolean) => {
+        if (bufferStart) await deliverStart();
+        return append("turn.interrupted", { status: "interrupted" }, observedLate ? undefined : interruptedAt);
+      };
     }
   }
 
@@ -228,6 +235,29 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     const n = await queue(f, "Three: count amber coins.");
     await claim(f, n);
     expect((await readPointer(f))?.lastRunId).toBe(w);
+    expect(await start(f, n)).toMatchObject({ sourceId: w, state: "W", sessionId: next.sessionId });
+  }, 120_000);
+
+  it.each([-10, 10])("keeps the answer saved before an older Runner's start arrives with %i minutes of skew", async skew => {
+    const f = await seed(), z = await queue(f, "Zero: hello.");
+    await claim(f, z);
+    await end(f, z, await start(f, z), "Z", "succeeded");
+    const y = await queue(f, "One: count green coins.");
+    await claim(f, y);
+    const first = await start(f, y);
+    const flush = await end(f, y, first, "Y", "lost unsaved", undefined, skew * 60_000, true);
+    if (!flush) throw new Error("missing buffered turn");
+    const w = await queue(f, "Two: count blue coins.");
+    await claim(f, w);
+    const next = await start(f, w);
+    expect(next.sessionId).toBe(first.sessionId);
+    // The logical Runner follows the session; the new lease has its own clock.
+    expect(next.leaseId).not.toBe(first.leaseId);
+    await end(f, w, next, "W", "succeeded");
+    await flush(false);
+    expect((await readPointer(f))?.lastRunId).toBe(w);
+    const n = await queue(f, "Three: count amber coins.");
+    await claim(f, n);
     expect(await start(f, n)).toMatchObject({ sourceId: w, state: "W", sessionId: next.sessionId });
   }, 120_000);
 
