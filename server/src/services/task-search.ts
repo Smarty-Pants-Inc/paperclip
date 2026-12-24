@@ -9,6 +9,11 @@ const DOCUMENT_PROBE_LIMIT = 128;
 const BROAD_SAMPLE_LIMIT = 32;
 const BROAD_SAMPLE_HALF_LIMIT = BROAD_SAMPLE_LIMIT / 2;
 const BROAD_SAMPLE_MIN_HITS = 24;
+// Multi-term pruning: how many rows to sample, below which share of them a term
+// counts as selective, and how many terms to intersect.
+const TERM_SAMPLE_LIMIT = 300;
+const SELECTIVE_TERM_MAX_SHARE = 0.15;
+const SELECTIVE_TERM_LIMIT = 2;
 
 // Only grammatical filler is ignored, only in multi-term queries, and never
 // inside quotes. Keep negation and domain words (API, UI, PR, etc.) meaningful.
@@ -52,6 +57,70 @@ export function taskSearchTermMatch(field: SQL, search: TaskSearch, index: numbe
   return /^[\p{L}]{1,3}$/u.test(term)
     ? sql`(${literal} AND ${field} ~* ${`(^|[^[:alnum:]])${term}`})`
     : literal;
+}
+
+// Keeps the planner from inlining a subquery's `lower()` (or its decompression,
+// for `text || ''`) into every expression that reads it. The typed literal
+// matters: a bare `OFFSET 0` is a cast expression when the planner looks for a
+// limit, and then the term tests may not run in parallel workers.
+const EVALUATE_ONCE = sql`OFFSET bigint '0'`;
+
+/**
+ * Lowercases one decompressed text exactly as ILIKE does, but faster. The locale's
+ * own `lower()` is most of a search's cost, and byte-wise lowercasing gives the
+ * same answer for ASCII terms: it differs only in non-ASCII letters. Exceptions:
+ * U+0130 and U+212A, which a locale lowercases to "i" and "k", and a locale that
+ * does not lowercase "I" to "i" (Turkish). Those texts keep the locale's rule.
+ */
+function taskSearchLowercase(text: SQL, search: TaskSearch): SQL {
+  const terms = search.tokens.join("");
+  if (!/^[\x20-\x7e]*$/.test(terms)) return sql`lower(${text})`;
+  const localeOnly = [
+    sql`lower('I') <> 'i'`,
+    ...(terms.includes("i") ? [sql`${text} LIKE ${"%\u0130%"}`] : []),
+    ...(terms.includes("k") ? [sql`${text} LIKE ${"%\u212a%"}`] : []),
+  ];
+  return sql`(CASE WHEN ${sql.join(localeOnly, sql` OR `)} THEN lower(${text}) ELSE lower(${text} COLLATE "C") END) COLLATE "default"`;
+}
+
+/**
+ * `taskSearchTermMatch` for text that is already lowercased. In a UTF-8
+ * database every ILIKE lowercases its whole input again, so N terms cost N
+ * lowercasings of each body. Lowercase once in a subquery that ends in
+ * `EVALUATE_ONCE`, then test every term on the result.
+ */
+function taskSearchLoweredTermMatch(lowered: SQL, search: TaskSearch, index: number): SQL<boolean> {
+  const term = search.tokens[index]!;
+  const literal = sql<boolean>`strpos(${lowered}, lower(${term}::text)) > 0`;
+  // A short term must start a word. After a space it does, which spares many
+  // texts the slower regex.
+  return /^[\p{L}]{1,3}$/u.test(term)
+    ? sql`(${literal} AND (strpos(${lowered}, ' ' || lower(${term}::text)) > 0
+      OR ${lowered} ~ ('(^|[^[:alnum:]])' || lower(${term}::text))))`
+    : literal;
+}
+function taskSearchLoweredBitmask(fields: SQL[], search: TaskSearch): SQL<number> {
+  return taskSearchBitmaskOf(search.tokens.map((_, index) => sql`(${sql.join(
+    fields.map((field) => taskSearchLoweredTermMatch(field, search, index)), sql` OR `)})`));
+}
+/**
+ * An indexable regex that holds for every text where `field ILIKE '%literal%'`
+ * holds. Rechecking a row, a regex stops at the first hit, where ILIKE lowercases
+ * the whole text. Some locales lowercase U+0130 and U+212A to "i" and "k", so the
+ * pattern names them. In other locales it can hold for more texts than ILIKE:
+ * use it to find candidates, and confirm them. Short or non-ASCII literals keep ILIKE.
+ */
+export function mayContainIgnoringCase(field: SQL, literal: string): SQL<boolean> {
+  if (!/^[\x20-\x7e]{4,}$/.test(literal)) return sql`${field} ILIKE ${`%${escapeTaskSearchPattern(literal)}%`}`;
+  const pattern = literal
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/[iIkK]/g, (letter) => ({ i: "[i\u0130]", I: "[iI\u0130\u0131]" })[letter] ?? "[k\u212a]");
+  return sql`${field} ~* ${pattern}`;
+}
+/** Candidate rows of one term. Short terms must also start a word. */
+function taskSearchSelectiveTermMatch(field: SQL, search: TaskSearch, index: number): SQL<boolean> {
+  const term = search.tokens[index]!;
+  return term.length > 3 ? mayContainIgnoringCase(field, term) : taskSearchTermMatch(field, search, index);
 }
 export function taskSearchFieldMatch(field: SQL, search: TaskSearch): SQL<boolean> {
   return search.tokens.length === 0 ? sql`false`
@@ -160,6 +229,8 @@ export type TaskSearchContextProbe = {
   knownCommentIssueIds?: readonly string[];
   precomputedDocumentIssueIds?: readonly string[];
   broadDocumentShortCircuit?: boolean;
+  /** Multi-term queries: a proven superset of every literal match. */
+  literalCandidateIds?: readonly string[];
 };
 
 export type TaskSearchCtesOptions = {
@@ -167,6 +238,8 @@ export type TaskSearchCtesOptions = {
   includeFieldMatchFlags?: boolean;
   /** Optional caller filter on `issues` (only when unfiltered facets are not required, e.g. `issueService.list`). */
   scopeFilter?: SQL;
+  /** Several terms: test `scopeFilter` on the matches only, so the text scan can run in parallel. */
+  scopeFilterAfterMasks?: boolean;
   /**
    * Optional pre-pruned candidate issue IDs (proven superset of all literal
    * multi-token matches). Safe for score-only callers (`selectSearchCandidatePage`)
@@ -296,6 +369,106 @@ export async function probeBroadTaskSearchContext(
   return probe;
 }
 
+export type TaskSearchSelectiveTerm = { index: number; share: number };
+
+/**
+ * The rarest terms of a multi-term query, rarest first, from a small random
+ * sample (ids are random). Empty when every term is common, `undefined` when the
+ * company has too little text for a pass to be slow or for a share to mean anything.
+ */
+export async function sampleSelectiveTaskSearchTerms(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  search: TaskSearch,
+): Promise<TaskSearchSelectiveTerm[] | undefined> {
+  if (search.tokens.length < 2) return undefined;
+  const sample = (text: SQL, from: SQL) => sql`
+    SELECT count(*)::int AS sampled, ARRAY[${sql.join(
+      search.tokens.map((_, index) => sql`count(*) FILTER (WHERE ${taskSearchLoweredTermMatch(sql`s.body`, search, index)})::int`),
+      sql`, `,
+    )}] AS hits
+    FROM (SELECT lower(r.body) AS body FROM (SELECT ${text} AS body ${from} LIMIT ${sql.raw(String(TERM_SAMPLE_LIMIT))}) r ${EVALUATE_ONCE}) s
+  `;
+  const samples = await db.execute(sql`
+    ${sample(sql`c.body`, sql`FROM issue_comments c WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL ORDER BY c.id`)}
+    UNION ALL
+    ${sample(sql`concat_ws(' ', i.title, i.identifier, i.description)`, sql`FROM issues i WHERE i.company_id = ${companyId} ORDER BY i.id`)}
+  `) as unknown as Array<{ sampled: number; hits: number[] }>;
+  const sampled = samples.reduce((sum, row) => sum + Number(row.sampled), 0);
+  if (sampled < TERM_SAMPLE_LIMIT) return undefined;
+  return search.tokens
+    .map((_, index) => ({ index, share: samples.reduce((sum, row) => sum + Number(row.hits[index]), 0) / sampled }))
+    .filter((term) => term.share <= SELECTIVE_TERM_MAX_SHARE)
+    .sort((left, right) => left.share - right.share)
+    .slice(0, SELECTIVE_TERM_LIMIT);
+}
+
+/**
+ * Finds the tasks that hold a multi-term query's rarest terms anywhere: in the
+ * task, or in a comment or document unless `includeContext` is false. A literal
+ * match needs every term, so these plus the identifier matches are a superset
+ * of all literal matches, and the other terms need only be tested there.
+ * Returns `undefined` when every term is common: then one pass over the
+ * company's text is cheaper than index scans.
+ */
+export async function probeSelectiveTaskSearchCandidates(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  search: TaskSearch,
+  options?: { includeContext?: boolean; sampledTerms?: readonly TaskSearchSelectiveTerm[] },
+): Promise<string[] | undefined> {
+  // The lookup costs about as much as testing a few more terms in the full pass,
+  // so with few terms only a rarer one is worth it.
+  const maxShare = 0.05 * (search.tokens.length - 1);
+  const selective = (options?.sampledTerms ?? await sampleSelectiveTaskSearchTerms(db, companyId, search) ?? [])
+    .filter((term) => term.share <= maxShare)
+    .map((term) => term.index);
+  if (selective.length === 0) return undefined;
+
+  const holdsTerm = (index: number) => {
+    const match = (field: SQL) => taskSearchSelectiveTermMatch(field, search, index);
+    return sql`(
+      SELECT issues.id FROM issues
+      WHERE issues.company_id = ${companyId}
+        AND (${match(sql`issues.title`)} OR ${match(sql`issues.identifier`)} OR ${match(sql`issues.description`)})
+      ${options?.includeContext === false ? sql`` : sql`UNION
+      SELECT c.issue_id FROM issue_comments c
+      WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL AND ${match(sql`c.body`)}
+      UNION
+      SELECT d.issue_id FROM issue_documents d
+      JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+      WHERE d.company_id = ${companyId} AND (${match(sql`body.title`)} OR ${match(sql`body.latest_body`)})`}
+    )`;
+  };
+  const rows = await db.execute(sql`
+    SELECT id FROM (${sql.join(selective.map(holdsTerm), sql` INTERSECT `)}) held
+    UNION
+    SELECT issues.id FROM issues WHERE issues.company_id = ${companyId} AND ${taskSearchIdentStarts(search)}
+  `) as unknown as Array<{ id: string }>;
+  return Array.from(rows, (row) => row.id);
+}
+
+// The planner prices `lower()` and `strpos()` at next to nothing, so by default it
+// reads every body in one process, and it gives a table workers by its size without
+// the long texts, which are stored apart. Let the text scans use up to six workers,
+// until the transaction ends (for a caller that is already in one, until that one
+// ends). PostgreSQL's own pool still caps them (eight by default, for all queries
+// together), and an operator's 0 (no parallel queries) or higher limit stays as it is.
+const PARALLEL_TEXT_SCAN = sql`
+  SELECT set_config('parallel_setup_cost', '0', true),
+    set_config('parallel_tuple_cost', '0', true),
+    set_config('min_parallel_table_scan_size', '128kB', true),
+    set_config('max_parallel_workers_per_gather', CASE
+      WHEN current_setting('max_parallel_workers_per_gather')::int BETWEEN 1 AND 5 THEN '6'
+      ELSE current_setting('max_parallel_workers_per_gather') END, true)
+`;
+
+/**
+ * Runs a task search and the probes that steer it in one read-only snapshot.
+ * A single term gets the broad-term probe, several terms get the candidate probe.
+ * The sample before it only steers: no answer depends on it. A company with little
+ * text needs neither probe nor snapshot.
+ */
 export async function runWithTaskSearchContextProbe<T>(
   db: Db,
   companyId: string,
@@ -303,16 +476,34 @@ export async function runWithTaskSearchContextProbe<T>(
   includeContext: boolean,
   runQuery: (execDb: Pick<Db, "execute">, contextProbe: TaskSearchContextProbe | undefined) => Promise<T>,
 ): Promise<T> {
-  if (!includeContext || search.tokens.length !== 1) return runQuery(db, undefined);
-  if (typeof db.transaction !== "function") {
-    const contextProbe = await probeBroadTaskSearchContext(db, companyId, search, includeContext);
-    return runQuery(db, contextProbe);
+  if (search.tokens.length > 1) {
+    const sampledTerms = await sampleSelectiveTaskSearchTerms(db, companyId, search);
+    if (!sampledTerms) return runQuery(db, undefined);
+    return runInTaskSearchSnapshot(db, async (execDb) => runQuery(execDb, {
+      literalCandidateIds: await probeSelectiveTaskSearchCandidates(execDb, companyId, search, { includeContext, sampledTerms }),
+    }), PARALLEL_TEXT_SCAN);
   }
+  if (!includeContext || search.tokens.length === 0) return runQuery(db, undefined);
+  return runInTaskSearchSnapshot(db, async (execDb) =>
+    runQuery(execDb, await probeBroadTaskSearchContext(execDb, companyId, search, includeContext)));
+}
+
+/** One read-only snapshot for the statements of a multi-term search, with parallel text scans. */
+export function runInParallelTaskSearchSnapshot<T>(db: Db, run: (execDb: Pick<Db, "execute">) => Promise<T>): Promise<T> {
+  return runInTaskSearchSnapshot(db, run, PARALLEL_TEXT_SCAN);
+}
+
+async function runInTaskSearchSnapshot<T>(
+  db: Db,
+  run: (execDb: Pick<Db, "execute">) => Promise<T>,
+  settings?: SQL,
+): Promise<T> {
+  if (typeof db.transaction !== "function") return run(db);
   return db.transaction(
     async (tx) => {
       await tx.execute(sql`SET LOCAL random_page_cost = 2.0`);
-      const contextProbe = await probeBroadTaskSearchContext(tx, companyId, search, includeContext);
-      return runQuery(tx, contextProbe);
+      if (settings) await tx.execute(settings);
+      return run(tx);
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
@@ -326,6 +517,101 @@ export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {
   const identExact = taskSearchIdentExact(search);
   const identStarts = taskSearchIdentStarts(search);
   return sql`(${taskSearchBitmaskOf(issueTerms)} | CASE WHEN (${identExact} OR ${identStarts}) THEN ${identBit} ELSE 0 END)::int`;
+}
+
+/** One row per comment in scope: which terms it holds. */
+function taskSearchCommentMasks(companyId: string, search: TaskSearch, issueGuard: SQL): SQL {
+  return sql`
+    SELECT lowered.id, (${taskSearchLoweredBitmask([sql`lowered.body`], search)})::int AS mask
+    FROM (
+      SELECT plain.id, ${taskSearchLowercase(sql`plain.body`, search)} AS body
+      FROM (
+        SELECT c.issue_id AS id, c.body || '' AS body
+        FROM issue_comments c
+        WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL
+          ${issueGuard}
+        ${EVALUATE_ONCE}
+      ) plain
+      ${EVALUATE_ONCE}
+    ) lowered
+  `;
+}
+
+/** One row per document in scope: which terms it holds. */
+function taskSearchDocumentMasks(companyId: string, search: TaskSearch, issueGuard: SQL): SQL {
+  return sql`
+    SELECT lowered.id, (${taskSearchLoweredBitmask([sql`lowered.title`, sql`lowered.body`], search)})::int AS mask
+    FROM (
+      SELECT plain.id, lower(plain.title) AS title, ${taskSearchLowercase(sql`plain.body`, search)} AS body
+      FROM (
+        SELECT d.issue_id AS id, body.title, body.latest_body || '' AS body
+        FROM issue_documents d
+        JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+        WHERE d.company_id = ${companyId}
+          ${issueGuard}
+        ${EVALUATE_ONCE}
+      ) plain
+      ${EVALUATE_ONCE}
+    ) lowered
+  `;
+}
+
+/** Term and identifier bits of each task's own text, for several terms. */
+export function taskSearchIssueMasks(search: TaskSearch, condition: SQL): SQL {
+  const identBit = 1 << search.tokens.length;
+  return sql`
+    SELECT lowered.id, (
+      ${taskSearchLoweredBitmask([sql`lowered.title`, sql`lowered.identifier`, sql`lowered.description`], search)}
+      | CASE WHEN lowered.ident THEN ${identBit} ELSE 0 END
+    )::int AS mask
+    FROM (
+      SELECT plain.id, lower(plain.title) AS title, lower(plain.identifier) AS identifier,
+        ${taskSearchLowercase(sql`plain.description`, search)} AS description, plain.ident
+      FROM (
+        SELECT issues.id, issues.title, issues.identifier, issues.description || '' AS description,
+          (${taskSearchIdentExact(search)} OR ${taskSearchIdentStarts(search)}) AS ident
+        FROM issues
+        WHERE ${condition}
+        ${EVALUATE_ONCE}
+      ) plain
+      ${EVALUATE_ONCE}
+    ) lowered
+  `;
+}
+
+/**
+ * For several terms: one row per task, with the terms that its own text (`i_mask`),
+ * its comments (`c_mask`) and its documents (`d_mask`) hold. All texts are one
+ * `UNION ALL`, so that one group of parallel workers shares them. With a query per
+ * table, the next group starts while the last one still holds its places in
+ * PostgreSQL's worker pool, and gets only what is left.
+ */
+export function taskSearchTextMasks(
+  companyId: string,
+  search: TaskSearch,
+  scope: {
+    /** Condition on `issues` for the tasks' own text. Left out, only comments and documents are read. */
+    issueCondition?: SQL;
+    includeContext?: boolean;
+    /** Condition on the task id of a comment or document. */
+    contextGuard?: (issueId: SQL) => SQL;
+  },
+): SQL {
+  const guard = (issueId: SQL) => scope.contextGuard ? sql`AND ${scope.contextGuard(issueId)}` : sql``;
+  const texts = [
+    ...(scope.issueCondition
+      ? [sql`SELECT id, mask AS i_mask, 0::int AS c_mask, 0::int AS d_mask FROM (${taskSearchIssueMasks(search, scope.issueCondition)}) i`]
+      : []),
+    ...(scope.includeContext === false ? [] : [
+      sql`SELECT id, 0::int AS i_mask, mask AS c_mask, 0::int AS d_mask FROM (${taskSearchCommentMasks(companyId, search, guard(sql`c.issue_id`))}) c`,
+      sql`SELECT id, 0::int AS i_mask, 0::int AS c_mask, mask AS d_mask FROM (${taskSearchDocumentMasks(companyId, search, guard(sql`d.issue_id`))}) d`,
+    ]),
+  ];
+  return sql`
+    SELECT id, bit_or(i_mask)::int AS i_mask, bit_or(c_mask)::int AS c_mask, bit_or(d_mask)::int AS d_mask
+    FROM (${sql.join(texts, sql` UNION ALL `)}) texts
+    GROUP BY id
+  `;
 }
 
 export function taskSearchContextMaskQueries(
@@ -586,12 +872,14 @@ export function taskSearchCtes(
 
   const fullTokenMask = (1 << n) - 1;
   const identBit = 1 << n;
-  const literalCandidateIds = options?.literalCandidateIds;
+  const literalCandidateIds = options?.literalCandidateIds ?? options?.contextProbe?.literalCandidateIds;
   const issueCandidateGuard = literalCandidateIds !== undefined
     ? literalCandidateIds.length === 0
       ? sql`AND false`
       : sql`AND issues.id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
     : sql``;
+  // Several terms read all texts in one pass (`text_masks`), one term its own queries.
+  const severalTerms = n > 1;
   const { comments, documents } = taskSearchContextMaskQueries(companyId, search, {
     includeContext,
     literalCandidateIds,
@@ -693,6 +981,9 @@ export function taskSearchCtes(
       ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
   `;
 
+  // Pruned masks cover literal candidates only; a fuzzy row needs its own.
+  const completeFuzzyContext = severalTerms && includeContext && options?.contextProbe?.literalCandidateIds !== undefined;
+  const fuzzyMasksName = completeFuzzyContext ? sql`fuzzy_masks` : sql`text_masks`;
   const matchedBaseMaterialization = includeDisplayStatus ? sql`NOT MATERIALIZED` : sql`MATERIALIZED`;
 
   const matchedCtes = fuzzyAllowed
@@ -710,19 +1001,24 @@ export function taskSearchCtes(
         ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
         AND ${fuzzy}
     ),
+    ${completeFuzzyContext ? sql`
+    fuzzy_masks AS MATERIALIZED (
+      ${taskSearchTextMasks(companyId, search, { contextGuard: (issueId) => sql`${issueId} IN (SELECT id FROM fuzzy_candidates)` })}
+    ),` : sql``}
     ${matchedBaseName} AS ${matchedBaseMaterialization} (
       SELECT * FROM literal_matches
       UNION ALL
       ${projectFlags({
         fuzzyMatch: sql`true`,
         issueMaskExpr: taskSearchBitmaskOf(issueTerms),
-        commentMaskExpr: sql`COALESCE(cm.mask, 0)`,
-        documentMaskExpr: sql`COALESCE(dm.mask, 0)`,
+        commentMaskExpr: severalTerms ? sql`COALESCE(tm.c_mask, 0)` : sql`COALESCE(cm.mask, 0)`,
+        documentMaskExpr: severalTerms ? sql`COALESCE(tm.d_mask, 0)` : sql`COALESCE(dm.mask, 0)`,
       })}
       FROM fuzzy_candidates fc
       JOIN issues ON issues.id = fc.id
+      ${severalTerms ? sql`LEFT JOIN ${fuzzyMasksName} tm ON tm.id = issues.id` : sql`
       LEFT JOIN comment_masks cm ON cm.issue_id = issues.id
-      LEFT JOIN document_masks dm ON dm.issue_id = issues.id
+      LEFT JOIN document_masks dm ON dm.issue_id = issues.id`}
     )${includeDisplayStatus ? sql`,
     ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}`
     : sql`
@@ -730,6 +1026,29 @@ export function taskSearchCtes(
       ${literalMatchesSelect}
     )${includeDisplayStatus ? sql`,
     ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}`;
+
+  if (severalTerms) {
+    // `literal_matches` applies `readCondition` and `scopeFilter`. A privacy walk
+    // in the text scan would keep it from running in parallel.
+    const issueCondition = sql`issues.company_id = ${companyId} AND ${visibleIssueCondition()}
+      ${scopeFilter && !options?.scopeFilterAfterMasks ? sql`AND ${scopeFilter}` : sql``}
+      ${issueCandidateGuard}`;
+    return sql`
+      WITH text_masks AS MATERIALIZED (
+        ${taskSearchTextMasks(companyId, search, {
+          issueCondition,
+          includeContext,
+          contextGuard: literalCandidateIds && ((issueId) => sql`${issueId} = ANY(${sql.param([...literalCandidateIds])}::uuid[])`),
+        })}
+      ),
+      literal_candidates AS MATERIALIZED (
+        SELECT id, i_mask AS issue_mask, c_mask AS comment_mask, d_mask AS document_mask
+        FROM text_masks
+        WHERE ((i_mask | c_mask | d_mask) & ${fullTokenMask}) = ${fullTokenMask} OR (i_mask & ${identBit}) <> 0
+      ),
+      ${matchedCtes}
+    `;
+  }
 
   const issueMasksBody = n === 1 && !hasShortToken
     ? sql`
