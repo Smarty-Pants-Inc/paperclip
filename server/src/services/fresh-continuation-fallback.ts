@@ -26,6 +26,7 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { blockedStatusDetailsSql } from "./interruption-block-release.js";
+import { INTERACTION_DELIVERY_DENIED } from "./agent-interaction-delivery.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
@@ -212,7 +213,8 @@ export function freshContinuationKeepsSession(evidence: Record<string, unknown> 
 
 /** A missing keep is a refusal, never permission to start fresh. Only readKeptPiCrash proves the keep. */
 export function requiresCrashResume(evidence: Record<string, unknown>): boolean {
-  return evidence.crashSession !== undefined || object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
+  const fresh = object(evidence.freshContinuation);
+  return evidence.crashSession !== undefined || (fresh.failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && fresh.awaitedTasksDone !== true);
 }
 
 export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";
@@ -1183,7 +1185,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (b) Causes that are the person's.
   // A company pause whose saved work is preserved continues despite its stop code; a person's Stop never does.
-  const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause });
+  // Fork: the end of the last task that this one waited for is new work. A failure that says something about that one run
+  // only doesn't keep it from starting. A record that is still open does, unless it only tells that this run stopped, or how
+  // the saving of its files ended.
+  const awaited = issue.status === "blocked" && !failureOwnsBlock(holds, issue, run) ? await awaitedTasks(tx, issue, run) : null;
+  const newWork = awaited !== null && awaited !== "open" && awaited.finishedAt > run.createdAt && FAILURES_OF_ONE_RUN.includes(run.errorCode)
+    && !holds.some(hold => {
+      if (!["active", "escalated"].includes(hold.status)) return false;
+      const saving = readSystemRecovery(hold.evidence)?.state;
+      return isHumanGate(hold) || (saving ? !["complete", "exhausted"].includes(saving)
+        : hold.cause !== "native_continuation_requires_reconciliation" || hold.evidence.runId !== run.id);
+    });
+  const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || newWork });
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
   // A task in review waits for its reviewer.
   if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
@@ -1200,15 +1213,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
-    ownsBlock = failureOwnsBlock(holds, issue, run);
-    const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
     // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
     // is nobody's decision against going on: it ends when those tasks are done.
-    // A block that somebody decided on after this run was asked for is the newer word, whatever the tasks do.
-    if (!ownsBlock && (!readiness?.blockerIssueIds.length || await blockedSinceRun(tx, issue, run)
-      || (readiness.isDependencyReady && !await finishedSinceBlocked(tx, issue, readiness.blockerIssueIds))))
-      return { kind: "person_owned", reason: "blocked_by_another_decision" };
-    if (readiness?.isDependencyReady === false) return { kind: "dependency_wait" };
+    if (failureOwnsBlock(holds, issue, run)) {
+      const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
+      if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+    } else if (awaited === null) return { kind: "person_owned", reason: "blocked_by_another_decision" };
+    else if (awaited === "open") return { kind: "dependency_wait" };
     ownsBlock = true;
   }
 
@@ -1248,7 +1259,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
   // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
   const providerCrash = crash && owned.includes(crash);
-  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash)
+  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash && !newWork)
     return { kind: "person_owned", reason: run.errorCode };
   if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
   if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
@@ -1444,6 +1455,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Fork: interrupted setup can keep the prior writer without a checkpoint
     // of its own. Distinguish that decision from the existing lease-only keep.
     ...(restart ? { restartWithoutSavedInput: true } : {}),
+    ...(newWork ? { awaitedTasksDone: true } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(preTurnWriter && !otherAnswer ? { preTurnWriter } : {}),
@@ -1691,12 +1703,19 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
 }
 
-/** Fork: one of the tasks that this one waited for was finished after it became Blocked. */
-async function finishedSinceBlocked(tx: Db, issue: typeof issues.$inferSelect, blockerIssueIds: string[]): Promise<boolean> {
-  if (!issue.blockedTransitionAt) return false;
-  const [finished] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
-    inArray(issues.id, blockerIssueIds), gt(issues.completedAt, issue.blockedTransitionAt))).limit(1);
-  return finished !== undefined;
+/** Fork: a failure of these kinds ends its own run. It leaves nothing that a person must put right before other work starts. */
+const FAILURES_OF_ONE_RUN: readonly (string | null)[] = [NATIVE_PROVIDER_CRASH_HOLD_CAUSE, INTERACTION_DELIVERY_DENIED];
+
+/** Fork: whether a Blocked task waits for other tasks: "open", or when the last of them was finished since it became Blocked.
+ * Null: it is Blocked for another reason, or somebody decided so after this run was asked for. */
+async function awaitedTasks(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<"open" | { finishedAt: Date } | null> {
+  const readiness = (await issueService(tx).listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id);
+  if (!readiness?.blockerIssueIds.length || await blockedSinceRun(tx, issue, run)) return null;
+  if (!readiness.isDependencyReady) return "open";
+  if (!issue.blockedTransitionAt) return null;
+  const [finished] = await tx.select({ at: issues.completedAt }).from(issues).where(and(eq(issues.companyId, issue.companyId),
+    inArray(issues.id, readiness.blockerIssueIds), gt(issues.completedAt, issue.blockedTransitionAt))).orderBy(desc(issues.completedAt)).limit(1);
+  return finished?.at ? { finishedAt: finished.at } : null;
 }
 
 /** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or said what else

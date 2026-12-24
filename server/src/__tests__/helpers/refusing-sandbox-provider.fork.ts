@@ -109,6 +109,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/crash-next-resume")) {
+      renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
+      process.exit(1);
+    }
     if (existsSync(shared + "/hold-next-resume")) {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
@@ -165,12 +169,13 @@ child.on("exit", code => process.exit(code ?? 0));
   return root;
 }
 
-/** Everything that runs on the network of this box: a stop leaves nothing alive, and keeps the files. */
-function killAll(pid: number) {
+/** Everything that runs on the network of this box: a stop leaves nothing alive, and keeps the files. With a name, only that. */
+function killAll(pid: number, named?: string) {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   if (!own || own === network(process.pid)) return;
   for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
+    if (named && !(() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").includes(named); } catch { return false; } })()) continue;
     try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
   }
 }
@@ -529,6 +534,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
     answersStop: () => writeFile(join(shared, "answers-stop"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** Pi's own process ends in the middle of its turn. The Runner stays. */
+    crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },
+    /** Pi's own process ends while it opens the saved conversation, once. */
+    crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     /** Every turn is answered and at work, and none ends, until told otherwise. */
     neverEnd: async (never: boolean) => { await (never ? writeFile(join(shared, "never-end"), "") : rm(join(shared, "never-end"))); },
