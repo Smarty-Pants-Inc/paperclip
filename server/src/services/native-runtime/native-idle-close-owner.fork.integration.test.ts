@@ -22,7 +22,11 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
   // A peer waiting for this controller to close reclaims the wait. A restart scan may then
   // append its observation of the live peer without changing who owns either run.
+  // After a turn that failed, the follow-up names the turn before it: an earlier run of the same conversation, on this controller.
   it.each(["idle", "first wait", "peer claim", "peer claim then restart scan",
+    "first wait names the turn before", "peer claim then restart scan names the turn before",
+    "names the turn before on another server", "names a later turn", "names a turn of another conversation",
+    "stopped, names the turn before",
     "other owner", "successor starting", "new work", "replaced",
     "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"] as const)(
     "allows only close commands while an untouched follow-up waits for this owner: %s", async scenario => {
@@ -68,8 +72,16 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
         if (scenario !== "idle" && scenario !== "replaced") {
           const id = randomUUID();
+          const named = scenario.includes("names") ? randomUUID() : runId;
+          if (named !== runId) {
+            const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+            const startedAt = new Date((source!.startedAt ?? source!.createdAt).getTime() + (scenario === "names a later turn" ? 60_000 : -60_000));
+            await db.insert(heartbeatRuns).values({ id: named, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
+              invocationSource: "assignment", startedAt, finishedAt: startedAt,
+              nativeSessionId: scenario === "names a turn of another conversation" ? randomUUID() : native.normalizedSessionId });
+          }
           const waitingForOwner = scenario === "unnamed wait after scan" ? undefined
-            : { runId, controllerBootId: scenario === "other owner" ? randomUUID() : bootId };
+            : { runId: named, controllerBootId: ["other owner", "names the turn before on another server"].includes(scenario) ? randomUUID() : bootId };
           await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
             status: "running", invocationSource: "assignment", nativeSessionId: native.normalizedSessionId,
             runnerProfileJson: profile(id) });
@@ -77,7 +89,9 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
           await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: id, phase: "observed" });
           await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId: id,
             retryAt: new Date(), waitingForOwner });
-          if (scenario !== "first wait") {
+          // A person stopped the follow-up, and the task still points at it: it waits for nothing any more.
+          if (scenario === "stopped, names the turn before") await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+          else if (!scenario.startsWith("first wait")) {
             const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "peer", runIds: [id] });
             expect(claim).toMatchObject({ runId: id, attempt: 0 });
             const scanned = scenario !== "peer claim" && scenario !== "new work";
@@ -111,7 +125,8 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
         const before = (await loadNativeRunnerCheckpoint(db, binding))!;
         authority.queueCommand(scenario === "new work" ? "turn.start" : "runner.drain", {}, "idle-close");
-        if (["other owner", "successor starting", "new work", "replaced",
+        if (["other owner", "names the turn before on another server", "names a later turn", "names a turn of another conversation",
+          "stopped, names the turn before", "successor starting", "new work", "replaced",
           "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"].includes(scenario)) {
           await expect(authority.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
           expect((await loadNativeRunnerCheckpoint(db, binding))!.records).toEqual(before.records);
