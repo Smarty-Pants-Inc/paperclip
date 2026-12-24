@@ -12,7 +12,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
-import { afterEach, beforeEach, expect, vi } from "vitest";
+import { afterEach, beforeEach, expect, vi, afterAll } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -23,6 +23,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
@@ -30,13 +31,17 @@ import { NativePredecessorRetirementUnprovenError } from "./predecessor-retireme
 import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
-const WORDS = "Check April too.";
+/** Each case its own words: a late run of the case before can write into this case's list. */
+let WORDS = "Check April too.";
 /** How long the provider's edge holds a transfer before it answers that the provider's own server cannot be reached. */
 const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, wait = { ...onlyCopyWait }, crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  // While the newest answer is only in a sandbox, a start waits for it for minutes. Here for seconds.
+  Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+  afterAll(() => { Object.assign(onlyCopyWait, wait); });
   let t: Task;
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
   afterEach(async () => {
@@ -48,7 +53,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   objectStorage(fixture);
   // In three parts: the files with ".part-2" and ".part-3" in their names play the other two thirds of these cases.
   const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => { WORDS = `Check April too, ${randomUUID()}.`; if (boxSupported) t = await refusingSandboxTask(fixture); });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
@@ -690,16 +695,19 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const before = await t.drain();
     expect(calls).toBeGreaterThan(0);
     let recordedAt = (marked!.metadata!.replaceBeforeReuse as { recordedAt: string }).recordedAt;
-    if (mode === "expired") {
+    // A box that fails its check and is not proven gone is waited for by the start itself, which then goes on in another box.
+    // Before, this case asked for the opposite: "A sentinel mismatch stays a refusal, not an inferred timeout", failed until a person
+    // pressed Retry. Its disk is still kept, so nothing that the refusal protected is lost.
+    const startGoesOn = mode === "expired" || mode === "mismatch";
+    if (startGoesOn) {
+      if (mode === "mismatch") expect(calls, "asked again while it waits").toBeGreaterThan(1);
       expect(before.at(-1)?.status).toBe("succeeded");
     } else {
       expect([...t.boxes.keys()]).toEqual([box]);
       expect(await t.heard(WORDS)).toBe(0);
       const scheduled = before.filter(run => run.status === "scheduled_retry");
-      if (mode !== "mismatch") {
-        expect(scheduled).toHaveLength(1);
-        expect(scheduled[0]?.scheduledRetryAt?.getTime()).toBe(Date.parse(recordedAt) + 2 * WARM_CLOSE_HOLD_MS);
-      }
+      expect(scheduled).toHaveLength(1);
+      expect(scheduled[0]?.scheduledRetryAt?.getTime()).toBe(Date.parse(recordedAt) + 2 * WARM_CLOSE_HOLD_MS);
       recordedAt = new Date(Date.now() - 2 * WARM_CLOSE_HOLD_MS - 1).toISOString();
       await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
         '{replaceBeforeReuse,recordedAt}', to_jsonb(${recordedAt}::text))` }).where(eq(environmentLeases.id, marked!.id));
@@ -724,14 +732,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       const repeated = await preparePredecessorRetirementFallback(t.db, refused,
         new NativePredecessorRetirementUnprovenError(second.id, box!, new Error("failed close")));
       expect(repeated?.predecessorRunId).toBe(second.id);
-      if (mode === "mismatch") {
-        // A sentinel mismatch stays a refusal, not an inferred timeout. A
-        // person can retry the failed task even without a scheduled run.
-        const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
-          actorSource: "local_implicit", observedRunId: before.at(-1)!.id, idempotencyKey: randomUUID() });
-        expect(retry.accepted).toBe(true);
-        if (retry.accepted && retry.requestId) await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId);
-      } else if (mode === "unknown") {
+      if (mode === "unknown") {
         const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
           actorSource: "local_implicit", observedRunId: scheduled[0]!.id, idempotencyKey: randomUUID() });
         expect(retry).toMatchObject({ accepted: true, scheduledRetryRunId: scheduled[0]!.id });
@@ -740,12 +741,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     }
     const runs = await t.drain();
     const last = runs.at(-1)!;
-    expect(runs.filter(r => r.status === "failed")).toHaveLength(mode === "expired" ? 1 : 2);
+    expect(runs.filter(r => r.status === "failed")).toHaveLength(startGoesOn ? 1 : 2);
     const [old] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, marked!.id));
     expect(old!.metadata?.replaceBeforeReuse).toMatchObject({ recordedAt });
     expect.soft(old!.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({ runId: last.id });
     const recovered = await readFile(wordPath(last), "utf8").catch(() => null);
-    process.stdout.write(`BOUNDED ${JSON.stringify({ mode, retry: mode === "unknown" || mode === "mismatch", calls, boxes: t.boxes.size,
+    process.stdout.write(`BOUNDED ${JSON.stringify({ mode, retry: mode === "unknown", calls, boxes: t.boxes.size,
       keptWord: recovered === word, status: last.status, heard: await t.heard(WORDS) })}\n`);
     expect.soft(recovered, "saved workspace file").toBe(word);
     expect.soft(last.nativeSessionId).not.toBe(second.nativeSessionId);
@@ -832,7 +833,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     for (let i = 0; i < 3; i++) await pass();
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
-    const extra = "Once more, please.";
+    const extra = `Once more, please, ${randomUUID()}.`;
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
@@ -844,7 +845,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.heard(extra)).toBe(1);
-    expect(await t.answerCount()).toBe(3);
+    // The first message can have its answer before the second one is written, or both go in one turn. No turn runs without one of them.
+    const later = (await t.turns()).slice(2);
+    expect(later.filter(turn => !turn.text!.includes(WORDS) && !turn.text!.includes(extra))).toEqual([]);
+    expect(await t.answerCount()).toBe(2 + later.length);
   }, 200_000);
 
   boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
