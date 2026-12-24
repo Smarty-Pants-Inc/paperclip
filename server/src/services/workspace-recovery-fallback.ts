@@ -78,6 +78,7 @@ export function retainedSourceFallbackNote(input: { runId: string; snapshotId: s
     : "They could not be read, so they are not available.";
   return `Paperclip could not verify the unsaved file changes of run ${input.runId}, so they were not applied. `
     + `This task continues from ${from}. ${files} Check which work from that run needs redoing. `
+    + "Before repeating an external action, first check whether it took effect. "
     + "Its completed external actions remain recorded and must not be repeated.";
 }
 
