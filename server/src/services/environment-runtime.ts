@@ -5405,10 +5405,15 @@ export function environmentRuntimeService(
               const failedCloses = (owed?.failedCloses ?? 0) + (closeFailed ? 1 : 0);
               const holdLeft = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS - Date.now() : 0;
               const stopRequested = (warmSessions.busy > 0 || closeFailed) && !borrowedClose && await runStopRequested(db, heartbeatRunId);
+              // Fork: no save can come out of a sandbox that is gone, so nothing is waited for there. Only the provider's own word for
+              // this sandbox says so. No answer, or "unknown", is no proof: the hold goes on.
+              const sandboxGone = (warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested
+                && await Promise.resolve(getDriver("sandbox")?.inspectRunLease?.({ environment, lease: leaseSnapshot }))
+                  .then(seen => seen?.state === "destroyed" && seen.providerLeaseId === providerLeaseId, () => false);
               // Counts only: a close failure's text can carry paths or provider output.
               const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
-                runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
-              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested) {
+                runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested, sandboxGone };
+              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested && !sandboxGone) {
                 if (closeFailed && owed) {
                   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                     || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: { ...owed, failedCloses } })}::jsonb` })
