@@ -73,15 +73,25 @@ async function setup(script: string, traced: boolean) {
       const traces: ProviderTraceMetadata[] = await api(`/companies/${companyId}/provider-traces?runIds=${runIds}`);
       const all = await runs();
       const setting = `agent:${agent.id}:debug-setting`;
+      const activity: Array<{ action: string; runId: string; actorType: string; actorId: string; details: { source?: string } }> =
+        await api(`/companies/${companyId}/activity?entityType=heartbeat_run`);
       return runIds.map(id => {
         const own = traces.filter(trace => trace.runId === id);
         const context = all.find(run => run.id === id)!.context as Record<string, any>;
-        console.info("TRACE_PROOF", name, JSON.stringify({ run: id, traces: own.map(t => [t.id, t.status, t.requestedBy]) }));
+        const requests = activity.filter(a => a.runId === id && a.action === "provider_trace.capture_requested")
+          .map(a => [a.actorType, a.actorId, a.details.source ?? null]);
+        console.info("TRACE_PROOF", name, JSON.stringify({ run: id, traces: own.map(t => [t.id, t.status, t.requestedBy]), requests }));
         expect(own.length).toBeLessThanOrEqual(1);
         const by = own[0]?.requestedBy ?? null;
         expect(context.debug?.providerTrace ?? null).toBe(by && "raw");
         expect(context.providerTraceRequestedBy ?? null).toBe(by);
-        if (by === null || by === setting) expect(context.providerTraceRequestSource ?? null).toBe(by && "agent_debug_setting");
+        if (by === userId) {
+          expect.soft(context.providerTraceRequestSource).not.toBe("agent_debug_setting");
+          expect.soft(requests).toEqual([["user", userId, null]]);
+        } else {
+          expect(context.providerTraceRequestSource ?? null).toBe(by && "agent_debug_setting");
+          expect.soft(requests).toEqual(by ? [["system", "system", "agent_debug_setting"]] : []);
+        }
         return by === setting ? "setting" : by === userId ? "person" : by;
       });
     },
@@ -141,16 +151,47 @@ ${say(init, overloaded)}
 exit 1
 `;
 
-// The setting governs only what it wrote itself. A trace that a person asked for stays theirs on the server's retry.
+// Change the setting after dispatch has selected the agent but before it can claim the task.
+async function switchDuringClaim(
+  issueId: string, retryId: string, dispatch: () => Promise<unknown>, changeSetting: () => Promise<void>,
+) {
+  let work: Promise<unknown> | undefined;
+  try {
+    await server.db.transaction(async tx => {
+      await tx.execute(sql`select id from issues where id = ${issueId} for update`);
+      work = dispatch();
+      await expect.poll(async () => (await tx.execute(sql`
+        select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))
+      `)).length, { timeout: 30_000 }).toBeGreaterThan(0);
+      await changeSetting();
+      const [state] = await tx.execute(sql`select status, started_at from heartbeat_runs where id = ${retryId}`);
+      expect(state).toMatchObject({ status: "queued", started_at: null });
+    });
+  } finally {
+    await work;
+  }
+}
+
 it.each([
-  { person: "comments", initial: true, next: false, expected: ["setting", null] },
-  { person: "comments", initial: false, next: true, expected: [null, "setting"] },
-  { person: "asks for a trace", initial: false, next: false, expected: ["person", "person"] },
-  { person: "asks for a trace", initial: true, next: true, expected: ["person", "person"] },
-  { person: "asks for a trace while a comment waits", initial: true, next: false, expected: ["person", "person"] },
-])("follows the setting on the retry of an overloaded run, except for a person's own trace (a person $person, $initial -> $next)", async ({ person, initial, next, expected }) => {
-  const waits = person === "asks for a trace while a comment waits";
-  const t = await setup(providerScript(waits ? 1 : 0), initial);
+  { input: "comment", initial: true, next: false },
+  { input: "comment", initial: false, next: true },
+  { input: "trace", initial: false, next: false },
+  { input: "trace", initial: true, next: true },
+  { input: "comment trace", busy: true, initial: true, next: false },
+  { input: "trace comment", busy: true, initial: true, next: false },
+  { input: "comment trace comment", busy: true, initial: true, next: false },
+  { input: "trace comment", busy: true, initial: false, next: false },
+  { input: "trace comment", busy: true, initial: true, next: true },
+  { input: "comment", busy: true, initial: true, next: false },
+  { input: "comment", initial: false, dispatch: true, next: false },
+  { input: "comment", initial: true, dispatch: false, next: true },
+  { input: "comment", initial: true, dispatch: true, next: false },
+  { input: "comment", initial: false, dispatch: false, next: true },
+])("traces an overload and its retry: $input, busy=$busy, initial=$initial, dispatch=$dispatch, claim=$next", async row => {
+  const { input, initial, next } = row;
+  const busy = "busy" in row && row.busy;
+  const dispatch = "dispatch" in row ? row.dispatch : undefined;
+  const t = await setup(providerScript(busy ? 1 : 0), initial);
   await expect.poll(async () => (await api(`/agents/${t.agent.id}`)).lifecycleState, { timeout: 30_000 }).toBe("ready");
   // The check of a new provider agent needs a paid account, so the ready agent gets its command line here.
   await server.db.update(agents).set({ adapterType: "claude_local", adapterConfig: { command: t.command, engine: "cli" } })
@@ -159,35 +200,47 @@ it.each([
   const comment = () => api(`/issues/${issue.id}/comments`, "POST", { body: "Please answer this" });
   const askForTrace = () => api(`/agents/${t.agent.id}/wakeup`, "POST", { source: "on_demand", triggerDetail: "manual",
     reason: "rerun_with_provider_trace", payload: { issueId: issue.id }, debug: { providerTrace: "raw" } });
-  let message: { id: string } | undefined;
-  if (person === "asks for a trace") await askForTrace();
-  else if (!waits) message = await comment();
-  else await duringFirstRun(comment, async () => {
-    message = await comment();
-    await expect.poll(async () => (await server.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.agentId, t.agent.id))).map(wake => wake.status), { timeout: 30_000 }).toContain("deferred_issue_execution");
-    await askForTrace();
-  });
-  const before: Array<[string, string | null]> = waits ? [["succeeded", null]] : [];
+  const messages: string[] = [];
+  async function send() {
+    for (const [index, kind] of input.split(" ").entries()) {
+      if (kind === "trace") await askForTrace();
+      else messages.push((await comment()).id);
+      // Wait for the receipt, not just the HTTP response, before sending the next message.
+      if (busy) await expect.poll(async () => (await server.db.execute(sql`
+        select coalesced_count from agent_wakeup_requests
+        where agent_id = ${t.agent.id} and status = 'deferred_issue_execution'
+      `)).map(r => r.coalesced_count), { timeout: 30_000 }).toEqual([index]);
+    }
+  }
+  if (busy) await duringFirstRun(comment, send);
+  else await send();
+  const before: Array<[string, string | null]> = busy ? [["succeeded", null]] : [];
   const failed: [string, string] = ["failed", "claude_transient_upstream"];
   await t.states([...before, failed, ["scheduled_retry", null]]);
   await t.settled();
-  if (initial !== next) await t.setTracing(next);
   const [run, retry] = (await t.runs()).slice(before.length);
-  if (message) {
-    // The retry holds the person's comment, and its own wake does not name it: the claim has a branch of its own for that.
-    expect(retry!.context).toMatchObject({ wakeCommentIds: [message.id] });
-    expect(JSON.stringify(retry!.wake)).not.toContain(message.id);
+  if (messages.length) {
+    // A retry carries the comments even though its own wake names none of them.
+    expect(retry!.context).toMatchObject({ wakeCommentIds: messages });
+    for (const id of messages) expect(JSON.stringify(retry!.wake)).not.toContain(id);
   }
-  // Their request joined the waiting comment, which the setting had marked: both marks are on the run.
-  if (waits) expect(retry!.context).toMatchObject({ providerTraceRequestedBy: userId, providerTraceRequestSource: "agent_debug_setting" });
-  // The server's scheduler step, at the time the retry is due.
+  async function setAndRead(on: boolean) {
+    await t.setTracing(on);
+    const agent = await api(`/agents/${t.agent.id}`);
+    expect(agent.runtimeConfig?.debug?.providerTrace === "raw").toBe(on);
+  }
+  if ((dispatch ?? next) !== initial) await setAndRead(dispatch ?? next);
   const heartbeat = heartbeatService(server.db);
-  expect((await heartbeat.promoteDueScheduledRetries(new Date(retry!.dueAt!.getTime() + 1))).runIds).toEqual([retry!.id]);
-  await heartbeat.resumeQueuedRuns();
+  const { runIds } = await heartbeat.promoteDueScheduledRetries(new Date(retry!.dueAt!.getTime() + 1));
+  const own = await t.runs();
+  expect(runIds.filter(id => own.some(r => r.id === id))).toEqual([retry!.id]);
+  const resume = () => heartbeat.resumeQueuedRuns();
+  if (dispatch === undefined) await resume();
+  else await switchDuringClaim(issue.id, retry!.id, resume, () => setAndRead(next));
   await t.states([...before, failed, failed, ["scheduled_retry", null]]);
   await t.settled();
-  expect(await t.tracedBy(`overloaded, a person ${person}, ${initial}->${next}`, run!.id, retry!.id)).toEqual(expected);
+  const expected = input.includes("trace") ? ["person", "person"] : [initial ? "setting" : null, next ? "setting" : null];
+  expect(await t.tracedBy(JSON.stringify(row), run!.id, retry!.id)).toEqual(expected);
 }, 90_000);
 
 it("traces the server's recovery run that carries a person's unanswered message", async () => {
