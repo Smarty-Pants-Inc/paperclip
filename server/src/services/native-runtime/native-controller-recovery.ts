@@ -23,6 +23,7 @@ import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WA
 import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
+import { stalledStopProven } from "./kept-restart-source.fork.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { onlyStatusUnsettled } from "./unsettled-status.fork.js";
@@ -490,7 +491,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "model_refusal" }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "stalled_stop" | "model_refusal" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -529,10 +530,17 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     && owner.phase === "terminal_failure" && owner.failureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
     && (!owner.recoveryState || owner.recoveryState === "blocked")
     && await refusedTurnFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
+  // Fork: a run whose turn hung is cancelled with no result (services/stalled-turn.fork.ts). Once its stop is proven, its
+  // conversation goes on, and its lease row for this exact sandbox binds the read. It too accepts nothing by itself: the
+  // Runner's own state must still say `suspended` for that run.
+  const stalledStop = !startFailureStopped && !stoppedFollower && !refusedTurnFollower && Boolean(owner && !owner.resultId
+    && owner.phase === "terminal_failure" && (!owner.recoveryState || owner.recoveryState === "blocked")
+    && (await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)))).some(stalledStopProven));
   // Fork: the failed attachment owns the suspension, not a result. The lease,
   // allocation and Runner's own settled identity must still match below.
   const modelRefusal = owner?.failureCode === "native_provider_model_rejected" && Boolean(await suspendedModelRefusal(db, input));
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal;
+  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || stalledStop || modelRefusal;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -553,7 +561,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   }
   return { remoteCwd: recordedCwd,
     admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
-      : refusedTurnFollower ? "refused_turn_follower" : modelRefusal ? "model_refusal" : "committed_result" };
+      : refusedTurnFollower ? "refused_turn_follower" : stalledStop ? "stalled_stop" : modelRefusal ? "model_refusal" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards

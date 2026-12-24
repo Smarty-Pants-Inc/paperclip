@@ -32,6 +32,15 @@ A task watchdog gives you a second pass on stopped work without rerunning the or
 
 It is **not** an output-silence monitor for active runs. That is a separate mechanism — the silent active-run watchdog in `server/src/modules/active-run-watchdog/`. Task watchdog only fires when the whole watched subtree has come to rest.
 
+The silent active-run watchdog also stops a stalled native turn: one whose provider has reported no event for 30 minutes, or for 87 minutes while a tool call of the turn is open. After a restart the clock starts when the new server attaches the session, and a run whose session is not attached is left alone. A steered message's acknowledgement is not progress. `PAPERCLIP_STALLED_RUN_STOP_MINUTES` and `PAPERCLIP_STALLED_TOOL_CALL_STOP_MINUTES` change the two limits. `0` turns the stop off, for every turn or for a turn with an open call. An Agent Chat is stopped only with `PAPERCLIP_STALLED_RUN_STOP_AGENT_CHAT=true`. These three are read when the server starts. The instance setting `enableStalledRunStop` (experimental settings) is off by default, so nothing is stopped until an instance admin turns it on. Saving unrelated settings leaves this choice unset; an explicit choice of either value survives later saves. It works without a restart: while it is off, no new stall is stopped, a stop that is under way is finished, and a held task stays held. Each stop writes one log line, `stalled turn stopped`, with the run, the task, the limit, the quiet minutes and how it ended.
+
+- A live Pi turn is interrupted. The task stays open and goes on by itself in the same conversation. A second stall in a row blocks the task for the board. No run follows until a person sends a message; an agent's comment waits.
+- A turn that does not end within a minute after the interrupt, or that runs on another provider, is cancelled. The task gets the hold `stalled_conversation_kept`. No run starts by itself. The next message of the person whose conversation it is goes on from the saved point. A message from anyone else starts a new conversation in its place, and the old one cannot be continued after that.
+- When the stop of a cancelled run is not proven, nothing is promised: the hold is `stalled_stop_unsettled` and says so. The next message starts a new conversation. It waits as long as a process of the old provider still lives.
+- A run that cannot be cancelled in three attempts gets the same hold. If the run then ends by itself, the hold goes.
+
+The stop leaves these runs alone: a run that a person or a Pause is stopping, a run before its first provider event, a run with a proposed result or a pending question, a run on a blocked, closed or in-review task, and a run with a snooze, continue or false-positive decision.
+
 ---
 
 ## Mental model

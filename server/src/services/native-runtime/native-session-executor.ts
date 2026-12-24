@@ -143,6 +143,7 @@ import { runPreparationSignal } from "../adapter-execution-control.js";
 import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close-admission.fork.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
+import { endedByStallInterrupt, readStallTurnStop, recordSessionAttachedAgain, stallErrorName, stalledTurnResult } from "../stalled-turn.fork.js";
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
 import { awaitAcceptanceLeftOpen, provesNotTaken } from "../open-steering-acceptance.fork.js";
 import { asAgentCall, errorForLog, takenOverRunAttached } from "../takeover-preparation.fork.js";
@@ -570,6 +571,10 @@ import { readNativeRunnerRetirement, recordNativeRunnerRetirementStopped, rememb
   supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
+  /** Fork: the watchdog may judge this session's turn (recordSessionAttachedAgain). */
+  stallClockReady?: boolean;
+  /** Fork: settles once the cancellation's own interrupt was answered, or was given up (settleStalledNativeTurn). */
+  cancellationAnswered?: Promise<void>;
   session: NativeSession;
   providerKind: NativeProviderKind;
   cancelRequested: boolean;
@@ -11113,8 +11118,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     }
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
-    stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
-      || retained.admittedBy === "model_refusal";
+    // Fork: so is a stalled run, whose Runner was ended.
+    stoppedFollowerOwner = ["stopped_follower", "refused_turn_follower", "stalled_stop", "model_refusal"].includes(retained.admittedBy);
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs: KEPT_SANDBOX_FIRST_READ_LIMIT_MS });
   }
@@ -14053,6 +14058,43 @@ export async function interruptAttachedPersonTurn(runId: string, expectedTurnId:
   return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
 }
 
+/** Fork: whether this controller holds the run's live session and knows since when. Only such a run can be judged as stalled. */
+export function holdsWatchedNativeSession(runId: string): boolean {
+  return activeNativeSessions.get(runId)?.stallClockReady === true;
+}
+
+/** The Runner waits up to 30 seconds for a provider's answer. The stall's own interrupt can still be before the cancellation's. */
+const CANCELLATION_ANSWER_MS = 65_000;
+/** Fork: settle the cancelled turn of a stalled run. A provider that ignored the interrupt ignores the cancellation's too,
+ * and its executor and Runner would wait for ever for the turn's end. The session closes, and it answers with a receipt
+ * for this exact run, session and turn only when the Runner's shutdown settled. Only a run that is already cancelled on
+ * this controller is settled. False: no such receipt within the time, so the Runner is not proven stopped.
+ *
+ * The close ends the provider without asking it, but the Runner takes one command at a time. With a frozen provider it is
+ * still waiting for the answer to the cancellation's interrupt, for 30 seconds, and the close gives up long before that.
+ * So the close starts once the Runner is through with that interrupt.
+ *
+ * Without a receipt the session is closed all the same: its executor ends, and with it the run's environment. Until then
+ * the task's next message waits behind this run. */
+export async function settleStalledNativeTurn(input: { runId: string; sessionId: string; turnId: string; timeoutMs: number }): Promise<boolean> {
+  const active = activeNativeSessions.get(input.runId);
+  if (!active?.cancelRequested || !active.session.settleCancelledTurn) return false;
+  const within = async <T>(work: Promise<T>, ms: number): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); })]); }
+    finally { clearTimeout(timer); }
+  };
+  if (active.cancellationAnswered) await within(active.cancellationAnswered, CANCELLATION_ANSWER_MS);
+  let settled = false;
+  try {
+    const receipt = await within(active.session.settleCancelledTurn({ turnId: input.turnId, reason: "stalled_turn_stopped" }), input.timeoutMs);
+    settled = receipt?.runId === input.runId && receipt.normalizedSessionId === input.sessionId && receipt.turnId === input.turnId;
+  } finally {
+    if (!settled) void active.session.close({ reason: "stalled_turn_unsettled" }).catch(() => undefined);
+  }
+  return settled;
+}
+
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
 
 export function cancelNativeSession(
@@ -14485,6 +14527,7 @@ async function performNativeCancellation(
               reason,
               signal: cancellationAbort.signal,
             }).cleanup;
+            active.cancellationAnswered = cleanup.then(() => undefined, () => undefined);
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
               cleanup.then(
@@ -18663,12 +18706,17 @@ async function executePaperclipNativeSessionAttempt(
                 ))
                 .limit(1);
               // A person's Stop (seam 0233) owes no task result: its short final reply ends the turn.
-              const [stopRun] = await input.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
-                .where(eq(heartbeatRuns.id, input.execution.binding.runId)).limit(1);
+              const [stopRun] = await input.db.select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status }).from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId), eq(heartbeatRuns.id, input.execution.binding.runId))).limit(1);
+              const stalledTurn = stopRun && terminalEvent.turnId === readStallTurnStop(stopRun.resultJson)?.turnId
+                ? await endedByStallInterrupt(input.db, { id: input.execution.binding.runId, companyId: input.execution.binding.companyId,
+                  status: stopRun.status, resultJson: stopRun.resultJson }) : null;
               const isConversation = conversation?.agentId === input.execution.binding.agentId
                 || (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true)
                 || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
-                || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined;
+                || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined
+                // Fork: neither does a stalled turn that the watchdog interrupted. Its next run finishes the task.
+                || stalledTurn !== null;
               // Held finals are durable before turn.completed. A replacement
               // controller may resume past them, so its in-memory observation
               // (including duplicate replay) is not proof that no reply exists.
@@ -18693,11 +18741,14 @@ async function executePaperclipNativeSessionAttempt(
               const conversationReply = nativeConversationReplyResult({
                 conversation: conversation?.agentId === input.execution.binding.agentId
                   || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
-                  || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
+                  || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined
+                  || stalledTurn !== null,
                 terminalEvent,
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               });
+              // Fork: a turn that hung in a tool call can end without any reply. That is still the end the watchdog asked for.
+              if (stalledTurn && !conversationReply) return stalledTurnResult(terminalEvent, input.execution.completionContract.contract);
               if (conversationReply || isConversation) return conversationReply;
               // A task turn that replied but had every completion report refused ends without an accepted
               // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
@@ -18982,6 +19033,12 @@ async function executePaperclipNativeSessionAttempt(
                   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                   active.taskClaimed = claim?.eventType === "run.result.proposed";
                 }
+                // Fork: a run that did provider work before this attachment was without a controller for a time, and nothing it
+                // did was recorded. Its stall clock starts here (stalled-turn.fork.ts). Without this record it is not judged.
+                active.stallClockReady = await recordSessionAttachedAgain(input.db, input.execution.binding).then(() => true, error => {
+                  logger.warn({ errorName: stallErrorName(error), runId: input.execution.binding.runId }, "could not record that a session was attached again");
+                  return false;
+                });
                 activeNativeSessions.set(input.execution.binding.runId, active);
                 if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true) {
                   // Cache selector resolution per hold, but never use hint

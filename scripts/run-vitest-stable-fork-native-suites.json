@@ -33,6 +33,7 @@
   "server/src/__tests__/startup-stop-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/start-without-journal.fork.integration.test.ts",
   "server/src/services/native-runtime/startup-stop-keeps-conversation.fork.integration.test.ts",
+  "server/src/services/native-runtime/stalled-turn-keeps-conversation.fork.integration.test.ts",
   "server/src/realtime/runner-dial-window.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
   "server/src/__tests__/stop-during-warm-attach-server-path.fork.integration.test.ts",

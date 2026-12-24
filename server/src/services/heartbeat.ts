@@ -109,6 +109,7 @@ import {
 import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
 import { withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
+import { createStalledTurnStop, logInterruptedStall, saveStalledFirstConversation, settleStalledHold, stallErrorName } from "./stalled-turn.fork.js";
 import {
   cancelHeartbeatNativeRun,
   terminateHeartbeatRunProcess,
@@ -5011,7 +5012,7 @@ export function heartbeatService(
               attempt: nativeRunFinalizations.attempt,
             })
             .from(nativeRunFinalizations)
-            .where(eq(nativeRunFinalizations.runId, run.id))
+            .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
             .limit(1)
             .then((rows) => rows[0] ?? null);
           await appendRunEvent(run, {
@@ -5568,6 +5569,18 @@ export function heartbeatService(
           await resumeAgentPauseTurnStops(db, { companyId: latestRun.companyId, agentId: latestRun.agentId, runId: latestRun.id },
             enqueueWakeup).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after an agent Resume"));
         }
+        // Fork: the run that this stalled turn owes was saved with the run's end. Start it now that the run is over; a
+        // server that starts later finds the same record (stalled-turn.fork.ts).
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.stallTurnStop) {
+          if (taskSessionPublication) await saveStalledFirstConversation(db, { companyId: latestRun.companyId, runId: latestRun.id, context: taskSessionPublication })
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not save a stalled run's conversation to its task"));
+          await settleStalledHold(db, { companyId: latestRun.companyId, runId: latestRun.id })
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not pin a stalled run's conversation"));
+          await dispatchPendingNativeStatusWakeups({ companyId: latestRun.companyId })
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not start the run that a stalled turn owes"));
+          await logInterruptedStall(db, latestRun)
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not log how a stalled turn ended"));
+        }
         if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
             (latestRun.runtimeMode === "native" ||
               parseObject(latestRun.resultJson?.startupCancellation).beforeNativeSelection === true)) {
@@ -6060,7 +6073,10 @@ export function heartbeatService(
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
       recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
-        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
+        // Fork: the watchdog also stops a turn that makes no progress.
+        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff(),
+          // The switch is read for each stalled run, just before its claim: it works without a restart.
+          stopStalledRun: createStalledTurnStop(db, cancelRunInternal, async () => (await instanceSettings.getExperimental()).enableStalledRunStop) }),
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean) =>
       registerDeferredReceiptWork(db, coordinator, {

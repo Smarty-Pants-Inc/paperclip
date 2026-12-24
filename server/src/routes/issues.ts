@@ -50,6 +50,7 @@ import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, no
 import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
+import { STALL_HOLD_CAUSES } from "../services/native-runtime/kept-restart-source.fork.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueChanges, type IssueSummary } from "@paperclipai/shared";
@@ -5171,6 +5172,10 @@ export function issueRoutes(
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
     if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
+    // Fork: a message goes on from a stalled run's hold. Moving the task for that message does not make the hold stale: the
+    // admission of the message's run reads its saved point and settles it (explicit-native-continuation.ts).
+    if ((input.trigger === "comment" || input.reopened === true) && !["done", "cancelled"].includes(input.issue.status)
+      && (STALL_HOLD_CAUSES as readonly string[]).includes(activeRecoveryAction.cause)) return activeRecoveryAction;
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
