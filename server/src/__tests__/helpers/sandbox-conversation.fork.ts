@@ -110,7 +110,8 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
-  if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
+  // With a delay the turn doesn't end by the Stop: the provider cuts it off by itself after it.
+  if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = !modelArgs?.includes("--interrupt-terminal-delay-ms");
   folder = params?.cwd ?? folder;
   if (method === "turn/start") {
     // A held turn leaves a file in the task's folder; each turn notes what it finds there.

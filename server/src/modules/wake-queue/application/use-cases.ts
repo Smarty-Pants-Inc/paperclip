@@ -679,7 +679,8 @@ async function runReleaseRecoveryTail(
   // within a second of the cancel (issue_continuation_needed / assignment_recovery),
   // and for a paused agent escalated the issue to `blocked`. The periodic sweep
   // already stands down for operator cancels; this keeps release consistent.
-  const operatorStopped = run.status === "cancelled" && run.operatorStopped === true;
+  // Fork: a Stop ends only the turn, and the run can end in another way right after it, for example when its provider cuts the turn off.
+  const operatorStopped = run.status === "cancelled" && run.operatorStopped === true || run.personStopped === true;
   const suppressImmediateRecovery = input.suppressImmediateRecovery === true || run.automaticRecoveryRefused || operatorStopped || Boolean(
     issue.conversationAgentId && issue.conversationUserId &&
     issue.conversationState === "waiting" && issue.status === "in_review"

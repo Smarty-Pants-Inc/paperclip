@@ -1009,8 +1009,8 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
     || object(run.resultJson).operatorInterrupted === true
-    // Fork: a Stop that ended the turn only, and the run fell after it.
-    || personStoppedTurn(run.resultJson)
+    // Fork: a Stop that ended the turn only, and the run fell after it. When the model's process crashed, the start that the server owes has its own rule below.
+    || (run.errorCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE && personStoppedTurn(run.resultJson))
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may
     // be a person's Stop saved by an older release; it is never undone.

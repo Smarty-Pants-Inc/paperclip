@@ -20013,10 +20013,7 @@ async function executePaperclipNativeSessionAttempt(
         && missedRunnerSignIns((await input.db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
             eq(nativeRunFinalizations.runId, input.execution.binding.runId))).catch(() => []))[0]?.history) > 0;
-      // Fork: a person's Stop ended this turn, and the run fell before the turn had ended. A same-run retry would open it again and go on.
-      const disposition = await personStoppedRun(input.db, input.execution.binding)
-        ? { phase: "terminal_failure" as const, failureCode: "native_session_interrupted" as const, nextAttemptAt: null }
-        : silentBox
+      const planned = silentBox
         ? { phase: "terminal_failure" as const, failureCode: "native_session_retry_exhausted" as const, nextAttemptAt: null }
         : signInStopped
         ? { phase: "terminal_failure" as const, failureCode: "runner_ingress_startup_failed" as const, nextAttemptAt: null }
@@ -20031,6 +20028,11 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
+      // Fork: a person's Stop ended this turn, and the run fell before the turn had ended. A same-run retry would open it again and go on. A run
+      // that gets none keeps its own reason: a crash has rules of its own.
+      const disposition = planned.nextAttemptAt !== null && await personStoppedRun(input.db, input.execution.binding)
+        ? { phase: "terminal_failure" as const, failureCode: "native_session_interrupted" as const, nextAttemptAt: null }
+        : planned;
       const finalizationMissingTerminal =
         error instanceof NativeFinalizationMissingError &&
         initialSourceFailureCode === "native_session_interrupted" &&
