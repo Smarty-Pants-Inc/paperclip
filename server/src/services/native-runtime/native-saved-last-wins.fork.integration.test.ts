@@ -35,6 +35,8 @@ const ENDS: End[] = ["succeeded", "failed", "cancelled", "interrupted", "lost un
 const ORDERS = ["made in order", "made before the run that ran first", "put back with its old start",
   "made first and put back", "made before a Retry"] as const;
 type Order = typeof ORDERS[number];
+/** What the next turn says beside messages that it tells again after a turn that did not end well. */
+const CUT_TURN_NOTE = "These messages may already stand in the turn that was cut.";
 const count = (text: string, part: string) => text.split(part).length - 1;
 
 describeEmbeddedPostgres("the state saved last is the one the next turn goes on from", () => {
@@ -260,7 +262,7 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
     const row = { order, first, waiting, change,
       yTook: name(beganY.sourceId), wTook: name(beganW.sourceId), wSame: beganW.sessionId === beganY.sessionId && beganW.thread !== null, wText: heard(beganW.text),
       pointer: name(pointer?.lastRunId ?? null), nTook: name(beganN.sourceId), nState: beganN.state,
-      nSame: beganN.sessionId === beganW.sessionId && beganN.thread !== null, nText: heard(beganN.text) };
+      nSame: beganN.sessionId === beganW.sessionId && beganN.thread !== null, nText: heard(beganN.text), nNote: beganN.text.includes(CUT_TURN_NOTE) };
     if (process.env.SAVED_LAST_TABLE) appendFileSync(process.env.SAVED_LAST_TABLE, `${JSON.stringify(row)}\n`);
     return row;
   }
@@ -274,9 +276,13 @@ describeEmbeddedPostgres("the state saved last is the one the next turn goes on 
         expect.soft({ wTook: row.wTook, wSame: row.wSame, nTook: row.nTook, nSame: row.nSame }, JSON.stringify(row))
           .toEqual({ wTook: "Y", wSame: true, nTook: "W", nSame: true });
         expect.soft(row.wText, JSON.stringify(row)).toContain("blue 1");
-        // A turn that ended in order is not told again; the pointer names it, however early its run was made or claimed.
-        if (clean.includes(first) && clean.includes(waiting)) expect.soft({ pointer: row.pointer, nText: row.nText }, JSON.stringify(row))
-          .toEqual({ pointer: "W", nText: "green 0 blue 0 amber 1" });
+        // The pointer names the turn that ran last, however early its run was made or claimed. What a turn carried is not told again
+        // after it ended well. After one that failed or was stopped it may be, and then the text says that the turn was cut.
+        if (clean.includes(first) && clean.includes(waiting)) {
+          expect.soft(row.pointer, JSON.stringify(row)).toBe("W");
+          const again = `green ${first === "succeeded" ? 0 : 1} blue 1 amber 1`;
+          expect.soft([row.nText, row.nNote], JSON.stringify(row)).toEqual(waiting !== "succeeded" && row.nNote ? [again, true] : ["green 0 blue 0 amber 1", false]);
+        }
       }
     }
   }, 300_000);
