@@ -1913,11 +1913,16 @@ describe("pinned Discord Gateway lifecycle patch", () => {
     const discordWsRequire = createRequire(
       discordRequire.resolve("discord.js"),
     );
+    // Fork design difference (Ruling C, signed): the child drives its hello timeout and reconnect delay with node:test mock timers (not in 'retirement', which keeps real timers).
     const script = String.raw`
       import assert from "node:assert/strict";
       import { createRequire } from "node:module";
       import { createServer } from "node:net";
+      import { mock } from "node:test";
       const require = createRequire(import.meta.url);
+      // Drive the hello timeout and reconnect delay explicitly instead of racing
+      // loopback socket I/O against 20 ms wall-clock timers.
+      if (process.argv[2] !== "retirement") mock.timers.enable({ apis: ["setTimeout"] });
       const { WebSocketShard, DefaultWebSocketManagerOptions } = require(process.argv[1]);
       const mode = process.argv[2];
       const sockets = new Set();
@@ -1954,12 +1959,23 @@ describe("pinned Discord Gateway lifecycle patch", () => {
       assert.equal(connection.readyState, 0);
       const closed = new Promise(resolve => connection.once("close", resolve));
       if (mode === "retirement") await shard.destroy();
+      if (mode === "timeout recovery" || mode === "retired recovery") mock.timers.tick(20);
       await closed;
-      if (mode === "timeout recovery" || mode === "handshake timeout recovery") await recoveredHandshake;
+      if (mode === "timeout recovery" || mode === "handshake timeout recovery") {
+        await new Promise(resolve => setImmediate(resolve));
+        mock.timers.tick(500);
+        await recoveredHandshake;
+      }
       if (mode === "retired recovery") await new Promise(resolve => setImmediate(resolve));
       const replacement = shard.connection;
       await shard.destroy();
       await connecting;
+      // Run the detached 500 ms reconnect delay past retirement, so its epoch check decides.
+      if (mode === "retired recovery") {
+        mock.timers.tick(500);
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+      }
       assert.equal(connection.readyState, 3);
       if (replacement) assert.equal(replacement.readyState, 3);
       const expectedConnections = mode === "timeout recovery" || mode === "handshake timeout recovery" ? 2 : 1;
@@ -1968,6 +1984,7 @@ describe("pinned Discord Gateway lifecycle patch", () => {
       assert.deepEqual(failures, mode === "handshake timeout recovery" ? ["Error"] : []);
       for (const socket of sockets) socket.destroy();
       await new Promise(resolve => server.close(resolve));
+      mock.timers.reset();
       process.stdout.write("all owned sockets closed; expected reconnect and failure counts\n");
     `;
     const result = await promisify(execFile)(
