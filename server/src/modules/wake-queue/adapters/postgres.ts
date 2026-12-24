@@ -18,7 +18,7 @@ import { canonicalExecutionUuid } from "../../../services/execution-identity.js"
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -915,6 +915,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Only the settled-hold release can authorize a checked dependency continuation.
       delete input.contextSnapshot.settledDependencyDecision;
       delete input.contextSnapshot.savedPersonDecision;
+      // Fork: deferred input never inherits the automatic carrier's authority.
+      delete input.contextSnapshot.recordedContinuationDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
       const newRun = await tx
@@ -1724,9 +1726,14 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
       // A park can still cancel a removal before or after retry promotion.
       // Keep incoming work on its own deliverable receipt instead.
-      if ((current.status === "scheduled_retry" || current.status === "queued") &&
-          (savedDecision(current) ||
-            (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
+      if (current.status === "scheduled_retry" || current.status === "queued") {
+        if (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
+        // Fork: comments can still join a current restart. Never fold a new
+        // decision (especially an unblock) into a run that must be cancelled.
+        const saved = savedDecision(current);
+        if (saved && (saved.kind !== "recorded" || !input.payload?.commentId ||
+            !await savedRunCurrent(tx, current, "claim"))) return null;
+      }
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
