@@ -296,8 +296,10 @@ describe("a run started again before its provider conversation opened", () => {
       .orderBy(asc(heartbeatRuns.createdAt));
     const events = (runId: string, eventType: string) => db.select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, eventType)));
-    /** How the server started this run again. */
-    const disposition = async (runId: string) => (await events(runId, "native.recovery.transition")).map(event => event.payload?.runnerDisposition);
+    /** How the server started this run again. A server that starts looks for such runs twice. When its own start of the run is
+     * still under way at the second look, it records that it waits for it. Whether that happens depends on the machine's speed. */
+    const disposition = async (runId: string) => (await events(runId, "native.recovery.transition"))
+      .filter(event => event.payload?.reason !== "current_controller_preparing").map(event => event.payload?.runnerDisposition);
     /** The task's run number `count` ended well, and the server has settled it and let the task go. */
     async function ended(issueId: string, count: number) {
       // One query, because the server moves these three together when it starts the run again itself.
