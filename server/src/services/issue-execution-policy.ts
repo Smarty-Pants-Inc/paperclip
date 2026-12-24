@@ -49,6 +49,8 @@ type TransitionInput = {
   requestedStatus?: string;
   requestedAssigneePatch: RequestedAssigneePatch;
   actor: ActorLike;
+  /** The person the acting agent run/key acts for, when the issue itself names none. */
+  actorResponsibleUserId?: string | null;
   allowBoardOverride?: boolean;
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
@@ -454,14 +456,17 @@ function resolveMaxReviewRounds(policy: IssueExecutionPolicy | null): number {
 
 /**
  * The human a review stage escalates to when agents exhaust their
- * changes-requested rounds. Without one the loop keeps handing back to the
- * return assignee (pre-existing behavior) rather than stalling the stage.
+ * changes-requested rounds: the issue's responsible user, then its creator,
+ * then the person the acting agent run/key acts for. Without one the review
+ * loop stops at the cap instead of handing back to the implementer forever.
  */
-function reviewEscalationUserId(issue: IssueLike): string | null {
+function reviewEscalationUserId(issue: IssueLike, actorResponsibleUserId?: string | null): string | null {
   const responsible = issue.responsibleUserId?.trim();
   if (responsible) return responsible;
   const creator = issue.createdByUserId?.trim();
   if (creator) return creator;
+  const actorResponsible = actorResponsibleUserId?.trim();
+  if (actorResponsible) return actorResponsible;
   return null;
 }
 
@@ -751,6 +756,38 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  if (existingState?.stopReason === "review_round_cap_no_reviewer") {
+    const actorIsHuman = Boolean(input.actor.userId?.trim());
+    const attemptedAdvance =
+      requestedStatus !== undefined || requestedAssigneePatchProvided;
+    if (!actorIsHuman) {
+      if (attemptedAdvance) {
+        throw unprocessable("Only the board can resume a task stopped at the review round cap");
+      }
+      return { patch };
+    }
+    if (requestedStatus === "done" || requestedStatus === "cancelled") {
+      patch.executionState = null;
+      return { patch };
+    }
+    // A board answer resumes the stopped review once with a fresh round count.
+    const resumedState: IssueExecutionState = {
+      ...existingState,
+      stopReason: null,
+      changesRequestedCount: 0,
+    };
+    patch.executionState = resumedState;
+    if (input.issue.status === "blocked") {
+      patch.status =
+        requestedStatus && requestedStatus !== "blocked" ? requestedStatus : "in_progress";
+      patch.unblockDescriptor = null;
+      if (existingState.returnAssignee) {
+        Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
+      }
+    }
+    return { patch };
+  }
+
   if (existingState?.currentStageId && !currentStage) {
     // The stored stage id no longer resolves against the (possibly just
     // replaced) policy — e.g. the caller PATCHed a brand-new executionPolicy
@@ -941,7 +978,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         const actorIsHuman = actor?.type === "user";
         const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
         if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
-          const escalationUserId = reviewEscalationUserId(input.issue);
+          const escalationUserId = reviewEscalationUserId(input.issue, input.actorResponsibleUserId);
           if (escalationUserId) {
             // Rounds exhausted: keep the stage pending but hand it to the
             // responsible human instead of bouncing back to the implementer.
@@ -964,6 +1001,23 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
               workflowControlledAssignment: true,
             };
           }
+          // No person is on the chain to take the review: stop the loop in a
+          // blocked state the board can see and resume, instead of handing the
+          // task back to the implementer for another round.
+          patch.status = "blocked";
+          Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
+          patch.unblockDescriptor = {
+            owner: "board",
+            action: "Board resumes the review and returns the task to the worker.",
+          };
+          const stoppedState = buildChangesRequestedState(existingState, activeStage, nextRounds);
+          stoppedState.stopReason = "review_round_cap_no_reviewer";
+          patch.executionState = stoppedState;
+          return {
+            patch,
+            decision,
+            workflowControlledAssignment: true,
+          };
         }
         patch.status = "in_progress";
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));

@@ -15,6 +15,7 @@ import {
   ISSUE_EXECUTION_POLICY_MODES,
   ISSUE_EXECUTION_STAGE_TYPES,
   ISSUE_EXECUTION_STATE_STATUSES,
+  ISSUE_EXECUTION_STOP_REASONS,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
   ISSUE_COMMENT_PRESENTATION_KINDS,
@@ -184,6 +185,7 @@ export const issueBlockedInboxReasonSchema = z.enum([
   "pending_user_decision",
   "external_owner_action",
   "open_recovery_issue",
+  "review_rounds_exhausted",
 ]);
 
 export const issueBlockedInboxIssueRefSchema = z
@@ -645,6 +647,7 @@ export const issueExecutionStateSchema = z.object({
   lastDecisionOutcome: z.enum(ISSUE_EXECUTION_DECISION_OUTCOMES).nullable(),
   monitor: issueExecutionMonitorStateSchema.optional().nullable(),
   changesRequestedCount: z.number().int().nonnegative().optional().default(0),
+  stopReason: z.enum(ISSUE_EXECUTION_STOP_REASONS).nullable().optional(),
 });
 
 export const issueRecoveryActionReadModelSchema = z.object({

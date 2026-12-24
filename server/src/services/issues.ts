@@ -7917,6 +7917,30 @@ async function listIssueBlockedInboxAttentionMap(
       continue;
     }
 
+    if (
+      row.status === "blocked" &&
+      parseObject(issuesById.get(row.id)?.executionState ?? row.executionState).stopReason ===
+        "review_round_cap_no_reviewer"
+    ) {
+      result.set(
+        row.id,
+        attentionBase({
+          state: "needs_attention",
+          reason: "review_rounds_exhausted",
+          severity: "high",
+          stoppedSinceAt: row.updatedAt,
+          owner: { type: "board", agentId: null, userId: null, label: null },
+          action: {
+            label: "Resume review",
+            detail:
+              "The review round cap was reached with no person to escalate to. Comment on the task or move it to resume it.",
+          },
+          sourceIssue: source,
+        }),
+      );
+      continue;
+    }
+
     const finding = findingByIssueId.get(row.id);
     if (finding) {
       const leaf =

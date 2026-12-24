@@ -21,6 +21,7 @@ import type {
   IssueReferenceSourceKind,
   IssueExecutionStageType,
   IssueExecutionStateStatus,
+  IssueExecutionStopReason,
   IssueHarnessKind,
   IssueOriginKind,
   IssuePriority,
@@ -587,7 +588,8 @@ export type IssueBlockedInboxReason =
   | "pending_board_decision"
   | "pending_user_decision"
   | "external_owner_action"
-  | "open_recovery_issue";
+  | "open_recovery_issue"
+  | "review_rounds_exhausted";
 
 export type IssueBlockedInboxOwnerType = "agent" | "user" | "board" | "external" | "unknown";
 
@@ -860,6 +862,8 @@ export interface IssueExecutionState {
   monitor?: IssueExecutionMonitorState | null;
   /** Consecutive agent-initiated changes-requested rounds on the current stage. */
   changesRequestedCount?: number;
+  /** Set when the review loop stops at the round cap because no person can review it. */
+  stopReason?: IssueExecutionStopReason | null;
 }
 
 export interface IssueExecutionDecision {

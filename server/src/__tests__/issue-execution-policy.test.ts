@@ -2269,7 +2269,7 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("keeps handing back to the executor when no responsible human exists", () => {
+  it("stops as blocked at the cap when no responsible human exists", () => {
     const result = applyIssueExecutionPolicyTransition({
       issue: reviewPendingIssue({ responsibleUserId: null }, { changesRequestedCount: 9 }),
       policy,
@@ -2279,11 +2279,13 @@ describe("review round circuit breaker", () => {
       commentBody: "Round ten feedback",
     });
 
-    expect(result.patch.status).toBe("in_progress");
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(result.patch.assigneeUserId).toBeNull();
     expect(result.patch.executionState).toMatchObject({
       status: "changes_requested",
       changesRequestedCount: 10,
+      stopReason: "review_round_cap_no_reviewer",
     });
   });
 

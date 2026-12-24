@@ -647,6 +647,9 @@ export type IssueExecutionMonitorRecoveryPolicy =
 export const ISSUE_EXECUTION_STATE_STATUSES = ["idle", "pending", "changes_requested", "completed"] as const;
 export type IssueExecutionStateStatus = (typeof ISSUE_EXECUTION_STATE_STATUSES)[number];
 
+export const ISSUE_EXECUTION_STOP_REASONS = ["review_round_cap_no_reviewer"] as const;
+export type IssueExecutionStopReason = (typeof ISSUE_EXECUTION_STOP_REASONS)[number];
+
 export const ISSUE_EXECUTION_MONITOR_STATE_STATUSES = ["scheduled", "triggered", "cleared"] as const;
 export type IssueExecutionMonitorStateStatus = (typeof ISSUE_EXECUTION_MONITOR_STATE_STATUSES)[number];
 

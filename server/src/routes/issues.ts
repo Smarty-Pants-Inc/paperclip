@@ -3151,6 +3151,7 @@ function buildExecutionStageWakeup(input: {
 }) {
   const { issueId, previousState, nextState, interruptedRunId } = input;
   if (!nextState) return null;
+  if (nextState.stopReason === "review_round_cap_no_reviewer") return null;
 
   if (nextState.status === "pending") {
     const agentId =
@@ -3211,6 +3212,7 @@ function buildExecutionStageWakeup(input: {
     const becameChangesRequested =
       previousState?.status !== "changes_requested" ||
       previousState?.lastDecisionId !== nextState.lastDecisionId ||
+      (previousState?.stopReason === "review_round_cap_no_reviewer" && !nextState.stopReason) ||
       !executionPrincipalsEqual(
         previousState?.returnAssignee ?? null,
         nextState.returnAssignee ?? null,
@@ -12598,6 +12600,7 @@ export function issueRoutes(
                 agentId: actor.agentId ?? null,
                 userId: actor.actorType === "user" ? actor.actorId : null,
               },
+              actorResponsibleUserId: authenticatedActorResponsibleUserId(req) ?? null,
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
             });
@@ -16981,6 +16984,7 @@ export function issueRoutes(
               assigneeUserId: req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
             },
             actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
+            actorResponsibleUserId: authenticatedActorResponsibleUserId(req) ?? null,
             allowBoardOverride: false,
             commentBody,
             reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
@@ -17501,6 +17505,7 @@ export function issueRoutes(
           agentId: actor.agentId ?? null,
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
+        actorResponsibleUserId: authenticatedActorResponsibleUserId(req) ?? null,
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
@@ -17600,10 +17605,12 @@ export function issueRoutes(
         throw unprocessable("unblockDescriptor requires blocked status");
       }
       const descriptor = updateFields.unblockDescriptor ?? null;
+      const reviewCapStop = parseObject(updateFields.executionState).stopReason === "review_round_cap_no_reviewer";
       if (descriptor && typeof descriptor === "object") {
         const owner = descriptor.owner;
         if (
           req.actor.type === "agent" &&
+          !reviewCapStop &&
           (owner === "board" || "userId" in owner)
         ) {
           throw forbidden(
@@ -19353,6 +19360,7 @@ export function issueRoutes(
           // Restoring an assignee on completed work is not a reopen request.
           // Explicit reopen/resume transitions are already reflected in issue.status.
           !isClosedIssueStatus(issue.status) &&
+          !nextExecutionState?.stopReason &&
           deferWakeForGoal !== true
         ) {
           addWakeup(issue.assigneeAgentId, {
@@ -19458,6 +19466,7 @@ export function issueRoutes(
             !goalCommentSteered &&
             !commentWakeBlocked &&
             shouldWakeAssigneeForComment &&
+            !nextExecutionState?.stopReason &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
             addWakeup(assigneeId, {
