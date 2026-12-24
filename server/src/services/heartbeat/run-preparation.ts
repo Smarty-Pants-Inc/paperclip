@@ -6,6 +6,7 @@ import { currentBlockerStall } from "../recovery/blocker-stall-wakeups.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
+import { keepAdmittedReviewOpening } from "../../lib/queued-comment-context.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
@@ -2055,6 +2056,7 @@ export function mergeCoalescedContextSnapshot(
     // The merged context should carry canonical comment ids; the next wake will
     // regenerate any structured payload from those ids.
     delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
+    keepAdmittedReviewOpening(merged, existing);
   }
   const existingWake = parseObject(existing[PAPERCLIP_WAKE_PAYLOAD_KEY]);
   const existingCommentIds = extractWakeCommentIds(existing);

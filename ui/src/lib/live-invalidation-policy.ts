@@ -917,6 +917,11 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
+    // No live event carries Slack's workspace list (two queries read it), so the gap before the first
+    // subscription cannot hide a change. Reading it again would replace the setup's controls while a
+    // person starts to use them.
+    startsWithQueryKey(queryKey, ["slack-managed-workspaces", companyId]) ||
+    startsWithQueryKey(queryKey, ["slack-setup-options", companyId]) ||
     startsWithQueryKey(queryKey, ["tools", companyId]) ||
     startsWithQueryKey(queryKey, ["tools", "connection"]) ||
     startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||

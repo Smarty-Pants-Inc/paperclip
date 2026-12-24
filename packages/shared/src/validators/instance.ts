@@ -37,6 +37,8 @@ export const instanceGeneralSettingsSchema = z.object({
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
+  // A theme the served page offers (its paperclip-ui-themes meta tag); null is the build's own look.
+  uiTheme: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).nullable().default(null),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

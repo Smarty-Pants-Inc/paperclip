@@ -5,6 +5,8 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { answerCustody, type SealedAnswer } from "../question-response-delivery.js";
+import { usersWithStopHeldAnswers } from "../../lib/person-stop-answer-hold.js";
 import { isConversationReset } from "../agent-conversations.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
@@ -45,6 +47,7 @@ export type FirstTurnQueuedInputReceipt = {
   commentIds: string[];
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
+  answers?: SealedAnswer[];
   /** The sealed comments the turn carried whole (not cut at the per-message or total limit). Absent on older receipts:
    * none counts as carried whole. */
   wholeCommentIds?: string[];
@@ -78,6 +81,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     wakeupRequestIds: stringIds(receipt.wakeupRequestIds),
     commentIds: stringIds(receipt.commentIds),
     interactionIds: stringIds(receipt.interactionIds),
+    ...(Array.isArray(receipt.answers) ? { answers: receipt.answers as SealedAnswer[] } : {}),
     ...(Array.isArray(receipt.wholeCommentIds) ? { wholeCommentIds: stringIds(receipt.wholeCommentIds) } : {}),
     claimedAt,
   };
@@ -179,6 +183,32 @@ export function deferredWakeJoinsFirstTurn(
     context.antigravitySwarmCommentId == null &&
     !deferredWakeIsChatRequest(payload) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
+}
+
+type JoiningWake = Parameters<typeof deferredWakeJoinsFirstTurn>[0];
+
+/** The one rule for whether a deferred message joins a live run's first turn, shared by the claim, the queue's
+ * display and Interrupt. A message from a person whose Stop held an answer never joins another turn: their Send
+ * brings that answer in its own run. */
+export function joinsFirstTurn(wake: JoiningWake, run: Parameters<typeof deferredWakeJoinsFirstTurn>[1],
+  issue: Parameters<typeof deferredWakeJoinsFirstTurn>[2], heldAnswerUsers: ReadonlySet<string>): boolean {
+  return deferredWakeJoinsFirstTurn(wake, run, issue) && !(wake.requestedByActorId && heldAnswerUsers.has(wake.requestedByActorId)) &&
+    record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true;
+}
+
+/** The people whose Stop-held answers on this task wait, in the agent's saved queue, for their next Send. */
+export async function usersWithHeldAnswers(tx: Pick<Db, "select">, scope: { companyId: string; issueId: string; agentId: string }) {
+  return usersWithStopHeldAnswers(await tx.select({ requestedByActorId: agentWakeupRequests.requestedByActorId,
+    payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
+    eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`)));
+}
+
+/** joinsFirstTurn, reading the task's held answers: for a single queued message (display and Interrupt). */
+export async function queuedWakeJoinsFirstTurn(tx: Pick<Db, "select">, input: { companyId: string; issueId: string;
+  wake: JoiningWake; run: Parameters<typeof deferredWakeJoinsFirstTurn>[1]; issue?: Parameters<typeof deferredWakeJoinsFirstTurn>[2] }) {
+  return joinsFirstTurn(input.wake, input.run, input.issue, await usersWithHeldAnswers(tx,
+    { companyId: input.companyId, issueId: input.issueId, agentId: input.wake.agentId }));
 }
 
 /**
@@ -321,6 +351,27 @@ async function readQueuedMessages(
   });
 }
 
+async function sealAnswers(tx: Pick<Db, "select" | "update" | "insert">, binding: {
+  companyId: string; issueId: string; runId: string; agentId: string;
+}) {
+  const answers = await answerCustody.seal(tx, binding);
+  if (!answers.length) return {};
+  // Ours: the same union as the queued messages (provider-input-redaction.ts), read strictly.
+  const safe = (await providerInputRedactor(tx as Db, { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId }))(answers);
+  return { answers: safe, interactionIds: safe.map(answer => answer.interactionId) };
+}
+
+export async function sealLegacyAnswers(tx: Db, binding: { companyId: string; issueId: string; runId: string; agentId: string }) {
+  const input = await sealAnswers(tx, binding);
+  if (!input.answers) return;
+  const receipt: FirstTurnQueuedInputReceipt = { ...input, schema: FIRST_TURN_QUEUED_INPUT_SCHEMA, runId: binding.runId,
+    wakeupRequestIds: [], commentIds: [], claimedAt: new Date().toISOString() };
+  await tx.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
+    || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: receipt })}::jsonb` })
+    .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId)));
+  return input.answers.map(answer => answer.text).join("\n\n");
+}
+
 /**
  * Seals the first provider turn's input. Returns the queued messages to add to
  * that turn, or null. Called once per turn start, immediately before
@@ -330,7 +381,15 @@ export async function claimFirstTurnQueuedInput(
   db: Db,
   binding: { companyId: string; runId: string; issueId: string; agentId: string },
 ): Promise<string | null> {
-  return db.transaction(async (tx) => {
+  return db.transaction(tx => claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding));
+}
+
+/** The same seal inside the caller's transaction (the dispatch commit that reserves the turn). */
+export async function claimFirstTurnQueuedInputInTransaction(
+  tx: Db,
+  binding: { companyId: string; runId: string; issueId: string; agentId: string },
+): Promise<string | null> {
+  return (async () => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
     // Ours: the union of both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts).
@@ -360,16 +419,17 @@ export async function claimFirstTurnQueuedInput(
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
     const receipt = readFirstTurnQueuedInputReceipt(run);
     const opening = parkedInputOpeningIds(run);
-    // A restart before the provider accepted the turn repeats the sealed input.
+    // A crash after sealing is ambiguous: never automatically replay an answer.
     if (receipt) {
+      if (receipt.answers?.length) await answerCustody.release(tx, { ...run, companyId: binding.companyId });
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
         commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false, chat: Boolean(issue?.conversationAgentId) });
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
-    const joining = !ownsIssue || !chatJoinHasOneMessage(issue, wakes) ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
+    const awaitingAdoption = usersWithStopHeldAnswers(wakes);
+    const joining = !ownsIssue || !chatJoinHasOneMessage(issue, wakes) ? [] : wakes.filter(wake => joinsFirstTurn(wake, run, issue, awaitingAdoption));
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -395,9 +455,12 @@ export async function claimFirstTurnQueuedInput(
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     const selected = await redact(taken);
-    const text = renderFirstTurnQueuedInput(selected);
+    const answers = ownsIssue ? await sealAnswers(tx, binding) : {};
+    const text = [renderFirstTurnQueuedInput(selected), ...(answers.answers ?? []).map(answer => answer.text)]
+      .filter(Boolean).join("\n\n") || null;
     // Seal even when nothing joined: later messages wait for the turn boundary.
     const sealed: FirstTurnQueuedInputReceipt = {
+      ...answers,
       schema: FIRST_TURN_QUEUED_INPUT_SCHEMA,
       runId: run.id,
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
@@ -409,9 +472,9 @@ export async function claimFirstTurnQueuedInput(
     await tx.update(heartbeatRuns).set({
       contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
       updatedAt: new Date(),
-    }).where(eq(heartbeatRuns.id, run.id));
+    }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, binding.companyId)));
     return text;
-  });
+  })();
 }
 
 
@@ -526,8 +589,7 @@ export async function firstTurnQueuedCommentIds(
   if (row.conversationAgentId && !chatJoinHasOneMessage(row, await tx.select({ payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
       eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`)))) return [];
-  if (!deferredWakeJoinsFirstTurn(wake, run, row) ||
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession === true) return [];
+  if (!await queuedWakeJoinsFirstTurn(tx, { companyId: input.companyId, issueId: input.issueId, wake, run, issue: row })) return [];
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
   // Only the single chat candidate needs the same whitespace-aware reset check as the seal.
   const eligible = await tx.select({ id: issueComments.id, ...(row.conversationAgentId ? { body: issueComments.body } : {}) })

@@ -79,7 +79,7 @@ type CurrentWakeAttachmentOmission = {
 export const READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION = Object.freeze({
   name: READ_CURRENT_WAKE_COMMENTS_TOOL_NAME,
   description:
-    "Read only the complete, server-bound comments accepted for this external-chat turn. Start without a cursor, then pass each returned nextCursor until complete is true before answering.",
+    "Read only the complete, server-bound comments accepted for this external-chat turn. Start without a cursor, then pass each returned nextCursor until complete is true before answering. If this turn has no bound external-chat comments (an ordinary run, or a chat message already given in full in the wake), the call fails; use the current request or get_task_history for the conversation.",
   inputSchema: {
     type: "object",
     properties: {

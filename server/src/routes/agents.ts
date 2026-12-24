@@ -58,7 +58,8 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { companySecretBindings, connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { collectSecretRefs } from "../services/agent-secret-bindings.js";
 import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
@@ -155,8 +156,8 @@ import { getSnapshotDurableGeneration } from "../services/agent-file-durability.
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
-import { instructionBytes, instructionPath } from "../services/agent-instruction-files.js";
-import { agentInstructionsBundleMode, deriveBundleState, instructionLocationPaths, permittedInstructionsRoot } from "../services/agent-instructions.js";
+import { instructionPath } from "../services/agent-instruction-files.js";
+import { agentInstructionsBundleMode, assertManagedBundleInput, deriveBundleState, instructionLocationPaths, permittedInstructionsRoot } from "../services/agent-instructions.js";
 import {
   agentService,
   agentInstructionsService,
@@ -177,10 +178,8 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
-import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
-import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -371,6 +370,8 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { publishLiveEvent } from "../services/live-events.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "../services/heartbeat-run-status-payload.js";
 import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -412,7 +413,6 @@ function withoutRunLogBookkeeping<T extends object>(run: T) {
   return response;
 }
 const RUN_LOG_MAX_LIMIT_BYTES = 1024 * 1024;
-const RUN_LOG_EXCERPT_READ_TIMEOUT_MS = 6_000;
 
 type RunReadBinding = {
   companyId: string;
@@ -707,7 +707,9 @@ export function agentRoutes(
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "ai");
   const svc = agentService(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
-  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
+  // Hires through this lifecycle write the new agent's membership and tasks:assign grant in their transaction.
+  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) },
+    { hiresGrantMembership: true });
   const access = accessService(db);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
@@ -1621,13 +1623,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     };
   }
 
+  // Pass the access service bound to the hire's transaction. After commit this
+  // runs only for a lifecycle whose hires do not write these rows themselves.
   async function applyDefaultAgentTaskAssignGrant(
+    txAccess: Pick<typeof access, "ensureMembership" | "setPrincipalPermission">,
     companyId: string,
     agentId: string,
     grantedByUserId: string | null,
   ) {
-    await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    await access.setPrincipalPermission(
+    await txAccess.ensureMembership(companyId, "agent", agentId, "member", "active");
+    await txAccess.setPrincipalPermission(
       companyId,
       "agent",
       agentId,
@@ -1635,6 +1640,28 @@ function inlineAgentFileMimeType(filename: string): string | null {
       true,
       grantedByUserId,
     );
+  }
+
+  // An agent actor's hire on /agent-hires: the route opens the transaction, so it
+  // writes the membership and tasks:assign grant there with the agent row; all of
+  // them commit, or none. `prepare` runs first and returns the data to hire with.
+  type HireArgs = Parameters<typeof svcLifecycle.requestHire>;
+  async function hireAgentInTransaction(
+    companyId: string,
+    data: HireArgs[1],
+    hireOptions: HireArgs[2],
+    grantedByUserId: string | null,
+    prepare?: (tx: Db, data: HireArgs[1]) => Promise<HireArgs[1]>,
+  ) {
+    const agent = await withAccountingTransaction(db, companyId, async (tx, publications) => {
+      const hired = await requestAgentHireInTransaction(tx, publications, companyId, prepare ? await prepare(tx, data) : data, hireOptions);
+      if (!hireOptions?.setupOnly) {
+        await applyDefaultAgentTaskAssignGrant(accessService(tx), companyId, hired.id, grantedByUserId);
+      }
+      return hired;
+    });
+    scheduleAgentLifecycle(db, agent.id);
+    return agent;
   }
 
   async function assertCanCreateAgentsForCompany(req: Request, companyId: string, options?: { hiring?: true }) {
@@ -2908,14 +2935,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     agent: { role: string; adapterType: string; adapterConfig?: unknown },
     input?: { files: Record<string, string>; entryFile?: string },
   ): Promise<{ files: Record<string, string>; entryFile?: string } | undefined> {
-    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return input;
+    // The bundle the hire will write is checked here with the write's own checks,
+    // before the agent row exists: a bundle the write would refuse fails the hire.
+    // The entry is the one the write uses (materializeDefaultInstructionsBundleForNewAgent).
+    const checked = (bundle?: { files: Record<string, string>; entryFile?: string }) => {
+      if (bundle) assertManagedBundleInput(bundle.files, bundle.entryFile ?? "AGENTS.md");
+      return bundle;
+    };
+    if (!adapterSupportsInstructionsBundle(agent.adapterType)) return input;
     if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return input;
+    if (!company.instructionsPrefix?.trim()) return checked(input);
     const entryFile = input?.entryFile ?? "AGENTS.md";
     const files = input?.files
       ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
     const entry = withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix);
-    instructionBytes(entry);
-    return { files: { ...files, [entryFile]: entry }, entryFile };
+    return checked({ files: { ...files, [entryFile]: entry }, entryFile });
   }
 
   async function materializeDefaultInstructionsBundleForNewAgent<T extends {
@@ -3208,6 +3242,48 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return Object.entries(envRecord).every(([key, value]) =>
       (allowedKeys.includes(key) && isInheritableCredentialReference(value)) ||
       (allowPlainCredentials && POOL_AUTH_OVERRIDE_ENV_KEYS.includes(key as typeof POOL_AUTH_OVERRIDE_ENV_KEYS[number]) && asEnvBindingString(value) !== null),
+    );
+  }
+
+  // Fork: an agent key may bind into an agent's config only a company secret the calling agent already holds, or one
+  // the target already had. Knowing a secret's id (shown in any agent config read) is not access to its value; a new
+  // binding goes through the human-confirmed binding proposal instead.
+  async function assertAgentActorHoldsAddedSecretRefs(
+    req: Request,
+    companyId: string,
+    nextAdapterConfig: unknown,
+    previousAdapterConfig: unknown,
+  ) {
+    if (req.actor.type !== "agent") return;
+    const key = (id: string) => id.trim().toLowerCase();
+    const before = new Set(collectSecretRefs(previousAdapterConfig).map((ref) => key(ref.secretId)));
+    const added = collectSecretRefs(nextAdapterConfig).filter((ref) => !before.has(key(ref.secretId)));
+    if (added.length === 0) return;
+    // The caller is read within the target's company only.
+    const [caller] = req.actor.agentId
+      ? await db.select({ id: agentsTable.id, adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
+        .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId)))
+      : [];
+    const held = new Set<string>();
+    if (caller) {
+      for (const ref of collectSecretRefs(caller.adapterConfig)) held.add(key(ref.secretId));
+      if (added.some((ref) => !held.has(key(ref.secretId)))) {
+        const rows = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(
+          eq(companySecretBindings.companyId, companyId),
+          eq(companySecretBindings.targetType, "agent"),
+          eq(companySecretBindings.targetId, caller.id),
+        ));
+        for (const row of rows) if (typeof row.secretId === "string") held.add(key(row.secretId));
+      }
+    }
+    const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
+    if (refused.length === 0) return;
+    throw forbidden(
+      `An agent key can bind only a secret its own agent already holds (${refused.sort().join(", ")}). `
+        + "Inside a heartbeat run, the run's own agent token can ask for the binding with "
+        + "POST /api/agents/me/secret-proposals (kind \"binding\"), for its own agent or one of its reports; "
+        + "a person confirms it. A long-lived agent key cannot make proposals: "
+        + "a board user sets this binding on the agent's configuration.",
     );
   }
 
@@ -5101,6 +5177,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
+    await assertAgentActorHoldsAddedSecretRefs(req, existing.companyId, rollbackAdapterConfig, existing.adapterConfig);
     assertNoAgentProcessAdapterMutation(
       req,
       rollbackAdapterType,
@@ -5426,6 +5503,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ),
       "add",
     );
+    await assertAgentActorHoldsAddedSecretRefs(req, companyId, desiredSkillAssignment.adapterConfig, null);
     const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
       adapterType: hireInput.adapterType,
@@ -5488,19 +5566,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
       // Both native caller-runtime and explicit hires converge here, after the
-      // untrusted env guards. Board hires retain their existing lifecycle path.
+      // untrusted env guards. An agent actor's hire first inherits its privacy
+      // settings in the same transaction.
       const requestHire: typeof svcLifecycle.requestHire = req.actor.type === "agent"
-        ? async (targetCompanyId, data, options) => {
-          const agent = await withAccountingTransaction(db, targetCompanyId, async (tx, publications) => {
-            const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, data.adapterConfig ?? {});
-            if (adapterConfig !== data.adapterConfig) {
-              configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, data.defaultEnvironmentId));
-            }
-            return requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
-          });
-          scheduleAgentLifecycle(db, agent.id);
-          return agent;
-        }
+        ? (targetCompanyId, data, options) => hireAgentInTransaction(targetCompanyId, data, options, null, async (tx, hireData) => {
+          const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, hireData.adapterConfig ?? {});
+          if (adapterConfig !== hireData.adapterConfig) {
+            configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, hireData.defaultEnvironmentId));
+          }
+          return { ...hireData, adapterConfig };
+        })
         : svcLifecycle.requestHire;
       // The instructions this hire is written with, composed (and size-checked) before its row exists.
       const newAgentBundle = await composeNewAgentInstructionsBundle(company, { role: normalizedHireInput.role ?? "general",
@@ -5649,11 +5724,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         );
       }
 
-      await applyDefaultAgentTaskAssignGrant(
-        companyId,
-        agent.id,
-        actor.actorType === "user" ? actor.actorId : null,
-      );
+      if (req.actor.type !== "agent" && !svcLifecycle.hiresGrantMembership) {
+        await applyDefaultAgentTaskAssignGrant(access, companyId, agent.id, actor.actorType === "user" ? actor.actorId : null);
+      }
 
       if (approval) {
         await logActivity(db, {
@@ -5797,6 +5870,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ),
       "add",
     );
+    await assertAgentActorHoldsAddedSecretRefs(req, companyId, desiredSkillAssignment.adapterConfig, null);
     const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
       adapterType: createInput.adapterType,
@@ -5888,11 +5962,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       trackAgentCreated(telemetryClient, { agentRole: agent.role, agentId: agent.id });
     }
 
-    await applyDefaultAgentTaskAssignGrant(
-      companyId,
-      agent.id,
-      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
-    );
+    if (!svcLifecycle.hiresGrantMembership) {
+      await applyDefaultAgentTaskAssignGrant(access, companyId, agent.id, req.actor.type === "board" ? (req.actor.userId ?? null) : null);
+    }
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
 
     res.status(201).json({ ...redactAgentRowForResponse(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
@@ -6703,6 +6775,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           rawEffectiveAdapterConfig,
         ),
       );
+      await assertAgentActorHoldsAddedSecretRefs(req, existing.companyId, effectiveAdapterConfig, existing.adapterConfig);
       const normalizedEffectiveAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
         companyId: existing.companyId,
         adapterType: requestedAdapterType,
@@ -8311,26 +8384,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
-    const { logExcerptRef, ...responseRun } = run;
-    let excerpts: { stdoutExcerpt: string | null; stderrExcerpt: string | null } | null = null;
-    if (logExcerptRef != null) {
-      const controller = new AbortController();
-      const cancelRead = () => controller.abort();
-      res.once("close", cancelRead);
-      if (res.destroyed) cancelRead();
-      try {
-        const contentDeleted = () => runContentDeleted(db, run.companyId, runId);
-        if (await contentDeleted()) {
-          excerpts = { stdoutExcerpt: null, stderrExcerpt: null };
-        } else {
-          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(RUN_LOG_EXCERPT_READ_TIMEOUT_MS)]);
-          excerpts = await readArchivedRunLogExcerpts(run, { signal });
-          if (excerpts && await contentDeleted()) excerpts = { stdoutExcerpt: null, stderrExcerpt: null };
-        }
-      } finally {
-        res.off("close", cancelRead);
-      }
-    }
     res.json(await hydrateAndRedactHeartbeatRun({
       db,
       heartbeat,
@@ -8338,8 +8391,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       getCurrentUserRedactionOptions,
       runId,
       run,
-      // The response shows the archived log excerpts, and leaves out the log bookkeeping.
-      responseRun: await withStoredContinuationProjection(db, withoutRunLogBookkeeping({ ...responseRun, ...excerpts })),
+      // The response leaves out the log bookkeeping.
+      responseRun: await withStoredContinuationProjection(db, withoutRunLogBookkeeping(run)),
       viewerUserId: req.actor.type === "board" ? getActorInfo(req).actorId : null,
     }));
   });
@@ -8413,6 +8466,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (crossProcessWorkEnabled()) {
         // One transaction admits against the current run and claim, not the route's initial status.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
+        if (admitted.kind === "turn" || admitted.kind === "hold") await announceStop();
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
         if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
@@ -8423,7 +8477,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
-      await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      await claim(); await announceStop(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
@@ -8499,6 +8553,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     async function settleStartupStop() {
       return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+    }
+    // The press is first written on the run's row. Tell other screens to read the live run now: they
+    // draw the turn as stopped from that read, not only from the run history read at the run's end.
+    async function announceStop() {
+      const run = await heartbeat.getRun(runId).catch(() => null);
+      if (run?.status !== "running" || !run.resultJson?.personStop) return;
+      publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.status", payload: buildHeartbeatRunStatusLiveEventPayload(run) });
     }
     function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
       return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;

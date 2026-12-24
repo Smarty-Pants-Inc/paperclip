@@ -1,3 +1,4 @@
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
@@ -180,7 +181,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .where(and(eq(heartbeatRuns.id, queueRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")))
         .returning({ id: heartbeatRuns.id })
         .then((rows) => rows[0] ?? null);
-      return row ? { id: row.id } : null;
+      return row;
     },
 
     async clearExecutionLockAndTouchIssue({ issueId, executionRunId, updatedAt }) {
@@ -214,7 +215,11 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
               )
           : [];
       const byId = new Map(rows.map((row) => [row.id, row]));
-      const receiptEntry = response ? queuedInteractionEntry(response, actor) : null;
+      const answerEntry = response ? queuedInteractionEntry(response, actor) : null;
+      // An agent's read withholds an answer the person's Stop held until a turn takes it, as its prompt does.
+      const receiptEntry = answerEntry && actor.actorType === "agent"
+        && (await heldAnswerIds(tx, { companyId, issueId: issue.id })).has(answerEntry.comment.id)
+        ? { ...answerEntry, comment: { ...answerEntry.comment, body: HELD_ANSWER_PLACEHOLDER } } : answerEntry;
       const comments: Array<IssueComment | (typeof rows)[number]> = wake && queuedInteractionId(wake.payload)
         ? receiptEntry ? [receiptEntry.comment] : []
         : commentIds.flatMap((id) => {

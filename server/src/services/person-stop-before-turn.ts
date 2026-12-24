@@ -1,10 +1,11 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations,
+  type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { releaseSteer, saveReturnedCardClose } from "./steered-wake-release.js";
 import { logger } from "../middleware/logger.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
@@ -14,6 +15,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import { answerCustody } from "./question-response-delivery.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -103,6 +105,10 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // A routed Stop keeps the run's key lock weaker than event inserts need (it never changes the run's key).
   const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
     .for(options.lockedWakeIds ? "no key update" : "update");
+  // A task Pause routes its Pi turn interrupt through Stop delivery in split mode, but Pause is not Stop:
+  // never convert unread answers into Stop holds or return queued messages to the composer.
+  if (typeof asRecord(run?.result?.treeHoldTurnStop)?.holdId === "string") return;
+  await answerCustody.hold(tx, { ...stopped, runId }, pressedAt);
   const wakes = options.lockedWakeIds
     ? options.lockedWakeIds.length ? await tx.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, options.lockedWakeIds),
       queuedStopWakes(stopped))).orderBy(agentWakeupRequests.id) : []
@@ -113,8 +119,12 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? [])
     .concat(options.lockedWakeIds ? sendingCommentIds(run?.result) : []);
+  // An answer's receipt names the delivered comment that prompted its question: that comment is not queued input,
+  // and handing it back must never cancel the answer. A wake that gave held messages back with their card's close still
+  // carries those messages.
+  const messageWakes = wakes.filter(wake => asRecord(wake.payload)?.mutation !== "interaction" || returnedWakeCardClose(wake.payload));
   // Keep UUID lock order; the stable sort retains it for equal request times.
-  const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
+  const orderedWakes = [...messageWakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), typedInPaperclip(), isNull(issueComments.deletedAt),
@@ -122,7 +132,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
       sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   if (!mine.length) return;
-  for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
+  for (const wake of messageWakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
     // The wake that gave the person's held messages back carries their card's close, which is not one of the messages: it gets its own wake.
     if (!left.length) await saveReturnedCardClose(tx as unknown as Db, wake, "issue.person_stop");
@@ -308,6 +318,12 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       // The run row is locked above; Pi's order is kept, and a replay adds nothing.
       if (merged.length > saved.length) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
         jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
+      // Pause is not Stop: return direct steered answers to fallback_queued and carried answers to their
+      // original hold timestamp so Resume delivers them without a new Send.
+      if (ids.length) {
+        await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id },
+          stop.requestedAt, ids, { pause: true });
+      }
       return;
     }
     const eligible = new Set(comments.filter(comment => comment.beforePress && comment.typed && comment.authorUserId === stop?.userId)
@@ -332,7 +348,8 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     const pauseReturned: typeof comments = [];
     for (const comment of readmit) {
       if (delivered.has(comment.id)) continue;
-      const queued = wakes.find(wake => (wake.id === readmitted[comment.id] || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id))
+      const queued = wakes.find(wake => (wake.payload?.mutation !== "interaction" || returnedWakeCardClose(wake.payload)) &&
+        (wake.id === readmitted[comment.id] || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id))
         && (wake.runId ? wake.runId !== run.id : ["queued", "deferred_issue_execution"].includes(wake.status)));
       if (queued) { readmitted[comment.id] = queued.id; continue; }
       if (paused) { pauseReturned.push(comment); continue; }
@@ -387,6 +404,32 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         idempotencyKey: `person-stop-postpress:${run.id}:${comment.id}` }).returning({ id: agentWakeupRequests.id });
       readmitted[comment.id] = wake.id;
     }
+    // An answer that rode a returned message comes back with it: held for the message's next admission.
+    // A readmitted carrier (such as another person's Stop) keeps its original hold date so the readmitted
+    // message still authorizes its answer on promotion.
+    const handedBackAt = paused ? asRecord(current.resultJson?.pauseTurnStop)?.requestedAt : stop?.requestedAt;
+    if (typeof handedBackAt === "string" && ids.length) {
+      await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id }, handedBackAt, ids,
+        paused ? { pause: true } : { readmitted: readmit.map(comment => comment.id) });
+    }
+    const pausedWait = deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
+      { status: "paused", reason: "paused" });
+    // Pause is not Stop. Its returned input remains eligible for Resume.
+    if (paused) for (const id of ids.map(id => id.toLowerCase()).filter(id => !comments.some(comment => comment.id === id) && !readmitted[id])) {
+      const [spent] = await tx.select({ wake: agentWakeupRequests }).from(agentWakeupRequests).innerJoin(issueThreadInteractions, and(
+        eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"))).where(and(
+        eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        eq(agentWakeupRequests.idempotencyKey, `question-response:${id}`), eq(agentWakeupRequests.status, "cancelled"),
+        isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).for("update", { of: agentWakeupRequests });
+      if (!spent) continue;
+      const reservations = { ...(asRecord(spent.wake.payload?.queuedSteeringReservations) ?? {}) };
+      delete reservations[id];
+      await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: new Date(),
+        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: pausedWait } })
+        .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, "cancelled")));
+      readmitted[id] = spent.wake.id;
+    }
     if (paused) {
       // One saved message per person, in the order Pi handed them back: the page shows them together as
       // held, and the Resume's one wake adopts every saved message of the task (heartbeat/queue.ts).
@@ -435,13 +478,17 @@ export async function withdrawScheduledRetry(db: Db, stopped: Pick<Run, "id" | "
 /** lockedWakeIds: a routed Stop already holds the task's queued wakes; it takes no others (its run's own
  * bound wake still comes after the run, as here). */
 export async function returnWakeComments(target: Db, run: Run, { pressedAt, userId }: PersonStop, settleWakeInput = false, lockedWakeIds?: string[]) {
-  if (!userId) return;
+  if (!userId || typeof asRecord(run.resultJson?.treeHoldTurnStop)?.holdId === "string") return;
   const runId = run.id, context = asRecord(run.contextSnapshot), issueId = run.nativeIssueId ?? run.issueId ?? context?.issueId;
+  // A Stop before the provider took the turn holds the answers this run would have carried, as a live Stop does.
+  if (typeof issueId === "string") await answerCustody.hold(target, { companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
   const contextIds = (value: unknown) => { const object = asRecord(value);
     return [...new Set([...(Array.isArray(object?.wakeCommentIds) ? object.wakeCommentIds : []), object?.wakeCommentId, object?.commentId]
       .filter((id): id is string => typeof id === "string" && isUuidLike(id)))]; };
   const wakeIds = (payload: unknown) => [...new Set([...queuedCommentIdsFromWakePayload(payload),
     ...contextIds(asRecord(payload)?._paperclipWakeContext), ...contextIds(payload)])];
+  if (settleWakeInput && typeof issueId === "string") await answerCustody.hold(target, {
+    companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
   const wakes = settleWakeInput ? await target.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     or(eq(agentWakeupRequests.runId, run.id), ...(run.wakeupRequestId ? [eq(agentWakeupRequests.id, run.wakeupRequestId)] : []),
@@ -452,7 +499,9 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
   // Keep UUID lock order; the stable sort retains it for equal request times.
-  const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
+  // As in returnQueuedStopInput, never hand back or prune an answer's source comment.
+  const orderedWakes = wakes.filter(wake => wake.payload?.mutation !== "interaction" || returnedWakeCardClose(wake.payload))
+    .sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = [...new Set([...contextIds(context), ...orderedWakes.flatMap(wake => wakeIds(wake.payload))])].filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await target.select({ id: issueComments.id }).from(issueComments).where(and(
     inArray(issueComments.id, ids), eq(issueComments.companyId, run.companyId),
@@ -460,7 +509,7 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     isNull(issueComments.deletedAt), sql`${issueComments.createdAt} <= coalesce(
       (select result_json#>>'{personStop,requestedAt}' from ${heartbeatRuns} where id = ${runId}), ${pressedAt})::timestamptz`))).map(row => row.id) : []);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
-  for (const wake of wakes) {
+  for (const wake of orderedWakes) {
     const original = wakeIds(wake.payload);
     if (!original.some(id => mine.includes(id))) continue;
     const left = original.filter(id => !mine.includes(id)), now = new Date();

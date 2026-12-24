@@ -196,7 +196,6 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { githubReleaseService } from "./chat-channels/github/release-service.js";
 
 import {
   recordChatWebhookReceipt,
@@ -3935,7 +3934,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
-    registerGitHubReleaseWork: githubReleaseService(db, fetchImpl).register,
     registerGitHubReviewSweepWork: githubReviewSweeper.register,
     processGitHubReviewSweep: (now?: number) => githubReviewSweeper.tick(now),
     registerGitHubTerminalResponseWork: githubResponseCommentService(db, fetchImpl).registerTerminalResponseWork,

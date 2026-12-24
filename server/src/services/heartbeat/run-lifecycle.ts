@@ -16,6 +16,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
+import { answerCustody, wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
@@ -40,8 +41,7 @@ import {
 } from "./run-state.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE } from "./run-preparation.js";
 import { WORKSPACE_VALIDATION_FAILURE_CODE } from "./workspaces.js";
-import { sanitizeStructuredRunEventContent } from "./run-log.js";
-import { latestRunSpanAtSql, runSpanCountSql } from "./run-span-index.js";
+import { boundHeartbeatRunEventPayloadForStorage } from "./run-log.js";
 import { preserveWorkspaceRestoreRecoveryMetadata } from "../workspace-restore-recovery-state.js";
 import { pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
@@ -194,9 +194,13 @@ import { resolveRequiredSuccessfulRunHandoffOnValidPath } from "../successful-ru
 import { escalateExhaustedIssueReviewPathRecovery } from "../recovery/review-path-recovery-escalation.js";
 import {
   redactCurrentUserText,
+  redactCurrentUserValue,
   type CurrentUserRedactionOptions,
 } from "../../log-redaction.js";
-import { redactSensitiveText } from "../../redaction.js";
+import {
+  redactEventPayload,
+  redactSensitiveText,
+} from "../../redaction.js";
 import {
   type RuntimeStatusUpdate,
 } from "@paperclipai/adapter-utils";
@@ -376,7 +380,7 @@ type HeartbeatRunRuntimeStatusRunLike = {
   contextSnapshot?: Record<string, unknown> | null;
 };
 
-export function readRuntimeStatusIssueIdCandidate(
+function readRuntimeStatusIssueIdCandidate(
   run: HeartbeatRunRuntimeStatusRunLike,
 ): string | null | undefined {
   if ("issueId" in run) return readNonEmptyString(run.issueId) ?? null;
@@ -1156,8 +1160,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
-  async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
-    write: (tx: Db) => Promise<T>) {
+  async function writeRunStatus(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
+    write: (tx: Db) => Promise<HeartbeatRun | null>) {
     const companyId = previous?.companyId;
     // Register on the outer transaction before the terminal write. An unknown
     // commit cannot strand newly-actionable accounting after the live event.
@@ -1186,7 +1190,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
-      return write(tx);
+      const updated = await write(tx);
+      if (updated && isHeartbeatRunTerminalStatus(updated.status)) await answerCustody.release(tx, updated);
+      return updated;
     });
   }
 
@@ -1275,10 +1281,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
     options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true },
-    terminalStderrExcerpt?: string,
   ) {
-    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
-      terminalStderrExcerpt === undefined ? options : { ...options, terminalStderrExcerpt });
+    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
 
   // Move a run to a new status only when its current status is one of
@@ -1296,7 +1300,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     options?: {
       setupFailure?: true;
       writeCondition?: SQL;
-      terminalStderrExcerpt?: string;
       deferLiveStatusBroadcast?: true;
       /**
        * Write only while no native executor lease on the run is live. Locks the
@@ -1490,14 +1493,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         });
       }
       publishRunLifecyclePluginEvent(updated);
-      const expected = patch?.logExcerptRef;
-      const committed = updated.logExcerptRef;
-      const stderrExcerpt = options?.terminalStderrExcerpt;
-      const telemetryRun = updated.status === "succeeded" && stderrExcerpt !== undefined &&
-        expected?.offset !== undefined && expected.sha256 !== undefined && committed &&
-        committed.attemptId === expected.attemptId && committed.offset === expected.offset && committed.sha256 === expected.sha256
-        ? { ...updated, stderrExcerpt } : updated;
-      emitTerminalAgentTaskRun(telemetryRun, previousStatus?.status ?? null, failureReport);
+      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
       return { run: updated, updated: true as const };
     }
 
@@ -1720,9 +1716,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         status: agentWakeupRequests.status,
         runId: agentWakeupRequests.runId,
         issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+        heldAnswer: wakeHoldsUnsettledAnswer,
       })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
-      if (!current || current.status === "cancelled") return;
+      // A Stop can reopen the run's own wake as its answer's saved hold. Closing it would let the
+      // author's next message join another turn without that answer.
+      if (!current || current.status === "cancelled" || current.heldAnswer) return;
       const nextStatus = patch?.status ?? status;
       const runId = patch?.runId ?? current.runId;
       if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {
@@ -1733,7 +1732,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
       await tx.update(agentWakeupRequests)
         .set({ status, ...patch, updatedAt: new Date() })
-        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), eq(agentWakeupRequests.companyId, current.companyId), ne(agentWakeupRequests.status, "cancelled")));
       const activeWakeStatuses = new Set(["queued", "claimed", "deferred_issue_execution"]);
       if (
         current.reason === "native_completion_review" &&
@@ -2430,8 +2429,23 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     eventAt: Date,
     currentUserRedactionOptions: CurrentUserRedactionOptions,
   ) {
-    const { message: sanitizedMessage, payload: sanitizedPayload } =
-      sanitizeStructuredRunEventContent(event, currentUserRedactionOptions);
+    const sanitizedMessage = event.message
+      ? redactSensitiveText(
+          redactCurrentUserText(event.message, currentUserRedactionOptions),
+        )
+      : event.message;
+    const boundedPayload = event.payload
+      ? boundHeartbeatRunEventPayloadForStorage(event.payload)
+      : event.payload;
+    const secretSanitizedPayload = boundedPayload
+      ? redactEventPayload(boundedPayload)
+      : boundedPayload;
+    const sanitizedPayload = secretSanitizedPayload
+      ? redactCurrentUserValue(
+          secretSanitizedPayload,
+          currentUserRedactionOptions,
+        )
+      : secretSanitizedPayload;
     const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
@@ -2796,6 +2810,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       },
       "status_only",
     );
+    delete retryContextSnapshot.stopHeldAnswerIds;
+    delete retryContextSnapshot.firstTurnQueuedInput;
     delete retryContextSnapshot.skillVersions;
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
@@ -2868,6 +2884,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .returning()
         .then((rows) => rows[0]);
 
+      await answerCustody.inherit(tx, { companyId: run.companyId, issueId, agentId: run.agentId, runId: queuedRun.id }, run.id);
       await tx
         .update(agentWakeupRequests)
         .set({
@@ -3349,34 +3366,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ),
       );
 
-    // Only a run with a span index has spans in its S3 log to count.
-    const [eventStats] = await (run.logSpanIndex != null
-      ? db
-        .select({
-          count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
-          latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
-        })
-        .from(heartbeatRuns)
-        .leftJoin(heartbeatRunEvents, and(
-          eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
-          eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+    const [eventStats] = await db
+      .select({
+        count: sql<number>`count(*)::int`,
+        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
+      })
+      .from(heartbeatRunEvents)
+      .where(
+        and(
+          eq(heartbeatRunEvents.companyId, run.companyId),
+          eq(heartbeatRunEvents.runId, run.id),
           notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-        ))
-        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
-        .groupBy(heartbeatRuns.id)
-      : db
-        .select({
-          count: sql<number>`count(*)::int`,
-          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
-        })
-        .from(heartbeatRunEvents)
-        .where(
-          and(
-            eq(heartbeatRunEvents.companyId, run.companyId),
-            eq(heartbeatRunEvents.runId, run.id),
-            notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-          ),
-        ));
+        ),
+      );
 
     return {
       runStatus: run.status,

@@ -1,3 +1,4 @@
+import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
@@ -91,7 +92,7 @@ export function registerDeferredReceiptWork(
             sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
             isNull(agentWakeupRequests.runId),
             nativeStatusWakeNotHeldByCompanyPauseSql,
-          ) : and(sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+          ) : and(sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, notStopHeldAnswer,
             kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
               sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(
               eq(agentWakeupRequests.reason, "task_retry"),
@@ -152,7 +153,7 @@ export function registerDeferredReceiptWork(
                     and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`
               : sql<boolean>`false`,
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
-            eq(agentWakeupRequests.id, entry.id), kind === "native" ? nativeStatusWakeNotHeldByCompanyPauseSql : undefined));
+            eq(agentWakeupRequests.id, entry.id), kind === "native" ? nativeStatusWakeNotHeldByCompanyPauseSql : notStopHeldAnswer));
           if (!current) return null;
           const chatRetryAt = kind === "deferred" && !entry.forced && current.status === "deferred_issue_execution"
             ? deferredChatWakeNextAttemptAt(current.payload) : null;

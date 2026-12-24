@@ -7,6 +7,7 @@ import { objectWithoutDefaults } from "./partial.js";
 export const projectDiscoverySchema = z.object({
   limit: z.number().int().min(1).max(50).default(50),
   cursor: z.string().uuid().transform(value => value.toLowerCase()).optional(),
+  includeArchived: z.boolean().default(false),
 }).strict();
 
 const executionWorkspaceStrategySchema = z

@@ -12,7 +12,7 @@ name: Fix-line CI
 # only fork-specific parts.
 on:
   push:
-    branches: [fix-line]
+    branches: [fix-line, future-line]
   workflow_dispatch:
     inputs:
       pr:
@@ -39,7 +39,8 @@ env:
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
 concurrency:
   group: fix-line-ci-${{ github.ref }}
-  cancel-in-progress: false
+  # future-line moves on every fix-line landing, so only its newest tip runs; fix-line never cancels.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/future-line' }}
 
 jobs:
   gate:
@@ -967,10 +968,10 @@ jobs:
           ulimit -c 0
           node scripts/test-sandbox-providers.mjs
 
-      # Seven S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
+      # Eight S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. This step runs them
       # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
       # (https://rclone.org/commands/rclone_serve_s3/ and https://rclone.org/install/#docker, read 2026-12-18).
-      # All seven must pass; any failure fails the job.
+      # All eight must pass; any failure fails the job.
       - name: Run the S3-backed run-log and run-evidence suites
         if: ${{ !cancelled() }}
         env:
@@ -1001,7 +1002,8 @@ jobs:
             src/services/provider-trace-object-store.test.ts \
             src/services/provider-trace-retention.integration.test.ts \
             src/services/run-evidence-migration-work.integration.test.ts \
-            src/services/run-evidence-storage.integration.test.ts
+            src/services/run-evidence-storage.integration.test.ts \
+            src/services/run-log-source-prefix-proof.integration.test.ts
           pnpm exec vitest run \
             src/services/native-runtime/native-run-log-export.integration.test.ts \
             src/services/run-evidence-migration.integration.test.ts

@@ -20,7 +20,6 @@ import { noteRunStartupStep } from "../run-startup-stage.js";
 import { captureRunAttemptScope } from "../run-attempt-owner.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
-export const NATIVE_RUN_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
 export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
 
 export type NativeRunSpanOutcome = "ok" | "failed";
@@ -475,7 +474,7 @@ export function createNativeRunTrace(input: {
       payload: {
         // Keep the persisted schema identifier stable; traceSchemaVersion
         // describes the OTel hierarchy independently of the run-log shape.
-        schema: NATIVE_RUN_SPAN_SCHEMA,
+        schema: "paperclip.run-performance-span.v1",
         traceSchemaVersion: NATIVE_RUN_TRACE_SCHEMA_VERSION,
         span: span.name,
         parentSpan: span.parentName ?? "task.provider_session",

@@ -7,14 +7,14 @@ import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, assertRuntimeSecretManifestCurrent, configurationChangedBeforeLaunch,
   executionEnvironmentConfigurationFingerprint, runtimeSecretManifestIsCurrent, type PlainLaunchSources } from "./execution-configuration-fence.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, projects, type Db, type agents } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
-import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretEnvironmentValues, secretOutputForms } from "../agent-identity-redaction.js";
 import { permittedInstructionsConfig } from "../agent-instructions-policy.js";
 import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
@@ -52,6 +52,9 @@ import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
+import { readGitHubReviewOpening, renderMaskedGitHubReviewOpening } from "../chat-channels/github/review-opening-context.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
@@ -374,6 +377,74 @@ async function prepareHeartbeatExecutionConfigurationInner(
         logger.warn({ runId: run.id }, "Could not record the agent observability availability diagnostic");
       });
   };
+  // A GitHub review run's first reads (the PR's metadata, changed files with line counts, newest comments), made
+  // beside the other preparation as the run's own read_pull_request calls through the tool gateway (policy with each
+  // call's arguments, audit, result validation). It never fails or holds up the run. A cached setup reads it too.
+  const prepareGitHubReviewOpening = (source: {
+    identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
+    /** Settles once the run's managed identity values are in the redactor. */
+    identityReady: () => Promise<unknown>;
+    /** The AI connection's resolved values (its credential among them), known before the first read. */
+    aiValues: Promise<string[]>;
+  }): (() => Promise<Record<string, unknown>>) => {
+    const { identityRedactor } = source;
+    // The preparation reports its own AI failure; this copy of it is never left unhandled.
+    source.aiValues.catch(() => undefined);
+    // A run that re-enters with its persisted native input (restart recovery, reattachment to a live runner) already
+    // submitted its turn with the opening it was admitted with. It reads nothing again and keeps that opening exactly as
+    // its run record saved it (absence included), so the record and the submitted turn agree. The task-context step has
+    // rebuilt the wake by now, so the admitted opening is read from the saved record, which this run has not yet rewritten.
+    if (persistedNativeExecutionInput != null || input.task.adoptingLiveRunner === true) {
+      const admitted = db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)))
+        .then(([saved]) => {
+          const savedWake = parseObject(parseObject(saved?.contextSnapshot).paperclipWake);
+          return Object.hasOwn(savedWake, "githubReviewOpening") ? { githubReviewOpening: savedWake.githubReviewOpening } : {};
+        });
+      // Awaited where the wake is assembled; a failure the run never reaches is not left unhandled.
+      admitted.catch(() => undefined);
+      return () => admitted;
+    }
+    const scope = { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id };
+    // Every value registered for the issue's runs (both registries) and this run's resolved secrets, managed AI
+    // credential and identity. Only the AI values' key names reach the run's secret keys, so the opening masks the
+    // values themselves; masking a model name in GitHub text as well costs nothing.
+    const masksNow = async (): Promise<Array<<T>(value: T) => T>> => {
+      const values = (await source.aiValues).filter((value) => value.length >= 8);
+      const aiRedactor = values.length ? createAgentIdentityRedactor(undefined, values) : null;
+      return [
+        await providerInputRedactor(db, { companyId: agent.companyId, runId: run.id, issueId: scope.issueId }),
+        (value) => (aiRedactor ? aiRedactor.redact(value) : value),
+        (value) => identityRedactor.redact(value),
+      ];
+    };
+    const reads = typeof context.issueId === "string" && parseObject(context.paperclipWake).externalChatProvider === "github"
+      ? time("configuration_github_review_opening", async () => {
+          // The values this run resolved are registered before the first read (the heartbeat registers them again after
+          // configuration), so the gateway's stored summary of each call masks them as well.
+          await source.aiValues;
+          await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
+            identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+          await source.identityReady();
+          const masks = await masksNow();
+          // Masked in GitHub's answer before the gateway validates or stores it, so whole values are masked before
+          // redaction or any cut can change them.
+          return readGitHubReviewOpening(db, scope,
+            { mask: <T>(value: T) => masks.reduce<T>((masked, mask) => mask(masked), value) });
+        }).catch(() => null)
+      : Promise.resolve(null);
+    // Masked once more with everything known by now (identity values added after the read), then bounded and rendered.
+    return async () => ({
+      githubReviewOpening: await reads.then(async (found) =>
+        found && renderMaskedGitHubReviewOpening(found, await masksNow(), new Date())).catch(() => null),
+    });
+  };
+  // Server-owned: a caller's wake data cannot supply the opening either.
+  const wakeWithoutOpening = () => {
+    const wake = { ...parseObject(context.paperclipWake) };
+    delete wake.githubReviewOpening;
+    return wake;
+  };
   const warmCacheSpans: NativeRunHistoricalSpan[] = [];
   if (!warmEligible) {
     const nowMs = Date.now();
@@ -534,14 +605,19 @@ async function prepareHeartbeatExecutionConfigurationInner(
           ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}),
         };
       }
+      const githubReviewOpening = prepareGitHubReviewOpening({
+        identityRedactor, identityReady: async () => undefined,
+        aiValues: Promise.resolve(managedAiRuntime ? secretEnvironmentValues(cached.resolvedConfig.env, AI_AUTH_ENV_KEYS) : []),
+      });
       await publishHeldConfiguration();
       if (cached.secretManifest.length > 0) {
         context.paperclipSecrets = { manifest: cached.secretManifest };
       }
       context.paperclipWake = {
-        ...parseObject(context.paperclipWake),
+        ...wakeWithoutOpening(),
         connectorSkillInstructions: cached.connectorSkillInstructions,
         mcpAppContext: cached.mcpAppContext,
+        ...await githubReviewOpening(),
       };
       cached.runtimeConfig = await prepareConnectionInstructionDelivery({
         resolve: async () => cached.connectionInstructions,
@@ -838,6 +914,29 @@ async function prepareHeartbeatExecutionConfigurationInner(
         return null;
       })
     : Promise.resolve(null);
+  // The run's managed identity, loaded once: by the opening before its first read (so an identity value quoted in
+  // GitHub text is masked before the gateway stores anything), or else by the preparation below.
+  let agentIdentityPreparation: Promise<Awaited<ReturnType<ReturnType<typeof agentIdentityService>["ensureAgentIdentity"]>> | undefined> | undefined;
+  const prepareAgentIdentity = () => {
+    if (!agentIdentityPreparation) {
+      agentIdentityPreparation = (supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
+        ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
+        : Promise.resolve(undefined)).then((identity) => {
+          identityRedactor.values.push(...createAgentIdentityRedactor(identity?.privateKeyPem).values);
+          identityRedactor.values.sort((a, b) => b.length - a.length);
+          return identity;
+        });
+      // Awaited where it is used; a failure the run never reaches is not left unhandled.
+      agentIdentityPreparation.catch(() => undefined);
+    }
+    return agentIdentityPreparation;
+  };
+  const githubReviewOpening = prepareGitHubReviewOpening({
+    identityRedactor, identityReady: prepareAgentIdentity,
+    aiValues: aiRuntimePreparation.then((outcome) => outcome?.kind === "managed"
+      ? secretEnvironmentValues(parseObject(outcome.runtime.config).env, AI_AUTH_ENV_KEYS)
+      : outcome?.kind === "cloud_trial" ? outcome.runtime.secretValues : []),
+  });
   const [preparedAiRuntime, preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity, preparedMcpSkills, preparedMcpAppContext] = await withToolDiscoveryScope(
     db,
     { companyId: agent.companyId, agentId: agent.id, runId: run.id },
@@ -857,9 +956,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
               return null;
             });
         const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
-        const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
-          ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
-          : Promise.resolve(undefined);
         return Promise.allSettled([
           aiRuntimePreparation,
           skillsPreparation,
@@ -877,7 +973,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
             if (snapshot.status === "rejected") throw snapshot.reason;
             return { snapshot: snapshot.value, unavailable, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
           })),
-          agentIdentityPreparation,
+          prepareAgentIdentity(),
           mcpSkillsPreparation,
           prepareMcpAppContext(),
         ]);
@@ -1046,9 +1142,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // Always replace this runtime-only field; caller wake data cannot supply skills.
   // App context is server-owned too: a caller's wake data cannot supply it.
   context.paperclipWake = {
-    ...parseObject(context.paperclipWake),
+    ...wakeWithoutOpening(),
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
+    ...await githubReviewOpening(),
   };
   // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
   const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
@@ -1079,7 +1176,6 @@ async function prepareHeartbeatExecutionConfigurationInner(
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = preparedAgentIdentity.value;
-  identityRedactor.values.push(...createAgentIdentityRedactor(agentIdentity?.privateKeyPem).values);
   const harness = agentHarnessType(agent.adapterType, runtimeConfig);
   const observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
     ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;

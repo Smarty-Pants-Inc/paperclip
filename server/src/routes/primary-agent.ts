@@ -111,6 +111,9 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     const companyId = req.params.companyId as string;
     if (req.actor.type !== "agent") assertBoard(req);
     assertCompanyAccess(req, companyId);
+    if (isProfileLockedBoardKey(req)) {
+      throw forbidden("Profile-locked board API keys cannot list other people's primary agents", { code: "scope_denied" });
+    }
     const callerAgentId = req.actor.type === "agent" ? await assertPrimaryAgentCaller(req, companyId) : null;
     // Two people can pick the same agent: leave out the caller's own agent, not only the caller's own row.
     const mine = req.actor.type === "board" && req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;

@@ -20,6 +20,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-admin-company-access-sidebar.config.ts",
+      "mode": "report",
+      "reason": "it came with the merge of the two fork lines and has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-primary-agent-listing.config.ts",
       "mode": "strict"
     },

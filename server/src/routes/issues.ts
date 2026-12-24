@@ -116,7 +116,7 @@ import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/o
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
-import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { firstTurnTakesAllQueuedComments, queuedWakeJoinsFirstTurn, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
@@ -386,6 +386,7 @@ import type {
   taskWatchdogService,
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
+import { startTime as httpRequestStartTime } from "pino-http";
 import {
   badRequest,
   conflict,
@@ -8284,9 +8285,10 @@ export function issueRoutes(
       (!runToInterrupt || runToInterrupt.status !== "running") &&
       issue.assigneeAgentId
     ) {
+      // The assignee's running run on this task. Its newest run may belong to another of its tasks.
       const activeRun = options?.queueStateOnly
-        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId)
-        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId);
+        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId, issue.id)
+        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId, issue.id);
       const activeIssueId =
         activeRun &&
         activeRun.contextSnapshot &&
@@ -8306,6 +8308,30 @@ export function issueRoutes(
     }
 
     return runToInterrupt?.status === "running" ? runToInterrupt : null;
+  }
+
+  /**
+   * The running run working this task. The task's binding names the run that checked it out, which may be working
+   * another task (a parent's run that checked out its child): that run is not this task's run, so the assignee's own
+   * running run on this task is looked for instead. The run's task is read as the task API cancel reads it: the
+   * native task, then the run's task, then its context. A bound run that names no task stays the task's run, as before:
+   * the binding is the only evidence, and only a run that names another task is provably not this task's. (The task
+   * API cancel looks at an unbound run, where no binding vouches for it, so it skips one that names no task.)
+   * The assignee's own run that holds this task's lock is working it even when it names another task: a run that
+   * releases its task and checks out another of its agent's tasks keeps its first task (self-checkout makes no new
+   * run), so only another agent's run holding the lock is set aside.
+   */
+  async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null;
+    checkoutRunId?: string | null }) {
+    const bound = await resolveActiveIssueRun(issue);
+    if (!bound) return null;
+    const row = bound as { agentId?: string | null; nativeIssueId?: string | null; issueId?: string | null; contextSnapshot?: unknown };
+    const task = readNonEmptyString(row.nativeIssueId) ?? readNonEmptyString(row.issueId)
+      ?? readNonEmptyString(parseObject(row.contextSnapshot).issueId);
+    if (!task || task === issue.id) return bound;
+    const holdsLock = issue.executionRunId === bound.id || issue.checkoutRunId === bound.id;
+    if (holdsLock && issue.assigneeAgentId && row.agentId === issue.assigneeAgentId) return bound;
+    return resolveActiveIssueRun({ ...issue, executionRunId: null });
   }
 
   async function resolveQueuedOutgoingAssigneeRun(issue: {
@@ -9691,7 +9717,8 @@ export function issueRoutes(
         ? Promise.resolve(preloaded.interactions)
         : timePhase("interactions", () =>
             issueThreadInteractionService(db)
-              .listForIssue(issue.id, issue)
+              // An agent's read withholds an answer the person's Stop held, as its prompt does.
+              .listForIssue(issue.id, issue, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
               .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
           ),
       preloaded?.attachments !== undefined
@@ -11041,8 +11068,16 @@ export function issueRoutes(
       continuationSummary && redactLowTrust
         ? redactQuarantinedBodyForHigherTrust(continuationSummary)
         : continuationSummary;
+    // Ours: masked before each cut, and with both registries, as the wake masks its text (provider-input-redaction.ts).
+    // The mask on the whole response below comes after the cuts and reads one registry.
+    const maskForProvider = await providerInputRedactor(db, {
+      companyId: issue.companyId,
+      issueId: issue.id,
+      runId: req.actor.type === "agent" ? req.actor.runId ?? null : null,
+    });
     const planReviewContext = await buildPlanReviewContext({
       db,
+      maskForProvider,
       companyId: issue.companyId,
       issueId: issue.id,
       issueWorkMode: issue.workMode,
@@ -11050,6 +11085,7 @@ export function issueRoutes(
     });
     const documentReviewContext = await buildDocumentReviewContext({
       db,
+      maskForProvider,
       companyId: issue.companyId,
       issueId: issue.id,
       includeForIssueComment: wakeCommentId !== null,
@@ -14006,23 +14042,12 @@ export function issueRoutes(
             createInput,
             actor.agentId,
           )
-        : actor.actorType === "agent" && actor.actorSource === "agent_jwt" &&
-            actor.agentId && actor.runId && createdByRunId === actor.runId
-          ? await workProductsSvc.createForIssue(
-              issue.id,
-              issue.companyId,
-              createInput,
-              actor.agentId,
-              // Only a signed run JWT can register a PR as its writer; an
-              // agent key's run id is an unsigned header.
-              { source: "agent_jwt", runId: actor.runId, agentId: actor.agentId },
-            )
-          : await workProductsSvc.createForIssue(
-              issue.id,
-              issue.companyId,
-              createInput,
-              actor.agentId,
-            );
+        : await workProductsSvc.createForIssue(
+            issue.id,
+            issue.companyId,
+            createInput,
+            actor.agentId,
+          );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
         return;
@@ -17324,7 +17349,7 @@ export function issueRoutes(
           return;
         }
 
-        const runToInterrupt = await resolveActiveIssueRun(existing);
+        const runToInterrupt = await resolveRunWorkingIssue(existing);
         if (runToInterrupt) {
           const cancelled = await heartbeat.cancelRun(
             runToInterrupt.id,
@@ -17358,7 +17383,7 @@ export function issueRoutes(
 
       const runToCancelForCancelledStatus =
         shouldCancelActiveRunForCancelledStatus
-          ? await resolveActiveIssueRun(existing) ?? await resolvePendingNativeRetryRun(existing)
+          ? await resolveRunWorkingIssue(existing) ?? await resolvePendingNativeRetryRun(existing)
           : null;
 
       if (hiddenAtRaw !== undefined) {
@@ -17996,7 +18021,7 @@ export function issueRoutes(
         });
         const runToStopForTerminalization = goalStopAction ||
           (req.actor.type === "board" && existing.executionRunId)
-          ? await resolveActiveIssueRun(existing)
+          ? await resolveRunWorkingIssue(existing)
           : null;
         // Closing a native task revokes its tool binding. Retire the board's
         // active executor before releasing that binding, even without a goal.
@@ -20160,7 +20185,8 @@ export function issueRoutes(
   async function planStartupInterrupt(tx: IssueQueueDb, issue: QueuedInterruptContext["issue"], locked: LockedCommentQueue): Promise<StartupInterrupt | null> {
     const run = locked.activeRun;
     if (!run || issue.conversationAgentId || run.status !== "running") return null;
-    if (issue.executionRunId === run.id && deferredWakeJoinsFirstTurn(locked.wake, run) &&
+    if (issue.executionRunId === run.id &&
+        await queuedWakeJoinsFirstTurn(tx, { companyId: issue.companyId, issueId: issue.id, wake: locked.wake, run }) &&
         await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
           responsibleUserId: run.responsibleUserId, commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
         await runAcceptsFirstTurnQueuedInput(tx, run)) return { firstTurnRunId: run.id };
@@ -20851,8 +20877,9 @@ export function issueRoutes(
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const resultRevisions = req.actor.type === "agent" && req.actor.agentId && req.actor.runId
       ? new Map<string, string>() : undefined;
-    const stored = resultRevisions
-      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, resultRevisions)
+    // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
+    const stored = req.actor.type === "agent"
+      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, { withholdHeldAnswers: true }, resultRevisions)
       : await issueThreadInteractionsSvc.listForIssue(issue.id, issue);
     // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
     // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
@@ -22683,6 +22710,8 @@ export function issueRoutes(
     // A /swarm request without a request text gets the route's documented refusal; a literalBody (board composer) is stored as sent.
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : req.body?.literalBody === true ? addIssueCommentRouteSchema.extend({ body: z.string().min(1) }) : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
+      // Report-only chat ingress timing: splits Send -> saved into server phases.
+      const routeEnteredAtMs = Date.now();
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
         req,
@@ -22741,6 +22770,8 @@ export function issueRoutes(
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
+        const checksDoneAtMs = Date.now();
+        let resend = false;
         const comment = await db.transaction(async (tx) => {
           const txDb = tx as unknown as Db;
           const [lockedSelection] = await tx.select({
@@ -22767,6 +22798,7 @@ export function issueRoutes(
             !isReset && !sendHold ? and(eq(agents.adapterType, "paperclip_runner"), isNull(issueComments.id)) : sql`false`,
           )).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
           const existing = sendState?.existing;
+          resend = Boolean(existing);
           // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
           if (!existing && sendHold) return null;
           const agent = sendState?.agent;
@@ -22810,6 +22842,7 @@ export function issueRoutes(
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
+        const committedAtMs = Date.now();
         if (!comment && sendHold) {
           sendPausedCommentRefusal(res, issue.id, sendHold);
           return;
@@ -22824,6 +22857,10 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
+        // When the outbox drain returned and how. "delivered" means the drain finished, not that
+        // this message woke a run (a resend finds it empty); the wake is keyed by commentId.
+        let deliveryFinishedAtMs: number | null = null;
+        let delivery: string = sendHold ? "paused" : "skipped";
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
@@ -22839,9 +22876,14 @@ export function issueRoutes(
           ]);
           for (const result of chatPostCommitResults) {
             if (result.status === "rejected") {
+              delivery = "refused";
               reportRefusal(result.reason, "delivery");
               deliveryRefused = true;
             }
+          }
+          if (chatPostCommitResults[1].status === "fulfilled" && !deliveryRefused) {
+            delivery = chatPostCommitResults[1].value ?? "none";
+            deliveryFinishedAtMs = Date.now();
           }
           // A chat comment's wake skips the post-admission steering attempt (heartbeat/queue.ts, the
           // 'conversation-comment:' key), and a long turn raises no run event that retries it. Try once here, after
@@ -22863,7 +22905,17 @@ export function issueRoutes(
         }
         const receipt: IssueComment = { ...comment, chatDeliveryIntent: intent,
           ...(intent?.submission?.status === "stale_run" ? { chatInterrupt: { status: "not_applied", reason: "stale_run" } } : {}) };
+        const respondedAtMs = Date.now();
         res.status(201).json(receipt);
+        const receivedAtMs = (res as unknown as Record<symbol, unknown>)[httpRequestStartTime];
+        // Join keys: clientRequestId (the browser's Send) and commentId (the run's wakeCommentId).
+        // insertedAt is the comment's createdAt: the insert statement's statement_timestamp()
+        // (issues.ts addComment), so checksDone -> inserted is the lock and Pi model validation.
+        logger.info({ chatIngress: { schema: "paperclip.chat-ingress-timing.v1", companyId: issue.companyId, issueId: issue.id,
+          commentId: comment.id, clientRequestId: req.body.clientRequestId, resend,
+          receivedAtMs: typeof receivedAtMs === "number" ? receivedAtMs : null, routeEnteredAtMs, checksDoneAtMs,
+          insertedAtMs: new Date(comment.createdAt).getTime(), committedAtMs, delivery, deliveryFinishedAtMs, respondedAtMs } },
+        "chat comment ingress timing");
         return;
       }
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {

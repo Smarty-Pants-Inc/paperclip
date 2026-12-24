@@ -3,7 +3,7 @@ import { and, eq, getTableColumns, gte, inArray, lt, ne, sql } from "drizzle-orm
 import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
-  agentAppearanceSchema, createAgentHireSchema, resolveAgentAppearance, agentAvatarUrl,
+  storedAgentAppearanceSchema, createAgentHireSchema, resolveAgentAppearance, agentAvatarUrl,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS, agentRuntimeConfigSchema, getAgentWorkEligibility,
   normalizeAgentUrlKey, type AgentEligibilityAgent, type AgentRunnerChoice,
 } from "@paperclipai/shared";
@@ -207,7 +207,7 @@ export function configPatchFromApprovalPayload(payload: Record<string, unknown>)
   const patch: Partial<typeof agents.$inferInsert> = {};
   if (typeof payload.name === "string") patch.name = payload.name;
   if (typeof payload.role === "string") patch.role = payload.role;
-  if (payload.appearance != null) patch.appearance = agentAppearanceSchema.parse(payload.appearance);
+  if (payload.appearance != null) patch.appearance = storedAgentAppearanceSchema.parse(payload.appearance);
   if (Object.prototype.hasOwnProperty.call(payload, "title")) {
     patch.title = typeof payload.title === "string" ? payload.title : null;
   }
@@ -287,7 +287,7 @@ export function configPatchFromSnapshot(snapshot: unknown): Partial<typeof agent
     throw unprocessable("Invalid revision snapshot: runtimeConfig");
   }
 
-  const appearance = agentAppearanceSchema.safeParse(snapshot.appearance);
+  const appearance = storedAgentAppearanceSchema.safeParse(snapshot.appearance);
 
   return {
     name: snapshot.name,

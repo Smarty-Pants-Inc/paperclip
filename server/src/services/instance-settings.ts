@@ -241,6 +241,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      uiTheme: parsed.data.uiTheme ?? null,
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
     };
@@ -249,6 +250,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
     censorUsernameInLogs: false,
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
+    uiTheme: null,
   };
 }
 

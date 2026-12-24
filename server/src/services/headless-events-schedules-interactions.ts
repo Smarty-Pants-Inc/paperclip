@@ -50,7 +50,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
-  primaryAgentOwners,
+  primaryAgentProtectionOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
 } from "./authorization.js";
@@ -1231,7 +1231,7 @@ export async function createSchedule(
       await assertIssueChannelScopeAccess(tx, issue, actor);
       await opts.assertMayPostToIssue?.(issue.id);
       if (actor.agentId && issue.conversationAgentId && actor.agentId !== issue.conversationAgentId) {
-        const owners = await primaryAgentOwners(tx, companyId, issue.conversationAgentId);
+        const owners = await primaryAgentProtectionOwners(tx, companyId, issue.conversationAgentId);
         if (owners.length) {
           if (!owners.some(owner => owner.userId === issue.conversationUserId)
               || effectiveAuthActor.agentId !== actor.agentId || !effectiveAuthActor.runId) {
@@ -1602,7 +1602,7 @@ async function scheduledPostConversationRefusal(
       ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
         companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  const owners = await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId);
+  const owners = await primaryAgentProtectionOwners(tx, issue.companyId, issue.conversationAgentId);
   // A checked reminder must not become an ordinary post when the recipient changes
   // primary agents. Include all creation records so a duplicate cannot grant delivery.
   const created = row.authorAgentId && row.authorAgentId !== issue.conversationAgentId

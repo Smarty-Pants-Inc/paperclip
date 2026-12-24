@@ -1,3 +1,6 @@
+import { providerInputRedactor } from "./provider-input-redaction.js";
+import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
+import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -13,12 +16,15 @@ import {
   issueQuestionResponseDeliveries,
   issues,
   issueThreadInteractions,
+  issueTreeHoldMembers,
+  issueTreeHolds,
 } from "@paperclipai/db";
-import type {
-  AskUserQuestionsInteraction,
-  PaperclipQuestionSetPayload,
+import {
+  isUuidLike,
+  type AskUserQuestionsInteraction,
+  type PaperclipQuestionSetPayload,
 } from "@paperclipai/shared";
-import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
+import { unreadSteeredMessageIds, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { isConversation } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -26,7 +32,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
-import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -261,6 +267,23 @@ export function formatDurableQuestionResponseSummary(
   );
 }
 
+/** A held answer as the agent receives it: the person's own words are kept exactly, line breaks and
+ * whitespace included (code, lists, indentation), as the typed answer keeps them. */
+function formatHeldAnswer(envelope: QuestionResponseDeliveryEnvelope): string {
+  const lines = ["Answered questions", ""];
+  for (const question of envelope.questionSet.questions) {
+    const answer = envelope.response.answers[question.id];
+    if (!answer) continue;
+    const labels = new Map((question.options ?? []).map(option => [option.id, option.label]));
+    const header = compactLine(question.header), prompt = compactLine(question.prompt);
+    const label = header && prompt && header !== prompt ? `${header} — ${prompt}` : (header ?? prompt ?? question.id);
+    const chosen = (answer.selectedOptionIds ?? []).map(id => labels.get(id) ?? id);
+    const written = [answer.text, answer.customText].filter((text): text is string => typeof text === "string" && text.trim() !== "");
+    lines.push(`- ${label}: ${chosen.join(", ") || (written.length ? "" : "No answer")}`.trimEnd(), ...written);
+  }
+  return lines.join("\n");
+}
+
 export function formatQuestionResponseSteeringMessage(
   envelope: QuestionResponseDeliveryEnvelope,
 ): string {
@@ -299,6 +322,7 @@ export function questionResponseDeliveryValues(
     issueId: interaction.issueId,
     interactionId: interaction.id,
     sourceRunId: interaction.sourceRunId ?? null,
+    answeringUserId: interaction.resolvedByUserId ?? null,
     correlationId: `${DELIVERY_CORRELATION_PREFIX}${interaction.id}`,
     payloadSha256: nativeSha256(envelope),
   };
@@ -436,6 +460,610 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
   return { actorType: "system" as const, actorId: "question-response-outbox" };
 }
 
+// Stop custody belongs to the task, not the disposable wake or a copy of a
+// run's context. Callers serialize on the task, then the run, then the card.
+const delivery = issueQuestionResponseDeliveries;
+type Store = Pick<Db, "select" | "insert" | "update">;
+type Scope = { companyId: string; issueId: string };
+type Target = Scope & { runId: string; agentId: string };
+export type SealedAnswer = { interactionId: string; generation: number; text: string };
+export const savedAnswerWait = { reason: PERSON_STOP_ANSWER_HOLD, trigger: null,
+  message: "Your answer is saved. The agent gets it when you send a message or continue the task." };
+const owed = and(inArray(delivery.status, ["held", "reserved"]), sql`${delivery.heldAt} is not null`);
+const scoped = (scope: Scope) => and(eq(delivery.companyId, scope.companyId), eq(delivery.issueId, scope.issueId));
+const cardScope = and(eq(delivery.companyId, issueThreadInteractions.companyId), eq(delivery.issueId, issueThreadInteractions.issueId),
+  eq(delivery.interactionId, issueThreadInteractions.id));
+/** In an Agent Chat, a held answer belongs only to the conversation session that produced it.
+ * Once /new advances conversationSessionGeneration or records a boundary comment, prior-session
+ * custody cannot leak into the new conversation. */
+const inCurrentConversationGeneration = sql<boolean>`exists (
+  select 1 from issues conv_issue
+  join issue_thread_interactions conv_card
+    on conv_card.company_id = ${delivery.companyId}
+    and conv_card.issue_id = ${delivery.issueId}
+    and conv_card.id = ${delivery.interactionId}
+  where conv_issue.id = ${delivery.issueId} and conv_issue.company_id = ${delivery.companyId}
+    and (conv_issue.conversation_agent_id is null or (
+      (conv_issue.conversation_boundary_comment_id is null or exists (
+        select 1 from issue_comments conv_boundary
+        where conv_boundary.id = conv_issue.conversation_boundary_comment_id
+          and conv_boundary.company_id = conv_issue.company_id
+          and conv_card.created_at > conv_boundary.created_at
+      ))
+      and (${delivery.sourceRunId} is null or exists (
+        select 1 from heartbeat_runs conv_src
+        where conv_src.id = ${delivery.sourceRunId} and conv_src.company_id = conv_issue.company_id
+          and (conv_src.context_snapshot->>'conversationSessionGeneration' = conv_issue.conversation_session_generation::text
+            or (conv_issue.conversation_session_generation = 0 and conv_src.context_snapshot->>'conversationSessionGeneration' is null))
+      ))
+    ))
+)`;
+const targetRunInCurrentConversationGeneration = (target: Target) => sql<boolean>`exists (
+  select 1 from issues conv_target_issue
+  join heartbeat_runs conv_target_run
+    on conv_target_run.id = ${target.runId} and conv_target_run.company_id = conv_target_issue.company_id
+  where conv_target_issue.id = ${target.issueId} and conv_target_issue.company_id = ${target.companyId}
+    and (conv_target_issue.conversation_agent_id is null
+      or conv_target_run.context_snapshot->>'conversationSessionGeneration' = conv_target_issue.conversation_session_generation::text
+      or (conv_target_issue.conversation_session_generation = 0 and conv_target_run.context_snapshot->>'conversationSessionGeneration' is null))
+)`;
+export const heldAndNotSettled = sql<boolean>`exists (select 1 from ${delivery} where ${cardScope} and ${owed} and ${inCurrentConversationGeneration})`;
+export const pendingAnswerDelivery = sql<boolean>`exists (select 1 from ${delivery}
+  where ${cardScope} and ${isNull(delivery.heldAt)} and ${inArray(delivery.status, ["pending", "delivering", "fallback_queued"])})`;
+/** The same test for an answer's wake (its key is the delivery's correlation id): while the answer is held and not
+ * settled, that wake is the answer's saved hold. Only this custody closes it, never a run that once started from it. */
+export const wakeHoldsUnsettledAnswer = sql<boolean>`exists (select 1 from ${delivery}
+  where ${delivery.correlationId} = ${agentWakeupRequests.idempotencyKey} and ${delivery.companyId} = ${agentWakeupRequests.companyId}
+  and ${delivery.issueId}::text = ${agentWakeupRequests.payload}->>'issueId' and ${owed} and ${inCurrentConversationGeneration})`;
+const nextGeneration = sql`${delivery.attemptCount} + 1`;
+const projection = (row: DeliveryRow) => and(eq(agentWakeupRequests.companyId, row.companyId),
+  eq(agentWakeupRequests.idempotencyKey, `question-response:${row.interactionId}`),
+  sql`${agentWakeupRequests.payload}->>'issueId' = ${row.issueId}`);
+
+async function project(tx: Store, row: DeliveryRow, agentId: string | null) {
+  const [wake] = await tx.select().from(agentWakeupRequests).where(projection(row))
+    .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1).for("update");
+  if (!wake && !agentId) return;
+  const payload = { ...wake?.payload, issueId: row.issueId, interactionId: row.interactionId, mutation: "interaction",
+    interactionKind: "ask_user_questions", interactionStatus: "answered", executionWait: savedAnswerWait,
+    queuedSteeringReservations: {}, queuedCommentInterrupt: undefined };
+  const values = { requestedByActorId: row.answeringUserId, requestedByActorType: "user", status: "deferred_issue_execution",
+    runId: null, finishedAt: null, error: null, payload, updatedAt: new Date() };
+  if (wake) await tx.update(agentWakeupRequests).set({ ...values, agentId: agentId ?? wake.agentId }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, row.companyId)));
+  else if (agentId) await tx.insert(agentWakeupRequests).values({ ...values, companyId: row.companyId, agentId, source: "automation",
+    triggerDetail: "system", reason: "issue_commented", idempotencyKey: `question-response:${row.interactionId}` });
+}
+
+/** The run's provider has not accepted a turn: an answer that run's fallback carried is not yet with the agent. */
+const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartbeatRunEvents}
+  where ${heartbeatRunEvents.companyId} = ${target.companyId} and ${heartbeatRunEvents.runId} = ${target.runId}
+  and ${heartbeatRunEvents.sourceEventId} is not null and ${heartbeatRunEvents.eventType} in ('turn.started', 'turn.accepted'))`;
+
+/** A late clear_queue may name a cancelled wake, or no wake (request.resolve).
+ * A replay of that notice cannot revoke a newer authorization. */
+async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[],
+  options: { pause?: true; readmitted?: string[] } = {}) {
+  const at = new Date(pressedAt);
+  const [task] = await tx.select({ agentId: issues.assigneeAgentId }).from(issues)
+    .where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
+  if (!task) return;
+  if (options.pause && returned?.length) return pauseHandBack(tx, target, returned, task.agentId);
+  // clear_queue names the carrier comment, not the answers appended to it.
+  // The hand-back is explicit evidence the message went unread, even after the turn's end counted it read.
+  // When the carrier itself is readmitted (e.g. another person's Stop), keep the original hold timestamp
+  // so that readmitted message still satisfies heldAt <= comment.createdAt on reservation.
+  const readmittedIds = options.readmitted?.length ? options.readmitted : null;
+  if (returned?.length) for (const row of await tx.update(delivery).set({
+    status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(),
+    heldAt: readmittedIds
+      ? sql`case when ${inArray(delivery.authorizingReceiptId, readmittedIds)} then ${delivery.heldAt} else ${at.toISOString()}::timestamptz end`
+      : at,
+  })
+    .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
+    .returning()) await project(tx, row, task.agentId);
+  const rows = await tx.select({ row: delivery, author: issueThreadInteractions.resolvedByUserId })
+    .from(delivery).innerJoin(issueThreadInteractions, cardScope).where(and(scoped(target), isNull(delivery.heldAt),
+      eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
+      sql`${issueThreadInteractions.resolvedByUserId} is not null`, isNull(issueThreadInteractions.resolvedByAgentId),
+      lte(issueThreadInteractions.resolvedAt, at),
+      returned ? and(inArray(delivery.interactionId, returned), or(eq(delivery.targetRunId, target.runId),
+        and(isNull(delivery.targetRunId), inArray(delivery.status, ["pending", "delivering", "fallback_queued"])))) :
+        or(and(eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved")),
+          // The answer transaction may have committed before its worker has
+          // created the fallback wake, even for an older run's question.
+          and(inArray(delivery.status, ["pending", "delivering"]), eq(issueThreadInteractions.createdByAgentId, target.agentId)),
+          and(inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
+            or(eq(delivery.sourceRunId, target.runId), sql`exists (select 1 from ${agentWakeupRequests}
+              where ${agentWakeupRequests.companyId} = ${target.companyId} and ${agentWakeupRequests.agentId} = ${target.agentId}
+              and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text
+              and ((${agentWakeupRequests.runId} = ${target.runId} and ${notAcceptedBy(target)}) or (${agentWakeupRequests.runId} is null
+                and ${agentWakeupRequests.status} in ('queued','deferred_issue_execution'))))`)))))
+    .orderBy(delivery.id).for("update", { of: delivery });
+  for (const { row, author } of rows) {
+    const [held] = await tx.update(delivery).set({ status: "held", heldAt: at, answeringUserId: author,
+      targetRunId: null, targetTurnId: null, authorizingReceiptId: null, acknowledgedAt: null,
+      attemptCount: nextGeneration, updatedAt: new Date() }).where(and(eq(delivery.id, row.id), eq(delivery.companyId, row.companyId))).returning();
+    await project(tx, held, task.agentId);
+  }
+}
+
+/** A Pause is not a Stop: what it hands back keeps the authority it had. An answer that rode the person's message
+ * stays held under its original hold, so the Resume of that same message carries it. An answer steered on its own
+ * goes back to its fallback wake, which the Pause's hand-back saves for the Resume. */
+async function pauseHandBack(tx: Store, target: Target, returned: string[], agentId: string | null) {
+  for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
+    .returning()) await project(tx, row, agentId);
+  await tx.update(delivery).set({ status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
+    acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), isNull(delivery.heldAt), inArray(delivery.status, ["reserved", "delivered"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.interactionId, returned)));
+}
+
+async function reproject(tx: Store, scope: Scope, agentId: string | null) {
+  const rows = await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(scope), owed)).returning();
+  for (const row of rows) await project(tx, row, agentId);
+}
+
+async function savedAnswer(tx: Pick<Store, "select">, scope: Scope, userId?: string) {
+  const [row] = await tx.select({ id: delivery.id, interactionId: delivery.interactionId, userId: delivery.answeringUserId })
+    .from(delivery).where(and(scoped(scope), owed, inCurrentConversationGeneration,
+      userId ? eq(delivery.answeringUserId, userId) : undefined))
+    .orderBy(asc(delivery.createdAt)).limit(1);
+  if (!row) return null;
+  return { ...row, payload: { mutation: "interaction", interactionId: row.interactionId, interactionStatus: "answered",
+    interactionKind: "ask_user_questions", issueId: scope.issueId, executionWait: savedAnswerWait } };
+}
+
+export const CONVERSATION_RESET_ANSWER_NOTICE = "Not sent: the conversation was restarted with /new.";
+
+/** A /new conversation session cuts off prior session history and held answers: retire every owed answer
+ * from the ended session so the fresh conversation never replays it as input or shows a stale saved banner,
+ * and record a plain notice on the old card so the person knows it will not arrive. */
+async function resetConversation(tx: Store, scope: Scope) {
+  const now = new Date();
+  const retired = await tx.update(delivery).set({
+    status: "failed", lastErrorCode: "conversation_session_reset",
+    targetRunId: null, targetTurnId: null, authorizingReceiptId: null, acknowledgedAt: null,
+    attemptCount: nextGeneration, updatedAt: now,
+  }).where(and(scoped(scope), owed)).returning();
+  for (const row of retired) {
+    await tx.update(issueThreadInteractions).set({
+      result: sql`coalesce(${issueThreadInteractions.result}, '{}'::jsonb) || jsonb_build_object('reason', ${CONVERSATION_RESET_ANSWER_NOTICE}::text)`,
+      updatedAt: now,
+    }).where(and(
+      eq(issueThreadInteractions.companyId, row.companyId),
+      eq(issueThreadInteractions.issueId, row.issueId),
+      eq(issueThreadInteractions.id, row.interactionId),
+      eq(issueThreadInteractions.status, "answered"),
+    ));
+    await tx.update(agentWakeupRequests).set({
+      status: "cancelled", finishedAt: now, updatedAt: now, error: "Superseded by /new conversation session",
+    }).where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD}`));
+  }
+  return retired.map(row => row.interactionId);
+}
+
+/** The optional source run is part of the canonical digest. Verify it before
+ * the FK clears, and attest exactly the same revision without that pointer. */
+async function projectRun(tx: Store, target: Target, rows: DeliveryRow[]) {
+  if (!rows.length) return;
+  const [current] = await tx.select({ existing: sql<unknown>`${heartbeatRuns.contextSnapshot}->'stopHeldAnswerIds'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, target.companyId), eq(heartbeatRuns.id, target.runId)));
+  const prior = Array.isArray(current?.existing) ? current.existing.filter((id): id is string => typeof id === "string") : [];
+  const ids = [...new Set([...prior, ...rows.map(row => row.interactionId)])];
+  await tx.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
+    || jsonb_build_object('stopHeldAnswerIds', ${JSON.stringify(ids)}::jsonb)` })
+    .where(and(eq(heartbeatRuns.companyId, target.companyId), eq(heartbeatRuns.id, target.runId)));
+  return ids;
+}
+
+async function pausedBeforeProviderStartup(
+  tx: Pick<Store, "select">,
+  companyId: string,
+  run: { id: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null },
+  holdId?: string,
+): Promise<boolean> {
+  if (holdId && !isUuidLike(holdId)) return false;
+  const suppressedHoldId = run.errorCode === "issue_paused"
+    ? compactLine(record(record(run.resultJson).treeHoldSuppression).holdId)
+    : null;
+  if (suppressedHoldId && isUuidLike(suppressedHoldId) && (!holdId || suppressedHoldId === holdId)) {
+    const [suppressed] = await tx.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.id, suppressedHoldId), eq(issueTreeHolds.mode, "pause"),
+    )).limit(1);
+    if (suppressed) return true;
+  }
+  const [member] = await tx.select({ holdId: issueTreeHoldMembers.holdId }).from(issueTreeHoldMembers)
+    .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+    .where(and(
+      eq(issueTreeHoldMembers.companyId, companyId),
+      eq(issueTreeHoldMembers.activeRunId, run.id),
+      eq(issueTreeHoldMembers.skipped, false),
+      eq(issueTreeHolds.companyId, companyId),
+      eq(issueTreeHolds.mode, "pause"),
+      holdId ? eq(issueTreeHolds.id, holdId) : undefined,
+    )).limit(1);
+  return Boolean(member);
+}
+
+// A terminal write may precede scheduling a successor. Keep the predecessor
+// and authorization only for a provably unsealed failure; a Stop or ambiguous
+// hand-off always requires a new click. The projection stays held throughout.
+async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "status" | "resultJson" | "contextSnapshot"> &
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "usageJson" | "errorCode">>) {
+  // Legacy adapters have no PRP turn id. Require both their actual prompt
+  // record and metered input. Hand-off, process launch and success alone are
+  // not evidence. Adapters omitting either fact leave the answer visible.
+  // Some programs never report their use. The run's own reply, written after
+  // the hand-off by a turn that succeeded, then shows that the model read it.
+  const receipt = record(run.contextSnapshot?.firstTurnQueuedInput);
+  if (run.runtimeMode === "legacy" && receipt.runId === run.id && Array.isArray(receipt.answers) &&
+      (Number(run.usageJson?.inputTokens) > 0 || (run.status === "succeeded" && (await tx.select({ id: issueComments.id })
+        .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.createdByRunId, run.id),
+          sql`${issueComments.issueId}::text = ${run.contextSnapshot?.issueId}`, sql`${issueComments.authorAgentId} is not null`,
+          isNull(issueComments.deletedAt), sql`btrim(${issueComments.body}) <> ''`,
+          sql`${issueComments.presentation}->>'kind' is distinct from 'system_notice'`,
+          sql`${issueComments.createdAt} >= ${receipt.claimedAt}::timestamptz`)).limit(1)).length > 0))) {
+    const invocations = await tx.select({ id: heartbeatRunEvents.id, prompt: sql<string>`${heartbeatRunEvents.payload}->>'prompt'` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+        eq(heartbeatRunEvents.eventType, "adapter.invoke")));
+    for (const answer of receipt.answers as SealedAnswer[]) {
+      const accepted = invocations.find(item => item.prompt?.includes(answer.text));
+      if (accepted) await settle(tx, { companyId: run.companyId, runId: run.id }, `adapter:${accepted.id}`, answer.interactionId, answer.generation);
+    }
+  }
+  const treePause = typeof record(run.resultJson?.treeHoldTurnStop).holdId === "string";
+  if (treePause) {
+    // A task Pause is not a Stop: a direct steered answer (never Stop-held) returns to fallback_queued
+    // so Resume's bootstrap carries it without masking.
+    await tx.update(delivery).set({
+      status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
+      acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(),
+    }).where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id),
+      eq(delivery.status, "reserved"), isNull(delivery.heldAt)));
+  }
+  const dispatched = Boolean(run.resultJson?.firstTurnDispatchCommitted || receipt.runId === run.id);
+  const pausedBeforeDispatch = run.status === "cancelled" && !run.resultJson?.personStop && !dispatched
+    && await pausedBeforeProviderStartup(tx, run.companyId, run);
+  const canInherit = (run.status !== "cancelled" || preProviderDeferral(run.resultJson) || pausedBeforeDispatch)
+    && !run.resultJson?.personStop && !dispatched;
+  const stopUserId = typeof record(run.resultJson?.personStop).userId === "string"
+    ? String(record(run.resultJson?.personStop).userId) : null;
+  const rows = await tx.update(delivery).set({ status: "held", attemptCount: nextGeneration, updatedAt: new Date(),
+    authorizingReceiptId: canInherit ? sql`case when ${delivery.deliveryMode} <> 'steered' then ${delivery.authorizingReceiptId} end` : null,
+    targetTurnId: null, heldAt: sql`case when ${treePause} then coalesce(${delivery.heldAt}, now())
+      when ${stopUserId !== null} and ${delivery.deliveryMode} = 'steered' and ${delivery.heldAt} is not null
+        and ${delivery.answeringUserId} is distinct from ${stopUserId} then ${delivery.heldAt}
+      when ${dispatched} or ${delivery.deliveryMode} = 'steered'
+      then now() else coalesce(${delivery.heldAt}, now()) end` })
+    .where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id), eq(delivery.status, "reserved"),
+      sql`${delivery.answeringUserId} is not null`)).returning();
+  for (const row of rows) {
+    if (row.deliveryMode !== "steered") continue;
+    const [task] = await tx.select({ agent: issues.assigneeAgentId }).from(issues).where(and(eq(issues.companyId, row.companyId), eq(issues.id, row.issueId)));
+    if (task) await project(tx, row, task.agent);
+  }
+}
+
+async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string,
+  options: { treeResumeFromRunId?: string } = {}) {
+  const treeResumeFrom = options.treeResumeFromRunId;
+  const [receipt] = treeResumeFrom
+    ? (commentId && isUuidLike(treeResumeFrom)
+      ? await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, target.companyId),
+          eq(agentWakeupRequests.agentId, target.agentId), eq(agentWakeupRequests.reason, "issue_tree_resumed"),
+          eq(agentWakeupRequests.idempotencyKey, `tree-hold-resume:${treeResumeFrom}`),
+          sql`exists (select 1 from ${heartbeatRuns} interrupted
+            where interrupted.id = ${treeResumeFrom}::uuid and interrupted.company_id = ${target.companyId}
+              and coalesce(interrupted.native_issue_id::text, interrupted.issue_id::text, interrupted.context_snapshot->>'issueId') = ${target.issueId}
+              and interrupted.result_json->'treeHoldTurnStop'->>'holdId' is not null
+              and jsonb_typeof(interrupted.result_json->'treeHoldReturned') = 'array'
+              and interrupted.result_json->'treeHoldReturned' ? ${commentId})`))
+      : [])
+    : await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, target.companyId),
+        eq(agentWakeupRequests.agentId, target.agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
+        eq(agentWakeupRequests.requestedByActorId, userId)));
+  if (!receipt) return;
+  const [comment] = commentId ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(
+    eq(issueComments.companyId, target.companyId), eq(issueComments.issueId, target.issueId), eq(issueComments.id, commentId),
+    eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
+    isNull(issueComments.conversationSessionGeneration),
+    sql`btrim(${issueComments.body}, E' \t\r\n') <> '/new'`)) : [];
+  if (commentId && !comment) return;
+  // Some queue fences cancel directly rather than going through run lifecycle.
+  // Reconcile those durable decisions under the same task lock before a new Send.
+  const abandoned = await tx.select({ run: heartbeatRuns }).from(delivery).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.id, delivery.targetRunId), eq(heartbeatRuns.companyId, target.companyId)))
+    .where(and(scoped(target), owed, eq(delivery.status, "reserved"), eq(delivery.answeringUserId, userId),
+      inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted", "succeeded"]))).for("update", { of: heartbeatRuns });
+  for (const { run } of abandoned) await release(tx, run);
+  // An answer a successful turn of this task already read, and replied to, is delivered: never send it again.
+  const read = await tx.update(delivery).set({ status: "delivered", acknowledgedAt: new Date(), updatedAt: new Date() })
+    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId), sql`exists (select 1
+      from ${issueThreadInteractions} where ${cardScope} and ${consumedInteractionResponseExists(target.companyId, target.issueId)})`))
+    .returning();
+  for (const row of read) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+    error: "The agent already read this answer" }).where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD}`));
+  // A first turn is authorized by its wake. A live steer is authorized by
+  // one specific Send within a possibly batched wake: that comment is also
+  // the provider's correlation id, never the whole batch.
+  const rows = await tx.update(delivery).set({ status: "reserved", targetRunId: target.runId, targetTurnId: steerTurnId ?? null,
+    authorizingReceiptId: steerTurnId ? commentId : receiptId, deliveryMode: steerTurnId ? "steered" : "coalesced",
+    attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
+      inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+      lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
+        and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`)).returning();
+  if (steerTurnId) return rows.map(row => row.interactionId);
+  return projectRun(tx, target, rows);
+}
+
+/** The system's expected wait for a resource (a busy workspace or directory, shared credentials, a provider
+ * limit) before any provider work: the run is cancelled only so its bounded retry can take its place. */
+function preProviderDeferral(result: Record<string, unknown> | null | undefined) {
+  const cancellation = record(record(result).cancellation);
+  return record(record(result).executionRecovery).providerWorkStarted === false && cancellation.expected === true &&
+    record(cancellation.initiator).type === "system";
+}
+
+async function inherit(tx: Store, target: Target, predecessorId: string, options: { pauseHoldId?: string } = {}) {
+  const [prior] = await tx.select({
+    id: heartbeatRuns.id, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+    errorCode: heartbeatRuns.errorCode,
+    sealedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}#>>'{firstTurnQueuedInput,runId}'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, target.companyId),
+    eq(heartbeatRuns.id, predecessorId), eq(heartbeatRuns.agentId, target.agentId))).for("update");
+  if (!prior || prior.resultJson?.personStop || prior.resultJson?.firstTurnDispatchCommitted || prior.sealedRunId === prior.id) return;
+  if (prior.status === "cancelled" && !preProviderDeferral(prior.resultJson)) {
+    if (!options.pauseHoldId || !await pausedBeforeProviderStartup(tx, target.companyId, prior, options.pauseHoldId)) return;
+  }
+  const rows = await tx.update(delivery).set({ targetRunId: target.runId, status: "reserved", attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), owed, inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+      eq(delivery.targetRunId, predecessorId), eq(delivery.deliveryMode, "coalesced"),
+      sql`${delivery.authorizingReceiptId} is not null`)).returning();
+  return projectRun(tx, target, rows);
+}
+
+/** Fork: an answer goes with a run only while nothing newer than its person's message or Retry speaks against it: a Stop
+ * on the task, a block by a person, or a Retry that lost its run. Else it is saved again, for that person's next message. */
+async function returnOvertaken(tx: Store, target: Target) {
+  const mine = and(scoped(target), owed, eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "coalesced"));
+  const [row] = await tx.select({ userId: delivery.answeringUserId, owned: sql<boolean>`${agentWakeupRequests.reason} is distinct from 'task_retry'
+      or ${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId} or ${agentWakeupRequests.runId} = ${heartbeatRuns.id}
+      or (${agentWakeupRequests.runId} is not null and ${heartbeatRuns.retryOfRunId} is not null)`,
+    at: sql<string>`greatest(${agentWakeupRequests.requestedAt}, (select max(said.created_at) from issue_comments said
+      where said.company_id = ${target.companyId} and said.issue_id = ${target.issueId} and said.author_user_id = ${delivery.answeringUserId}
+        and coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb) || jsonb_build_array(${heartbeatRuns.contextSnapshot}->'wakeCommentId') ? said.id::text))` })
+    .from(delivery).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, delivery.authorizingReceiptId), eq(agentWakeupRequests.companyId, delivery.companyId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, delivery.targetRunId), eq(heartbeatRuns.companyId, delivery.companyId))).where(mine).limit(1);
+  if (!row) return; // A task Pause is not a Stop, and another person's Stop sends this person's message on.
+  const lets = sql`${heartbeatRuns.resultJson} ? 'treeHoldTurnStop' or exists (select 1 from issue_tree_hold_members held join issue_tree_holds hold on hold.id = held.hold_id
+      where held.active_run_id = ${heartbeatRuns.id} and not held.skipped and hold.mode = 'pause') or exists (select 1 from issue_comments sent
+      where sent.author_user_id = ${row.userId} and sent.issue_id = ${target.issueId} and ${heartbeatRuns.resultJson}->'personStopReadmitted' ? sent.id::text)`;
+  const [decided] = await tx.select({ status: sql<string>`${activityLog.details}->>'status'` }).from(activityLog).where(and(
+    eq(activityLog.companyId, target.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, target.issueId),
+    eq(activityLog.action, "issue.updated"), eq(activityLog.actorType, "user"), sql`${activityLog.details}->>'status' is not null`,
+    sql`${activityLog.createdAt} > ${row.at}::timestamptz`)).orderBy(desc(activityLog.createdAt)).limit(1);
+  if (row.owned && decided?.status !== "blocked" && await savedInputFollowsStops(tx as Db, { companyId: target.companyId, id: target.issueId },
+    target.agentId, new Date(row.at), null, lets)) return;
+  await tx.update(delivery).set({ status: "held", targetRunId: null, authorizingReceiptId: null, attemptCount: nextGeneration, updatedAt: new Date() }).where(mine);
+}
+
+async function seal(tx: Store, target: Target, steer?: { turnId: string; commentId: string }): Promise<SealedAnswer[]> {
+  if (!steer) await returnOvertaken(tx, target);
+  const rows = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
+    .innerJoin(issueThreadInteractions, cardScope).innerJoin(issues, and(eq(issues.id, delivery.issueId), eq(issues.companyId, delivery.companyId)))
+    .where(and(scoped(target), owed, inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+      eq(delivery.targetRunId, target.runId), eq(delivery.status, "reserved"),
+      steer ? and(eq(delivery.deliveryMode, "steered"), eq(delivery.targetTurnId, steer.turnId),
+        eq(delivery.authorizingReceiptId, steer.commentId)) : eq(delivery.deliveryMode, "coalesced"),
+      sql`${delivery.authorizingReceiptId} is not null`,
+      eq(issues.assigneeAgentId, target.agentId), eq(issues.executionRunId, target.runId)))
+    .orderBy(asc(delivery.createdAt), asc(delivery.id)).for("update", { of: delivery });
+  return rows.map(({ row, card }) => {
+    const envelope = buildQuestionResponseDeliveryEnvelope(hydrateQuestionInteraction(card));
+    if (row.answeringUserId !== card.resolvedByUserId || nativeSha256(envelope) !== row.payloadSha256)
+      throw new Error("question_response_revision_changed");
+    return { interactionId: card.id, generation: row.attemptCount, text: formatHeldAnswer(envelope) };
+  });
+}
+
+/** Caller holds the issue, wake and active run under the existing steering
+ * attempt fence. Do not mutate the editable message or its revision digest. */
+async function steer(tx: Store, target: Target, wake: typeof agentWakeupRequests.$inferSelect, commentId: string,
+  turnId: string, message: string) {
+  if (wake.requestedByActorType !== "user" || !wake.requestedByActorId || wake.payload?.mutation === "interaction" ||
+      wake.companyId !== target.companyId || wake.agentId !== target.agentId || wake.payload?.issueId !== target.issueId) return message;
+  const ids = await reserve(tx, target, wake.requestedByActorId, wake.id, commentId, turnId);
+  if (!ids?.length) return message;
+  const sealed = await seal(tx, target, { turnId, commentId });
+  if (sealed.length !== ids.length) throw new Error("question_response_steer_binding_changed");
+  // Ours: the union of both registries of the issue's runs and the live run (provider-input-redaction.ts), read strictly.
+  const safe = (await providerInputRedactor(tx as Db, { companyId: target.companyId, issueId: target.issueId, runId: target.runId }))(sealed);
+  return [message, ...safe.map(answer => answer.text)].join("\n\n");
+}
+
+/** A proven refusal leaves this Send eligible to take its answers in the
+ * successor. Never use this for a timeout or an ambiguous transport error. */
+async function refuseSteer(tx: Store, scope: Scope, runId: string, commentId: string, turnId: string) {
+  await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
+    attemptCount: nextGeneration, updatedAt: new Date() }).where(and(scoped(scope), owed,
+    eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, runId),
+    eq(delivery.targetTurnId, turnId), eq(delivery.authorizingReceiptId, commentId)));
+}
+
+async function settle(tx: Store, run: { companyId: string; runId: string }, turnId: string, interactionId: string, generation: number) {
+  const now = new Date();
+  const [row] = await tx.update(delivery).set({ status: "delivered", targetTurnId: turnId, acknowledgedAt: now, updatedAt: now })
+    .where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.runId), eq(delivery.interactionId, interactionId),
+      eq(delivery.status, "reserved"), eq(delivery.attemptCount, generation),
+      or(isNull(delivery.targetTurnId), eq(delivery.targetTurnId, turnId)))).returning();
+  if (row?.heldAt) await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.runId, finishedAt: now, updatedAt: now })
+    .where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD}`));
+}
+
+type Evidence = Pick<typeof heartbeatRunEvents.$inferSelect,
+  "companyId" | "runId" | "eventType" | "payload" | "sourceEventId" | "sourceInstanceId" | "seq">;
+
+function openingAnswerRevision(card: QuestionInteractionRow, bootstrap: boolean): string | null {
+  if (!card.resolvedByUserId || card.resolvedByAgentId || card.resolvedByRunId || !card.resolvedAt) return null;
+  const result = record(card.result);
+  if (card.kind !== "ask_user_questions" || card.status !== "answered" || !Array.isArray(result.answers)) return null;
+  const projected = {
+    id: card.id, kind: card.kind, status: card.status, resolvedByUserId: card.resolvedByUserId,
+    resolvedAt: card.resolvedAt.toISOString(),
+    result: { answers: result.answers.map(value => {
+      const answer = record(value);
+      return { questionId: answer.questionId, optionIds: answer.optionIds, otherText: answer.otherText };
+    }) },
+  };
+  return nativeSha256(bootstrap
+    ? JSON.parse(JSON.stringify(projected, (_key, value) =>
+        typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : value))
+    : projected);
+}
+
+/** A receipt cannot prove a different turn took the supplement. Some drivers
+ * assign the turn id only after submission; in that case bind by the same
+ * source's immediately preceding submission, not an earlier run or session. */
+async function submittedOpening(tx: Store, event: Evidence, turnId: string) {
+  if (!event.sourceInstanceId) return null;
+  const [submission] = await tx.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, event.companyId), eq(heartbeatRunEvents.runId, event.runId),
+      eq(heartbeatRunEvents.sourceInstanceId, event.sourceInstanceId), sql`${heartbeatRunEvents.sourceEventId} is not null`,
+      eq(heartbeatRunEvents.eventType, "turn.submitted"), sql`${heartbeatRunEvents.seq} < ${event.seq}`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const submitted = record(submission?.payload?.prpEvent);
+  if (submitted.turnId && submitted.turnId !== turnId) return null;
+  const text = record(submitted.payload).text;
+  if (typeof text !== "string") return null;
+  try {
+    const envelope = record(JSON.parse(text));
+    const branch = envelope.schema === "paperclip.native-model-envelope.v3" ? "bootstrap" as const
+      : envelope.schema === "paperclip.native-continuation.v1" ? "resume" as const : null;
+    const prompt = record(envelope.task).prompt ?? envelope.events;
+    return typeof prompt === "string" ? { branch, prompt } : null;
+  } catch { return null; }
+}
+
+/** A steer ACK only means queued. Use the Runner's FIFO read evidence for
+ * this exact turn, including providers reporting a read before the ACK. */
+async function settleSteers(tx: Store, run: { companyId: string; runId: string }, turnId: string) {
+  const pending = await tx.select().from(delivery).where(and(eq(delivery.companyId, run.companyId),
+    eq(delivery.targetRunId, run.runId), eq(delivery.targetTurnId, turnId), eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered")));
+  if (!pending.length) return;
+  const events = await tx.select({ eventType: heartbeatRunEvents.eventType,
+    itemId: sql<string>`${heartbeatRunEvents.payload}#>>'{prpEvent,itemId}'`,
+    kind: sql<string>`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,kind}'` })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId),
+      sql`${heartbeatRunEvents.sourceEventId} is not null`, sql`${heartbeatRunEvents.payload}#>>'{prpEvent,turnId}' = ${turnId}`,
+      inArray(heartbeatRunEvents.eventType, ["turn.completed", "item.started", "item.completed"]))).orderBy(heartbeatRunEvents.seq);
+  const unread = unreadSteeredMessageIds(events);
+  // A message the provider handed back unread (a Stop or Pause) was not read, whatever the turn's end implies.
+  const returned = await tx.select({ details: sql<unknown>`${heartbeatRunEvents.payload}#>'{prpEvent,payload,details}'` })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId),
+      eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
+      sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,category}' = 'pi_stop_returned_input'`));
+  const handedBack = returned.flatMap(({ details }) => Array.isArray(details) ? details : [])
+    .filter(detail => record(detail).name === "returnedCommentIds").flatMap(detail => String(record(detail).value ?? "").split(","))
+    .map(id => id.trim().toLowerCase());
+  for (const row of pending) {
+    const carrier = row.authorizingReceiptId ?? row.interactionId;
+    if (!unread.includes(carrier) && !handedBack.includes(carrier.toLowerCase()) && events.some(event => event.kind === "steering_acknowledgement" &&
+        event.itemId?.endsWith(`:steer:${carrier}`))) await settle(tx, run, turnId, row.interactionId, row.attemptCount);
+  }
+}
+
+async function queuedSteer(tx: Store, target: Target, interactionId: string, turnId: string) {
+  const rows = await tx.update(delivery).set({ status: "reserved", deliveryMode: "steered", targetRunId: target.runId,
+    targetTurnId: turnId, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), eq(delivery.interactionId, interactionId), eq(delivery.status, "fallback_queued")))
+    .returning({ id: delivery.id });
+  if (rows.length) await settleSteers(tx, target, turnId);
+}
+
+async function accept(tx: Store, event: Evidence) {
+  const prp = record(event.payload?.prpEvent), body = record(prp.payload);
+  const turnId = compactLine(prp.turnId) ?? compactLine(body.providerTurnId);
+  if (!event.sourceEventId || !turnId) return;
+  if (event.eventType === "turn.started" || event.eventType === "turn.accepted") {
+    // A run that an answer's own fallback wake started carries that answer: its accepted turn delivers it.
+    const now = new Date();
+    await tx.update(delivery).set({ status: "delivered", targetRunId: event.runId, targetTurnId: turnId, acknowledgedAt: now, updatedAt: now })
+      .where(and(eq(delivery.companyId, event.companyId), eq(delivery.status, "fallback_queued"), sql`exists (select 1
+        from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${event.companyId}
+        and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text
+        and ${agentWakeupRequests.runId} = ${event.runId})`));
+    const [run] = await tx.select({
+      issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+      input: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'`,
+      openingResponses: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeOpeningHumanResponses'`,
+      preparedPrompt: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,task,prompt}'`,
+      preparedContinuation: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,continuationPrompt}'`,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, event.companyId), eq(heartbeatRuns.id, event.runId)));
+    const opening = await submittedOpening(tx, event, turnId);
+    if (!opening) return;
+    // An unrelated run's accepted opening (fresh bootstrap or resume) may already carry an unheld answer.
+    // Settle it on that accepted evidence so a later Stop does not re-hold it and the next Send does not replay it.
+    const witness = opening.branch ? record(record(run?.openingResponses)[opening.branch]) : {};
+    const witnessIds = Object.keys(witness).filter(isUuidLike);
+    const preparedMatches = opening.branch === "bootstrap"
+      ? (typeof run?.preparedPrompt !== "string" || opening.prompt.includes(run.preparedPrompt))
+      : opening.branch === "resume"
+        ? (typeof run?.preparedContinuation !== "string" || opening.prompt.startsWith(run.preparedContinuation))
+        : false;
+    if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches) {
+      const carried = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
+        .innerJoin(issueThreadInteractions, cardScope).where(and(
+          eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),
+          isNull(delivery.heldAt), inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
+          inArray(delivery.interactionId, witnessIds),
+          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")))
+        .orderBy(delivery.id).for("update", { of: delivery });
+      for (const { row, card } of carried) {
+        if (witness[card.id] !== openingAnswerRevision(card, opening.branch === "bootstrap")) continue;
+        const [settled] = await tx.update(delivery).set({
+          status: "delivered", deliveryMode: "coalesced", targetRunId: event.runId, targetTurnId: turnId,
+          acknowledgedAt: now, attemptCount: nextGeneration, updatedAt: now,
+        }).where(and(eq(delivery.id, row.id), eq(delivery.companyId, event.companyId), isNull(delivery.heldAt),
+          inArray(delivery.status, ["pending", "delivering", "fallback_queued"]))).returning();
+        if (settled) {
+          await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: event.runId, finishedAt: now, updatedAt: now })
+            .where(and(projection(settled), isNull(agentWakeupRequests.runId),
+              inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])));
+        }
+      }
+    }
+    const receipt = record(run?.input);
+    if (receipt.runId !== event.runId || !Array.isArray(receipt.answers)) return;
+    for (const answer of receipt.answers as SealedAnswer[]) {
+      if (answer.text && opening.prompt.includes(answer.text)) await settle(tx, event, turnId, answer.interactionId, answer.generation);
+    }
+  } else if (event.eventType === "runtime_request.resolved") {
+    const request = compactLine(body.requestId) ?? compactLine(record(body.request).requestId);
+    if (!request) return;
+    const [row] = await tx.select({ id: delivery.interactionId, generation: delivery.attemptCount }).from(delivery)
+      .innerJoin(issueThreadInteractions, cardScope).where(and(eq(delivery.companyId, event.companyId), eq(delivery.targetRunId, event.runId),
+        eq(delivery.status, "reserved"), isNull(delivery.heldAt),
+        eq(issueThreadInteractions.idempotencyKey, `paperclip-runner-question:${event.runId}:${request}`)));
+    if (row) await settle(tx, event, turnId, row.id, row.generation);
+  } else await settleSteers(tx, event, turnId);
+}
+
+export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, steer, refuseSteer, resetConversation };
+
 /**
  * Ours: an answer that went to the agent by a wake is read and masked again by the run that wake starts, in its preparation
  * (the task's continuation and the wake payload) or at its runtime selection. When that run refuses it (a question or
@@ -459,7 +1087,8 @@ function carriedByRunCondition(runId: string) {
     sql`not exists (select 1 from ${w} where ${answerWake} and ${w.runId} is not null and ${w.runId} <> ${runId})`));
   return and(or(
     and(eq(d.status, "delivering"), isNull(d.deliveryMode), boundHere),
-    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), target),
+    // A coalesced answer stays owed (fallback_queued) until its run's provider accepts the turn (answerCustody.accept).
+    and(eq(d.status, "fallback_queued"), inArray(d.deliveryMode, ["wake_fallback", "coalesced"]), target),
     and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), target)),
     // Reattachment rebuilds today's continuation but reuses the original native input. A later
     // refusal cannot undo an admitted answer or assert non-delivery after a provider turn began.
@@ -551,7 +1180,7 @@ export function questionResponseDeliveryService(
         .then((rows) => rows[0] ?? null);
       if (
         !current ||
-        ["delivered", "fallback_queued", "failed"].includes(current.status)
+        !["pending", "delivering"].includes(current.status)
       )
         return null;
       if (
@@ -588,7 +1217,7 @@ export function questionResponseDeliveryService(
       .then((rows) => rows[0] ?? null);
     if (
       !row ||
-      !["delivered", "fallback_queued", "failed"].includes(row.status)
+      ["pending", "delivering"].includes(row.status)
     )
       return null;
     return {
@@ -604,7 +1233,7 @@ export function questionResponseDeliveryService(
   async function recordTerminal(input: {
     delivery: DeliveryRow;
     interaction: QuestionInteractionRow;
-    status: "delivered" | "fallback_queued" | "failed";
+    status: "delivered" | "fallback_queued" | "failed" | "reserved";
     mode: "steered" | "coalesced" | "wake_fallback" | null;
     targetRunId: string | null;
     targetTurnId?: string | null;
@@ -630,7 +1259,8 @@ export function questionResponseDeliveryService(
           deliveryMode: input.mode,
           targetRunId: input.targetRunId,
           targetTurnId: input.targetTurnId ?? null,
-          acknowledgedAt: input.status === "failed" ? null : at,
+          acknowledgedAt: input.status === "failed" || input.status === "reserved" ? null : at,
+          answeringUserId: input.interaction.resolvedByUserId,
           lastErrorCode: input.errorCode ?? null,
           ...(input.countError ? { errorCount: sql`${issueQuestionResponseDeliveries.errorCount} + 1` } : {}),
           updatedAt: at,
@@ -638,6 +1268,7 @@ export function questionResponseDeliveryService(
         .where(
           and(
             eq(issueQuestionResponseDeliveries.id, input.delivery.id),
+            eq(issueQuestionResponseDeliveries.companyId, input.delivery.companyId),
             eq(issueQuestionResponseDeliveries.status, "delivering"),
             eq(
               issueQuestionResponseDeliveries.attemptCount,
@@ -647,13 +1278,38 @@ export function questionResponseDeliveryService(
         )
         .returning()
         .then((rows) => rows[0] ?? null);
-      if (!row) return null;
+      if (!row) {
+        if (input.status === "fallback_queued") {
+          const [current] = await tx.select({
+            status: delivery.status, targetRunId: delivery.targetRunId,
+            companyId: delivery.companyId, issueId: delivery.issueId, interactionId: delivery.interactionId,
+          }).from(delivery).where(and(eq(delivery.id, input.delivery.id), eq(delivery.companyId, input.delivery.companyId))).limit(1);
+          if (current?.status === "delivered" && current.targetRunId) {
+            await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: current.targetRunId, finishedAt: at, updatedAt: at })
+              .where(and(projection(current as DeliveryRow), isNull(agentWakeupRequests.runId),
+                inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])));
+          }
+        }
+        return null;
+      }
       // What the card's own turn held on it: carried by the answer's wake, or, with no such wake, given back once.
       if (input.interaction.sourceRunId) {
         await settleHeldOnAnswer(tx as unknown as Db, { companyId: input.interaction.companyId, cardId: input.interaction.id,
           runId: input.interaction.sourceRunId, now: at,
           wakeKey: input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced")
             ? `question-response:${input.interaction.id}` : null });
+      }
+      // A local request.resolve may commit its event before queueCommand
+      // returns. Check the same evidence under the delivery fence on that side
+      // of the race too, without ever treating queue success as acceptance.
+      if (row.status === "reserved" && row.targetRunId && input.interaction.idempotencyKey) {
+        const [resolved] = await tx.select().from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, row.companyId), eq(heartbeatRunEvents.runId, row.targetRunId),
+          eq(heartbeatRunEvents.eventType, "runtime_request.resolved"), sql`${heartbeatRunEvents.sourceEventId} is not null`,
+          sql`'paperclip-runner-question:' || ${row.targetRunId}::text || ':' || coalesce(
+            ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,requestId}', ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,request,requestId}')
+            = ${input.interaction.idempotencyKey}`)).limit(1);
+        if (resolved) await accept(tx, resolved);
       }
       await logActivity(tx as unknown as Db, {
         companyId: input.interaction.companyId,
@@ -664,7 +1320,7 @@ export function questionResponseDeliveryService(
         action:
           input.status === "failed"
             ? "issue.question_response_delivery_failed"
-            : "issue.question_response_delivered",
+            : input.status === "reserved" ? "issue.question_response_reserved" : "issue.question_response_delivered",
         entityType: "issue",
         entityId: input.interaction.issueId,
         details: {
@@ -708,8 +1364,9 @@ export function questionResponseDeliveryService(
     if (updated) {
       const { companyId, issueId, id: interactionId, createdByAgentId: agentId } = input.interaction;
       if (input.ordinaryFallback && updated.status === "fallback_queued" && updated.deliveryMode === "wake_fallback" &&
-          input.interaction.resolvedByUserId && !input.interaction.resolvedByAgentId && agentId && !crossProcessWorkEnabled()) {
-        // Either claimant can commit; the typed head is not eligible until then.
+          input.interaction.resolvedByUserId && !input.interaction.resolvedByAgentId && agentId) {
+        // Either claimant can commit; the typed head is not eligible until then. With cross-process work,
+        // a process that does not own the live run wakes the owner, which steers it.
         void import("../modules/wake-queue/index.js")
           .then(({ reconsiderQueuedCommentSteering }) => reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId }))
           .catch(() => logger.warn({ issueId, interactionId }, "question response steering could not start; answer remains queued"));
@@ -1253,7 +1910,7 @@ export function questionResponseDeliveryService(
           return recordTerminal({
             delivery: claimed,
             interaction,
-            status: "delivered",
+            status: "reserved",
             mode: "steered",
             targetRunId: interaction.sourceRunId,
             adapter,
@@ -1406,15 +2063,17 @@ export function questionResponseDeliveryService(
       const eligibleQueuedSuccessor = externalChatBoundary
         ? null
         : queuedSuccessor;
-      const targetRun =
-        wakeRun ?? durableWake?.run ?? eligibleQueuedSuccessor ?? null;
+      // Only the run the answer's wake is actually bound to receives it. A wake deferred behind another
+      // queued run is owed by its own wake, not delivered to that run.
+      const targetRun = wakeRun ?? durableWake?.run ?? null;
       const coalesced = Boolean(
         eligibleQueuedSuccessor && targetRun?.id === eligibleQueuedSuccessor.id,
       );
       return recordTerminal({
         delivery: claimed,
         interaction,
-        status: coalesced ? "delivered" : "fallback_queued",
+        // Bound to that queued run, but owed until its provider accepts the turn (answerCustody.accept).
+        status: "fallback_queued",
         mode: coalesced ? "coalesced" : "wake_fallback",
         targetRunId: targetRun?.id ?? null,
         adapter: targetRun?.driverKind ?? adapter,
@@ -1438,7 +2097,7 @@ export function questionResponseDeliveryService(
           const eligibleQueuedSuccessor = externalChatBoundary
             ? null
             : queuedSuccessor;
-          const targetRun = durableWake.run ?? eligibleQueuedSuccessor ?? null;
+          const targetRun = durableWake.run ?? null;
           const coalesced = Boolean(
             eligibleQueuedSuccessor &&
             targetRun?.id === eligibleQueuedSuccessor.id,
@@ -1446,7 +2105,8 @@ export function questionResponseDeliveryService(
           return recordTerminal({
             delivery: claimed,
             interaction,
-            status: coalesced ? "delivered" : "fallback_queued",
+            // Bound to that queued run, but owed until its provider accepts the turn (answerCustody.accept).
+            status: "fallback_queued",
             mode: coalesced ? "coalesced" : "wake_fallback",
             targetRunId: targetRun?.id ?? null,
             adapter: targetRun?.driverKind ?? adapter,

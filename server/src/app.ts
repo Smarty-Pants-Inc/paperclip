@@ -254,7 +254,7 @@ import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
-import { applyUiBranding } from "./ui-branding.js";
+import { applyUiBranding, uiThemeMarker } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
   DEFAULT_LOCAL_PLUGIN_DIR,
@@ -595,6 +595,12 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
+  // A page that lists themes gets the list and the instance's choice. A plain page is returned as it is. An unclaimed
+  // standby page gets the list alone, with no settings read; a settings read failure serves the build's own look.
+  const withUiTheme = async (html: string) => {
+    const mark = uiThemeMarker(html);
+    return mark ? mark(isWarmStandby() ? null : await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+  };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
   const canReconcileControllerWork = mayOwnRuns ? () => !isWarmStandby() : () => false;
@@ -1345,8 +1351,8 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (req, res) => {
-        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
+      staticUi.get(["/", "/index.html"], async (req, res) => {
+        const html = applyUiContentSecurityPolicy(res, await withUiTheme(readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl())));
         res
           .type("html")
           .set("Cache-Control", "no-cache")
@@ -1373,12 +1379,12 @@ export async function createApp(
       // with a MIME-type error, and cache that broken response. Return 404
       // instead. The index.html response itself is no-cache so a subsequent
       // deploy's updated asset hashes are picked up on next load.
-      staticUi.get(/.*/, (req, res) => {
+      staticUi.get(/.*/, async (req, res) => {
         if (req.path.startsWith("/assets/")) {
           res.status(404).end();
           return;
         }
-        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
+        const html = applyUiContentSecurityPolicy(res, await withUiTheme(readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl())));
         res
           .status(200)
           .set("Content-Type", "text/html")
@@ -1475,7 +1481,7 @@ export async function createApp(
         return;
       }
       try {
-        const html = applyUiContentSecurityPolicy(res, await renderViteHtml.render(req.originalUrl), {
+        const html = applyUiContentSecurityPolicy(res, await withUiTheme(await renderViteHtml.render(req.originalUrl)), {
           // The dev client's HMR socket listens on its own port.
           devConnectSources: [`ws://*:${hmrPort}`],
         });
@@ -1574,7 +1580,6 @@ export async function createApp(
   chatChannels.registerInteractionContinuationWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerGitHubReviewProjectionWork(db, deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubReviewCheckWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
-  chatChannels.registerGitHubReleaseWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubReviewSweepWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubTerminalResponseWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubAcknowledgementWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());

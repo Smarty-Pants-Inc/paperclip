@@ -474,6 +474,9 @@ export function connectRunnerPrpIngress(input: {
     state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed",
     failureCode?: RunnerIngressFailureCode,
   ) => void;
+  /** An authenticated connection was lost (not closed by us): called once per loss, before any redial, with the lease
+   * cause when the runner's lease lapsed. */
+  onConnectionLost?: (failureCode?: RunnerIngressFailureCode) => void;
   /** Fork: the provider's edge turned a dial away and the next one waits. Carries no address and no provider text. */
   /** Fork: `redialInMs` is null for the refusal that ends the wait. */
   onDialRefused?: (refusal: { httpStatus: number | null; refusals: number; redialInMs: number | null }) => void;
@@ -625,6 +628,7 @@ export function connectRunnerPrpIngress(input: {
           leaseFailureCode = "runner_connection_lease_expired";
           input.onStateChange?.("reconnecting", leaseFailureCode);
         }
+        input.onConnectionLost?.(leaseFailureCode ?? undefined);
       } catch (error) {
         // close() owns intentional shutdown. openEndpoint rejects its pending
         // handshake when the abort signal fires, but that cancellation is not

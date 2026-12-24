@@ -90,6 +90,13 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const res = await request(app(admin(companyId))).post(`/api/companies/${companyId}/members/${row!.id}/archive`).send({});
     expect(res.status, shown(res)).toBe(200);
   };
+  /** A new plain invite from the company's admin, accepted: the way back for a person whose access an admin ended. */
+  const rejoin = async (companyId: string, userId: string) => {
+    const made = await invite(admin(companyId), companyId, {});
+    const res = await accept(userId, made.body.token);
+    expect(res.status, shown(res)).toBe(202);
+    expect(await member(companyId, userId)).toBe("active");
+  };
   const newPerson = async (label: string) => { const id = `${label}-${randomUUID().slice(0, 8)}`; await person(id, `Person ${label}`); return id; };
   /** A failure names the status and the error only: an invite's answer carries its token, which no output may show. */
   const shown = (res: { status: number; body?: { error?: unknown; details?: unknown } }) =>
@@ -426,9 +433,12 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect(await db.select().from(agentMemberships).where(and(eq(agentMemberships.companyId, c), eq(agentMemberships.userId, vic)))).toHaveLength(0);
     expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(0);
     expect((await activity(c, "primary_agent.invite_binding_refused"))[0]!.details).toEqual({ inviteId: made.body.id, code: "person_not_active_member" });
-    const back = await accept(vic, made.body.token, named.id);
-    expect(await member(c, vic)).toBe("active");
-    expect(back.body.primaryAgent.code).toBe("person_not_active_member");
+    // The used link doesn't bring back a person whose access an admin ended. Once they are a member again, it tells the decision.
+    expect((await accept(vic, made.body.token, named.id)).status).toBe(409);
+    expect(await member(c, vic)).toBe("archived");
+    await rejoin(c, vic);
+    const back = await asMember(c, vic, made.body.token, named.id);
+    expect(back.body.primaryAgent.code, shown(back)).toBe("person_not_active_member");
     expect(back.body.primaryAgent.message).toContain("were not an active member");
     expect(await activity(c, "primary_agent.invite_binding_refused")).toHaveLength(1);
   });
@@ -526,12 +536,15 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const first = await accept(fay, made.body.token, forFay.id);
     expect(first.body.primaryAgent, shown(first)).toMatchObject({ bound: false, code: "primary_agent_taken" });
     expect((await asMember(c, fay, made.body.token, forFay.id)).status).toBe(409);
-    // The owner takes another agent, so the reason is gone. Fay leaves, and opens her own used link again.
+    // The owner takes another agent, so the reason is gone. Fay leaves, comes back with a new invite, and opens her used link again.
     const other = await hire(c, "The owner's assistant");
     const freed = await give("owner-o", other.id);
     expect(freed.status, shown(freed)).toBe(200);
     await archive(c, fay);
-    const again = await accept(fay, made.body.token, forFay.id);
+    expect((await accept(fay, made.body.token, forFay.id)).status).toBe(409);
+    expect(await member(c, fay)).toBe("archived");
+    await rejoin(c, fay);
+    const again = await asMember(c, fay, made.body.token, forFay.id);
     expect(again.body.primaryAgent, shown(again)).toMatchObject({ bound: false, code: first.body.primaryAgent.code });
     expect(again.body.primaryAgent.message).toContain("was already another person's primary agent");
     expect(await me(fay, c)).toMatchObject({ primaryAgentId: null });
@@ -553,7 +566,10 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
       const set = await request(app(admin(c))).put(`/api/companies/${c}/primary-agents/owner-o`).send({ primaryAgentId: agentId });
       expect(set.status, shown(set)).toBe(200);
     }
-    const again = await accept(gus, made.body.token, forGus.id);
+    expect((await accept(gus, made.body.token, forGus.id)).status).toBe(409);
+    expect(await member(c, gus)).toBe("archived");
+    await rejoin(c, gus);
+    const again = await asMember(c, gus, made.body.token, forGus.id);
     expect(again.body.primaryAgent, shown(again)).toMatchObject({ bound: false, code: "primary_agent_binding_ended" });
     expect(await me(gus, c)).toMatchObject({ primaryAgentId: null });
     expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
@@ -790,7 +806,8 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect(await me(former, c)).toMatchObject({ primaryAgentId: null });
     await db.update(agentMemberships).set({ state: "left" }).where(eq(agentMemberships.companyId, c));
     await archive(c, who);
-    expect((await accept(who, token, agent.id)).body.primaryAgent).toMatchObject({ bound: true });
+    expect((await accept(who, token, agent.id)).status).toBe(409);
+    expect(await member(c, who)).toBe("archived");
     expect((await db.select().from(agentMemberships).where(eq(agentMemberships.companyId, c)))[0]?.state).toBe("left");
     expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
   });
@@ -929,8 +946,9 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
       const page = await readAs(c, who, token);
       expect(page.body.canFinishPrimaryAgent).not.toBe(true);
       expect(page.body.primaryAgentDecision).toBeUndefined();
-      expect((await asMember(c, who, token, agent.id)).body.primaryAgent).toMatchObject({ bound: true });
-      expect(await member(c, who)).toBe("active");
+      expect((await asMember(c, who, token, agent.id)).status).toBe(409);
+      expect(await member(c, who)).toBe(status);
+      expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(0);
     }
   });
 

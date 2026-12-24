@@ -12,8 +12,9 @@ import { readQueuedInteractionResponse } from "../services/queued-interaction-re
 import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
 
 type Plan = { "Relation Name"?: string; Alias?: string; "Actual Rows": number; "Actual Loops": number; Plans?: Plan[] };
+// PostgreSQL numbers an alias that the query uses twice (e_1). "later" looks for a further answer of the same turn.
 function previewRows(plan: Plan): number {
-  const rows = plan["Relation Name"] === "heartbeat_run_events" && ["e", "c"].includes(plan.Alias ?? "")
+  const rows = plan["Relation Name"] === "heartbeat_run_events" && /^(?:e|c|later)(?:_\d+)?$/.test(plan.Alias ?? "")
     ? plan["Actual Rows"] * plan["Actual Loops"] : 0;
   return rows + (plan.Plans ?? []).reduce((sum, child) => sum + previewRows(child), 0);
 }

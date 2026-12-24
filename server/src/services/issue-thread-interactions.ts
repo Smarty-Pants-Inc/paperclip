@@ -199,6 +199,7 @@ import {
   TERMINAL_HEARTBEAT_RUN_STATUSES,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
@@ -5141,6 +5142,8 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
+      options: { withholdHeldAnswers?: boolean } = {},
       // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
       resultRevisions?: Map<string, string>,
     ) => {
@@ -5172,12 +5175,17 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
+      const withheld = options.withholdHeldAnswers && issue
+        ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map(({ resultSha256, ...row }) => {
-          if (resultSha256) resultRevisions?.set(row.id, resultSha256);
+          // A withheld answer was not read: it gets no receipt.
+          if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
           return hydrateInteractionForIssue(row, issue);
-        });
+        })
+        .map((interaction) => withheld.has(interaction.id) ? { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
+          result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as typeof interaction : interaction);
       return withAcceptanceReadiness(interactions, issue);
     },
 

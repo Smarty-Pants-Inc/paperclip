@@ -106,6 +106,7 @@ export type PromoteDeferredWakeInput = {
   source: string;
   triggerDetail: string | null;
   payload: Record<string, unknown>;
+  answerContinuation?: import("./fresh-issue-run.js").AnswerContinuation;
   responsibleUserId: string;
   sessionBefore: string | null;
   /** Only the transaction's verified chat or run-detail source carries retry lineage. */

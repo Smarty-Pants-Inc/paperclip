@@ -18,9 +18,10 @@ export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
  * Call again under the task lock before adopting IDs into a new run.
  */
 export async function undeliveredLegacyUserCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], authorUserId?: string,
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql());
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds,
+    authorUserId ? and(signedInAuthorSql(), eq(issueComments.authorUserId, authorUserId))! : signedInAuthorSql());
 }
 
 export async function undeliveredPersonCommentIds(

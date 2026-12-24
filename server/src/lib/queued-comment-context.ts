@@ -111,3 +111,11 @@ export function withQueuedCommentIdsInRunContext(
   delete context.paperclipTurnContext;
   return context;
 }
+
+/** Ours: a live run whose rendered wake is cleared gets it rebuilt from its comments when it recovers. The GitHub review
+ * opening cannot be rebuilt (it is read once, when the run is admitted, and its submitted turn holds it), so that one
+ * field stays in the run's record. A run that is prepared without a saved native input drops it and reads its own. */
+export function keepAdmittedReviewOpening(context: Record<string, unknown>, savedContext: unknown): void {
+  const saved = parseObject(parseObject(savedContext).paperclipWake);
+  if (Object.hasOwn(saved, "githubReviewOpening")) context.paperclipWake = { githubReviewOpening: saved.githubReviewOpening };
+}

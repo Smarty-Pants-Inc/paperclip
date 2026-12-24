@@ -27,13 +27,16 @@ import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { runBoundIssueContextSnapshotProjection, runBoundIssueReference } from "./issue-creation-source.js";
-import { reportFinalizedRunDiagnostics, runDiagnosticArchiveColumns, type FinalizedRunDiagnosticsInput } from "./run-platform-diagnostics.js";
+import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 import { releaseRunProtectedText } from "./run-protected-text.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
-type TelemetryRun = FinalizedRunDiagnosticsInput & Pick<HeartbeatRun,
-  "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot" | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "issueId" | "nativeIssueId" | "responsibleUserId" | "nativePhase">>;
+type TelemetryRun = Pick<HeartbeatRun,
+  "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
+  | "errorCode" | "resultJson">
+  & Partial<Pick<HeartbeatRun,
+    "issueId" | "nativeIssueId" | "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode"
+    | "nativePhase">>;
 
 export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
 export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
@@ -525,7 +528,6 @@ export async function emitAgentTaskRunById(
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
         nativePhase: heartbeatRuns.nativePhase,
-        ...runDiagnosticArchiveColumns,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)

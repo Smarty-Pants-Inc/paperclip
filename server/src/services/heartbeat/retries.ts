@@ -11,6 +11,7 @@ import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wa
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
@@ -935,6 +936,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       "normal_model",
     );
     // A successor resolves current assignments; the failed run retains its snapshot.
+    delete retryContextSnapshot.stopHeldAnswerIds;
+    delete retryContextSnapshot.firstTurnQueuedInput;
     delete retryContextSnapshot.skillVersions;
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
@@ -1394,6 +1397,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
+        if (issueId) await answerCustody.inherit(tx, { companyId: run.companyId, issueId, agentId: run.agentId, runId: scheduledRun.id }, run.id);
         await tx
           .update(agentWakeupRequests)
           .set({

@@ -433,7 +433,7 @@ import {
   NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
-import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { claimFirstTurnQueuedInputInTransaction } from "./first-turn-queued-input.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "./native-turn-start-refusal.js";
@@ -2241,6 +2241,8 @@ function runAfterIdleClose(entry: WarmNativeSession): void {
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
+  // A run still attached keeps its entry; its own end releases it.
+  if (!runnerConnectionListeners.get(scope)?.sink) runnerConnectionListeners.delete(scope);
   entry.warmAttachState?.release();
   entry.onReleased();
   releaseIdleSessionToolAuthority(scope);
@@ -12476,6 +12478,46 @@ function loadWarmNativeCheckpoint(
   return resumed;
 }
 
+/**
+ * The typed run event for the runner connection's state: a person never watches an endless 'Working' while the
+ * computer is unreachable. Reconnecting, restored (only after a reconnect) and failed; a box the provider reports
+ * deleted or stopped is 'lost' (runner_sandbox_lost). The chat surface reads eventType native.runner_connection and
+ * payload.state.
+ */
+export type RunnerConnectionEpisode = { authenticated: boolean; degraded: boolean };
+
+/** Per session scope: the runner connection's episode and the run attached now (see onTransportState). An attempt
+ * detaches its sink when it ends; the entry lives only while a kept warm runner of the scope does. */
+type RunnerConnectionListener = { episode: RunnerConnectionEpisode;
+  sink: ((event: AdapterRuntimeEvent) => Promise<void>) | undefined; emitted: Promise<void> };
+const runnerConnectionListeners = new Map<string, RunnerConnectionListener>();
+
+export function nativeRunnerConnectionEvent(state: "authenticated" | "reconnecting" | "failed", failureCode: string | undefined,
+  episode: RunnerConnectionEpisode): AdapterRuntimeEvent | null {
+  if (state === "authenticated") {
+    const restored = episode.degraded;
+    episode.authenticated = true;
+    episode.degraded = false;
+    return restored ? { eventType: "native.runner_connection", stream: "system", level: "info",
+      message: "Reconnected to this conversation's computer.", payload: { state: "restored" } } : null;
+  }
+  // Before the first authenticated connection this is startup, not a lost connection: its own failure path reports it.
+  if (!episode.authenticated) return null;
+  if (state === "reconnecting") {
+    if (episode.degraded) return null;
+    episode.degraded = true;
+    return { eventType: "native.runner_connection", stream: "system", level: "warn",
+      message: "Lost connection to this conversation's computer; reconnecting.",
+      payload: { state: "reconnecting", ...(failureCode ? { code: failureCode } : {}) } };
+  }
+  episode.authenticated = false;
+  episode.degraded = false;
+  const lost = failureCode === "runner_sandbox_lost";
+  return { eventType: "native.runner_connection", stream: "system", level: "error",
+    message: lost ? "The computer running this conversation was lost." : "Could not reconnect to this conversation's computer.",
+    payload: { state: lost ? "lost" : "failed", ...(failureCode ? { code: failureCode } : {}) } };
+}
+
 export function providerSessionReplaceableAfterStateLoss(
   checkpoint: Pick<PersistedNativeSession, "goal">,
   execution: Pick<NativeExecutionInput, "provider">,
@@ -14550,7 +14592,9 @@ async function performNativeCancellation(
           // while no other controller that can still acknowledge holds the run.
           const bootId = currentControllerBootId();
           const [state] = await tx.select({ live: sql<boolean>`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`,
-            otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}` })
+            otherOwner: sql<boolean>`coalesce(${nativeRunFinalizations.controllerBootId} <> ${bootId}, false) and ${nativeCancellationOwnerCondition(bootId)}
+              and not (${nativeRunFinalizations.phase} = 'terminal_failure' and ${nativeRunFinalizations.failureCode} = 'native_retry_cancelled'
+                and ${nativeRunFinalizations.leaseOwner} is null)` })
             .from(nativeRunFinalizations).where(coordinatorWhere).limit(1);
           const claim = active?.claim ?? (retiredRunnerExit
             ? { generation: retiredRunnerExit.generation, leaseOwner: retiredRunnerExit.leaseOwner } : undefined);
@@ -16429,6 +16473,8 @@ async function executePaperclipNativeSessionAttempt(
     `native-warm-session:${input.execution.binding.runId}`,
   );
   let existingWarmSession: NativeSession | undefined;
+  // This attempt's runner-connection entry (see onTransportState); released in the attempt's common finally.
+  let ownRunnerConnection: RunnerConnectionListener | undefined;
   let matchedWarmEntry: WarmNativeSession | undefined;
   let reusingReleasedRunner = false;
   let relaunchReleased: { owner?: ReturnType<typeof createPluginRunnerTaskOwner>; source: DurableRecoveryIdentity;
@@ -17569,8 +17615,28 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
+    // A kept warm runner outlives the run that started it: its connection events go to the run attached NOW, and its
+    // episode (authenticated, degraded) carries across runs of the same session scope.
+    const runnerConnectionScope = nativeSessionScopeKey(input.execution);
+    const keptConnection = existingWarmSession ? runnerConnectionListeners.get(runnerConnectionScope) : undefined;
+    // Only a kept warm runner carries its episode into this run; anything else starts fresh, so an earlier run's
+    // state can never make this run's first startup redial look like a lost connection.
+    const runnerConnection: RunnerConnectionListener = { episode: keptConnection?.episode ?? { authenticated: false, degraded: false },
+      sink: input.onEvent, emitted: keptConnection?.emitted ?? Promise.resolve() };
+    runnerConnectionListeners.set(runnerConnectionScope, runnerConnection);
+    ownRunnerConnection = runnerConnection;
+    const onTransportState = (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => {
+      const current = runnerConnectionListeners.get(runnerConnectionScope);
+      // A retired wire's late callback never reaches an unrelated episode: only the same (kept warm) episode counts.
+      if (!current?.sink || current.episode !== runnerConnection.episode) return;
+      const event = nativeRunnerConnectionEvent(state, failureCode, current.episode);
+      const sink = current.sink;
+      // In order: a 'reconnecting' is written before the 'lost' that may follow it at once.
+      if (event) current.emitted = current.emitted.then(() => sink(event)).catch(() => undefined);
+    };
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      onTransportState,
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
@@ -18183,6 +18249,7 @@ async function executePaperclipNativeSessionAttempt(
         });
         runnerdBackend = await createRunnerdBackend({
           ...input,
+          onTransportState,
           unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
           retainedPiTurn,
           toolCatalogStartup,
@@ -18374,11 +18441,9 @@ async function executePaperclipNativeSessionAttempt(
             // no wake attachments, queued messages or handoff text join it (upstream).
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
             getFirstTurnQueuedInput: async () => {
-              // Stop and dispatch share issue -> run ownership. This reservation
-              // commit, NOT turn.submitted, is the delivery boundary: after it,
-              // Stop interrupts the reserved turn. claimFirstTurnQueuedInput seals
-              // durable input before runtime startTurn; revoking only the fence
-              // afterwards would strand that receipt. No provider I/O under locks.
+              // Stop and dispatch share issue -> run ownership. Seal the exact
+              // first-turn input in the dispatch commit. Only provider acceptance
+              // settles an answer. No provider I/O under locks.
               // Commit settlement before throwing so returned input survives.
               const capPublications: ActivityPublication[] = [];
               const admitted = await input.db.transaction(async tx => {
@@ -18426,17 +18491,19 @@ async function executePaperclipNativeSessionAttempt(
                 if (reserved && run && await savedStallNoticeDenied(tx as unknown as Db, run)) {
                   throw new StallNoticeDeniedError();
                 }
-                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
+                if (!reserved) return null;
+                if (isAntigravitySwarmExecution(input.execution)) return { text: null };
+                try {
+                  return { text: await claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding) };
+                } catch (error) {
+                  if (run && parkedInputOpeningIds(run).length) throw new ParkedOpeningNotSealedError(binding.runId, error);
+                  throw error;
+                }
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               for (const publication of capPublications) publishActivity(publication);
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
-              if (isAntigravitySwarmExecution(input.execution)) return null;
-              return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
-                if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);
-                logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
-                return null;
-              });
+              return admitted.text;
             },
             describeTurnLoss: () => {
               const lost = runnerLoss.evidence();
@@ -20381,6 +20448,15 @@ async function executePaperclipNativeSessionAttempt(
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {
+    // This run's connection events end with it, whether the turn succeeded or threw: detach its own sink, and drop
+    // the entry unless a kept warm runner of the scope remains. A newer run's entry is never touched.
+    {
+      const scope = nativeSessionScopeKey(input.execution);
+      if (ownRunnerConnection && runnerConnectionListeners.get(scope) === ownRunnerConnection) {
+        ownRunnerConnection.sink = undefined;
+        if (!warmNativeSessions.has(scope)) runnerConnectionListeners.delete(scope);
+      }
+    }
     // A kept session never reports null to onSession, so its goal controller
     // stayed registered after the turn and held the session. The broker is used
     // only while a run is active: release it here, with the held observer.
@@ -24074,6 +24150,8 @@ export async function createRunnerdBackend(input: {
   timeController?: ReturnType<typeof createRunPreparationTiming>;
   trace?: NativeRunTrace;
   toolTrace?: NativeToolTrace;
+  /** The runner connection's state for the person (see nativeRunnerConnectionEvent). */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onDiagnosticLease?: (lease: NativeDiagnosticLease) => void;
   stopTaskForReassignment?: (target: { companyId: string; issueId: string; agentId: string; runId: string | null }) => Promise<void>;
@@ -24275,7 +24353,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     return handle;
   };
   const executionDriver = createNativeRunnerExecutionDriver({
-    target, binding: input.execution.binding,
+    target, binding: input.execution.binding, onTransportState: input.onTransportState,
     controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
       input.db, input.controllerPersistence.bootId, input.execution.binding.runId, detachNativeSessionsForRestart) : undefined,
     onRunnerStopRefused: input.controllerPersistence?.onOwnerLost,
@@ -25065,6 +25143,7 @@ async function createRunnerdBackendWithinSessionClaim(
           savePluginRunnerCheckpoint(root, state, state);
         });
       }, onDispatched: input.onTaskDispatched,
+      onTransportState: input.onTransportState,
       mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
       onDialRefused: refusedDialLog(input.onLog),
     };
@@ -28418,6 +28497,7 @@ async function createRunnerdBackendWithinSessionClaim(
           checkpoint: checkpointRemoteRunner,
           trace: input.trace,
           onLog: input.onLog,
+          onTransportState: input.onTransportState,
           resolveAttachmentRegistrationContext: runId =>
             sessionAttachmentRegistrationContexts.get(sessionScopeId, runId),
           mapCaBundle: sourcePath => {

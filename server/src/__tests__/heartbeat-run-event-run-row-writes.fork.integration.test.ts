@@ -3,7 +3,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
-import { publishRunSpanBatches } from "../services/heartbeat/run-span-index.js";
 import { RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../services/run-activity-clock.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -186,46 +185,4 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
         expect(versions).toEqual(stamps);
       } finally { vi.useRealTimers(); }
     });
-
-  describe("span ranges", () => {
-    const handle = { store: "s3_segments" as const, logRef: "run-row-writes/spans", attemptId: "attempt-1" };
-    const spanRun = async (id: string, runtimeMode: "native" | "legacy", updatedAt: Date) => {
-      await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", runtimeMode, startedAt: new Date(),
-        logStore: "s3_segments", logRef: handle.logRef, logSpanIndex: { attemptId: handle.attemptId, ranges: [] } as never, updatedAt });
-      return { id, companyId, agentId };
-    };
-    const updatedAt = async (id: string) => (await db.select({ at: heartbeatRuns.updatedAt }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, id)))[0]!.at.getTime();
-    const batch = (offset: number) => [{ offset, length: 10, count: 2, ts: new Date().toISOString() }];
-
-    it("stamp a legacy run as before: the later of updated_at and the database's now(), and not on a repeated range", async () => {
-      const run = await spanRun(id(7), "legacy", new Date(Date.now() - 1_000));
-      const before = Date.now();
-      await publishRunSpanBatches(db, run, handle, batch(0));
-      const stamped = await updatedAt(run.id);
-      expect(stamped).toBeGreaterThanOrEqual(before - 1_000);
-      expect(stamped).toBeLessThanOrEqual(Date.now());
-      // The same range again publishes nothing and leaves the run row alone.
-      await publishRunSpanBatches(db, run, handle, batch(0));
-      expect(await updatedAt(run.id)).toBe(stamped);
-      // A later updated_at is never moved back.
-      const ahead = Date.now() + 60_000;
-      await db.update(heartbeatRuns).set({ updatedAt: new Date(ahead) }).where(eq(heartbeatRuns.id, run.id));
-      await publishRunSpanBatches(db, run, handle, batch(10));
-      expect(await updatedAt(run.id)).toBe(ahead);
-    });
-
-    it("leave a running native run's updated_at inside the interval, and move it with the database's now() past it", async () => {
-      const recent = Date.now() - 1_000;
-      const run = await spanRun(id(8), "native", new Date(recent));
-      await publishRunSpanBatches(db, run, handle, batch(0));
-      expect(await updatedAt(run.id)).toBe(recent);
-      await db.update(heartbeatRuns).set({ updatedAt: new Date(recent - RUN_ACTIVITY_TOUCH_INTERVAL_MS) }).where(eq(heartbeatRuns.id, run.id));
-      const before = Date.now();
-      await publishRunSpanBatches(db, run, handle, batch(10));
-      const stamped = await updatedAt(run.id);
-      expect(stamped).toBeGreaterThanOrEqual(before - 1_000);
-      expect(stamped).toBeLessThanOrEqual(Date.now());
-    });
-  });
 });

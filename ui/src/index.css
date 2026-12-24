@@ -5355,6 +5355,10 @@ html[data-design-proposal-theme] [data-conversation-typography] :is(
 .conversation-stream-word {
   animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-in-out) both;
 }
+/* A task chat answer fades only the words it marks as new: a word's span mounted again stays in full ink. */
+[data-stream-words="counted"] .conversation-stream-word:not([data-revealed]) {
+  animation: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
@@ -6357,6 +6361,14 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   }
   .coordinator-workspace [data-testid="task-chat-scroller"] ~ button {
     bottom: calc(var(--task-composer-dock-height, 0px) + var(--task-chat-status-space, 0px) + var(--spacing) * 3);
+  }
+  /* A block that already reserves the dock below the scroller lifts the scroller clear of it:
+     the thread then pads only for what still overlaps, which is nothing. */
+  .coordinator-workspace [data-testid="task-chat-thread"]:has([data-reserves-dock]) [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+    padding-bottom: calc(var(--spacing) * 4);
+  }
+  .coordinator-workspace [data-testid="task-chat-thread"]:has([data-reserves-dock]) [data-testid="task-chat-scroller"] ~ button {
+    bottom: calc(var(--spacing) * 3);
   }
 }
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock {

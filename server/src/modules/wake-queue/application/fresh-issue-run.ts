@@ -6,6 +6,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
+import { isPersonStopHeldAnswer, usersWithStopHeldAnswers } from "../../../lib/person-stop-answer-hold.js";
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
@@ -36,12 +37,14 @@ type SaveWakeReceipt =
 
 type DeferredCommentCandidate = {
   id: string;
+  requestedByActorId: string | null;
   reason: string | null;
   idempotencyKey: string | null;
-  payload: unknown;
+  payload: Record<string, unknown> | null;
   requestedByActorType?: string | null;
-  requestedByActorId?: string | null;
 };
+
+export type AnswerContinuation = { userId: string; commentId?: string; retryId?: string };
 
 export type FreshIssueRunStore<Run> = {
   refuseAutomaticSuccessor(issueId: string, runId: string, reconciliationActionId?: string | null): Promise<boolean>;
@@ -56,7 +59,7 @@ export type FreshIssueRunStore<Run> = {
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
   notifyRunMilestones(issueId: string): Promise<void>;
-  insertQueuedRun(seed: QueuedRunSeed): Promise<Run>;
+  insertQueuedRun(seed: QueuedRunSeed, continuation?: AnswerContinuation): Promise<Run>;
   bindReceipts(input: {
     wakeId: string;
     runId: string;
@@ -111,6 +114,20 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
+/** Use the initiating receipt, not the responsible user or a merged run context.
+ * The store checks the author's saved message before adopting their answers. */
+export function answerContinuation(
+  receipt: Pick<WakeReceiptSeed, "requestedByActorType" | "requestedByActorId" | "payload" | "reason">,
+  context: Record<string, unknown>, retryId?: string,
+): AnswerContinuation | undefined {
+  const { requestedByActorId: userId, payload } = receipt;
+  if (receipt.requestedByActorType !== "user" || !userId || isInteractionResolutionWakePayload(payload)) return;
+  if (retryId) return { userId, retryId };
+  if (payload?.manualUserWake === true && !payload.mutation && receipt.reason !== "context_compaction") return { userId };
+  const commentId = readNonEmptyString(context.wakeCommentId);
+  if (commentId && isUuidLike(commentId)) return { userId, commentId };
+}
+
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -154,13 +171,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
+    // A model correction repeats the saved turn, so it reads no newly queued input.
+    const commentScope = !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
+      ? { kind: "all" as const }
+      : exactWakeId ? { kind: "exact" as const, wakeId: exactWakeId } : null;
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
-        ? { kind: "all" }
-        : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
+      receiptScope: commentScope,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
       ...(input.conversationResetCommentId ? { conversationResetCommentId: input.conversationResetCommentId } : {}),
     });
@@ -175,9 +194,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
+    const continuation = answerContinuation(receipt, contextSnapshot, input.boardRetryReceiptId ?? input.failedChatRetryReceiptId);
+    const awaitingAdoption = usersWithStopHeldAnswers(candidates);
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
-    if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId && !isPersonStopHeldAnswer(wake.payload))) return undefined;
     // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
     // (the required receipt), else the requesting person, else the author of the first saved comment.
     const userOf = (wake: DeferredCommentCandidate | undefined) =>
@@ -187,9 +208,13 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         ?? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
         ?? userOf(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) && wake.requestedByActorType === "user"))
       : null);
-    const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
+    // A Stop-held answer is never adopted as a comment: its custody is separate. A message whose author has one waits for that
+    // author's own Send or Continue, which brings the answer too.
+    const bringsNoHeldAnswer = (wake: DeferredCommentCandidate) => !wake.requestedByActorId || !awaitingAdoption.has(wake.requestedByActorId) ||
+      (wake.requestedByActorId === continuation?.userId && !continuation.retryId);
+    const adopted = candidates.filter((wake) => wake.id !== savedId && !isPersonStopHeldAnswer(wake.payload) && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) && bringsNoHeldAnswer(wake) &&
         (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
@@ -273,13 +298,13 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         scheduledRetryReason: "transient_failure",
       } : {}),
       ...(input.heldInputAuthorId ? { resultJson: { quotaInputHeld: true } as const } : {}),
-    });
+    }, continuation);
     await input.recordContinuationDelivery(run.id);
     await store.bindReceipts({
       wakeId: primary.id,
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
-      adopted: adopted.length ? {
+      adopted: adoptedWakeIds.length ? {
         wakeIds: adoptedWakeIds,
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,

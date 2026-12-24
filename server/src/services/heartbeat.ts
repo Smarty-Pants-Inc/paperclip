@@ -7,6 +7,7 @@ import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
+import { hasRecordedUserStopRequest, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -444,6 +445,7 @@ import { conflict, HttpError, notFound } from "../errors.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
+import { activeRunExecutions, liveRunExecutions } from "./live-run-executions.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 import {
@@ -676,9 +678,6 @@ export { WORKSPACE_BUSY_RETRY_REASON };
 
 export { isNonAssigneeWorkspaceBusyRetry };
 
-// Routes and the scheduler construct separate heartbeatService instances, but
-// they must agree on in-process adapter executions when reaping stale runs.
-const activeRunExecutions = new Set<string>();
 // Covers executor entry/exit gaps too, after active execution teardown and
 // before a same-wake queue handoff. Recovery may clean only when all scopes end.
 const activeRunEntryScopes = new Map<string, number>();
@@ -1197,11 +1196,6 @@ export function heartbeatService(
     environmentRuntime,
   });
   const workspaceOperationsSvc = workspaceOperationService(db);
-  const liveRunExecutions = {
-    has(id: string) {
-      return runningProcesses.has(id) || activeRunExecutions.has(id);
-    },
-  };
   const budgetHooks = {
     cancelWorkForScope: cancelBudgetScopeWork,
   };
@@ -2472,6 +2466,21 @@ export function heartbeatService(
     let dispatchGateEntered = false;
     const nativeDispatchMayHaveStarted = () => nativeDispatchStarted || dispatchGateEntered || nativeOwnershipHeld
       || Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner);
+    const stillPreparing = () => !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered;
+    // A person's Stop records its request first and ends the run a moment later. When preparation fails in between,
+    // the failure is not written (yieldToRecordedUserStop) and the Stop is settled here. A failure in its place would
+    // lose the Stop, and recovery would continue the work the person stopped.
+    const settleRecordedUserStop = async () => {
+      // The plain read drops the Stop's record on SQL_ASCII and when the saved result is oversized.
+      const stopped = stillPreparing() ? await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null) : null;
+      if (stopped?.status !== "running" || !hasRecordedUserStopRequest(stopped)) return;
+      const request = recordedStopRequest(stopped);
+      await cancelRunInternal(run.id, request?.reason ?? "Cancelled by a user", { ...request,
+        nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() },
+        resultJson: { ...request?.resultJson, cancelledByActorType: "user", cancelledByUserId: stopped.resultJson?.cancelledByUserId },
+      }).catch(error => logger.warn({ err: error, runId: run.id },
+        "a Stop recorded during a failed preparation is left to its own request and recovery"));
+    };
     const preparationHandedOff = () => shutdownHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted;
     const leaveToNextController = async (error: unknown) => {
       if (!preparationHandedOff()) return false;
@@ -3919,7 +3928,7 @@ export function heartbeatService(
         );
       }
       const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
-        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
         reservation: { id: string; reused: boolean },
       ): Promise<
         { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
@@ -4018,7 +4027,7 @@ export function heartbeatService(
         }
       };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
-        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
       ) => {
         const relinquished = async () => runOptions.nativeLeaseOwner !== undefined && await nativeRecoveryClaimRelinquished({
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
@@ -4031,10 +4040,10 @@ export function heartbeatService(
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false, superseded = false;
         try {
-          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted) => {
+          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted, answers) => {
             entered = true;
             dispatchGateEntered = true;
-            return dispatch(markDispatchStarted);
+            return dispatch(markDispatchStarted, answers);
           }, reservation);
         } catch (error) {
           superseded = error instanceof ConfigurationSupersededFailure;
@@ -4457,7 +4466,7 @@ export function heartbeatService(
         ]);
         if (runStartedEventResult.status === "rejected") throw runStartedEventResult.reason;
         if (runOutputBeginResult.status === "rejected") throw runOutputBeginResult.reason;
-        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch, onSpanEvent } =
+        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
           runOutputBeginResult.value;
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
@@ -4712,7 +4721,6 @@ export function heartbeatService(
             onPersistedNativeLog,
             onAdapterEvent,
             onAdapterEventBatch,
-            onSpanEvent,
             onAdapterMeta,
           },
           services: {
@@ -5075,7 +5083,9 @@ export function heartbeatService(
           nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; },
+          yieldToRecordedUserStop: stillPreparing(),
         });
+        await settleRecordedUserStop();
         // The failed run's workspace could not be proven unchanged: keep it as today.
         if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
       }
@@ -5217,7 +5227,9 @@ export function heartbeatService(
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets,
+              yieldToRecordedUserStop: stillPreparing(),
             });
+            await settleRecordedUserStop();
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
           } else {
             logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),

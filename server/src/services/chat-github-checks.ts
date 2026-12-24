@@ -29,11 +29,6 @@ import {
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
-import {
-  GitHubReleaseHeadOwned,
-  githubReleaseHeadGuard,
-  githubReleasePcrEdges,
-} from "./chat-channels/github/release-ledger.js";
 
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
@@ -122,20 +117,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
-        // A head claimed by another open PR refuses this PR's check writes.
-        const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
-          repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
-        if (!guard.allowed) {
-          await lease.commit(async tx => {
-            await tx.update(chatActions).set({ status: "processed",
-              result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
-              .where(eq(chatActions.id, id));
-          });
-          return;
-        }
-        const releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
-          repositoryId: event.repositoryId, repository: event.repository, pullNumber: event.pullNumber },
-          event.headSha, `check:${id}:${fresh.updatedAt.getTime()}`);
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
@@ -187,6 +168,16 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             path: string,
             options?: Parameters<typeof githubBotRequest>[3],
           ) => github<T>(`${prefix}${path}`, options);
+          // Read the pull last: it can close while we look up the check.
+          // A failed lookup must not prevent settling a stale or closed pull.
+          const checks = fresh.result?.state !== state
+            ? await request<{ check_runs: GitHubReviewCheckRun[] }>(
+                `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
+              ).then(({ check_runs }) => ({ runs: check_runs })).catch((error: unknown) => {
+                if (error instanceof GitHubPublicationLeaseLost) throw error;
+                return { error };
+              })
+            : null;
           const current = await request<GitHubReviewPullHead>(
             `/pulls/${event.pullNumber}`,
           );
@@ -216,11 +207,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
+          if (current.state === "closed" || current.merged) {
+            // Only cancel this check. An unchanged head can still receive an assessment.
+            await lease.commit(async (tx) => {
+              await tx.update(chatActions).set({
+                status: "cancelled",
+                result: { code: "pull_closed" },
+                updatedAt: new Date(),
+              }).where(eq(chatActions.id, id));
+            });
+            return;
+          }
           let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
-          if (fresh.result?.state !== state) {
-            const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
-            );
+          if (checks) {
+            if ("error" in checks) throw checks.error;
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
               repositoryId: event.repositoryId,
@@ -228,7 +228,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               number: event.pullNumber,
               headSha: event.headSha,
               appId: source.endpoint.botExternalId,
-            }, allowBoardMetadata, checks.check_runs);
+            }, allowBoardMetadata, checks.runs);
             let detailsUrl: string | null = nonPrivateDetailsUrl;
             if (allowBoardMetadata) {
               const origin = runtimePublicOrigin();
@@ -245,7 +245,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             const updateCheck =
               check &&
               !(check.status === "completed" && status !== "completed");
-            await releaseEdges.intent(lease.commit);
             const posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
@@ -266,7 +265,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
               },
             );
-            await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
             postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
@@ -329,17 +327,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               .where(eq(chatActions.id, id));
           });
         } catch (error) {
-          // A check write that may have landed leaves its intent unresolved.
-          await releaseEdges.unknown(lease.commit, error).catch(() => {});
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
-          if (error instanceof GitHubReleaseHeadOwned) {
-            await lease.commit(async tx => {
-              await tx.update(chatActions).set({ status: "processed",
-                result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
-                .where(eq(chatActions.id, id));
-            });
-            return;
-          }
           attempts++;
           await lease.commit(async (tx) => {
             await tx

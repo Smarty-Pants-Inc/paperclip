@@ -2383,6 +2383,8 @@ export function renderPaperclipWakePrompt(
     asString(parseObject(parseObject(value).connectionInstructions).text, "").trim(),
     // Server-rendered and labelled untrusted: what MCP Apps widgets in the task reported.
     asString(parseObject(value).mcpAppContext, "").trim(),
+    // Server-rendered, bounded and labelled untrusted: a GitHub review's first reads (the PR, its files, its comments).
+    asString(parseObject(value).githubReviewOpening, "").trim(),
   ]);
 }
 

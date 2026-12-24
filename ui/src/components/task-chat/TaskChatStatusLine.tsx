@@ -8,7 +8,7 @@ import { retryTransientOnly } from "@/lib/query-client";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { formatAnswerDuration } from "./TaskChatAnswerFooter";
-import { taskChatAnswerElapsed } from "./answer-clock";
+import { taskChatAnswerElapsed, taskChatLiveElapsed } from "./answer-clock";
 import { cn } from "@/lib/utils";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import type { TaskChatItem } from "./task-chat-model";
@@ -130,7 +130,9 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
 }) {
   const runId = useTaskChatStatusLine();
   useSecondTick(startedAtMs != null && finishedAtMs == null);
-  const duration = formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null }));
+  // A running clock trails the browser so it never shows more than the saved "Worked for" that replaces it.
+  const duration = formatAnswerDuration(finishedAtMs == null ? taskChatLiveElapsed(startedAtMs)
+    : taskChatAnswerElapsed({ startedAtMs, finishedAtMs }));
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />

@@ -189,6 +189,9 @@ export function issueRunPresenceService(
         queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
         contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
         contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+        // When a person pressed Stop on this live run; another screen draws it as stopped from here.
+        // Present only after a press, so a row without one keeps the shape the single-run reads return.
+        ...(typeof row._result?.personStopRequestedAt === "string" ? { personStopRequestedAt: row._result.personStopRequestedAt } : {}),
       };
     });
     const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);

@@ -32,6 +32,7 @@ import {
 } from "@paperclipai/db";
 
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
+import { answerCustody } from "./question-response-delivery.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
@@ -255,6 +256,7 @@ export async function prepareConversationTurn(
       }).where(and(eq(issueThreadInteractions.companyId, issue.companyId),
         eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.status, "pending"),
         eq(issueThreadInteractions.kind, "ask_user_questions"))).returning({ id: issueThreadInteractions.id });
+      await answerCustody.resetConversation(tx, { companyId: issue.companyId, issueId: issue.id });
       publication = (
         await persistActivity(tx as unknown as Db, {
           companyId: issue.companyId,

@@ -46,8 +46,6 @@ import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js"
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 import { decodeNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
-import { readArchivedRunLogExcerpts } from "./run-log-excerpts.js";
-import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -73,9 +71,6 @@ const RUN_LIVENESS_BACKFILL_BATCH = 20;
 // that missed it (older rows or a failed finalization), so a delay is safe.
 const RUN_LIVENESS_CLEAN_TTL_MS = 10 * 60_000;
 const RUN_LIVENESS_CLEAN_MAX_ENTRIES = 10_000;
-const RUN_LIVENESS_ARCHIVE_MAX_IN_FLIGHT = 4;
-const RUN_LIVENESS_ARCHIVE_BUDGET_MS = 5_000;
-let runLivenessArchiveReads = 0;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const normalizeAgentActorUuid = (actorId: string) => (UUID_PATTERN.test(actorId) ? actorId.toLowerCase() : null);
@@ -195,8 +190,6 @@ export function activityService(db: Db) {
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
       .then((rows) => rows[0] ?? null);
 
-    let incomplete = false;
-    let archiveDeadline: AbortSignal | undefined;
     const eventStatsByRunId = await queryActivityLivenessEventStatsForRuns(
       db,
       companyId,
@@ -204,26 +197,6 @@ export function activityService(db: Db) {
     );
 
     for (const run of runs) {
-      let excerpts: Awaited<ReturnType<typeof readArchivedRunLogExcerpts>> = null;
-      if (run.status === "succeeded" && run.stdoutExcerpt === null && run.stderrExcerpt === null &&
-        run.logExcerptRef != null && run.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null) {
-        if (!archiveDeadline?.aborted && runLivenessArchiveReads < RUN_LIVENESS_ARCHIVE_MAX_IN_FLIGHT) {
-          runLivenessArchiveReads++;
-          try {
-            archiveDeadline ??= AbortSignal.timeout(RUN_LIVENESS_ARCHIVE_BUDGET_MS);
-            excerpts = await readArchivedRunLogExcerpts(run, { signal: archiveDeadline });
-          } catch (err) {
-            logger.warn({ err, companyId, runId: run.id }, "archived excerpts unavailable for run liveness backfill");
-          } finally {
-            runLivenessArchiveReads--;
-          }
-        }
-        if (!excerpts) {
-          incomplete = true;
-          continue;
-        }
-      }
-
       const context = asRecord(run.contextSnapshot);
       const continuationAttempt =
         readNumber(context?.continuationAttempt) ??
@@ -299,8 +272,8 @@ export function activityService(db: Db) {
         runStatus: run.status,
         issue,
         resultJson: asRecord(run.resultJson),
-        stdoutExcerpt: excerpts?.stdoutExcerpt ?? run.stdoutExcerpt,
-        stderrExcerpt: excerpts?.stderrExcerpt ?? run.stderrExcerpt,
+        stdoutExcerpt: run.stdoutExcerpt,
+        stderrExcerpt: run.stderrExcerpt,
         error: run.error,
         errorCode: run.errorCode,
         continuationAttempt,
@@ -311,7 +284,7 @@ export function activityService(db: Db) {
           workProductsCreated: countValue(workProductStats?.count),
           workspaceOperationsCreated: countValue(workspaceOperationStats?.count),
           activityEventsCreated: countValue(activityStats?.count),
-          toolOrActionEventsCreated: countValue(eventStats?.count) + countValue(run.spanCount),
+          toolOrActionEventsCreated: countValue(eventStats?.count),
           latestEvidenceAt: latestDate(
             commentStats?.latestAt,
             documentStats?.latestAt,
@@ -319,12 +292,11 @@ export function activityService(db: Db) {
             workspaceOperationStats?.latestAt,
             activityStats?.latestAt,
             eventStats?.latestAt,
-            run.latestSpanAt,
           ),
         },
       });
 
-      const update = db
+      await db
         .update(heartbeatRuns)
         .set({
           livenessState: classification.livenessState,
@@ -338,20 +310,9 @@ export function activityService(db: Db) {
           eq(heartbeatRuns.id, run.id),
           eq(heartbeatRuns.companyId, companyId),
           isNull(heartbeatRuns.livenessState),
-          excerpts ? and(
-            eq(heartbeatRuns.status, run.status),
-            sql`${heartbeatRuns.logExcerptRef} = ${JSON.stringify(run.logExcerptRef)}::jsonb`,
-            sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
-          ) : undefined,
         ));
-      if (excerpts) {
-        const updated = await update.returning({ id: heartbeatRuns.id });
-        if (!updated.length) incomplete = true;
-      } else {
-        await update;
-      }
     }
-    return incomplete ? null : runs.length;
+    return runs.length;
   }
 
   function scheduleRunLivenessBackfill(companyId: string, issueId: string) {
@@ -367,7 +328,7 @@ export function activityService(db: Db) {
       .then((found) => {
         // A partial batch means this pass classified every remaining candidate.
         // Skip this issue for a while, so page reads do not repeat the lookup.
-        if (found !== null && found < RUN_LIVENESS_BACKFILL_BATCH) rememberLivenessClean(key);
+        if (found < RUN_LIVENESS_BACKFILL_BATCH) rememberLivenessClean(key);
       })
       .catch((err: unknown) => {
         logger.warn({ err, companyId, issueId }, "run liveness backfill failed");

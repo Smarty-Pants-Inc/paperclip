@@ -681,6 +681,14 @@ type ExecuteGatewayToolInput = (
   approvedActionRequestId?: string | null;
   idempotencyKey?: string | null;
   callerHeaders?: Record<string, string | string[] | undefined>;
+  /**
+   * Set only by server code reading on a run's behalf (a GitHub review's opening reads), never from a request. A call
+   * that is not allowed outright, or that a rate-limit rule covers, is refused and recorded as refused: it never opens
+   * an approval request and never spends the run's rate-limited allowance. `mask`
+   * masks the provider's result before validation, so whole registered values are masked before redaction can change
+   * them, and the stored summary and audit carry the mask. The durable-safe result (no live transfer grants) is returned.
+   */
+  serverRead?: { mask: <T>(value: T) => T };
 };
 
 interface ExecuteTestCallInput {
@@ -6011,8 +6019,12 @@ export function createToolGatewayService(
         responsibleUserId: grant.subjectUserId, issueId: session.issueId, heartbeatRunId: session.runId,
       })).value;
     } catch (error) {
-      if (error instanceof HttpError) throw new ToolGatewayHttpError(error.status, error.message,
-        String(asRecord(error.details)?.code ?? "mcp_remote_missing_secret"), asRecord(error.details) ?? {});
+      if (error instanceof HttpError) {
+        // A config path carries the name the operator gave the credential, so it is not passed on.
+        const { credential: _credential, configPath: _configPath, ...details } = asRecord(error.details) ?? {};
+        throw new ToolGatewayHttpError(error.status, error.message,
+          String(details.code ?? "mcp_remote_missing_secret"), details);
+      }
       throw error;
     }
   }
@@ -6515,7 +6527,19 @@ export function createToolGatewayService(
     for (const ref of connection.credentialRefs ?? []) {
       if (ref.placement !== "header") continue;
       const grantRef = grantRefForCredential(grant, ref);
-      if (!grantRef) continue;
+      if (!grantRef) {
+        await markRemoteConnectionHealth(
+          connection,
+          "missing_secret",
+          "A configured credential secret could not be resolved.",
+        );
+        throw new ToolGatewayHttpError(
+          422,
+          "A configured credential secret could not be resolved.",
+          "mcp_remote_missing_secret",
+          { connectionId: connection.id },
+        );
+      }
       try {
         const value = await resolveGrantSecretValue(
           session,
@@ -6535,7 +6559,7 @@ export function createToolGatewayService(
           422,
           "A configured credential secret could not be resolved.",
           "mcp_remote_missing_secret",
-          { connectionId: connection.id, credential: ref.name },
+          { connectionId: connection.id },
         );
       }
     }
@@ -6637,7 +6661,7 @@ export function createToolGatewayService(
         422,
         "A configured credential secret could not be resolved.",
         "mcp_remote_missing_secret",
-        { connectionId: connection.id, credential: input.configPath },
+        { connectionId: connection.id },
       );
     }
     return {
@@ -7620,7 +7644,7 @@ export function createToolGatewayService(
           422,
           "A configured local stdio credential could not be resolved.",
           "local_stdio_missing_secret",
-          { connectionId: connection.id, credential: grantRef.configPath },
+          { connectionId: connection.id },
         );
       }
     }
@@ -14629,6 +14653,22 @@ export function createToolGatewayService(
       return tools;
     },
 
+    /**
+     * Whether this session may make one server read of a tool with these arguments now, as the read's admission would
+     * decide it: the same lookup and the same policy decision (a rate-limited tool is refused), with no invocation
+     * recorded, no rate limit used and no approval requested. A caller
+     * that reads on the run's behalf (a GitHub review's opening) calls the tool only when it is allowed outright, so it
+     * never opens an approval card; the call itself then runs the full path (policy again, audit, result validation).
+     */
+    async decideToolForSession(sessionToken: string, toolName: string, parameters: unknown) {
+      const session = await getActiveSession(sessionToken);
+      const tool = await findToolForSession(session, toolName);
+      // The exact arguments the call will carry, so an argument-specific rule decides here as it will at admission.
+      // Decided as a server read: a matching rate-limit rule refuses it, so it never spends the reviewer's allowance.
+      const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }), { serverRead: true });
+      return { tool: tool.name, allowed: decision.allowed === true, decision: decision.decision, reasonCode: decision.reasonCode };
+    },
+
     async listPluginToolsForAgent(input: {
       companyId: string;
       agentId: string;
@@ -16526,6 +16566,7 @@ export function createToolGatewayService(
         let accessDecision = await policyService.decide(decisionInput, {
           sharedRateDecision: savedRead ?? undefined,
           captureContext: decided.captureContext,
+          ...(input.serverRead ? { serverRead: true } : {}),
         });
         if (readHash) {
           accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runReadRequestHash: readHash };
@@ -16552,6 +16593,11 @@ export function createToolGatewayService(
             reasonCode: "github_repo_outside_app_installations",
             explanation: unreachableGitHubTarget.message,
           };
+        }
+        if (input.serverRead && accessDecision.decision === "require_approval") {
+          // A server read on the run's behalf never asks anyone: it is refused, recorded as refused, with no request.
+          accessDecision = { ...accessDecision, allowed: false, decision: "deny",
+            explanation: "A read Paperclip makes on the run's behalf runs only when it is allowed outright; it never requests approval." };
         }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
         const recorded = savedRead ? { invocation: savedRead, replayed: true, actionRequest: null } : await recordToolInvocation(
@@ -16844,7 +16890,7 @@ export function createToolGatewayService(
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
           keepNoText: keepsNoResultText(tool),
-          value: result,
+          value: input.serverRead ? input.serverRead.mask(result) : result,
           direction: "result",
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
@@ -16970,7 +17016,7 @@ export function createToolGatewayService(
           status: "completed" as const,
           tool: virtualToolName ?? tool.name,
           targetTool: virtualToolName ? tool.name : undefined,
-          result: resultValidation.value,
+          result: input.serverRead ? resultValidation.auditValue : resultValidation.value,
         };
       } catch (err) {
         let normalizedError =

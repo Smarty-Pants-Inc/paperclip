@@ -45,6 +45,8 @@ export interface InstanceGeneralSettings {
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
+  /** A theme the served page offers; null is the build's own look. */
+  uiTheme: string | null;
 }
 
 export interface InstanceExperimentalSettings {

@@ -237,7 +237,7 @@ export interface HeartbeatRuntimeExecutionInput {
   control: {
     executionControl: ReturnType<typeof createAdapterExecutionControl>;
     executionPhaseContext: Parameters<typeof withAdapterExecutionPhase>[0];
-    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
+    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
     /** Guarded admission for a replacement Runner that a reattach claim launches after the gate. */
@@ -248,7 +248,6 @@ export interface HeartbeatRuntimeExecutionInput {
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
-    onSpanEvent?: NativeSessionInput["onSpanEvent"];
     onAdapterEventBatch?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
     onAdapterMeta: AdapterExecutionContext["onMeta"];
     identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
@@ -333,19 +332,19 @@ function readClippedChatWakeComment(
 export async function dispatchWithAdmissionTiming<T>(
   runId: string,
   admit: (
-    providerDispatch: (markDispatchStarted: () => void) => Promise<T>,
+    providerDispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
   ) => Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }>,
-  dispatch: (markDispatchStarted: () => void) => Promise<T>,
+  dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
 ): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> {
   const admissionStartedAtMs = Date.now();
-  const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
+  const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted, answers) => {
     recordPreDispatchPhase(runId, {
       name: "execution.dispatch_admission",
       startedAtMs: admissionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: "ok",
     });
-    return dispatch(markDispatchStarted);
+    return dispatch(markDispatchStarted, answers);
   });
   return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
 }
@@ -961,7 +960,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
               onEvent: onAdapterEvent,
-              onSpanEvent: input.output.onSpanEvent,
               onEventBatch: onAdapterEventBatch,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
@@ -1135,8 +1133,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const guardedDispatch =
         await dispatchWithTiming(
-          (markDispatchStarted) => {
+          (markDispatchStarted, answers) => {
             input.effects.onLegacyAdapterEntered();
+            // Both the fresh and compact legacy templates select assignment
+            // markdown. Keep the dispatch-only supplement out of retry context.
+            const full = adapterContext.paperclipTaskMarkdownAssignment ?? adapterContext.paperclipTaskMarkdown ?? "";
+            const compact = adapterContext.paperclipTaskMarkdownAssignmentCompact ?? adapterContext.paperclipTaskMarkdownCompact ?? full;
             return withRemoteCommandAdapter(agent.adapterType, () => withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
               agentIdentity,
@@ -1145,7 +1147,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               config: runtimeConfig,
-              context: adapterContext,
+              context: answers ? { ...adapterContext,
+                paperclipTaskMarkdownAssignment: `${full}\n\n${answers}`,
+                paperclipTaskMarkdownAssignmentCompact: `${compact}\n\n${answers}`,
+              } : adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:
                 adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,

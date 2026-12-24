@@ -103,6 +103,7 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -150,6 +151,8 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
+import { answerCustody } from "./question-response-delivery.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -4528,7 +4531,10 @@ export type PreloadedBlockerAttentionFacts = {
     companyId: string;
     issueId: string;
     status: string;
+    kind: string;
     continuationPolicy?: string;
+    /** The Inbox's own test (`activeIssueInteractionCondition`). */
+    active: boolean;
   }[];
   pendingOrRevisionApprovals?: readonly {
     companyId: string;
@@ -5866,6 +5872,7 @@ async function readIssueBlockerAttentionBatch(
               (row) =>
                 row.companyId === companyId &&
                 row.status === "pending" &&
+                (row.kind !== "ask_user_questions" || row.active) &&
                 explicitWaitCandidateIdSet.has(row.issueId),
             )
             .map((row) => ({
@@ -5891,6 +5898,11 @@ async function readIssueBlockerAttentionBatch(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
                     inArray(issueThreadInteractions.issueId, chunk),
+                    // A reply or dismissal can retire a question from the Inbox while its row stays pending.
+                    or(
+                      ne(issueThreadInteractions.kind, "ask_user_questions"),
+                      activeIssueInteractionCondition(),
+                    ),
                   ),
                 )),
             );
@@ -14347,6 +14359,8 @@ export function issueService(db: Db) {
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
         if (assigneeChanged) {
+          await answerCustody.reproject(tx, { companyId: receiptExisting.companyId, issueId: id },
+            patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId);
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
             const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
@@ -14367,7 +14381,7 @@ export function issueService(db: Db) {
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
           await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
             .where(and(eq(agentWakeupRequests.companyId, receiptExisting.companyId),
-              eq(agentWakeupRequests.requestedByActorType, "user"),
+              eq(agentWakeupRequests.requestedByActorType, "user"), notStopHeldAnswer,
               sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
@@ -15862,13 +15876,28 @@ export function issueService(db: Db) {
         }
 
         if (matchingKeyVal) {
+          // Create never renames or recolors a label that tasks may already
+          // carry; PATCH /labels/:id does that. Replaying the same create
+          // returns the existing row unchanged.
+          const sameLabel =
+            matchingKeyVal.name === name &&
+            matchingKeyVal.color.toLowerCase() === data.color.toLowerCase();
+          if (!sameLabel) {
+            throw conflict(
+              `Label "${matchingKeyVal.name}" already exists for this key and value; use PATCH /api/labels/${matchingKeyVal.id} to rename or recolor it`,
+            );
+          }
+          if (
+            matchingKeyVal.labelKey === labelKey &&
+            matchingKeyVal.labelValue === labelValue
+          ) {
+            return matchingKeyVal;
+          }
           const [updated] = await tx
             .update(labels)
             .set({
-              name,
               labelKey,
               labelValue,
-              color: data.color,
               updatedAt: new Date(),
             })
             .where(eq(labels.id, matchingKeyVal.id))

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   budgetPolicies,
@@ -95,6 +95,8 @@ export function loadProjectTaskCounts(
   db: Db,
   companyId: string,
   projectIds?: string[],
+  /** The reader's task-read predicate (`issueReadSqlCondition`): the count then holds only tasks that reader may read. */
+  readCondition?: SQL<boolean>,
 ): Promise<ProjectTaskCountRow[]> {
   return db
     .select({
@@ -107,6 +109,7 @@ export function loadProjectTaskCounts(
         eq(issues.companyId, companyId),
         projectIds ? inArray(issues.projectId, projectIds) : isNotNull(issues.projectId),
         isNull(issues.conversationAgentId),
+        readCondition,
       ),
     )
     .groupBy(issues.projectId);
@@ -195,6 +198,7 @@ export function loadProjectBudgetRows(
 export async function loadArchivedProjectListData(
   db: Db,
   companyId: string,
+  readCondition?: SQL<boolean>,
 ): Promise<ArchivedProjectListData | null> {
   const limit = createConcurrencyLimiter(MAX_CONCURRENT_ARCHIVED_LIST_READS);
   let aborted = false;
@@ -229,7 +233,7 @@ export async function loadArchivedProjectListData(
       { workspaceRows: [], runtimeServicesByWorkspaceId: new Map() },
       () => loadProjectWorkspaceBundle(db, companyId),
     ),
-    run<ProjectTaskCountRow[]>([], () => loadProjectTaskCounts(db, companyId)),
+    run<ProjectTaskCountRow[]>([], () => loadProjectTaskCounts(db, companyId, undefined, readCondition)),
     run<Awaited<ReturnType<typeof listProjectWorkspaceProviders>>>([], () =>
       listProjectWorkspaceProviders(db, companyId),
     ),

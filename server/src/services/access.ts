@@ -917,7 +917,12 @@ export function accessService(db: Db) {
   ) {
     const target = new Set(companyIds);
 
-    await memberAccessTransaction(async (tx) => {
+    const result = await memberAccessTransaction(async (tx) => {
+      const changes: {
+        archived: MembershipRow[];
+        reactivated: MembershipRow[];
+        inserted: MembershipRow[];
+      } = { archived: [], reactivated: [], inserted: [] };
       // Serialize every company-access removal/reactivation with personal OAuth
       // completion, which locks the same membership row before writing secrets.
       const existing = await tx
@@ -966,10 +971,12 @@ export function accessService(db: Db) {
         for (const membership of toArchive) {
           await sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now);
         }
-        await tx
+        const archivedRows = await tx
           .update(companyMemberships)
           .set({ status: "archived", updatedAt: now })
-          .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)));
+          .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)))
+          .returning();
+        changes.archived.push(...archivedRows);
         for (const membership of toArchive) {
           await endPrimaryAgentLinksFor(tx as unknown as Db, membership.companyId, userId, "membership_ended");
         }
@@ -992,14 +999,16 @@ export function accessService(db: Db) {
               await notifyChatCompanyAuthorityChange(tx, { companyId });
               await notifyMuseContactVerification(tx,{companyId,operatorId:userId});
             }
-            await tx
+            const [reactivatedRow] = await tx
               .update(companyMemberships)
               .set({
                 status: "active",
                 membershipRole: existingMembership.membershipRole ?? "operator",
                 updatedAt: new Date(),
               })
-              .where(eq(companyMemberships.id, existingMembership.id));
+              .where(eq(companyMemberships.id, existingMembership.id))
+              .returning();
+            if (reactivatedRow) changes.reactivated.push(reactivatedRow);
             // Restored access advances the person's link history, as every membership change does; an end stays.
             await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
           }
@@ -1007,19 +1016,21 @@ export function accessService(db: Db) {
         }
         await notifyChatCompanyAuthorityChange(tx, { companyId });
         await notifyMuseContactVerification(tx,{companyId,operatorId:userId});
-        await tx.insert(companyMemberships).values({
+        const [insertedRow] = await tx.insert(companyMemberships).values({
           companyId,
           principalType: "user",
           principalId: userId,
           status: "active",
           membershipRole: "operator",
-        });
+        }).returning();
+        if (insertedRow) changes.inserted.push(insertedRow);
       }
+
+      return changes;
     });
     invalidateMembershipReadCache(db, { userId });
     invalidatePermissionGrantReadCache(db, { userId });
-
-    return listUserCompanyAccess(userId);
+    return result;
   }
 
   async function ensureMembership(

@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { storedAgentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { isModelPolicyConfigured } from "./model-policy.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -66,11 +66,13 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  effectiveLabelCatalogKey,
   envConfigSchema,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   normalizeAgentUrlKey,
+  normalizeLabelNameToKvKey,
   PERMISSION_KEYS,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
@@ -81,7 +83,7 @@ import {
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
-import { forbidden, notFound, unprocessable } from "../errors.js";
+import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
@@ -3074,7 +3076,7 @@ function readAgentSkillRefs(frontmatter: Record<string, unknown>) {
 
 /** Uploaded avatars belong to one company/agent; portable packages retain the preset fallback. */
 function portableAgentAppearance(value: unknown, warnings: string[], slug: string) {
-  const appearance = agentAppearanceSchema.parse(value);
+  const appearance = storedAgentAppearanceSchema.parse(value);
   if (appearance.customAvatarAssetId) {
     delete appearance.customAvatarAssetId;
     warnings.push(`Agent ${slug} uploaded avatar was omitted because image assets are instance-local. Upload it again after import.`);
@@ -6198,23 +6200,39 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         if (referencedLabelNames.size > 0 || hasLegacyLabelIds) {
           const targetLabels = await issues.listLabels(targetCompany.id);
           const targetLabelByName = new Map(targetLabels.map((label) => [label.name, label]));
+          // A name that differs only in form ("Needs Review", "needs-review") is the same tag.
+          const targetTagByKey = new Map(targetLabels.filter((label) => !label.labelValue).map((label) => [effectiveLabelCatalogKey(label), label]));
           for (const label of targetLabels) existingTargetLabelIds.add(label.id);
           const keptColorNames: string[] = [];
           for (const name of Array.from(referencedLabelNames).sort((left, right) => left.localeCompare(right))) {
-            const existing = targetLabelByName.get(name);
-            if (existing) {
-              labelIdByName.set(name, existing.id);
-              const exportedColor = labelColorByName.get(name);
-              if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
-                keptColorNames.push(name);
+            let existing = targetLabelByName.get(name) ?? targetTagByKey.get(normalizeLabelNameToKvKey(name));
+            if (!existing) {
+              try {
+                const created = await issues.createLabel(targetCompany.id, {
+                  name,
+                  color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
+                });
+                labelIdByName.set(name, created.id);
+                // A later bundle name in another form of the same tag reuses this label.
+                if (!created.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(created), created);
+                continue;
+              } catch (error) {
+                // Another request created this tag after the list above: reuse it as it is.
+                // Only a plain tag can stand in: a task's join to a key/value label is not shown
+                // as a tag, so reusing one would drop the tag while the import succeeds.
+                if (!(error instanceof HttpError) || error.status !== 409) throw error;
+                const current = await issues.listLabels(targetCompany.id);
+                existing = current.find((label) => !label.labelValue && label.name === name)
+                  ?? current.find((label) => !label.labelValue && effectiveLabelCatalogKey(label) === normalizeLabelNameToKvKey(name));
+                if (!existing) throw error;
+                targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
               }
-              continue;
             }
-            const created = await issues.createLabel(targetCompany.id, {
-              name,
-              color: labelColorByName.get(name) ?? DEFAULT_IMPORTED_LABEL_COLOR,
-            });
-            labelIdByName.set(name, created.id);
+            labelIdByName.set(name, existing.id);
+            const exportedColor = labelColorByName.get(name);
+            if (exportedColor && exportedColor.toLowerCase() !== existing.color.toLowerCase()) {
+              keptColorNames.push(name);
+            }
           }
           if (keptColorNames.length > 0) {
             warnings.push(`Existing label color${keptColorNames.length === 1 ? " was" : "s were"} kept for ${keptColorNames.join(", ")}; the imported bundle used different colors.`);

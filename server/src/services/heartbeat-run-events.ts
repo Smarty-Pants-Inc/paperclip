@@ -1,4 +1,5 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
+import { logger } from "../middleware/logger.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -166,13 +167,68 @@ function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatR
   return owner ? { ...input, owner } : input;
 }
 
+function carriesAnswerEvidence(input: AppendHeartbeatRunEventInput) {
+  if (!input.nativeSource) return false;
+  const event = input.payload?.prpEvent as { payload?: { kind?: string } } | undefined;
+  return ["turn.started", "turn.accepted", "turn.completed", "runtime_request.resolved"].includes(input.eventType) ||
+    (input.eventType === "item.started" && event?.payload?.kind === "userMessage") ||
+    (input.eventType === "item.completed" && event?.payload?.kind === "steering_acknowledgement");
+}
+
+// Commit the run-bound seal's consumption with the authenticated event. A
+// process crash cannot leave an accepted prompt looking safe to retry. The settlement runs in its own
+// savepoint: if it fails, the provider's event is still stored (it is the trace) and the answer stays
+// reserved, so the run's end hands it back as held instead of the event being lost.
+async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEventInput[],
+  append: (target: Db) => Promise<AppendHeartbeatRunEventResult[]>) {
+  if (!inputs.some(carriesAnswerEvidence)) return append(db);
+  return db.transaction(async tx => {
+    const receipts = await append(tx as unknown as Db);
+    for (const [index, receipt] of receipts.entries()) {
+      // Loaded on use: the custody owner's module graph imports this module back (through the native runtime),
+      // and a load-time import here leaves its constants uninitialized for whichever side loads first.
+      if (!carriesAnswerEvidence(inputs[index]!)) continue;
+      const { answerCustody } = await import("./question-response-delivery.js");
+      try {
+        await tx.transaction(settlement => answerCustody.accept(settlement as unknown as Db, receipt.row));
+      } catch (error) {
+        // A deadlock, a serialization failure or a lost connection is for the append's own retry (or the
+        // caller's), which redoes the event and its settlement together. Only a local failure is kept apart.
+        if (mustReachAppendRetry(error)) throw error;
+        logger.warn({ err: error, runId: receipt.row.runId, eventType: receipt.row.eventType },
+          "an answer's settlement failed; the provider event is kept and the answer stays reserved");
+      }
+    }
+    return receipts;
+  });
+}
+
 export async function appendHeartbeatRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
   input = withAttemptOwner(input);
   return trackRunIntake(input.runId, "write", input.eventType,
-    () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
+    () => retryRunEventAppend(db, async () => (await withAnswerEvidence(db, [input], async target => [await appendRunEvent(target, input)]))[0]!));
+}
+
+const LOST_CONNECTION_CODES = new Set(["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+  "ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT"]);
+
+/** A retryable lock or serialization failure, a lock that could not be taken or a cancelled query (55P03, 57014),
+ * a lost connection, or a transaction the server ended (class 08, 57P). */
+function mustReachAppendRetry(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && (code === "40P01" || code === "40001" || code === "55P03" || code === "57014" ||
+        code.startsWith("08") || code.startsWith("57P") ||
+        LOST_CONNECTION_CODES.has(code))) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function isRetryableRunEventError(error: unknown): boolean {
@@ -265,7 +321,7 @@ export async function appendHeartbeatRunEventBatch(
   const first = inputs[0];
   if (!first) return [];
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
-    () => retryRunEventAppend(db, () => appendRunEventBatch(db, inputs, assertWritable)));
+    () => retryRunEventAppend(db, () => withAnswerEvidence(db, inputs, target => appendRunEventBatch(target, inputs, assertWritable))));
 }
 
 async function appendRunEventBatch(

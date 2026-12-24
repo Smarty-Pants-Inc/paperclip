@@ -840,10 +840,10 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const envelope = record(event.payload?.prpEvent);
       const payload = record(envelope?.payload);
       if (!envelope || envelope.eventType !== event.eventType
-        || !/^(item|turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType)
+        || !(/^(item|turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType) || event.eventType === "item.delta")
         || !Array.isArray(payload?.outputTails)) return [event];
-      // Redaction can hold a possible key prefix until the item/turn ends.
-      // Project its settled tail as display-only deltas before the terminal.
+      // Redaction can hold a possible key prefix until the item/turn ends, or until the item's next provider message
+      // starts. Project its settled tail as display-only deltas before the event that settles it.
       const tails = payload.outputTails.flatMap((value, index): HeartbeatRunEvent[] => {
         const tail = record(value);
         const tailPayload = record(tail?.payload);
@@ -1009,6 +1009,13 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let lastAssistantDeltaIndex = -1;
   let lastAssistantDeltaItemId: string | null = null;
   let lastAssistantDeltaMessageId: string | null = null;
+  // The last entry of each streamed provider message (item and message id), so a settled tail joins its own message.
+  const lastMessageEntryIndex = new Map<string, number>();
+  // A streamed provider message whose text so far was all held (its deltas are empty): where its first entry would have
+  // gone, so its settled tail is placed there, before what followed it.
+  const heldMessageAnchors = new Map<string, { index: number; ts: TranscriptEntry["ts"]; eventSeq: number; contentVersion: TranscriptEntry["contentVersion"];
+    /** The message began right after another message of its item: its text starts a new paragraph. */
+    separate: boolean }>();
   for (const event of orderedEvents) {
     const envelope = record(event.payload?.prpEvent);
     if (
@@ -1178,13 +1185,44 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       const summary = assistant && channel === "final" ? structuredResultSummary(raw) : null;
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : summary ?? raw;
-      if (!value && (itemKind !== "reasoning" || event.eventType !== "item.started")) continue;
-      if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
-      const delta = inline || (!completion && event.eventType === "item.delta");
       // One streamed item can carry several provider messages. Until its
       // completion supplies the canonical text, each starts its own paragraph.
       const streamedMessage = assistant && event.eventType === "item.delta" && !completion;
       const messageId = streamedMessage ? providerMessageId(payload) : null;
+      // A held tail's place is its own message: the provider message when it has an id, else the item. It is kept by the
+      // message's deltas whether or not the item's completion is known yet, so the transcript reads the same live and on
+      // replay.
+      const anchoredDelta = isAssistantItemKind(itemKind) && event.eventType === "item.delta" && !!itemId;
+      const messageKey = anchoredDelta ? `${itemId}\u0000${providerMessageId(payload) ?? ""}` : null;
+      const settledTail = /:output-tail:\d+$/.test(text(envelope.sourceEventId) ?? "");
+      if (!value && messageKey && !settledTail && !lastMessageEntryIndex.has(messageKey) && !heldMessageAnchors.has(messageKey)) {
+        heldMessageAnchors.set(messageKey, { index: entries.length, ts, eventSeq: event.seq, contentVersion,
+          separate: lastAssistantDeltaIndex === entries.length - 1 && lastAssistantDeltaItemId === itemId
+            && lastAssistantDeltaMessageId !== null && lastAssistantDeltaMessageId !== messageId });
+      }
+      if (!value && (itemKind !== "reasoning" || event.eventType !== "item.started")) continue;
+      if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
+      const delta = inline || (!completion && event.eventType === "item.delta");
+      // A held tail settled later (after a tool call or when the next message starts) belongs at the end of its own
+      // message: it is placed right after that message's last entry, or where the message began when all its text so far
+      // was held, never in a later row.
+      const ownMessageIndex = messageKey && settledTail ? lastMessageEntryIndex.get(messageKey) : undefined;
+      const heldAnchor = messageKey && settledTail && ownMessageIndex === undefined ? heldMessageAnchors.get(messageKey) : undefined;
+      const anchor = ownMessageIndex !== undefined ? { index: ownMessageIndex + 1, ...entries[ownMessageIndex]! } : heldAnchor;
+      if (anchor && anchor.index < entries.length && itemKind !== "reasoning") {
+        const at = anchor.index;
+        // It takes its message's time and position, so placement beside steers and turns is unchanged.
+        const separate = heldAnchor?.separate === true && !value.startsWith("\n");
+        entries.splice(at, 0, { kind: "assistant", ts: anchor.ts, text: separate ? `\n\n${value}` : value, delta: true,
+          channel: contentIdentity.assistantChannel,
+          eventSeq: anchor.eventSeq, contentVersion: anchor.contentVersion, ...(itemId ? { itemId } : {}) });
+        for (const [key, index] of lastMessageEntryIndex) if (index >= at) lastMessageEntryIndex.set(key, index + 1);
+        for (const held of heldMessageAnchors.values()) if (held.index > at) held.index += 1;
+        heldMessageAnchors.delete(messageKey!);
+        lastMessageEntryIndex.set(messageKey!, at);
+        if (lastAssistantDeltaIndex >= at) lastAssistantDeltaIndex += 1;
+        continue;
+      }
       const startsNewMessage = lastAssistantDeltaIndex === entries.length - 1 && lastAssistantDeltaItemId === itemId
         && messageId !== null && lastAssistantDeltaMessageId !== null && messageId !== lastAssistantDeltaMessageId;
       append(itemKind === "reasoning" ? {
@@ -1200,6 +1238,10 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         ...(!delta && contentIdentity.assistantChannel === "final" && value === raw && completion?.prpItemTurnId ? { prpItemTurnId: completion.prpItemTurnId } : {}),
         ...(itemId ? { itemId } : {}),
       });
+      if (messageKey) {
+        lastMessageEntryIndex.set(messageKey, entries.length - 1);
+        heldMessageAnchors.delete(messageKey);
+      }
       if (streamedMessage) {
         lastAssistantDeltaIndex = entries.length - 1;
         lastAssistantDeltaItemId = itemId ?? null;

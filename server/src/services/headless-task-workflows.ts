@@ -1,10 +1,11 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
   activityLog,
   channels,
+  heartbeatRuns,
   issueComments,
   issues,
 } from "@paperclipai/db";
@@ -18,7 +19,8 @@ import {
   type HeadlessIssueView,
   type IssueStatus,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
@@ -643,12 +645,72 @@ export async function handoffTask(
   return committed.view;
 }
 
+/** Stops a run that a task cancel unbound, the same way the issue route's cancel does: it records an agent
+ * canceller on the run, then cancels it with `issue_cancelled`. The task is already committed as cancelled, so a
+ * failed stop is logged and recorded, never thrown. A native stop that is still pending counts as requested. */
+async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatService> | undefined, issueId: string,
+  runId: string, actor: HeadlessActorContext): Promise<void> {
+  if (!heartbeat) return;
+  const fields = activityActorFields(actor);
+  const record = (action: string, agentId?: string) => db.insert(activityLog).values({ companyId: actor.companyId, ...fields, action,
+    entityType: "heartbeat_run", entityId: runId, details: { ...(agentId ? { agentId } : {}), source: "task_api_cancel", issueId } })
+    .then(() => undefined, err => logger.warn({ err, issueId, runId, action }, "failed to record the task cancel's run stop"));
+  let run: Awaited<ReturnType<typeof heartbeat.getRun>>;
+  try {
+    run = await heartbeat.getRun(runId);
+  } catch (err) {
+    // Without the run its task is unknown, so nothing is stopped. It may still be working: say so.
+    logger.warn({ err, issueId, runId }, "failed to read the run of a cancelled task; it may still be running");
+    await record("heartbeat.cancel_failed");
+    return;
+  }
+  if (!run || !["queued", "running"].includes(run.status)) return;
+  // The task's binding names the run that checked it out, which may be working another task (a parent's run
+  // that checked out its child). Only a run working this task stops with it.
+  const context = run.contextSnapshot as Record<string, unknown> | null;
+  const runTaskId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
+  if (runTaskId !== issueId) return;
+  // The first canceller stays. A native run gets its canceller with the Stop itself, under the run lock.
+  const cancellingAgentId = actor.principalType === "agent" ? actor.agentId : null;
+  if (cancellingAgentId) {
+    await db.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+        cancelledByActorType: "agent", cancelledByAgentId: cancellingAgentId,
+      })}::jsonb`,
+    }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.runtimeMode, "native"),
+      inArray(heartbeatRuns.status, ["queued", "running"]),
+      sql`${heartbeatRuns.resultJson}->>'cancelledByActorType' is null`))
+      .catch(err => logger.warn({ err, issueId, runId }, "failed to record the agent that cancelled the task's run"));
+  }
+  try {
+    const stopped = await heartbeat.cancelRun(runId, "Cancelled because the issue was set to cancelled", {
+      errorCode: "issue_cancelled",
+      eventMessage: "run cancelled because the issue was set to cancelled",
+      eventPayload: { issueId },
+      keepAcceptedAnswer: true,
+      ...(cancellingAgentId ? { cancelledByAgentId: cancellingAgentId } : {}),
+    });
+    // A run that finished before the stop, or only still saves its workspace, was not cancelled.
+    if (stopped?.status !== "cancelled") return;
+    await record("heartbeat.cancelled", run.agentId);
+  } catch (err) {
+    // The durable Stop intent is committed; only its remote owner's acknowledgement is outstanding.
+    if (err instanceof HttpError && (err.details as { code?: unknown } | undefined)?.code === "native_stop_pending") {
+      await record("heartbeat.cancelled", run.agentId);
+      return;
+    }
+    logger.warn({ err, issueId, runId }, "failed to cancel run for cancelled task");
+    await record("heartbeat.cancel_failed", run.agentId);
+  }
+}
+
 export async function cancelTask(
   db: Db,
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.cancel" });
   const parsed = TaskCancelSchema.safeParse(rawInput ?? {});
@@ -679,6 +741,10 @@ export async function cancelTask(
       issue,
       actor,
     );
+
+    if (issue.conversationAgentId !== null) {
+      throw unprocessable("Stop the active reply instead of cancelling the persistent conversation");
+    }
 
     const hadActiveLease = issue.claimTokenHash !== null;
     const hadActiveRun = issue.checkoutRunId !== null || issue.executionRunId !== null;
@@ -737,6 +803,8 @@ export async function cancelTask(
               claimHolderProfile: null,
               checkoutRunId: null,
               executionRunId: null,
+              executionAgentNameKey: null,
+              executionLockedAt: null,
             }
           : {}),
         updatedAt: now,
@@ -779,10 +847,16 @@ export async function cancelTask(
     });
 
     const view = await loadHeadlessIssueView(tx, updated!.id, event.cursor);
-    return { view, event };
+    const unboundRunIds = clearingActiveWork
+      ? [...new Set([issue.executionRunId, issue.checkoutRunId].filter((id): id is string => Boolean(id)))]
+      : [];
+    return { view, event, unboundRunIds };
   });
 
   publishCommittedBoardEvent(committed.event);
+  // A cancelled task's live run stops with it, as when the task is set to cancelled through the issue route.
+  // Dropping the binding alone left the run working on a cancelled task until it finished.
+  for (const runId of committed.unboundRunIds) await cancelUnboundRun(db, opts?.heartbeat, issueId, runId, actor);
   return committed.view;
 }
 

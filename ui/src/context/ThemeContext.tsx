@@ -19,6 +19,8 @@ interface ThemeContextValue {
 }
 
 const THEME_STORAGE_KEY = DEVICE_STORAGE_KEYS.theme;
+const DARK_THEME_COLOR = "#18181b";
+const LIGHT_THEME_COLOR = "#ffffff";
 let themeFrame: number | undefined;
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
@@ -37,6 +39,18 @@ function hasStoredTheme(): boolean {
   }
 }
 
+export function refreshThemeColor() {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta instanceof HTMLMetaElement) {
+    const themed = getComputedStyle(root).getPropertyValue("--theme-color").trim();
+    const paper = uiRefresh ? getComputedStyle(root).getPropertyValue("--background").trim()
+      : (root.classList.contains("dark") ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
+    if (themed || paper) themeColorMeta.setAttribute("content", themed || paper);
+  }
+}
+
 function applyTheme(theme: Theme) {
   if (typeof document === "undefined") return;
   const isDark = theme === "dark";
@@ -50,11 +64,7 @@ function applyTheme(theme: Theme) {
   }
   root.classList.toggle("dark", isDark);
   root.style.colorScheme = isDark ? "dark" : "light";
-  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-  if (themeColorMeta instanceof HTMLMetaElement) {
-    const paper = uiRefresh ? getComputedStyle(root).getPropertyValue("--background").trim() : (isDark ? "#18181b" : "#ffffff");
-    if (paper) themeColorMeta.setAttribute("content", paper);
-  }
+  refreshThemeColor();
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {

@@ -16,7 +16,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "configuration_mentions" | "configuration_github_identity" | "configuration_secrets"
   | "configuration_ai_runtime" | "configuration_skills" | "configuration_skills_adopted" | "configuration_connector_assignments"
   | "configuration_connector_skills" | "configuration_connector_delivery"
-  | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context"
+  | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context" | "configuration_github_review_opening"
   | "configuration_connection_instructions" | "configuration_connection_health" | "configuration_connection_instruction_read" | "configuration_agent_identity"
   | "workspace_source_resolution" | "workspace_verification" | "workspace_plugin_prepare"
   | "workspace_provision_policy"

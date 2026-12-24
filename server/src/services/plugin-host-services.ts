@@ -1968,7 +1968,9 @@ export function buildHostServices(
       async list(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return applyWindow((await projects.list(companyId)) as Project[], params);
+        // taskCount counts only tasks a non-member may read, like the plugin's own task list.
+        const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
+        return applyWindow((await projects.list(companyId, { readCondition })) as Project[], params);
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);
