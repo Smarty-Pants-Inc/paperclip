@@ -13,6 +13,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
+import { askInDoubtNow } from "./lost-sandbox.fork.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { notifyChatActionWork } from "./chat-work-notifications.js";
@@ -708,6 +709,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         await updateSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id, runId: previous.sourceRunId,
           actionId: action.id }, previous, next);
       }
+      if (!input.initiatedBy) await askInDoubtNow(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
     }
     await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,

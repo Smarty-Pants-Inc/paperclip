@@ -83,6 +83,9 @@ export type ActiveWakeFact = {
   reason: string | null;
   idempotencyKey: string | null;
   runId: string | null;
+  // Fork: identifies a live blocker-cancellation wake request.
+  cancelledBlockerKind?: string | null;
+  stalledIssueId?: string | null;
   createdAt: Date;
 };
 
@@ -589,6 +592,12 @@ export async function loadSharedAttentionLivenessFacts(
           ) as "issueId",
           wake_payload."issueId" as "payloadIssueId",
           wake_payload."recoveryActionId" as "recoveryActionId",
+          -- Fork: the wake stays claimed while its run works. Read its existing
+          -- payload projection, not the large context of every live run.
+          coalesce(wake_payload."_paperclipWakeContext" #>> '{blockerStall,recoveryAction,kind}',
+            wake_payload."recoveryAction" ->> 'kind') as "cancelledBlockerKind",
+          coalesce(wake_payload."_paperclipWakeContext" #>> '{blockerStall,stalledIssueId}',
+            wake_payload."stalledIssueId") as "stalledIssueId",
           ${agentWakeupRequests.agentId} as "agentId",
           ${agentWakeupRequests.status} as "status",
           ${agentWakeupRequests.reason} as "reason",
@@ -602,6 +611,8 @@ export async function loadSharedAttentionLivenessFacts(
           "issueId" text,
           "taskId" text,
           "recoveryActionId" text,
+          "recoveryAction" jsonb,
+          "stalledIssueId" text,
           "_paperclipWakeContext" jsonb
         ) on true
         where ${agentWakeupRequests.companyId} = ${companyId}
