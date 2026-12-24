@@ -7,7 +7,8 @@
 //  - it is given twice for the same sandbox, at least 60 seconds apart, with no other answer in between, and each time the provider's own
 //    list, asked without starting anything, says "destroyed" as well. "Unknown", an error and silence count for nothing;
 //  - the same key sees another sandbox of the same environment. A key of the wrong account finds none, and its list is just as empty: an
-//    empty list proves nothing. Where the environment has no other sandbox on record, a person decides: the page says what is lost and from
+//    empty list proves nothing. Where the environment has no other sandbox on record, it counts when neither the key nor the environment's settings
+//    have changed since the provider gave out this very sandbox (sandbox-key-unchanged.fork.ts). Otherwise a person decides: the page says what is lost and from
 //    which save Retry goes on, and after that person's own Retry the list has to say "destroyed" once more (only-sandbox-lost.fork.ts);
 //  - fewer than three sandboxes were first reported gone within ten minutes. This one only postpones.
 // Then the files count as not to be found, and the task goes on from its last save (workspace-recovery-fallback.ts). Otherwise the tries go
@@ -25,6 +26,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { readSystemRecovery, SystemRecoveryFailure, type RecoveryFailureCause, type SystemRecoveryState } from "./system-recovery-state.js";
 import { updateSystemRecovery } from "./system-recovery.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
+import { sameKeyGaveOutSandbox } from "./sandbox-key-unchanged.fork.js";
 import { NO_OTHER_ON_RECORD, onlySandboxLostText, readOnlySandboxLost, SANDBOX_DOUBTS, sandboxDoubtEnded, type OnlySandboxLost } from "./only-sandbox-lost.fork.js";
 
 const LABEL = "sandbox_absent";
@@ -216,8 +218,10 @@ export async function judgeSandboxAbsence(db: Db, input: Asked & { companyId: st
     logger.error({ ...facts, sandboxes: others + 1 }, "The provider reports several sandboxes gone at once. None of them is given up for now: check the provider and its key");
     return doubts("SEVERAL_AT_ONCE");
   }
-  const seen = await sameKeySeesAnother(db, input), decision = seen === null ? person : null;
-  if (seen === null && !decision) {
+  const seen = await sameKeySeesAnother(db, input), decision = seen === null ? person : null, sameKey = seen === null && !decision && await sameKeyGaveOutSandbox(db, input);
+  // By itself the server believes only two whole answers in a row. After a question without one the two begin anew.
+  if (sameKey && tried.failure?.cause?.code === "LIST_GAVE_NO_ANSWER") return waits(null);
+  if (seen === null && !decision && !sameKey) {
     logger.error(facts, "The provider reports a sandbox gone, and there is no other sandbox that could show whether its key is right. Only a person's Retry gives it up");
     return doubts(NO_OTHER_ON_RECORD);
   }

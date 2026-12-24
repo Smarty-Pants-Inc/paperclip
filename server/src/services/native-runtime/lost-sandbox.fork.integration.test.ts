@@ -3,11 +3,15 @@
 // the files are asked for again. Real queue, PostgreSQL, executor, Runner, file save and hold; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
-import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, companySecrets, companySecretVersions, environments, executionWorkspaces, plugins, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { lookForLeftSandboxes, nextLeftSandboxLookAt } from "../left-sandbox.fork.js";
+import { secretService } from "../secrets.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
@@ -15,6 +19,7 @@ import { requestTaskRetry } from "../task-retry.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
 import { abandonedWorkspaceFilesHeldOnLease, expireAbandonedWorkspaceFileHolds } from "../remote-workspace-abandoned-files-hold.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 
 /** The second question comes 60 seconds after the first, the third 120 seconds later. */
 const SECOND_LOOK_MS = 240_000, THIRD_LOOK_MS = 480_000;
@@ -31,7 +36,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
   afterEach(async () => { await t?.close(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); }, 180_000);
 
   /** A run that wrote a file which isn't saved yet, stopped by its person, who then writes on. */
-  async function stopped({ shared = SHARED, earlierTurn = true, neighbour = true, writer = "the same", newBox = false, ends = "a person stops it", before = undefined as ((sandbox: string) => void) | undefined } = {}) {
+  async function stopped({ shared = SHARED, earlierTurn = true, neighbour = true, writer = "the same", newBox = false, ownKey = false as boolean | "new", ends = "a person stops it", before = undefined as ((sandbox: string) => void) | undefined } = {}) {
     missing = () => false; otherMarker = false; listSays = null;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared ? "true" : "");
     t = await refusingSandboxTask(fixture);
@@ -40,6 +45,14 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
     await t.db.update(issueRecoveryActions).set({ evidence: {} }).where(ne(issueRecoveryActions.sourceIssueId, t.issueId));
     t.provider.reopenRecordedFolder = true;
+    if (ownKey) {
+      const key = await secretService(t.db).create(t.companyId, { name: `Boat key ${t.environmentId}`, provider: "local_encrypted", value: "boat-key" });
+      await t.db.update(plugins).set({ manifestJson: sql`jsonb_set(${plugins.manifestJson}, '{environmentDrivers,0,configSchema}', '{"type":"object","properties":{"apiKey":{"type":"string","format":"secret-ref"}}}'::jsonb)` });
+      await secretService(t.db).syncSecretRefsForTarget(t.companyId, { targetType: "environment", targetId: t.environmentId }, [{ secretId: key.id, configPath: "apiKey" }]);
+      const since = new Date(Date.now() - (ownKey === "new" ? 60_000 : 60 * 60_000));
+      await t.db.update(companySecretVersions).set({ createdAt: since }).where(eq(companySecretVersions.secretId, key.id));
+      await t.db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify({ apiKey: key.id })}::jsonb`, updatedAt: since }).where(eq(environments.id, t.environmentId));
+    }
     if (earlierTurn) {
       await t.say("Check February.");
       await t.drain();
@@ -208,6 +221,61 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     for (let n = 0; n < 3; n++) await passes();
     expect((await t.turns()).length, "once").toBe(turns + 1);
   }, 600_000);
+
+  boxIt.each(["a person stopped", "failed"])("the only sandbox is really lost, and its key and settings are the ones it was given out with: nobody has to decide; a run that %s", async how => {
+    const lose = (sandbox: string) => { missing = id => id === sandbox; }, { sandbox } = await stopped({ neighbour: false, ownKey: true, ...(how === "failed" ? { ends: "it fails", before: lose } : {}) });
+    lose(sandbox);
+    const turns = (await t.turns()).length, state = async () => [(await t.turns()).length, (await t.runs()).at(-1)!.status];
+    // All that a server does by itself, in its own time.
+    await serverWorksUntil(t, async () => isDeepStrictEqual(await state(), [turns + 1, "succeeded"]), SECOND_LOOK_MS, 0);
+    expect(await state()).toEqual([turns + 1, "succeeded"]);
+    const [first, ...later] = await t.opens();
+    expect(later.at(-1)).toEqual({ event: "resume", thread: first!.thread });
+  }, 600_000);
+
+  boxIt("the only sandbox, and the provider gives no whole answer at the second look: the two looks begin anew", async () => {
+    const { run, sandbox } = await stopped({ neighbour: false, ownKey: true });
+    missing = id => id === sandbox;
+    await expect.poll(async () => { await passes(); return (await recovery(run.id))?.failure?.cause; }, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual({ label: "sandbox_absent", code: null, status: null });
+    const looks = async () => (await recovery(run.id))!.attempts, first = await looks();
+    listSays = "error";
+    await expect.poll(async () => { await passes(); return await looks(); }, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toBe(first + 1);
+    listSays = null;
+    await expect.poll(async () => { await passes(); return await looks(); }, { timeout: THIRD_LOOK_MS, interval: 1_000 }).toBe(first + 2);
+    await passes();
+    expect(await recovery(run.id), "one whole answer since").toMatchObject({ state: "scheduled", failure: { cause: { code: null } } });
+    expect(await t.heard("Go on with April.")).toBe(0);
+    await expect.poll(answered, { timeout: THIRD_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
+  }, 1_200_000);
+
+  boxIt("a sandbox that was given up is there again: the task says so once, and nothing touches it", async () => {
+    const { sandbox } = await stopped({ neighbour: false, ownKey: true });
+    missing = id => id === sandbox;
+    await expect.poll(answered, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }), again = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+      .filter(({ body }) => body.startsWith(`The provider shows the sandbox ${sandbox} again.`)).length, hours = (n: number) => new Date(Date.now() + n * 60 * 60_000);
+    await lookForLeftSandboxes(t.db, runtime);
+    await lookForLeftSandboxes(t.db, runtime, hours(2));
+    expect(await again(), "it isn't there").toBe(0);
+    missing = () => false;
+    await lookForLeftSandboxes(t.db, runtime, hours(3));
+    expect(await again(), "not asked at every pass").toBe(0);
+    await Promise.all([lookForLeftSandboxes(t.db, runtime, hours(7)), lookForLeftSandboxes(t.db, runtime, hours(7))]);
+    await lookForLeftSandboxes(t.db, runtime, hours(30));
+    expect(await again()).toBe(1);
+    expect(t.boxes.has(sandbox)).toBe(true);
+    expect(await nextLeftSandboxLookAt(t.db)).toBeNull();
+  }, 600_000);
+
+  boxIt.each(["the key is newer than the sandbox", "the settings are newer than the sandbox", "the key was set while the sandbox was made", "the key is kept in another vault"])("the only sandbox, and a person decides: %s", async why => {
+    const { run, sandbox } = await stopped({ neighbour: false, ownKey: why === "the key was set while the sandbox was made" ? "new" : true });
+    if (why === "the settings are newer than the sandbox") await t.db.update(environments).set({ updatedAt: new Date() }).where(eq(environments.id, t.environmentId));
+    const [key] = await t.db.select().from(companySecrets).where(eq(companySecrets.name, `Boat key ${t.environmentId}`));
+    if (why === "the key is newer than the sandbox") await secretService(t.db).rotate(key!.id, { value: "another account's key" });
+    if (why === "the key is kept in another vault") await t.db.update(companySecrets).set({ managedMode: "external_reference" }).where(eq(companySecrets.id, key!.id));
+    missing = id => id === sandbox;
+    await expectNothingGivenUp(run, "NO_OTHER_ON_RECORD");
+  }, 420_000);
 
   boxIt("really gone, and the person writes only after the files were given up: the same conversation goes on from the last save", async () => {
     const { sandbox } = await stopped({ writer: "nobody" });
