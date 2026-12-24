@@ -7287,8 +7287,12 @@ export function recoveryService(
         told ? sql`exists (select 1 from heartbeat_runs told where told.company_id = ${issue.companyId}
           and (told.context_snapshot->>'issueId') = ${issue.id} and told.context_snapshot->>'source' = ${BLOCKER_CANCELLED_WAKE_SOURCE}
           and told.finished_at is not null and (told.created_at >= ${issues.cancelledAt}
-            or told.context_snapshot#>>'{blockerStall,recoveryAction,id}' = 'cancelled:' || ${issues.statusVersion}::text
-              and told.context_snapshot#>>'{blockerStall,stalledIssueId}' = ${issues.id}::text))` : undefined)).limit(1);
+            or told.context_snapshot#>>'{blockerStall,stalledIssueId}' = ${issues.id}::text
+              and (told.context_snapshot#>>'{blockerStall,recoveryAction,id}' = 'cancelled:' || ${issues.statusVersion}::text
+                or exists (select 1 from agent_wakeup_requests asked where asked.company_id = ${issue.companyId} and asked.payload->>'issueId' = ${issue.id}
+                  and asked.payload->>'stalledIssueId' = ${issues.id}::text
+                  and asked.payload#>>'{recoveryAction,id}' = told.context_snapshot#>>'{blockerStall,recoveryAction,id}'
+                  and (asked.payload#>>'{cancelledBlocker,cancelledAt}')::timestamptz = date_trunc('milliseconds', ${issues.cancelledAt})))))` : undefined)).limit(1);
     return Boolean(cancelled);
   }
 

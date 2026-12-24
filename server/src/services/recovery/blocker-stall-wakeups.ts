@@ -235,11 +235,39 @@ export const BLOCKER_CANCELLED_WAKE_SOURCE = "issue.blocker_cancelled";
 /** Fork: an older cancellation keeps its card, so an installation or an agent back after days does not start old tasks at once. */
 const CANCELLED_BLOCKER_WAKE_WINDOW = sql.raw("interval '24 hours'");
 const cancelledBlockerCursors = new Map<string, string>();
-/** Fork: one cancellation. "Cancelled" sent again moves only its time, and another assignee only the version: neither is a new one. */
+/**
+ * Fork: one cancellation, from the moment a task is cancelled until it is opened again. "Cancelled" sent again moves its time, and
+ * another assignee its version: neither is a new one. A notice keeps the version it was written with. The requests for it carry the
+ * time, and `sameCancellationSentAgain` moves that along, so they name every version under which this one cancellation was told.
+ */
 const cancellationId = (statusVersion: number) => `cancelled:${statusVersion}`;
-const tellsCancellation = (stall: Partial<IssueBlockerStalledWakeContext>, blocker: { status: string; cancelledAt: Date | null; statusVersion: number } | undefined) =>
-  blocker?.status === "cancelled" && (stall.recoveryAction?.id === cancellationId(blocker.statusVersion)
-    || (stall.cancelledBlocker?.cancelledAt ?? null) === isoDate(blocker.cancelledAt));
+type CancelledBlocker = { companyId: string; id: string; status: string; cancelledAt: Date | null; statusVersion: number };
+const cancellationTimeOfRequest = sql`${agentWakeupRequests.payload}#>>'{cancelledBlocker,cancelledAt}'`;
+/** Fork: the ids under which this waiter was told of this cancellation. */
+const toldAs = (companyId: string, waiterId: string, blockerId: string, cancelledAt: string) => sql`select told.payload#>>'{recoveryAction,id}' as id
+  from ${agentWakeupRequests} told where told.company_id = ${companyId} and told.payload->>'issueId' = ${waiterId}
+    and told.payload->>'stalledIssueId' = ${blockerId} and told.payload#>>'{cancelledBlocker,cancelledAt}' = ${cancelledAt}`;
+
+async function tellsCancellation(db: Db, stall: Partial<IssueBlockerStalledWakeContext>, blocker: CancelledBlocker | undefined, waiterId: string) {
+  if (blocker?.status !== "cancelled" || !blocker.cancelledAt) return false;
+  const at = blocker.cancelledAt.toISOString(), id = stall.recoveryAction?.id;
+  if (id === cancellationId(blocker.statusVersion) || stall.cancelledBlocker?.cancelledAt === at) return true;
+  const told = await db.execute<{ id: string | null }>(toldAs(blocker.companyId, waiterId, blocker.id, at));
+  return told.some(row => row.id !== null && row.id === id);
+}
+
+/** Fork: "cancelled" was sent for a task that is cancelled already. Whoever was told of that cancellation has been told of this one. */
+export async function sameCancellationSentAgain(tx: Db, before: CancelledBlocker, cancelledAt: Date) {
+  if (before.status !== "cancelled" || !before.cancelledAt) return;
+  await tx.update(agentWakeupRequests).set({
+    payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{cancelledBlocker,cancelledAt}', to_jsonb(${cancelledAt.toISOString()}::text))`,
+  }).where(and(eq(agentWakeupRequests.companyId, before.companyId),
+    sql`${agentWakeupRequests.payload}->>'issueId' in (select r.related_issue_id::text from ${issueRelations} r
+      where r.company_id = ${before.companyId} and r.type = 'blocks' and r.issue_id = ${before.id})`,
+    sql`${agentWakeupRequests.payload}->>'stalledIssueId' = ${before.id}`,
+    or(sql`${cancellationTimeOfRequest} = ${before.cancelledAt.toISOString()}`,
+      and(sql`${cancellationTimeOfRequest} is not null`, sql`${agentWakeupRequests.payload}#>>'{recoveryAction,id}' = ${cancellationId(before.statusVersion)}`))));
+}
 
 /**
  * Fork: blockers that were cancelled while others wait on them. A cancelled blocker is not resolved, so it never fires
@@ -513,9 +541,8 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   // Fork: verify the cancelled-blocker wake still matches the cancelled blocker and edge.
   if (stall?.cancelledBlocker) {
     if (!issueId || !stall.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
-    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt, statusVersion: issues.statusVersion }).from(issues)
-      .where(and(eq(issues.companyId, companyId), eq(issues.id, stall.stalledIssueId)));
-    if (!tellsCancellation(stall, blocker)) return null;
+    const [blocker] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, stall.stalledIssueId)));
+    if (!blocker || !await tellsCancellation(db, stall, blocker, issueId)) return null;
     const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
       .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks"),
         eq(issueRelations.issueId, stall.stalledIssueId), eq(issueRelations.relatedIssueId, issueId))).limit(1);
@@ -662,8 +689,12 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
             or(eq(agentWakeupRequests.idempotencyKey, idempotencyKey), stall.cancelledAt ? and( // Fork
               sql`${agentWakeupRequests.payload}->>'stalledIssueId' = ${stall.issueId}`,
-              sql`${agentWakeupRequests.payload}#>>'{cancelledBlocker,cancelledAt}' = ${stall.cancelledAt}`) : undefined)));
+              sql`${cancellationTimeOfRequest} = ${stall.cancelledAt}`) : undefined)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+        // Fork: a cancellation can have been told under an earlier version of the cancelled task.
+        const carriesStall = stall.cancelledAt
+          ? sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' in (select ${stall.actionId}::text union ${toldAs(stall.companyId, waiter.id, stall.issueId, stall.cancelledAt)})`
+          : sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`;
         const [failed] = await db.select({
           runs: sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
@@ -671,7 +702,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.status, "failed"),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`));
+            carriesStall));
         const failedRuns = Number(failed?.runs ?? 0);
         if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) {
           if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
@@ -712,7 +743,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`)).limit(1);
+            carriesStall)).limit(1);
         if (carried) { result.alreadyWoken += 1; continue; }
         if (await waiterWorkspaceRefusesStart(db, stall.companyId, waiter)) {
           result.deferred += 1;
@@ -837,9 +868,9 @@ export async function verifyBlockerStallWake(db: Db, input: {
   // Fork: admit a cancellation wake past the dependency gate only while it is still current and unheld.
   if (stall?.cancelledBlocker) {
     if (!stalledIssueId || stalledIssueId === input.issueId) return false;
-    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt, statusVersion: issues.statusVersion }).from(issues)
-      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, stalledIssueId)));
-    if (!tellsCancellation(stall, blocker)) return false;
+    const [blocker] = await db.select({ companyId: issues.companyId, id: issues.id, status: issues.status, cancelledAt: issues.cancelledAt,
+      statusVersion: issues.statusVersion }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, stalledIssueId)));
+    if (!await tellsCancellation(db, stall, blocker, input.issueId)) return false;
     const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
       .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
         eq(issueRelations.issueId, stalledIssueId), eq(issueRelations.relatedIssueId, input.issueId))).limit(1);

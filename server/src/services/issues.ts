@@ -14570,6 +14570,11 @@ export function issueService(db: Db) {
                 (blockedByIssueIds !== undefined || issueData.unblockDescriptor !== undefined)))) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
         }
+        // Fork: "cancelled" sent again is the same cancellation: its waiting tasks were told already.
+        if (receiptExisting.status === "cancelled" && patch.status === "cancelled" && patch.cancelledAt instanceof Date) {
+          const { sameCancellationSentAgain } = await import("./recovery/blocker-stall-wakeups.js");
+          await sameCancellationSentAgain(tx as unknown as Db, receiptExisting, patch.cancelledAt);
+        }
         await notifyStatusCardIssueChange(tx, receiptExisting.companyId);
         if (patch.status !== undefined || patch.completedAt !== undefined || patch.cancelledAt !== undefined) {
           await notifyNativeHarnessBackupExpiration(tx, { companyId: receiptExisting.companyId, issueId: id });
