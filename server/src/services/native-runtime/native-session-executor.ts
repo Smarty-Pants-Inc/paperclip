@@ -144,6 +144,8 @@ import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
+import { awaitAcceptanceLeftOpen, provesNotTaken } from "../open-steering-acceptance.fork.js";
+import { asAgentCall, errorForLog, takenOverRunAttached } from "../takeover-preparation.fork.js";
 import { coldAdmissionTimeoutMs, nativeRunAttachReservedBytes, savedProviderIsStopped } from "../../vendor/paperclip-runner/index.js";
 import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from "@paperclipai/adapter-utils/agent-observability";
 import { museRunnerBroker } from "../muse-runner-broker.js";
@@ -13790,6 +13792,8 @@ export async function getNativeSessionSteeringState(
 // Receipts live as long as this controller process. Durable identity reservations
 // hold credential acquisition after a restart until a provider receipt is known.
 const steeringDeliveries = new Map<string, Promise<{ turnId: string }>>();
+/** Fork: this process has sent the message into the run, and a second delivery only waits for the first one's answer. */
+export const steeringUnderWay = (runId: string, messageId: string) => steeringDeliveries.has(`${runId}:${messageId}`);
 function clearSteeringDeliveries(runId: string) {
   for (const key of steeringDeliveries.keys())
     if (key.startsWith(`${runId}:`)) steeringDeliveries.delete(key);
@@ -13818,10 +13822,20 @@ const PI_STEER_NOT_DELIVERED = {
   legacy: ["stale or inactive turn", "a person's Stop is ending this turn", "raced the turn end; not delivered"],
 } as const;
 
-/** Pi releases dispatched debt only for explicit non-delivery; other providers keep stock classification. */
+/** Our own side of the Runner refuses a control before anything is sent to it. */
+const REFUSED_BEFORE_RUNNER = new RegExp(["turn/steer named a stale turn", "is not the active turn", "turn/steer requires a message", "turn/steer mode is invalid",
+  "requested turn control was not negotiated", "did not negotiate this turn control", "steering or queued follow-up is unavailable",
+  "command_payload_too_large", "command_journal_full", "\\b(?:request|provider) rejected\\b"].join("|"), "i");
+
+/** Null: the error leaves open whether the provider has the message. Then its answer is still owed. */
 function rejectedTurnControl(active: ActiveNativeSession, error: unknown): "steering_stale_turn" | "steering_rejected" | "steering_unsupported" | null {
   if (active.providerKind !== "pi_rpc") {
     const message = error instanceof Error ? error.message : String(error);
+    // Fork: the Runner's result counts as a refusal only where it proves one: it has the same code when no answer came.
+    const command = error instanceof Error && "runnerCommandResult" in error ? record(error.runnerCommandResult) : null;
+    const refused = command ? provesNotTaken(active.providerKind, record("result" in command ? command.result : command))
+      : !/PRP command turn\.steer \w+:/.test(message) && REFUSED_BEFORE_RUNNER.test(message);
+    if (!refused) return null;
     if (/stale|terminal|active turn/i.test(message)) return "steering_stale_turn";
     if (/unsupported|unavailable|capability/i.test(message)) return "steering_unsupported";
     return "steering_rejected";
@@ -13898,7 +13912,7 @@ export async function steerNativeSession(input: {
       })).then(() => ({ turnId }));
       steeringDeliveries.set(deliveryKey, delivery);
       void delivery.catch(error => {
-        if (!rejectedTurnControl(active, error)) return; // An uncertain Pi ACK still owes its answer.
+        if (!rejectedTurnControl(active, error)) return; // An uncertain ACK still owes its answer.
         if (steeringDeliveries.get(deliveryKey) === delivery) steeringDeliveries.delete(deliveryKey);
         releaseHeldSteeringInput(active, input.correlationId, "delivery");
         reconcileHeldTurn(input.runId, active);
@@ -17547,7 +17561,7 @@ async function executePaperclipNativeSessionAttempt(
           target: input.runnerExecutionTarget,
           cwd: input.execution.workspace.cwd!,
           env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget),
-          resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
+          resolveCredentials: (binding) => asAgentCall(() => resolveGitHubOperationCredentials(input.db, binding)),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
           time: (step, work) => timeController(step, work),
@@ -18988,6 +19002,9 @@ async function executePaperclipNativeSessionAttempt(
                   reconcileHeldTurn(input.execution.binding.runId, active);
                 }
                 notifyNativeCommandOwnerAttached();
+                const leftOpen = takenOverRunAttached(input.execution.binding.runId); // Fork
+                if (input.restartRecovery) void awaitAcceptanceLeftOpen(input.db, input.execution.binding, leftOpen).catch(error =>
+                  logger.warn({ ...errorForLog(error), runId: input.execution.binding.runId }, "could not settle a steered message left unconfirmed"));
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 const stopBeforeProviderTurn = startup?.stopRequested === true && startup.sessionPublished !== true
                   && startup.providerWorkMayPrecede !== true;

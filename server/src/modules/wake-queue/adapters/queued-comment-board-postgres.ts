@@ -25,7 +25,8 @@ import {
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
-import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
+import { rejectOwnPlace } from "../../../services/open-steering-acceptance.fork.js";
+import { acceptSteeredIdentity, isStillCallersPlace, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -70,7 +71,7 @@ type IssueQueueState = {
 };
 
 const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
-const localSteeringOwnerId = randomUUID();
+export const localSteeringOwnerId = randomUUID();
 
 type ManualSteerAuthority = { userId: string; source: "session" | "local_implicit" };
 type PendingManualSteer = {
@@ -1027,7 +1028,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
         } : undefined,
       });
     },
-    rejectIdentity: (identity) => rejectSteeredIdentity(db, identity),
+    rejectIdentity: (identity) => rejectOwnPlace(db, identity, true),
     isDeliveryUncertain: steeringDeliveryIsUncertain,
 
     async withLockedTarget<T>(input: SteerQueuedCommentInput, apply: (target: LockedSteeringTarget, tx: IssueQueueTx, wake: IssueQueueWake | null) => Promise<T>) {
@@ -1316,16 +1317,25 @@ export function createAutomaticQueuedCommentSteering(db: Db, settleAttemptId?: s
       const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
       if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
         const run = await lockRun(tx);
+        // Fork: the place can have ended already, or be the next owner's. This send has failed all the same, and stops holding the message.
+        const placeIsOurs = !refused.identity || !placedByCaller(refused.identity) || await isStillCallersPlace(tx, refused.identity);
         const result = parseObject(run?.result);
         const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
           automaticSteeringSends: automaticSteeringSends(result).map(saved =>
             saved.attemptId === refused.send.attemptId ? { ...saved, state: "rejected" as const } : saved) } })
           .where(and(runScope, automaticSendPending(refused.send))).returning({ id: heartbeatRuns.id });
-        if (written && refused.identity) await rejectSteeredIdentity(tx, refused.identity);
+        if (written && refused.identity && placeIsOurs) await rejectSteeredIdentity(tx, refused.identity);
       }).catch(() => undefined);
       throw error;
     }
   };
+}
+
+/** Fork: another call for the same message can have given its place back before this one put its sending on record. */
+async function requireSteeredPlace(tx: IssueQueueTx, identity: RunIdentityContext | null) {
+  if (!await keepsSteeredPlace(tx, identity)) {
+    throw new QueuedCommentMutationError("queued_comment_stale_target", "The message has lost its place in this turn. It is still queued.");
+  }
 }
 
 async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentInput, reservation: Record<string, unknown>) {
@@ -1342,7 +1352,8 @@ async function clearLocalSteeringReservation(db: Db, input: SteerQueuedCommentIn
     const current = parseObject(reservations[input.commentId]);
     if (current.queueId !== reservation.queueId || current.messageDigest !== reservation.messageDigest ||
         current.commentUpdatedAt !== reservation.commentUpdatedAt || current.expectedTurnId !== reservation.expectedTurnId ||
-        current.targetRunId !== reservation.targetRunId) return;
+        // Fork: the next owner's reservation of the same message is its own.
+        current.targetRunId !== reservation.targetRunId || current.ownerId !== reservation.ownerId) return;
     delete reservations[input.commentId];
     await tx.update(agentWakeupRequests).set({ payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: new Date() })
       .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)));
@@ -1541,6 +1552,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
           if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
           return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
         }
+        await requireSteeredPlace(tx, identity);
         reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt,
           ...(expectedTurnId !== undefined ? { expectedTurnId } : {}), targetRunId: input.targetRunId, ownerId: localSteeringOwnerId };
         reservations[input.commentId] = reservation;
@@ -1584,7 +1596,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       return refreshQueue({ queue, turnId: acknowledgement.turnId, duplicate: false });
     } catch (error) {
       if (reservation && !steeringDeliveryIsUncertain(error, attempted)) await clearLocalSteeringReservation(db, input, reservation);
-      if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+      if (identity && !alreadyDispatching && !steeringDeliveryIsUncertain(error, attempted)) await rejectOwnPlace(db, identity, attempted);
       throw error;
     }
   };
@@ -1677,6 +1689,7 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
       const ack = locked.previousAcknowledgement;
       if (ack.status === "acknowledged" && ack.queueId === input.queueId) return null;
       const selected = await readSteeringTarget(locked, input, body => steeringMessageDigest(body) === command.messageDigest);
+      await requireSteeredPlace(tx, identity);
       // Nothing was reserved (the run ended or this attempt settled): that is not a receipt.
       if (!await reserveNativeSteering(tx, command, owner)) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
@@ -1695,7 +1708,7 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
       }
     });
   } catch (error) {
-    if (identity && !steeringDeliveryIsUncertain(error, attempted)) await adapter.rejectIdentity(identity);
+    if (identity && !steeringDeliveryIsUncertain(error, attempted)) await rejectOwnPlace(db, identity, attempted);
     throw error;
   }
 }
@@ -1710,6 +1723,7 @@ export function registerBoardQueuedCommentSteering(db: Db, coordinator: ReturnTy
       if (error instanceof QueuedCommentMutationError) return "rejected";
       if (error instanceof NativeSessionSteeringError && !steeringDeliveryIsUncertain(error, true)
         && error.code !== "steering_temporarily_unavailable") return "rejected";
+      if ((error as { final?: unknown } | null)?.final === true) return "rejected"; // Fork: the message keeps its place in the turn, and is answered after it
       throw error;
     }
   }, {
