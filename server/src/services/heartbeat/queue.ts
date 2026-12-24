@@ -810,7 +810,8 @@ type QueuedDispatchRequest = {
   // Claim only the agent's reserved runs (reservedRunSql): the drain's first pass.
   // Fork: and as many others as the agent has free reserved places (reservedPlaceFreeSql).
   reservedOnly: boolean;
-    inLine: boolean; // Fork: the line of waiting runs asked for this pass.
+  inLine: boolean; // Fork: the line of waiting runs asked for this pass.
+  onlyRunId?: string; // Fork: and for this run alone.
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -4078,7 +4079,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false`,
         placeFree: placeFree(), companyId: heartbeatRuns.companyId, // Fork: for agentsInLine.
         contextSnapshot: inLine ? sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`
-          : sql<Record<string, unknown>>`'{}'::jsonb` })
+          : sql<Record<string, unknown>>`'{}'::jsonb`,
+        id: heartbeatRuns.id, beforeLine: inLine ? sql<boolean>`(${heartbeatRuns.retryOfRunId} is not null or ${heartbeatRuns.continuationAttempt} > 0
+          or exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
+            and ${issues.priority} = 'critical'))` : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -4108,6 +4112,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const others = queuedRuns.filter(run => !run.reserved);
     // Fork: a pass for one agent only was not asked by the line. When the server is full the rest of the line has nothing to ask for.
     const askedByLine = !(localDispatch && scope?.agentId);
+    // Fork: before the line come the runs of critical tasks and the runs that carry a broken-off one on, if they can start: the oldest
+    // first and each alone, whatever its agent's place.
+    if (inLine) for (const run of await thatCanStart(others.filter(run => run.beforeLine))) {
+      if (await serverRunAtCapacity(db)) break;
+      await startNextQueuedRunForAgent(run.agentId, true, true, undefined, { inLine: askedByLine, onlyRunId: run.id });
+    }
     for (const agentId of inLine ? await agentsInLine(others) : agentsOf(others)) {
       if (inLine && await serverRunAtCapacity(db)) break;
       await startNextQueuedRunForAgent(agentId, true, true, undefined, { inLine: askedByLine });
@@ -4117,11 +4127,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   /** Fork: PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE=true, read at every pass. Off: the order and the starts are as they were before it. */
   const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
 
+  /** Fork: of these runs, the ones whose task waits for no other task. */
+  async function thatCanStart<T extends Pick<HeartbeatRun, "companyId" | "contextSnapshot">>(runs: T[]) {
+    const waiting = new Set<T>();
+    for (const companyId of new Set(runs.map(run => run.companyId))) {
+      const asked = runs.filter(run => run.companyId === companyId), readiness = await listQueuedRunDependencyReadiness(companyId, asked);
+      for (const run of asked) if (readiness.get(readNonEmptyString(parseObject(run.contextSnapshot).issueId) ?? "")?.isDependencyReady === false) waiting.add(run);
+    }
+    return runs.filter(run => !waiting.has(run));
+  }
+
   /** Fork: under a run limit, whether a run of another agent has waited longer than the place of this one in the line (agentsInLine). */
   async function anotherAgentWaitsLonger(agent: { id: string; companyId: string }, own: QueuedRunCandidate[]) {
     if (!runsWaitInLine() || serverRunLimit() === null || !own.length) return false;
-    const readiness = await listQueuedRunDependencyReadiness(agent.companyId, own);
-    const ready = own.filter(run => readiness.get(readNonEmptyString(parseObject(run.contextSnapshot).issueId) ?? "")?.isDependencyReady !== false);
+    const ready = await thatCanStart(own);
     const place = new Date(Math.min(...(ready.length ? ready : own).map(run => run.createdAt.getTime())));
     const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(and(sql`${heartbeatRuns.status} = 'queued'`, eq(companies.status, "active"), ne(heartbeatRuns.agentId, agent.id),
@@ -4142,14 +4161,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const several = byAgent.size > 1 ? [...byAgent.values()].filter(own => own.length > 1) : [];
     const waiting = new Set<number>();
     const ask = async (entries: Array<{ run: (typeof runs)[number]; at: number }>) => {
-      for (const companyId of new Set(entries.map(entry => entry.run.companyId))) {
-        const asked = entries.filter(entry => entry.run.companyId === companyId);
-        const readiness = await listQueuedRunDependencyReadiness(companyId, asked.map(entry => entry.run));
-        for (const { run, at } of asked) {
-          const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
-          if (issueId && readiness.get(issueId)?.isDependencyReady === false) waiting.add(at);
-        }
-      }
+      const ready = new Set(await thatCanStart(entries.map(entry => entry.run)));
+      for (const { run, at } of entries) if (!ready.has(run)) waiting.add(at);
     };
     await ask(several.map(own => own[0]!));
     await ask(several.filter(own => waiting.has(own[0]!.at)).flatMap(own => own.slice(1)));
@@ -4322,7 +4335,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
-    { reservedOnly = false, inLine = false }: { reservedOnly?: boolean; inLine?: boolean } = {},
+    { reservedOnly = false, inLine = false, onlyRunId }: { reservedOnly?: boolean; inLine?: boolean; onlyRunId?: string } = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -4332,6 +4345,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       directHint,
       reservedOnly,
       inLine,
+      onlyRunId,
     });
   }
 
@@ -4347,7 +4361,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? new Set([...current.triedRunIds, ...next.triedRunIds]) : new Set<string>(),
         directHint: undefined,
         reservedOnly: current.reservedOnly && next.reservedOnly,
-        inLine: current.inLine || next.inLine,
+        // The line's word for one run is no word for the agent's others.
+        inLine: (current.inLine && !current.onlyRunId) || (next.inLine && !next.onlyRunId),
+        onlyRunId: undefined,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
       track: (pass) => {
@@ -4360,7 +4376,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly, inLine, onlyRunId }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -4465,6 +4481,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const candidates = queuedRunsResult.value;
       let queuedRuns = pluginWorkerWaits ? candidates.filter(run => !pluginWorkerWaits.has(run.id)) : candidates;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
+      if (onlyRunId) queuedRuns = queuedRuns.filter(run => run.id === onlyRunId); // Fork
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 

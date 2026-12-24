@@ -29,9 +29,9 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
 
   /** A server with `limit` places, all taken but `free`. `shared`: several servers share the line, and this one has a dispatch of its own. */
-  async function server({ limit = 2, free = 1, shared = false, inLine = "true" }: { limit?: number | null; free?: number; shared?: boolean; inLine?: string } = {}) {
+  async function server({ limit = 2, free = 1, shared = false, inLine = "true" }: { limit?: number | null; free?: number; shared?: boolean; inLine?: string | null } = {}) {
     if (limit !== null) vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", String(limit));
-    vi.stubEnv("PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE", inLine);
+    vi.stubEnv("PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE", inLine ?? undefined);
     const bootId = currentControllerBootId();
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared ? "true" : "");
     if (shared) {
@@ -165,19 +165,37 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     }, 60_000);
   });
 
-  it.each([["one server", false], ["several servers share the line", true]])("without the setting the oldest run of all gives the place, as before: %s", async (_name, shared) => {
-    const f = await server({ shared, inLine: "" }), ahead = await f.agent("Ahead"), idle = await f.agent("Idle");
+  it.each([["missing", false, undefined], ["missing", true, undefined], ["empty", false, ""], ["1", false, "1"], ["TRUE", true, "TRUE"], ["false", true, "false"]] as const)("with the setting %s the oldest run of all gives the place, as before (several servers: %s)", async (_name, shared, inLine) => {
+    const f = await server({ shared, inLine: inLine ?? null }), ahead = await f.agent("Ahead"), idle = await f.agent("Idle");
     const old = await f.waiting(ahead.id, minutesAgo(50), { comment: true });
     const newer = await f.run(ahead.id, { createdAt: minutesAgo(10) }), waits = await f.run(idle.id, { createdAt: minutesAgo(30) });
     await f.drain();
     expect(await f.statuses(old.run, newer, waits)).toEqual(["queued", "running", "queued"]);
   }, 60_000);
 
-  it.each([["one server", false], ["several servers share the line", true]])("without the setting a new run starts past the line, as before: %s", async (_name, shared) => {
-    const f = await server({ shared, inLine: "" }), asks = await f.agent("Asks"), idle = await f.agent("Idle");
+  it.each([["missing", false, undefined], ["missing", true, undefined], ["empty", false, ""], ["1", false, "1"], ["TRUE", true, "TRUE"], ["false", true, "false"]] as const)("with the setting %s a new run starts past the line, as before (several servers: %s)", async (_name, shared, inLine) => {
+    const f = await server({ shared, inLine: inLine ?? null }), asks = await f.agent("Asks"), idle = await f.agent("Idle");
     const waits = await f.run(idle.id, { createdAt: minutesAgo(30) }), newest = await f.run(asks.id, { createdAt: minutesAgo(1) });
     await f.queue.startNextQueuedRunForAgent(asks.id); await f.settle();
     expect(await f.statuses(newest, waits)).toEqual(["running", "queued"]);
+  }, 60_000);
+
+  it.each([["one server", false], ["several servers share the line", true]])("the runs of critical tasks go before the line, the oldest first and each alone: %s", async (_name, shared) => {
+    const f = await server({ shared, limit: 4, free: 2 }), idle = await f.agent("Idle"), one = await f.agent("One"), two = await f.agent("Two");
+    const critical = async (agentId: string, minutes: number) => f.run(agentId, { createdAt: minutesAgo(minutes) }, await f.task(agentId, { priority: "critical" }));
+    const waits = await f.run(idle.id, { createdAt: minutesAgo(50) }), beside = await f.run(one.id, { createdAt: minutesAgo(45) });
+    const third = await critical(one.id, 5), first = await critical(two.id, 20), second = await critical(one.id, 10);
+    const blocked = await f.waiting(two.id, minutesAgo(60)); await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, blocked.run.issueId!));
+    await f.drain();
+    expect(await f.statuses(first, second, third, waits, beside, blocked.run)).toEqual(["running", "running", "queued", "queued", "queued", "queued"]);
+  }, 60_000);
+
+  it.each([["a retry", async (id: string) => ({ retryOfRunId: id })], ["a continuation", async () => ({ continuationAttempt: 1 })]])("%s goes before the line as well: it carries a broken-off run on", async (_what, values) => {
+    const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
+    const broken = await f.run(one.id, { status: "failed", createdAt: minutesAgo(9), startedAt: minutesAgo(8), finishedAt: minutesAgo(2) }), beside = await f.run(one.id, { createdAt: minutesAgo(45) });
+    const on = await f.run(one.id, { createdAt: minutesAgo(1), ...await values(broken.id) });
+    await f.drain();
+    expect(await f.statuses(on, waits, beside)).toEqual(["running", "queued", "queued"]);
   }, 60_000);
 
   it("with places free for everybody a new run starts at once, also while an older one waits for its task", async () => {
