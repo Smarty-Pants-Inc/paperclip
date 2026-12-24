@@ -62,8 +62,10 @@ function own(value: unknown, key: string): unknown {
 export function readTransientEnvironmentProviderFailure(error: unknown): TransientProviderEvidence | null {
   for (let cause = error, depth = 0; cause && depth < 5; cause = own(cause, "cause"), depth++) {
     const acquisition = readEnvironmentAcquisitionDiagnostic(cause);
-    if (acquisition && acquisition.elapsedMs >= acquisition.budgetMs) return { acquisitionTimedOut: true };
     const envelope = readEnvironmentAcquireErrorDiagnostic(cause);
+    // Fork: a start can spend its whole time in the provider's queue and still be told when to ask again. That time says more than our spent budget.
+    const named = isRetryableEnvironmentHttpStatus(envelope?.httpStatus) && boundedProviderUnavailableUntil(envelope?.unavailableUntil);
+    if (!named && acquisition && acquisition.elapsedMs >= acquisition.budgetMs) return { acquisitionTimedOut: true };
     const statusValue = envelope?.httpStatus ?? [own(cause, "status"), own(cause, "statusCode")]
       .find(value => Number.isInteger(value));
     const codeValue = envelope?.errorCode ?? own(cause, "code");
