@@ -7,7 +7,7 @@ import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferr
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
-import { reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 
 /** Failure reason of a replaced sandbox whose last hold or owner ended after the replacement. */
@@ -129,6 +129,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if (!reusableSandboxRetired({ metadata: lease.metadata ?? {} }) || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local") return false;
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
+  // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
+  if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
   const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {

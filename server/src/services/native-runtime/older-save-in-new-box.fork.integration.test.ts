@@ -2,12 +2,15 @@
 // message goes on in the same conversation, from the last turn that is saved. The agent is told what it does not remember, and
 // the person as well. Real queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model are
 // stand-ins.
-import { and, eq, sql } from "drizzle-orm";
-import { afterAll, expect } from "vitest";
-import { agents, environments, heartbeatRunEvents, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, expect, vi } from "vitest";
+import { agents, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { warmRetirementSaveWait } from "./native-session-executor.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
 const FORGOTTEN = "You don't remember";
 
@@ -18,12 +21,25 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
   // The next message waits for the refused save before it starts. Here two repeats are enough.
   const { delaysMs } = warmRetirementSaveWait;
   warmRetirementSaveWait.delaysMs = [100, 100];
-  afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; });
+  // The same for a sandbox that is not proven gone: ten minutes, once a minute.
+  const usual = { ...onlyCopyWait }, short = { ms: 3_000, everyMs: 1_000 };
+  Object.assign(onlyCopyWait, short);
+  afterEach(() => { Object.assign(onlyCopyWait, short); });
+  afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; Object.assign(onlyCopyWait, usual); });
+
+  /** The person writes, and the server goes on until the message has reached the model, however many starts that takes. */
+  const answered = async (t: Awaited<ReturnType<typeof refusingSandboxTask>>) => {
+    await t.say("Please go on.");
+    await t.drain();
+    if (!await t.heard("Please go on.")) await serverWorksUntil(t, async () => await t.heard("Please go on.") > 0, 120_000);
+    return (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} fresh=${run.contextSnapshot?.forceFreshSession} ${run.error ?? ""}`).join("\n");
+  };
 
   /** Turn 1 is saved, turn 2 was answered and its save refused. */
-  const twoTurns = async (settings: Record<string, unknown> = {}, { chat = false }: { chat?: boolean } = {}) => {
+  const twoTurns = async (settings: Record<string, unknown> = {}, { chat = false, stamps = false }: { chat?: boolean; stamps?: boolean } = {}) => {
     const t = await refusingSandboxTask(fixture);
     if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
+    if (stamps) await t.stampsHistory();
     await t.db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify(settings)}::jsonb` }).where(eq(environments.name, `Box ${t.issueId}`));
     const saves = async () => {
       const runs = (await t.runs()).map(run => run.id);
@@ -56,7 +72,11 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
         const [answer] = await t.db.select().from(issueComments).where(eq(issueComments.createdByRunId, second.id));
         return [`The agent’s computer stopped responding. Your agent is continuing, but it no longer remembers its answer from ${answer!.createdAt.toISOString()}. If something in it still matters, remind it.`];
       };
-      return { t, box: box!, saves, turn, events, told, forgotten, refusals: () => refused, first, second, loseBox: async () => { for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); } } };
+      /** What the person reads while a start waits for the sandbox, for each run. */
+      const waits = async () => (await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, t.companyId), eq(heartbeatRunEvents.agentId, t.agentId),
+        eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(asc(heartbeatRunEvents.id)))
+        .filter(event => event.payload?.thenElsewhere === true || event.payload?.state === "back").map(event => event.payload!.state);
+      return { t, box: box!, waits, saves, turn, events, told, forgotten, refusals: () => refused, first, second, loseBox: async () => { for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); } } };
     } catch (error) { await t.close(); throw error; }
   };
 
@@ -158,6 +178,76 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
     } finally { await t.close(); }
   }, 240_000);
 
+  // The store's writer goes back with it (packages/history of our integration repository). It reads the place from the run's row.
+  boxIt.each([["says where it ends", "gone", "on"], ["says where it ends", "kept", "on"], ["does not say where it ends", "gone", "on"], ["says where it ends", "gone", "off"]] as const)(
+    "with a history store, when the save %s in it, the old sandbox is %s, and going back is switched %s", async (how, left, switched) => {
+    vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", switched === "on" ? "1" : "");
+    const stamped = how === "says where it ends";
+    const { t, box, first, second, events, told, forgotten, loseBox } = await twoTurns({ piHistoryConfig: "00000000-0000-4000-8000-000000000001" }, { stamps: stamped });
+    try {
+      if (left === "gone") {
+        await loseBox();
+        t.provider.refuse = () => false;
+      } else {
+        t.provider.resume = () => "expired";
+        t.provider.inspect = () => "stopped";
+      }
+      const seen = await answered(t), runs = await t.runs(), last = runs.at(-1)!;
+      expect(await t.heard("Please go on."), seen).toBe(1);
+      expect(last.status, seen).toBe("succeeded");
+      if (left === "kept") expect(t.boxes.has(box), "the sandbox with the lost turn stays, with its disk").toBe(true);
+      if (stamped && switched === "on") {
+        expect(await told(), "the person reads it, once").toEqual(await forgotten());
+        expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+        expect((await t.model()).at(-1), seen).toMatchObject({ event: "turn", before: 1 });
+        const { thread } = (await t.opens())[0]!;
+        expect(last.startedAt!.getTime(), "started after the lost turn").toBeGreaterThan(second.startedAt!.getTime());
+        expect(last.runnerProfileJson?.historyContinueAfter).toEqual({ sessionId: thread, runId: first.id, receiptVersionId: `v-${first.id}`, box: left, boxId: box });
+      } else {
+        expect((await t.model()).at(-1), "a new conversation").toMatchObject({ event: "turn", before: 0 });
+        expect(runs.filter(run => run.runnerProfileJson?.historyContinueAfter), seen).toEqual([]);
+        if (switched === "off") {
+          expect(await events(last.id), "no older save is chosen").toEqual([]);
+          expect(await told(), "and nothing is said").toEqual([]);
+        }
+      }
+    } finally { vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); await t.close(); }
+  }, 300_000);
+
+  // The writer refuses such a run, and its message would fail. It is answered in a new conversation instead.
+  boxIt("does not go back in the history store for a run that is not known to have started after the lost turn", async () => {
+    vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
+    const { t, second, loseBox } = await twoTurns({ piHistoryConfig: "00000000-0000-4000-8000-000000000001" }, { stamps: true });
+    try {
+      await loseBox();
+      t.provider.refuse = () => false;
+      await t.db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() + 3_600_000) }).where(eq(heartbeatRuns.id, second.id));
+      const seen = await answered(t), runs = await t.runs();
+      expect(await t.heard("Please go on."), seen).toBe(1);
+      expect(runs.at(-1)!.status, seen).toBe("succeeded");
+      expect((await t.model()).at(-1), "a new conversation").toMatchObject({ event: "turn", before: 0 });
+      expect(runs.filter(run => run.runnerProfileJson?.historyContinueAfter), seen).toEqual([]);
+    } finally { vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); await t.close(); }
+  }, 300_000);
+
+  // Only this server says where the store goes back to. Nothing that a Runner or its Pi reports lands beside that field, or as that field.
+  boxIt("writes the place into the run's row itself, whatever a Runner reports", async () => {
+    vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
+    const forged = { sessionId: "forged", runId: "forged", receiptVersionId: "forged" }, report = PaperclipControlPlanePort.prototype.checkpointSession;
+    const reports = vi.spyOn(PaperclipControlPlanePort.prototype, "checkpointSession").mockImplementation(function (this: PaperclipControlPlanePort, snapshot, options) {
+      return report.call(this, { ...snapshot, historyContinueAfter: forged, runnerProfileJson: { historyContinueAfter: forged } } as typeof snapshot, options);
+    });
+    const { t, first, loseBox } = await twoTurns({ piHistoryConfig: "00000000-0000-4000-8000-000000000001" }, { stamps: true });
+    try {
+      await loseBox();
+      t.provider.refuse = () => false;
+      const seen = await answered(t), runs = await t.runs();
+      expect(reports).toHaveBeenCalled();
+      expect(JSON.stringify(runs[0]!.runnerProfileJson), "it did report it").toContain('"forged"');
+      expect(runs.map(run => run.runnerProfileJson?.historyContinueAfter), seen).toEqual([undefined, undefined, expect.objectContaining({ runId: first.id, receiptVersionId: `v-${first.id}` })]);
+    } finally { reports.mockRestore(); vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); await t.close(); }
+  }, 300_000);
+
   boxIt("goes on from the turn itself while its sandbox is up", async () => {
     const { t, turn, events, told } = await twoTurns();
     try {
@@ -208,6 +298,119 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
       expect((await t.model()).at(-1)!.text).not.toContain(FORGOTTEN);
       expect(await events(last.id)).toEqual([]);
+      expect(await told()).toEqual([]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  // No older save counts while the newest answer may only be asleep.
+  boxIt("goes on where it was when its sandbox is back while the start waits for it", async () => {
+    const { t, box, turn, events, told, waits } = await twoTurns();
+    try {
+      Object.assign(onlyCopyWait, { ms: 60_000, everyMs: 4_000 });
+      let asked = 0;
+      t.provider.resume = () => ++asked <= 2 ? "expired" : undefined as never;
+      t.provider.inspect = () => "active";
+      const last = await turn("Please go on.");
+      expect(asked, "asked again").toBe(3);
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
+      expect((await t.model()).at(-1)!.text).not.toContain(FORGOTTEN);
+      expect([...t.boxes.keys()], "in its own sandbox").toEqual([box]);
+      expect(await t.runs(), "one start").toHaveLength(3);
+      expect(await events(last.id)).toEqual([]);
+      expect(await told()).toEqual([]);
+      expect(await waits()).toEqual(["not_responding", "back"]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("goes back at once when its sandbox is seen destroyed while the start waits for it", async () => {
+    const { t, box, turn, events, first, second, waits } = await twoTurns();
+    try {
+      Object.assign(onlyCopyWait, { ms: 120_000, everyMs: 4_000 });
+      let looks = 0;
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => ++looks <= 2 ? "active" : "destroyed";
+      const since = Date.now(), last = await turn("Please go on.");
+      expect(Date.now() - since, "long before the wait is over").toBeLessThan(60_000);
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 1 });
+      expect(await events(last.id)).toMatchObject([{ savedRunId: first.id, missingRunIds: [second.id], answers: 1 }]);
+      expect([...t.boxes.keys()].filter(id => id !== box)).toHaveLength(1);
+      expect(await waits()).toEqual(["not_responding"]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("answers a message that is written while the start waits, without a second wait", async () => {
+    const { t, box, told, waits } = await twoTurns();
+    try {
+      Object.assign(onlyCopyWait, { ms: 15_000, everyMs: 5_000 });
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      const since = Date.now();
+      await t.say("Please go on.");
+      const run = t.drain();
+      await expect.poll(waits, { timeout: 30_000 }).toEqual(["not_responding"]);
+      await t.say("And May?");
+      await run;
+      await t.drain();
+      expect(await t.heard("And May?")).toBe(1);
+      expect(Date.now() - since).toBeGreaterThanOrEqual(15_000);
+      expect((await t.runs()).every(({ status }) => status === "succeeded")).toBe(true);
+      expect(await t.heard("Please go on.")).toBe(1);
+      expect((await t.opens()).filter(({ event }) => event === "start"), "one conversation").toHaveLength(1);
+      expect(await waits(), "one wait").toEqual(["not_responding"]);
+      expect(await told()).toHaveLength(1);
+      expect(t.boxes.has(box), "the box with the turn is still there").toBe(true);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("waits only for the time that is left when an earlier start has begun to wait", async () => {
+    const { t, turn, second, waits } = await twoTurns();
+    try {
+      Object.assign(onlyCopyWait, { ms: usual.ms, everyMs: 5_000 });
+      await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ waitsForOnlyCopy: { runId: second.id,
+        since: new Date(Date.now() - usual.ms + 25_000).toISOString() } })}::jsonb` }).where(eq(environmentLeases.heartbeatRunId, second.id));
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      const since = Date.now();
+      await turn("Please go on.");
+      expect(Date.now() - since).toBeLessThan(120_000);
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 1 });
+      expect(await waits()).toEqual(["not_responding"]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("ends its wait when the person stops it, and the next message finds the sandbox", async () => {
+    const { t, turn, waits, told } = await twoTurns();
+    try {
+      Object.assign(onlyCopyWait, { ms: 120_000, everyMs: 5_000 });
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      const since = Date.now();
+      await t.say("Please go on.");
+      const run = t.drain();
+      await expect.poll(waits, { timeout: 30_000 }).toEqual(["not_responding"]);
+      await t.heartbeat.cancelRun((await t.runs()).at(-1)!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+      await run;
+      expect(Date.now() - since).toBeLessThan(60_000);
+      expect((await t.runs()).at(-1)!.status).toBe("cancelled");
+      t.provider.resume = undefined;
+      await turn("And May?");
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 2 });
+      expect(await told()).toEqual([]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  boxIt("does not wait when the newest answer is saved", async () => {
+    const { t, saves, turn, waits, told } = await twoTurns();
+    try {
+      Object.assign(onlyCopyWait, usual);
+      t.provider.refuse = () => false;
+      await turn("Check May.");
+      await expect.poll(saves, { timeout: 30_000 }).toEqual(["turn 3"]);
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      await turn("Please go on.");
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 3 });
+      expect(await waits()).toEqual([]);
       expect(await told()).toEqual([]);
     } finally { await t.close(); }
   }, 240_000);

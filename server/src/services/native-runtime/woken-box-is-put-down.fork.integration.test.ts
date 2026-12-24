@@ -10,6 +10,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { nextReplacedSandboxCleanupAt } from "../replaced-sandbox-cleanup.js";
 import { reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { warmRetirementSaveWait } from "./native-session-executor.js";
 
 describeEmbeddedPostgres("a sandbox that a wake started for nothing", () => {
@@ -17,9 +18,11 @@ describeEmbeddedPostgres("a sandbox that a wake started for nothing", () => {
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   // The next message waits for the refused save before it starts. Here one repeat is enough.
-  const { delaysMs } = warmRetirementSaveWait;
+  const { delaysMs } = warmRetirementSaveWait, wait = { ...onlyCopyWait };
   warmRetirementSaveWait.delaysMs = [100];
-  afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; });
+  // While the newest turn is only in that sandbox, a start waits for it for minutes. Here for seconds.
+  Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+  afterAll(() => { warmRetirementSaveWait.delaysMs = delaysMs; Object.assign(onlyCopyWait, wait); });
 
   /** Two answered turns; the second one is saved, or it is in the sandbox alone. Then the wake starts the sandbox and answers "expired". */
   async function wokenForNothing(options: { newestSaved: boolean; cannotStop: boolean; newRefused: boolean }) {
