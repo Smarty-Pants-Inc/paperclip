@@ -15,7 +15,12 @@ const OPEN_TOOL_CALLS_MAX = 512;
  * tool's `name` as its whole command line, so that field is never read for it.
  */
 const COMMAND_TOOL_LABEL = "bash";
-/** A declared tool's identifier. Free text (a display title, a command, a path) never matches. */
+/**
+ * The provider's own tools that are named. A provider can report a display title as a built-in tool's `name`, and one
+ * word of a title looks like an identifier, so only these fixed labels are used. Any other such call counts without a name.
+ */
+const BUILTIN_TOOL_LABELS: ReadonlySet<string> = new Set(["read", "write", "edit", "apply_patch", "grep", "glob", "find", "ls", "codemode"]);
+/** A declared tool's identifier. A sentence, a command or a path never matches. */
 const TOOL_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 
 /** How the transport names a Runner whose end nobody could confirm, as when its whole box stops answering. */
@@ -24,7 +29,7 @@ const RUNNER_END_UNCONFIRMED = /^(?:Notification transport failed closed: )?runn
 export interface NativeRunnerLostEvidence extends RunnerReplacedDiagnostic {
   /** Labels of the tool calls that were open, never their arguments or output. Empty when none was open or nameable. */
   toolCalls: string[];
-  /** How many tool calls were open, the ones without a usable name too. */
+  /** How many tool calls were open, the ones without a usable name too. OPEN_TOOL_CALLS_MAX stands for that many or more. */
   openCalls: number;
   /** The Runner stopped answering and its end was not confirmed, so no new Runner took over in that run. */
   unconfirmed?: true;
@@ -48,6 +53,12 @@ export function createNativeRunnerLossObservation() {
   let turnStarted = false;
   let turnFailed = false;
   let lost: (RunnerReplacedDiagnostic & { observedAt: string }) | null = null;
+  const executionLabel = (payload: Record<string, unknown>): unknown => {
+    if (payload.transport === "process" || payload.operation === "execute") return COMMAND_TOOL_LABEL;
+    if (payload.transport !== "builtin") return payload.name;
+    const name = typeof payload.name === "string" ? payload.name.toLowerCase() : "";
+    return BUILTIN_TOOL_LABELS.has(name) ? name : null;
+  };
   const start = (id: unknown, label: unknown) => {
     // The first report names the call; a progress report can leave its name or kind out.
     if (typeof id !== "string" || !id || open.has(id)) return;
@@ -81,8 +92,7 @@ export function createNativeRunnerLossObservation() {
           return;
         case "tool.execution.started":
         case "tool.execution.progressed":
-          start(payload.executionId, payload.transport === "process" || payload.operation === "execute"
-            ? COMMAND_TOOL_LABEL : payload.name);
+          start(payload.executionId, executionLabel(payload));
           return;
         case "tool.execution.completed":
           end(payload.executionId, payload.status === "completed");
@@ -128,7 +138,7 @@ export function nativeRunnerLostTurnMessage(evidence: unknown): string {
   const list = [...shown.map(({ name, calls }) => calls > 1 ? `"${name}" (${calls} calls)` : `"${name}"`),
     ...(names.length > 0 && others > 0 ? [`and ${others} more`] : [])].join(", ");
   const during = open === 0 ? "" : open === 1 ? `, during ${list ? `the tool call ${list}` : "a tool call without a known name"}`
-    : `, while ${open} tool calls were open${list ? `: ${list}` : ""}`;
+    : `, while ${open >= OPEN_TOOL_CALLS_MAX ? "at least " : ""}${open} tool calls were open${list ? `: ${list}` : ""}`;
   const check = `check what ${open === 0 ? "the turn" : open === 1 ? "that tool call" : "each of those tool calls"} left behind`;
   if (record(evidence).unconfirmed === true) {
     return `Paperclip lost contact with the runner in the middle of the turn${during}. `

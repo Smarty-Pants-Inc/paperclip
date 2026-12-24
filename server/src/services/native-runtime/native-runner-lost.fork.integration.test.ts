@@ -40,6 +40,11 @@ const OPEN = {
     { method: "item/started", item: { id: "report", type: "mcpToolCall", server: "made-up", tool: "read_report", status: "inProgress" } }],
   "two commands": [{ method: "item/started", item: { id: "command", type: "commandExecution", command: COMMAND, status: "inProgress" } },
     { method: "item/started", item: { id: "last", type: "commandExecution", command: "true", status: "inProgress" } }],
+  // A provider can report a display title as the name of a built-in tool. One word of it looks like an identifier.
+  "built-in tools": [{ method: "item/started", item: { id: "script", type: "builtinToolCall", tool: "codemode", status: "inProgress" } },
+    { method: "item/started", item: { id: "titled", type: "builtinToolCall", tool: "blue-heron", status: "inProgress" } }],
+  // One more than the observer follows.
+  "very many": Array.from({ length: 513 }, (_, i) => ({ method: "item/started", item: { id: `command-${i}`, type: "commandExecution", command: COMMAND, status: "inProgress" } })),
   "free text": [{ method: "item/started", item: { id: "report", type: "mcpToolCall", server: "made-up", tool: COMMAND, status: "inProgress" } }],
   "no tool": [{ method: "item/started", item: { id: "ended", type: "commandExecution", command: COMMAND, status: "inProgress" } },
     { method: "item/completed", item: { id: "ended", type: "commandExecution", command: COMMAND, status: "completed", exitCode: 0 } }],
@@ -263,11 +268,12 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
     ["command", ', during the tool call "bash". '],
     ["two tools", ', while 2 tool calls were open: "bash", "read_report". '],
     ["two commands", ', while 2 tool calls were open: "bash" (2 calls). '],
+    ["built-in tools", ', while 2 tool calls were open: "codemode", and 1 more. '],
     ["free text", ", during a tool call without a known name. "],
     ["no tool", ". "],
   ] as const;
 
-  realProcessIt.each(cases)("fails its run, and that run and the next one's prompt name it, without the command: %s", async (variant, during) => {
+  realProcessIt.each([...cases, ["very many", ', while at least 512 tool calls were open: "bash" (16 calls), and 496 more. '] as const])("fails its run, and that run and the next one's prompt name it, without the command: %s", async (variant, during) => {
     const { failed, retry, losses, prompts, short, afterFailedStart, afterTurn } = await lose(variant);
     const said = `The runner was lost in the middle of the turn${during}`;
     expect(losses).toBe(1);
