@@ -303,6 +303,28 @@ describeAttentionEmbeddedPostgres("cancelled blocker wake", () => {
     expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
   }, 60_000);
 
+  // A repeated "cancelled" moves the time of the cancellation, because it closes the task for what was asked since. It is no new cancellation.
+  it.each(["is cancelled a second time after the turn", "is cancelled a second time before the turn", "gets another agent"] as const)(
+    "tells a cancellation once although the cancelled task %s, and shows the card as before", async when => {
+    const f = await seed();
+    await f.linkBlockedBy(f.issueA, [f.issueB]);
+    await f.patch(f.issueB, { status: "cancelled" });
+    if (when.endsWith("before the turn")) await f.patch(f.issueB, { status: "cancelled" });
+    await sweep(f);
+    if (when.endsWith("after the turn")) await f.patch(f.issueB, { status: "cancelled" });
+    if (when === "gets another agent") await f.patch(f.issueB, { assigneeAgentId: f.workerId });
+    await sweep(f);
+    await later(f, 30);
+    await sweep(f);
+    expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded"]);
+    expect((await f.blockerCards()).map((item) => item.subject.id)).toContain(f.issueB);
+
+    await f.patch(f.issueB, { status: "todo" });
+    await f.patch(f.issueB, { status: "cancelled" });
+    await sweep(f);
+    expect(told(await f.runs()).map((run) => run.status)).toEqual(["succeeded", "succeeded"]);
+  }, 60_000);
+
   it("spaces failed turns out and stops after three", async () => {
     const f = await seed();
     await h.db.update(agents).set({ adapterConfig: { ...processAgent.adapterConfig, args: ["-e", "process.exit(1)"] } })

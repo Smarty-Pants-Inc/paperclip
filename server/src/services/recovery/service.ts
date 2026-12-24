@@ -7242,7 +7242,9 @@ export function recoveryService(
         eq(issueRelations.type, "blocks"), eq(issues.status, "cancelled"),
         told ? sql`exists (select 1 from heartbeat_runs told where told.company_id = ${issue.companyId}
           and (told.context_snapshot->>'issueId') = ${issue.id} and told.context_snapshot->>'source' = ${BLOCKER_CANCELLED_WAKE_SOURCE}
-          and told.finished_at is not null and told.created_at >= ${issues.cancelledAt})` : undefined)).limit(1);
+          and told.finished_at is not null and (told.created_at >= ${issues.cancelledAt}
+            or told.context_snapshot#>>'{blockerStall,recoveryAction,id}' = 'cancelled:' || ${issues.statusVersion}::text
+              and told.context_snapshot#>>'{blockerStall,stalledIssueId}' = ${issues.id}::text))` : undefined)).limit(1);
     return Boolean(cancelled);
   }
 

@@ -235,18 +235,23 @@ export const BLOCKER_CANCELLED_WAKE_SOURCE = "issue.blocker_cancelled";
 /** Fork: an older cancellation keeps its card, so an installation or an agent back after days does not start old tasks at once. */
 const CANCELLED_BLOCKER_WAKE_WINDOW = sql.raw("interval '24 hours'");
 const cancelledBlockerCursors = new Map<string, string>();
+/** Fork: one cancellation. "Cancelled" sent again moves only its time, and another assignee only the version: neither is a new one. */
+const cancellationId = (statusVersion: number) => `cancelled:${statusVersion}`;
+const tellsCancellation = (stall: Partial<IssueBlockerStalledWakeContext>, blocker: { status: string; cancelledAt: Date | null; statusVersion: number } | undefined) =>
+  blocker?.status === "cancelled" && (stall.recoveryAction?.id === cancellationId(blocker.statusVersion)
+    || (stall.cancelledBlocker?.cancelledAt ?? null) === isoDate(blocker.cancelledAt));
 
 /**
  * Fork: blockers that were cancelled while others wait on them. A cancelled blocker is not resolved, so it never fires
  * `issue_blockers_resolved`, and its waiters would only get a card for a person. Each cancellation is a stall of its own,
- * keyed by its time, and is delivered like any other stall: once, with the same backoff, reader and workspace checks.
+ * keyed by the task's status version, and is delivered like any other stall: once, with the same backoff, reader and workspace checks.
  */
 async function readCancelledBlockers(db: Db, filter: { companyId?: string | null; issueIds?: readonly string[]; afterIssueId?: string | null },
   limit: number): Promise<StallRow[]> {
   if (filter.issueIds && filter.issueIds.length === 0) return [];
   const rows = await db.select({ companyId: issues.companyId, issueId: issues.id, identifier: issues.identifier, title: issues.title,
-    projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, cancelledAt: issues.cancelledAt })
-    .from(issues).where(and(
+    projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, cancelledAt: issues.cancelledAt,
+    statusVersion: issues.statusVersion }).from(issues).where(and(
       filter.companyId ? eq(issues.companyId, filter.companyId) : undefined,
       filter.issueIds ? inArray(issues.id, [...filter.issueIds]) : undefined,
       filter.afterIssueId ? gt(issues.id, filter.afterIssueId) : undefined,
@@ -255,9 +260,9 @@ async function readCancelledBlockers(db: Db, filter: { companyId?: string | null
         where r.company_id = ${issues.companyId} and r.issue_id = ${issues.id} and r.type = 'blocks' and w.hidden_at is null
           and w.assignee_agent_id is not null and w.status in ('todo', 'in_progress', 'in_review', 'blocked'))`,
     )).orderBy(issues.id).limit(limit);
-  return rows.map(({ cancelledAt, ...row }) => {
+  return rows.map(({ cancelledAt, statusVersion, ...row }) => {
     const at = cancelledAt!.toISOString(), label = row.identifier ?? row.issueId;
-    return { ...row, issueStatus: "cancelled", cancelledAt: at, actionId: `cancelled:${at}`, kind: "blocker_cancelled", cause: "blocker_cancelled",
+    return { ...row, issueStatus: "cancelled", cancelledAt: at, actionId: cancellationId(statusVersion), kind: "blocker_cancelled", cause: "blocker_cancelled",
       status: "cancelled", ownerType: "none", ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null,
       // Only its dependents wait on it: a parent hears about its finished children elsewhere.
       parentId: null,
@@ -508,10 +513,9 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   // Fork: verify the cancelled-blocker wake still matches the cancelled blocker and edge.
   if (stall?.cancelledBlocker) {
     if (!issueId || !stall.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
-    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt }).from(issues)
+    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt, statusVersion: issues.statusVersion }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, stall.stalledIssueId)));
-    if (!blocker || blocker.status !== "cancelled"
-      || (stall.cancelledBlocker.cancelledAt ?? null) !== isoDate(blocker.cancelledAt)) return null;
+    if (!tellsCancellation(stall, blocker)) return null;
     const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
       .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks"),
         eq(issueRelations.issueId, stall.stalledIssueId), eq(issueRelations.relatedIssueId, issueId))).limit(1);
@@ -656,7 +660,9 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
+            or(eq(agentWakeupRequests.idempotencyKey, idempotencyKey), stall.cancelledAt ? and( // Fork
+              sql`${agentWakeupRequests.payload}->>'stalledIssueId' = ${stall.issueId}`,
+              sql`${agentWakeupRequests.payload}#>>'{cancelledBlocker,cancelledAt}' = ${stall.cancelledAt}`) : undefined)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
         const [failed] = await db.select({
           runs: sql<number>`count(*)::int`,
@@ -831,10 +837,9 @@ export async function verifyBlockerStallWake(db: Db, input: {
   // Fork: admit a cancellation wake past the dependency gate only while it is still current and unheld.
   if (stall?.cancelledBlocker) {
     if (!stalledIssueId || stalledIssueId === input.issueId) return false;
-    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt }).from(issues)
+    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt, statusVersion: issues.statusVersion }).from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, stalledIssueId)));
-    if (!blocker || blocker.status !== "cancelled"
-      || (stall.cancelledBlocker.cancelledAt ?? null) !== isoDate(blocker.cancelledAt)) return false;
+    if (!tellsCancellation(stall, blocker)) return false;
     const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
       .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
         eq(issueRelations.issueId, stalledIssueId), eq(issueRelations.relatedIssueId, input.issueId))).limit(1);
