@@ -26,7 +26,7 @@ import { requestTaskRetry } from "../task-retry.js";
 const VIOLET = "Check the violet ledger", ORANGE = "Check the orange ledger";
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
-  async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | undefined = "workspace") {
+  async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace") {
     const t = await crash(fault, during);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
@@ -648,6 +648,26 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     // Its own person goes on in the saved conversation, as with a message that waited.
     if (!both) expect((await t.runs()).at(-1)!.nativeSessionId).toBe(t.first.nativeSessionId);
   }, 240_000);
+
+  // Each of them is owed an answer of their own, however many they are, and whether or not the answers before it finished the task.
+  realProcessIt.each(([["three", "somebody who wrote nothing"], ["four", "somebody who wrote nothing"], ["four", "the one who wrote second"]] as const).flatMap(([many, who]) =>
+    (["during the wait", "while the run falls"] as const).flatMap(when => (["finishes the task", "leaves the task open"] as const).map(turn => [many, who, when, turn] as const))))(
+    "the run that crashed carried the messages of %s persons, and %s presses Stop %s: everybody else is answered once, when each turn %s", async (many, who, when, turn) => {
+    const all = Array.from({ length: many === "three" ? 3 : 4 }, (_, at) => at + 1), t = await task("exit", `opening-${many}`), second = who === "the one who wrote second";
+    const writers = (await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "user"))).orderBy(asc(issueComments.createdAt)));
+    const stopper = second ? writers[1]!.authorUserId! : await t.person(), owed = all.filter(message => !second || message !== 2);
+    expect((await t.took())[1], "that run took them in").toEqual(all);
+    t.edits.everyTurnLeavesOpen = turn === "leaves the task open";
+    if (when === "during the wait") await pressStop(t, t.crashed.id, stopper);
+    else await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+      personStop: { requestedAt: new Date().toISOString(), userId: stopper } })}::jsonb` }).where(eq(heartbeatRuns.id, t.crashed.id));
+    await writeFile(t.mode, "ok");
+    await t.passes(true, all.length + 2);
+    await answered(t, ...owed);
+    expect((await t.took()).slice(2), "a run for each of them, in the order they wrote").toEqual(owed.map(message => [message]));
+    expect(await t.status()).toBe(turn === "finishes the task" ? "done" : "in_review");
+    expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
+  }, 300_000);
 
   realProcessIt.each(["message", "answer to a card"])("the files of the fallen run are saved already, and another person's Stop ends the wait: the %s that waited is answered", async what => {
     const t = await task("exit", "opening"), second = await t.person();
