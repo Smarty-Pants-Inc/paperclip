@@ -135,7 +135,11 @@ async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRe
   // A close that was asked for twice drains twice.
   if (sent.length < 3 || !sent.every((command, index) => {
     const receipt = commands[String(command.commandId)], type = index === 0 ? "run.attach" : index === sent.length - 1 ? "runner.suspend" : "runner.drain";
-    return command.type === type && command.status === (index === 0 ? "failed" : "completed") && Number(command.controllerSeq) === index + 1
+    // The Runner can also have opened the saved conversation before it was told to end. It then says so, and that no turn is under way in it.
+    const opened = receipt?.result as { status?: unknown; activeProviderTurnId?: unknown } | undefined;
+    const over = index > 0 ? command.status === "completed" : command.status === "failed"
+      || command.status === "completed" && opened?.status === "resumed" && opened.activeProviderTurnId === null;
+    return over && command.type === type && Number(command.controllerSeq) === index + 1
       && receipt?.commandType === type && receipt.controllerSeq === index + 1 && receipt.status === command.status;
   })) return null;
   return identity;

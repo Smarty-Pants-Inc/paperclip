@@ -3,6 +3,7 @@ import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinal
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -35,6 +36,11 @@ export async function startStoppedBeforeRunner(db: Db, start: Start, mayBeHeld =
   return journal?.workCommandIds.length ? null : run;
 }
 
+/** Fork: one of the two. For a reader that asks only what the conversation is, not what lies in the sandbox. */
+export async function stoppedStartDidNothing(db: Db, start: Start): Promise<boolean> {
+  return (await startEndedByStop(db, start) ?? await startStoppedBeforeRunner(db, start)) !== null;
+}
+
 type Start = { companyId: string; agentId: string; issueId: string; normalizedSessionId: string; runId: string };
 
 async function stoppedWithoutWork(db: Db, { companyId, agentId, issueId, normalizedSessionId, runId }: Start, mayBeHeld = false) {
@@ -58,11 +64,13 @@ type Selection = Omit<Parameters<typeof findNativeSessionResumeRun>[1], "include
 /** Fork: the newest run of the session, and the starts behind which it stands that a person's Stop ended (`startEndedByStop`), newest first. */
 export async function runBeforeStoppedStarts(db: Db, selection: Selection, ended = startEndedByStop):
   Promise<{ run: Awaited<ReturnType<typeof findNativeSessionResumeRun>>; stopped: string[] }> {
-  const stopped: string[] = [], find = () => findNativeSessionResumeRun(db, { ...selection, includeProgressBarrier: true, passOver: stopped });
+  const stopped: string[] = [], passOver: string[] = [], find = () => findNativeSessionResumeRun(db, { ...selection, includeProgressBarrier: true, passOver });
   const newest = await find();
   let run = newest;
   while (run?.status === "cancelled" && stopped.length < NATIVE_RESUME_CANDIDATE_WINDOW && await ended(db, { ...selection, runId: run.id })) {
     stopped.push(run.id);
+    // A start that went back to the last saved turn (last-saved-turn.fork.ts) stands behind that one, not behind the turns it does without.
+    passOver.push(run.id, ...(await readLastSavedTurnPin(db, run.id))?.missingRunIds ?? []);
     run = await find();
   }
   // Without an earlier run there is no conversation to go on with. Everything stays as it was.
