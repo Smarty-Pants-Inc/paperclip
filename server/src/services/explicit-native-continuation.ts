@@ -261,6 +261,9 @@ export async function admitExplicitNativeContinuation(input: {
   queuedCommentRequestId?: string;
   /** Fork: only the locked, re-verified question receipt can take this path. */
   resumingSavedResultAnswer?: boolean;
+  /** Fork: the answer to a card waited for the server's own start after a crash (native-runtime/crash-start-returned.fork.ts), so the run can have
+   * ended after it. */
+  answerCameBack?: boolean;
   /** Fork: the person asked for a new conversation. */
   newConversation?: boolean;
   durableChatRequest?: DurableChatWakeupRequest;
@@ -385,7 +388,7 @@ export async function admitExplicitNativeContinuation(input: {
   // Fork: the server still owes this task a start in its saved conversation. This message or Retry waits for it, and goes with it.
   if (agentIsNative && !input.newConversation && !retry && !input.durableChatRequest && !queuedInterrupt && !taskRetry?.modelCorrection
       && await crashStartOwed(db, { companyId, issueId, agentId })) return blocked(CRASH_START_OWED, CRASH_START_OWED_TEXT);
-  if (agentIsNative && (queuedRequest || taskRetry) && !queuedInterrupt && await crashStoppedAfter(db, { companyId, issueId, userId: input.actorId ?? null,
+  if (agentIsNative && (queuedRequest || taskRetry || input.answerCameBack) && !queuedInterrupt && await crashStoppedAfter(db, { companyId, issueId, userId: input.actorId ?? null,
     commentIds: queuedCommentIdsFromWakePayload(savedQueue?.payload) }, authorizedAt))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   const [boundary] = await db.select({ createdAt: issueComments.createdAt }).from(issues).innerJoin(issueComments, and(
@@ -526,7 +529,7 @@ export async function admitExplicitNativeContinuation(input: {
       return blocked("message_predates_stop", "Another run of this task has to settle first.");
     const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
     const replacedReview = await replacedReviewLetsMessageGo(db, task, run, authorizedAt);
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+    if (!queuedInterrupt && !queuedRequest && !(input.answerCameBack && decided && !recordedUserStop(run)) && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
       // final recovery write. It can never predate a person's Stop.

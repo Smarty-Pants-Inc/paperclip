@@ -4,7 +4,7 @@ import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
-import { returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
+import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -1382,7 +1382,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       let commentId = deriveCommentId(context, payload);
       let requestedByActorId = wake.requestedByActorId;
       const reason = readNonEmptyString(context.wakeReason) ?? wake.reason;
-      if (run.runtimeMode === "native" || cancelledPreparation) {
+      const answered = payload.crashStartReturned === run.id && await answerCameBack(db, issueId, wake);
+      if ((run.runtimeMode === "native" || cancelledPreparation) && !answered) {
         const ids = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId,
           queuedCommentIdsFromWakePayload(payload));
         if (!ids.length) continue;
@@ -1444,7 +1445,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: fromAgent ? "agent" : "user", actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
-          queuedCommentRequestId: wake.id, newConversation: context.forceFreshSession === true,
+          ...(answered ? { interactionPayload: payload, answerCameBack: true } : { queuedCommentRequestId: wake.id }), newConversation: context.forceFreshSession === true,
           onBlocked: (reason, message) => { wait = { reason, message }; waitNamed = true; },
         });
         // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
@@ -1480,7 +1481,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         reason, payload, contextSnapshot: context,
         requestedByActorType: fromAgent ? "agent" : "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
-        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
+        idempotencyKey: answered && wake.idempotencyKey ? wake.idempotencyKey : `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
   }
