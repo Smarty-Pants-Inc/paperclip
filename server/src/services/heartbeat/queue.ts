@@ -2694,6 +2694,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ]);
               const wake = wakeRows[0] ?? null;
               const lockedRun = lockedRunRows[0] ?? null;
+              // Fork: whoever gives the task to somebody else cancels this request. Its run can never start and must not hold the task.
+              if (wake?.status === "cancelled" && wake.runId === run.id && lockedRun?.status === "queued" && !lockedRun.startedAt &&
+                lockedRun.wakeupRequestId === wake.id) return { kind: "withdrawn" as const, run: null };
               if (
                 !wake ||
                 (wake.status !== "queued" && !(wake.status === "claimed" &&
@@ -3042,6 +3045,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Fire-and-forget: nothing else in this path depends on the emission,
       // so it must not delay the return.
       void emitAgentTaskRun(db, queuedCommentClaim.run);
+      return null;
+    }
+    if (queuedCommentClaim?.kind === "withdrawn") {
+      const reason = "The task was given to somebody else before this run could start";
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), error: reason, errorCode: "issue_assignee_changed" });
+      if (cancelled) {
+        await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn", message: reason });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
       return null;
     }
     const claimed = queuedCommentClaim

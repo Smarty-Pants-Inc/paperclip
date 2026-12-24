@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns,
-  issues, userCompanyPreferences } from "@paperclipai/db";
+  issueComments, issues, userCompanyPreferences } from "@paperclipai/db";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -53,6 +54,15 @@ describe("a queued run of the agent that had the task before", () => {
     const heartbeat = heartbeatService(db);
     const wake = (agentId: string) => heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
       requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, mutation: "update" }, contextSnapshot: { issueId, taskId: issueId, source: "issue.update" } });
+    /** The task's person writes to its agent. */
+    const write = async (agentId: string) => {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Please add April." }).returning();
+      const about = { issueId, commentId: comment!.id };
+      return heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
+        payload: { ...about, mutation: "comment" }, contextSnapshot: { ...about, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    };
+    /** The way every change of a task goes. It also cancels what a person had asked of the agent before. */
+    const give = (to: { assigneeAgentId: string | null; assigneeUserId: string | null }) => issueService(db).update(issueId, to);
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     /** The task gets another agent, and the pointer to its run is lost. */
     const handOver = (agentId: string, change: Partial<typeof issues.$inferInsert> = {}) => db.update(issues).set({ assigneeAgentId: agentId,
@@ -68,7 +78,7 @@ describe("a queued run of the agent that had the task before", () => {
       started: run.startedAt !== null }));
     const wakes = () => db.select({ agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId));
-    return { companyId, issueId, first, second, third, wake, task, handOver, free, runs, wakes };
+    return { companyId, issueId, first, second, third, wake, write, give, task, handOver, free, runs, wakes };
   }
   const ENDED = { status: "cancelled", errorCode: "lock_released_on_reassignment", started: false };
 
@@ -176,5 +186,23 @@ describe("a queued run of the agent that had the task before", () => {
     expect((await f.task()).executionRunId).toBe(kept!.id);
     expect(await f.runs()).toMatchObject([{ agent: 1, status }]);
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, kept!.id));
+  }, 120_000);
+
+  // Handing the task over cancels the person's request, not the run that waits with it.
+  it.each([["at once", false, "second"], ["after a person had it", true, "second"], ["back to the same agent, after a person had it", true, "first"],
+  ] as const)("a waiting message doesn't hold the task that is given to an agent: %s", async (_when, person, next) => {
+    const f = await fixture();
+    expect(await f.write(f.first)).toMatchObject({ agentId: f.first, status: "queued" });
+    // Its agent has a free place again, but hasn't taken the run up yet.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.agentId, f.first), eq(heartbeatRuns.status, "running")));
+    if (person) await f.give({ assigneeAgentId: null, assigneeUserId: userId });
+    await f.give({ assigneeAgentId: f[next], assigneeUserId: null });
+    await f.wake(f[next]);
+    await f.free();
+    await f.free();
+    const [earlier, ...present] = await f.runs();
+    expect(earlier).toEqual({ agent: 1, status: "cancelled", errorCode: "issue_assignee_changed", started: false });
+    expect(present[0]).toEqual({ agent: next === "first" ? 1 : 2, status: "succeeded", errorCode: null, started: true });
+    expect((await f.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
   }, 120_000);
 });
