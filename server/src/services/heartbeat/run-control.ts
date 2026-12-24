@@ -1,3 +1,4 @@
+import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1155,7 +1156,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const previous = readLeaseReleaseDeferral(lease.metadata);
       const attempts = (previous?.attempts ?? 0) + 1;
       const deferral: LeaseReleaseDeferral = { reason, attempts,
-        retryAt: nextLeaseReleaseRetryAt(previous, attempts),
+        retryAt: retryWithinWarmCloseHold(nextLeaseReleaseRetryAt(previous, attempts), lease),
         failingSince: previous?.failingSince ?? new Date().toISOString(),
         triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: nextLeaseReleaseBootIds(previous),
         providerResourceDisposition: providerResourceDisposition ?? null };
