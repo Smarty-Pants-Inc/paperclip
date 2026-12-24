@@ -22,7 +22,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing";
-type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "opening-three" | "opening-four" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
@@ -85,6 +85,8 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(join(root, "request-order"))}, JSON.stringify(JSON.stringify(params.input ?? []).match(/(?:Earlier|Latest) request from the user, message [a-f0-9-]+:/g) ?? []) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-off-note"))}, String(Number(JSON.stringify(params.input ?? []).includes('was cut off before it finished'))) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-turn"))}, String(JSON.stringify(params.input ?? []).split('The last turn was cut short and may already have taken action.').length - 1) + '\\n');
+    // The provider got the turn and ended before it accepted it.
+    if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-turn') { child.stdin.end(); process.exit(1); }
   }
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
@@ -149,7 +151,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
-      const review = edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
+      const review = edits.everyTurnLeavesOpen || edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: review ? "needs_review" : "done",
         summary: "March checked.",
         completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
@@ -188,7 +190,7 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     const edits: { holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
-      beforeResume?: (execution: NativeExecutionInput) => Promise<void> } = {};
+      beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -293,14 +295,26 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
-    if (duringCrash === "opening") {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
-        body: "Check the violet ledger" }).returning();
-      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    const writers = ["opening", "opening-two", "opening-three", "opening-four"].indexOf(duringCrash ?? "") + 1;
+    if (writers) {
+      const say = async (person: string, body: string) => {
+        const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body }).returning();
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      };
+      // The run that crashes carries the words of several persons: the others write before it starts.
+      t.edits.holdClaim = writers > 1;
+      await say(owner, "Check the violet ledger");
+      for (let writer = 2; writer <= writers; writer++) {
+        const other = randomUUID();
+        await db.insert(authUsers).values({ id: other, name: "Second", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", status: "active", membershipRole: "admin" });
+        await say(other, "Check the orange ledger");
+      }
+      t.edits.holdClaim = false;
     }
-    const [, crashed] = compaction || duringCrash === "opening" ? await drain() : await wake();
+    const [, crashed] = compaction || duringCrash?.startsWith("opening") ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     if (firstFault === "policy") {

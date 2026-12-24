@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
@@ -1065,6 +1066,9 @@ export function createPostgresRunDispatchAdapter(
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
+        // Gate refusals bypass the normal run lifecycle. Give the status
+        // worker notified above a durable cancellation to publish on commit.
+        executionStatusDeliveryId: randomUUID(),
         finishedAt: input.now,
         error: input.removalWait ? null : input.reason,
         errorCode: input.errorCode,
@@ -1360,7 +1364,8 @@ export function createPostgresRunDispatchAdapter(
     const runIds = [run.id, ...(origin?.chainRunIds ?? [])];
     // A retry's context names the retry reason. Save the user's original wake
     // context together with every message the retry carried.
-    const context = origin ? withQueuedCommentIdsInRunContext(parseObject(origin.run.contextSnapshot), commentIds) : runContext;
+    // Fork: not the permission to go on after another run. It belongs to the run that never started, and the next one is asked anew.
+    const { explicitUserContinuation: _permission, ...context } = origin ? withQueuedCommentIdsInRunContext(parseObject(origin.run.contextSnapshot), commentIds) : runContext;
     if (!isUserCommentContinuationReason(readNonEmptyString(context.wakeReason))) return null;
     const payload = parseObject(wake.payload);
     const originalCommentId = readNonEmptyString(payload.commentId);
