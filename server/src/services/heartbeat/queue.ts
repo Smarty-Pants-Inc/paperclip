@@ -3677,6 +3677,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueId = action.sourceIssueId;
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
+      // Fork: the result behind the hold can have closed the task meanwhile. Ordinary admission starts nothing on a finished
+      // task; the stranded-queue drain below knows when a person's message reopens it.
+      const [task] = await db.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
+      if (task?.status === "done") continue;
       resolvedPersonQueues.add(key);
       const pick = await resolvedHoldPersonPick(hinted, action);
       if (!pick) continue;
