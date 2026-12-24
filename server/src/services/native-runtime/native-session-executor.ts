@@ -234,7 +234,7 @@ import {
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
-import { besideNewPackLimitMs, isKeptSandbox, packCheckLimitMs, packReplacementLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
+import { besideNewPackLimitMs, isKeptSandbox, KEPT_SANDBOX_FIRST_READ_LIMIT_MS, packCheckLimitMs, packReplacementLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -11100,7 +11100,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal";
     state = await readRemoteRunnerState({ runner: target.runner,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs: KEPT_SANDBOX_FIRST_READ_LIMIT_MS });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,

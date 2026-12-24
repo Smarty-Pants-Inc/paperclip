@@ -15,5 +15,8 @@ export const packReplacementLimitMs = (target: AdapterExecutionTarget): number =
  * the version of the program in it. */
 export const packCheckLimitMs = (target: AdapterExecutionTarget): number => isKeptSandbox(target) ? 120_000 : 30_000;
 
+/** The first read of the last Runner's state at a start in a kept sandbox. Nobody knows yet how far its disk is back. */
+export const KEPT_SANDBOX_FIRST_READ_LIMIT_MS = 60_000;
+
 /** A short command of a start that puts a new pack into a kept sandbox: it meets the same busy disk as the pack. */
 export const besideNewPackLimitMs = (newPackInKeptSandbox: boolean): number => newPackInKeptSandbox ? 60_000 : 10_000;
