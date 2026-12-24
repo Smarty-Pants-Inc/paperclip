@@ -11,6 +11,7 @@ import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 /** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
@@ -28,8 +29,9 @@ export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
 
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
- * or reverse a later task decision. Only the original owner can restore its wait. */
-export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
+ * or reverse a later task decision. Only the original owner can restore its wait. "crash" checks the same, but for messages that
+ * wait: the start after a crash has its own rule for them. It never starts over a block that the capped run itself reported. */
+export async function capStart(tx: Db, run: Run, cause: "check" | "crash" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
   const source = capSource(run), issueId = run.issueId;
   if (!source || !issueId) return "ordinary";
@@ -59,7 +61,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   ]);
   const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
-  if (cause === "check" && sourceSettled) {
+  if (sourceSettled && (cause === "check" || cause === "crash" && !prior.externalBlock && !prior.action?.trim())) {
     // Use the same authorities as a new turn. Governance includes linked
     // approvals (also revision requests); child reports can be held by a
     // dispatcher claim or a queued run, not only by the deferred queue.
@@ -72,9 +74,9 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issueId)
       || !(await listIssueDependencyReadinessMap(tx, run.companyId, [issueId])).get(issueId)?.isDependencyReady
       || await getExecutionBlocker(tx, run.companyId, issueId, { recoveryHoldOnly: true, resumingNativeRunId: run.id });
-    const [input] = waiting ? [] : await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
+    const [input] = waiting ? [] : await tx.execute(sql`select 1 where (${cause === "check"}::boolean and exists (select 1 from ${agentWakeupRequests}
       where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
-        and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId})
+        and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId}))
       or exists (select 1 from ${issueThreadInteractions}
       where company_id = ${run.companyId} and issue_id = ${issueId} and kind = 'ask_user_questions'
         and status = 'pending' and (dismissed_at is null or source_run_id = ${source}))`);
@@ -184,7 +186,10 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     // It has no third one: recovery's own next run knows nothing of the cap and would start over a later decision.
     const freshBoxNext = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.status === "failed" &&
       readPredecessorRetirementFallback(run.resultJson) !== null;
-    const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
+    // The provider fell while it opened the saved conversation. The system starts again in it, as after any other run's crash. That
+    // start checks the task's last decision itself, and the conversation is whole.
+    const crashed = run.status === "failed" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
+    const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : crashed ? "crash" : "contention");
     if (result === "quiet") return false;
     if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
