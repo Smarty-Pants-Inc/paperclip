@@ -14286,7 +14286,7 @@ async function performNativeCancellation(
         }, coordinator);
       const fenceRetryCancellation = async () => {
         if (coordinator.phase !== "retryable_failure" && !fenceManualAdmission) return;
-        await tx
+        const [fenced] = await tx
           .update(nativeRunFinalizations)
           .set({
             phase: "terminal_failure",
@@ -14303,7 +14303,13 @@ async function performNativeCancellation(
               eq(nativeRunFinalizations.companyId, cancellationContext.companyId),
               eq(nativeRunFinalizations.phase, coordinator.phase),
             ),
-          );
+          )
+          .returning({ runId: nativeRunFinalizations.runId });
+        // Nothing finalizes a retry stopped before it ran, so the finished run
+        // takes the coordinator's final phase here, as other terminal writers do.
+        if (fenced && lockedRun.status === "failed") await tx.update(heartbeatRuns)
+          .set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
+          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, cancellationContext.companyId)));
       };
       const existing = record(resultJson.nativeCancellation);
       const existingIntentId =
@@ -19410,7 +19416,13 @@ async function executePaperclipNativeSessionAttempt(
             eq(nativeRunFinalizations.leaseOwner, leaseOwner),
             eq(nativeRunFinalizations.attempt, attempt),
             isNull(nativeRunFinalizations.resultId),
-          )).returning({ runId: nativeRunFinalizations.runId }), { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
+          )).returning({ runId: nativeRunFinalizations.runId }).then(async rows => {
+            // A finished run takes the coordinator's final phase; nothing later finalizes this stopped retry.
+            if (rows.length) await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
+              .where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted"])));
+            return rows;
+          }), { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
           if (settled) {
             await stoppedLeaseRenewal;
             if (warmSessionId !== null && lifecyclePolicy.mode === "warm") {
