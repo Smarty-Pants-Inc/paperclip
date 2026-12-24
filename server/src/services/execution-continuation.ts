@@ -25,6 +25,7 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
 import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { messagesLeftWaiting } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -33,6 +34,12 @@ import { ANSWERING_RUNS_LOOKED_AT, answersByRun, isPersonMessage, readOpeningHis
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
+
+/** A server retry still owes the check. A person's Retry has its own instructions. */
+export function isMonitorTurn(reason: string, retriedReason?: string | null) {
+  return reason === "issue_monitor_due" || (retriedReason === "issue_monitor_due" && !retryWakeReasons.has(reason));
+}
+
 const maxRequeueChain = 32;
 const MAX_CONTINUATION_RECOVERY_OUTCOMES = 8;
 const MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES = 32 * 1024;
@@ -365,7 +372,9 @@ export async function buildExecutionContinuation(input: {
     }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-  const rows = await db
+  // Fork: a message that waits for its own turn is no history yet, and no objective of somebody else's run.
+  const left = input.context.leavesWaitingMessages === true ? await messagesLeftWaiting(db, { companyId, issueId, agentId: input.agentId }) : new Set<string>();
+  const allRows = await db
     .select()
     .from(issueComments)
     .where(
@@ -375,6 +384,7 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  const rows = left.size ? allRows.filter(row => !left.has(row.id)) : allRows;
   const interactions = await db
     .select()
     .from(issueThreadInteractions)
@@ -449,10 +459,12 @@ export async function buildExecutionContinuation(input: {
       ))
     : [];
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
+  // Fork: a source run can name what waits for its own turn as well: a fallen run that carried the words of several people gave them all back.
+  const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
   const originCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context),
+      ...continuationOriginCommentIds(sourceRun?.context).filter(id => !waits(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]
@@ -1090,6 +1102,13 @@ export async function buildExecutionContinuation(input: {
   const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
   const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
     ? retriedCandidate : null;
+  // The dispatch captured this check's notes before consuming its one-shot schedule.
+  // Neither the latest comment nor the task brief is the source of this objective.
+  const checkObjective = isMonitorTurn(triggerReason, retriedReason)
+    ? `Scheduled check (task status: ${issue.status}): ${string(input.context.monitorNotes)?.trim() || "Look at what you set this check for and check its current state."}\n`
+      + "Earlier messages are history. Do not repeat completed actions. Answer any pending messages delivered with this check. "
+      + "Mark the task done only if the task itself is complete. This check is one-shot; schedule another if needed."
+    : null;
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
@@ -1108,8 +1127,9 @@ export async function buildExecutionContinuation(input: {
       ...(retriedReason ? { retriedReason } : {}),
     },
     originCommentIds,
-    objective: latestRequest?.body ?? issue.description ?? issue.title,
-    objectiveSource,
+    ...(checkObjective
+      ? { objective: checkObjective }
+      : { objective: latestRequest?.body ?? issue.description ?? issue.title, objectiveSource }),
     messages,
     humanResponses: interactions.flatMap(row => {
       const response = projectHumanInteractionResponse(row);

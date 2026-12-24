@@ -74,8 +74,9 @@ export function workModeMetaFor(mode: IssueWorkMode): WorkModeMeta {
   return modes.find((meta) => meta.value === mode) ?? modes[0]!;
 }
 
-export function nextWorkMode(mode: IssueWorkMode): IssueWorkMode {
-  const modes = workModeMetaList();
+/** Fork: without Plan mode where the server hides it. */
+export function nextWorkMode(mode: IssueWorkMode, planModeHidden = false): IssueWorkMode {
+  const modes = workModeMetaList().filter((meta) => !(planModeHidden && meta.value === "planning"));
   const index = modes.findIndex((meta) => meta.value === mode);
   return modes[(index + 1) % modes.length]?.value ?? "standard";
 }
