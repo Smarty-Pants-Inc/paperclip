@@ -462,6 +462,61 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
   }, 400_000);
 
+  const idleClose = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+
+  boxIt("a sandbox that shows an older version for good closes at once when the save has the last turn, and the next messages are answered", async () => {
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    await savedConversation();
+    const [one] = await t.histories();
+    // A turn after a pause: then the test knows where the file is.
+    await idleClose();
+    await t.say("Check March again.");
+    const second = (await t.drain()).at(-1)!;
+    expect(second.status, second.error ?? "second turn").toBe("succeeded");
+    await saved(second);
+    const file = join(dirname(live!), "pi-sessions", "model", "session.jsonl"), whole = await readFile(file, "utf8");
+    expect(whole.startsWith(one!) && whole.length > one!.length, "one more turn than after the first").toBe(true);
+    await writeFile(file, one!);
+    expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
+    expect(await savedRuns(), "the save is not the older version").toEqual([second.id]);
+    for (const words of [WORDS, "Check May as well."]) {
+      await t.say(words);
+      await expect.poll(async () => { await pass(); return t.heard(words); }, { timeout: 120_000 }).toBe(1);
+      expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+    }
+  }, 400_000);
+
+  boxIt("a sandbox that shows an older version for good, and the last turn is in no save: after ten minutes the session closes, and the next message is answered in a new conversation", async () => {
+    const { one } = await twoTurnsAsleep(), [good] = await savedRuns(), NEXT = "Check May as well.";
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    let copies = 0;
+    t.provider.refuse = async transfer => {
+      if (transfer.direction !== "out" || !transfer.from.includes("/.paperclip-checkpoint-") || !await t.heard(WORDS)) return false;
+      // The first copy of the turn doesn't get through. From then on the sandbox shows the older version.
+      await writeFile(join(dirname(live!), "pi-sessions", "model", "session.jsonl"), one);
+      return ++copies === 1;
+    };
+    await t.say(WORDS);
+    const third = (await t.drain()).at(-1)!;
+    expect(third.status, third.error ?? "third turn").toBe("succeeded");
+    await expect.poll(() => copies, { timeout: 30_000 }).toBeGreaterThan(0);
+    for (let asked = 0; asked < 2; asked++) expect(await idleClose(), "it can be there again in a moment").toMatchObject({ closed: 0, failed: 1 });
+    expect(await savedRuns()).toEqual([good]);
+    const [row] = await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{savedHistoryOutOfSightSince}', to_jsonb(clock_timestamp() - interval '11 minutes'))` })
+      .where(and(eq(heartbeatRuns.id, third.id), sql`${heartbeatRuns.runnerProfileJson} ? 'savedHistoryOutOfSightSince'`)).returning();
+    expect(row, "counted from the first time").toBeDefined();
+    expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
+    expect(await savedRuns()).toEqual([good]);
+    await t.say(NEXT);
+    await expect.poll(async () => { await pass(); return t.heard(NEXT); }, { timeout: 120_000 }).toBe(1);
+    const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
+    expect(last.thread).not.toBe(opened!.thread);
+    expect(last.text, "its words are not lost").toContain(WORDS);
+    expect(JSON.stringify(await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))).toContain(UNSAVED_LAST_TURN_REASON);
+  }, 400_000);
+
   boxIt.each(["is still kept ready", "sleeps", "is gone"])("a turn answered on an older version of the conversation leaves the save as it was, and its words are not lost: the sandbox %s", async then => {
     const { one } = await twoTurnsAsleep(), [good] = await savedRuns(), NEXT = "Check May as well.";
     showsOlder(one);

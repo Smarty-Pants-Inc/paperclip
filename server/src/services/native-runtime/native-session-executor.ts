@@ -51,6 +51,7 @@ import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../enviro
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
+import { outOfSightTooLong, saveHoldsLastTurn } from "./saved-history-out-of-sight.fork.js";
 import { authorityArchiveKey, conversationHoldsSave, resolveRunnerAuthorityCollision, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -27585,8 +27586,9 @@ async function createRunnerdBackendWithinSessionClaim(
                 }
                 // Fork: a copy that lacks a part of the saved conversation never becomes the save. The sandbox showed an older
                 // version of the file. A start without a turn added nothing: the save stays as it is. After a turn the copy is
-                // refused, and it is asked for again as after any transfer that failed. When the turn itself was answered on
-                // the older version, waiting is of no use: the run is marked, and the next one begins a new conversation.
+                // refused, and it is asked for again as after any transfer that failed. When the save holds that turn already, or
+                // the sandbox shows the older version for good, the session closes (saved-history-out-of-sight.fork.ts). When the turn itself
+                // was answered on the older version, waiting is of no use: the run is marked, and the next one begins a new conversation.
                 const pi = input.execution.provider.kind === "pi_rpc";
                 if (pi) await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
                 const beside = pi ? await besideTheSave(resolve(harnessBackupRoot(root), "current"), pendingRoot, nativeSessionKey(input.execution)) : null;
@@ -27596,8 +27598,15 @@ async function createRunnerdBackendWithinSessionClaim(
                     await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
                     return;
                   }
-                  if (beside === "parted" && !suspendedIdle && await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)) {
-                    await runCtx.onLog?.("stderr", "[paperclip-runner] The turn was answered on an older version of the conversation; its save was kept, and the next run begins a new one.\n");
+                  if (beside === "older" && await saveHoldsLastTurn(input.db, { companyId, issueId: runCtx.execution.binding.issueId, runId })) {
+                    await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save has the last turn and was kept.\n");
+                    if (!warm) onBackupStored();
+                    return;
+                  }
+                  const goneForGood = beside === "older" && !warm && await outOfSightTooLong(input.db, { companyId, issueId: runCtx.execution.binding.issueId, runId });
+                  if ((beside === "parted" && !suspendedIdle || goneForGood) && await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)) {
+                    await runCtx.onLog?.("stderr", goneForGood ? "[paperclip-runner] The sandbox shows an older version of the conversation for good, and the last turn is in no save; the next run begins a new one.\n"
+                      : "[paperclip-runner] The turn was answered on an older version of the conversation; its save was kept, and the next run begins a new one.\n");
                     if (!warm) return;
                   }
                   throw new Error("runner_remote_checkpoint_failed: saved_history_out_of_sight");
