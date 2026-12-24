@@ -1,6 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
+import { cameAfter } from "./native-runtime/native-run-order.fork.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -1108,8 +1109,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
     sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
-    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
+    // Fork: a run made later can have worked before this one, while this one waited.
+    or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), cameAfter(run.id)))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.

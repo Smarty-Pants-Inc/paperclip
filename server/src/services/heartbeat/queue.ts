@@ -24,6 +24,7 @@ import {
 } from "./run-admission.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
@@ -7746,6 +7747,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               delete enrichedContextSnapshot.forceFreshSession;
               enrichedContextSnapshot.preTurnRetrySession = retry || deliveryId
                 ? { ...saved, failedStartId: failedSource, personRetry: !!retry } : saved;
+            } else if (source?.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && enrichedContextSnapshot.forceFreshSession === true) {
+              // Fork: the "New session" line then says why this answer comes in a new conversation.
+              enrichedContextSnapshot.refusedBackupSourceRunId = failedSource;
             }
           }
 
