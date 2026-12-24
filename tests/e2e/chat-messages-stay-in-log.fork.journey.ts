@@ -309,7 +309,8 @@ test("a card answered during a reply stands as the answer, not as the text for t
   try {
     const said = await watchFor(page, /"(interactionId|optionIds|questionId|schema)"/);
     await page.goto(f.route);
-    await send(page, { action: "delayed" });
+    const opening = openTurn();
+    await send(page, opening.turn);
     await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
     const chat = await json(await request.get(f.chatPath));
     await json(await request.post(`/api/issues/${chat.id}/interactions`, { data: {
@@ -323,6 +324,7 @@ test("a card answered during a reply stands as the answer, not as the text for t
     await card.getByRole("button", { name: /submit|send|answer/i }).last().click();
     const queue = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries;
     await expect.poll(async () => (await queue())[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
+    await opening.end();
     await expect(log(page).getByText("Answered questions")).toHaveCount(1);
     await page.reload();
     await expect(log(page).getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
