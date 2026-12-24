@@ -3,19 +3,19 @@ import { resolve } from "node:path";
 import { asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
-import { coldStreamLog } from "../../__tests__/helpers/streamed-text-log.js";
-import { connectSyntheticRunner, type Frame, type SyntheticRunner } from "../../__tests__/helpers/synthetic-prp-runner.js";
-import { createRunnerdCodexTransport, DurablePrpControlPlane, type NativeSessionBackend, type PrpEvent, type RunnerProcessHandle } from "../../vendor/paperclip-runner/index.js";
-import { nativeSha256 } from "./canonical.js";
-import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
+import { coldStreamLog } from "./helpers/streamed-text-log.js";
+import { connectSyntheticRunner, type Frame, type SyntheticRunner } from "./helpers/synthetic-prp-runner.js";
+import { createRunnerdCodexTransport, DurablePrpControlPlane, type NativeSessionBackend, type PrpEvent, type RunnerProcessHandle } from "../vendor/paperclip-runner/index.js";
+import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 
 // Fork. A Runner may leave out messages of a running tool that equal the one before, and then says beside the next message of
 // that tool how many there were, the first and the last. The run's row keeps that number beside the event, never in it, so the
 // event and its checksum are what a server without this makes of it. The message's content stays closed: a field it doesn't
 // know is refused. Real control plane, driver, database and log writer; the Runner on the other end of the socket is
 // synthetic, because no Runner leaves messages out yet.
-const src = new URL("../../../../packages/paperclip-runner/src/", import.meta.url);
+const src = new URL("../../../packages/paperclip-runner/src/", import.meta.url);
 const { makeDriver } = await import(new URL("drivers/codex/codex-app-server-driver.test-support.ts", src).href);
 const { HarnessDriverBackend } = await import(new URL("backends/harness-driver-backend.ts", src).href);
 
