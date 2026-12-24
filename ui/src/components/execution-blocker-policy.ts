@@ -50,4 +50,10 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
       || ["failed", "cancelled", "timed_out", "interrupted", "scheduled_retry"].includes(observedStatus ?? ""));
 }
 
+/** Fork: a person's Stop cancelled a scheduled continuation before its first turn. The task waits for a person,
+ * no decision card names that wait, and the server accepts a Retry. */
+export const isStoppedContinuationWait = (presentation: TaskInterruptionPresentation | null | undefined) =>
+  presentation?.state === "waiting_for_user" && presentation.responsibility === "user" && !presentation.userAction
+    && presentation.canRetry === true;
+
 export { isObservedPersonStop, isStoppedAcceptedConfirmation };

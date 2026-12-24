@@ -141,7 +141,9 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     const snapshot = await f.snapshot();
     expect(snapshot.comments).toEqual([]);
     expect(snapshot.issues.filter(issue => issue.conversationAgentId)).toEqual([]);
-    expect(snapshot.activity).toHaveLength(CROSS_ISSUE_INFLUENCE_LIMIT);
+    expect(snapshot.activity.filter(row => row.action === "issue.cross_issue_influence_observed")).toHaveLength(CROSS_ISSUE_INFLUENCE_LIMIT);
+    expect(snapshot.activity.filter(row => row.action !== "issue.cross_issue_influence_observed").map(row => row.action))
+      .toEqual(["issue.cross_issue_influence_cap_rejected"]);
   });
 
   it("charges a committed message once across retries, recovery and conflicting content", async () => {
