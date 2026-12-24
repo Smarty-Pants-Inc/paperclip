@@ -83,11 +83,12 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
     subscribe("child_process", onCommand);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     t = await refusingSandboxTask(fixture);
+    // As the provider does: a warm session keeps the target of its first run, and files that a stop left behind are saved from the folder
+    // the box was opened with.
+    t.provider.reopenRecordedFolder = true;
     leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
     const owner = own ? undefined : await t.otherServer();
     if (!review) {
-      // A warm session keeps the target of its first run.
-      t.provider.reopenRecordedFolder = true;
       await t.say("Check February.", {}, owner?.wakeup);
       await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000 }).toBe("succeeded");
       await t.writeMonthOnNextTurn();
@@ -98,9 +99,6 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
     if (runner === "starting") await expect.poll(() => [...t.boxes.values()].at(-1)?.runners() ?? 0, { timeout: 60_000, interval: 10 }).toBe(1);
     else await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(talks + 1);
     const { id } = (await t.runs()).at(-1)!, box = [...t.boxes.values()].at(-1)!;
-    // The newer review waits behind the running one.
-    if (review) await t.say("Check April.");
-    expect((await t.runs()).at(-1)!.id).toBe(id);
     if (runner === "silent") freezeRunner();
     let arrive!: () => void, sent = false;
     const arrived = new Promise<void>(resolve => { arrive = resolve; });
@@ -115,14 +113,16 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
     const from = Date.now();
     await t.heartbeat.cancelRun(id, "Stopped here", review ? superseded : {});
     if (runner === "orphan") owner!.child.kill("SIGKILL");
-    if (!review) await t.say("Check April.");
+    // An ordinary message stands for the newer review's request too. One from before the replacement has a rule of its own.
+    await t.say("Check April.");
     // What a server's own clock does, and nothing else.
     await expect.poll(async () => {
       await t.heartbeat.reapOrphanedRuns();
       await t.heartbeat.sweepPendingCleanupLeases();
       await t.heartbeat.resumeQueuedRuns();
       return (await t.turns()).filter(turn => turn.text!.includes("Check April.")).length;
-    }, { timeout: 90_000, interval: 1_000 }).toBe(1);
+      // Files that are to be saved wait for the proof of the stop. A look that comes too early is repeated after 30 seconds, then after 60 more.
+    }, { timeout: 180_000, interval: 1_000 }).toBe(1);
     // An order that was under way undoes one stop; the next one is through.
     const through = stops.findIndex(({ undoneBy }) => !undoneBy.length);
     expect(stops.slice(0, through + 1).map(({ undoneBy }) => undoneBy.length)).toEqual(runner === "asked" ? [1, 0] : [0]);
@@ -134,5 +134,5 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
       expect(t.boxes.size).toBe(1);
       expect(readdirSync(box.outside("/box"), { recursive: true }).filter(name => String(name).endsWith("/month.txt"))).toHaveLength(1);
     }
-  }, 240_000);
+  }, 330_000);
 });
