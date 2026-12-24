@@ -502,7 +502,9 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
  * written, so a restart in between loses the wake (chaos s9401/t69). This
  * finds a user comment on an assigned, non-conversation task with no live run
  * or lock, newer than every run of the task, that no wake request carries.
- * The reconciliation worker saves it as a deferred receipt and promotes it. */
+ * The reconciliation worker saves it as a deferred receipt and promotes it.
+ * Fork: also on a blocked task. A person's message moves a blocked task on, but
+ * the end of the run they have just stopped can block it again behind it. */
 export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: number, processStartedAt: Date): Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const since = new Date(now.getTime() - INTENT_LOOKBACK_MS).toISOString();
   // Run lookups are taskRuns probes. `offset 0` also keeps the steer check's
@@ -519,7 +521,7 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
         and c.author_agent_id is null and c.created_by_run_id is null
         and c.created_at >= ${since}::timestamptz
         and i.assignee_agent_id is not null and i.conversation_agent_id is null
-        and (i.status in ('todo', 'in_progress')
+        and (i.status in ('todo', 'in_progress', 'blocked')
           or (i.status = 'done' and ${taskClosedByAgentSql(sql`c.company_id`, sql`c.issue_id`)}))
         and i.execution_run_id is null
         and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
