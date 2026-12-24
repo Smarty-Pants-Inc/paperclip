@@ -24,7 +24,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing";
-type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "opening-three" | "opening-four" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
@@ -193,7 +193,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
-      const review = edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
+      const review = edits.everyTurnLeavesOpen || edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: review ? "needs_review" : "done",
         summary: "March checked.",
         completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
@@ -234,7 +234,7 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     const edits: { /** The provider refuses every text sent to this model, and answers on any other. */ refusedModel?: string; holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
-      beforeResume?: (execution: NativeExecutionInput) => Promise<void> } = {};
+      beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -345,23 +345,24 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
-    if (duringCrash === "opening" || duringCrash === "opening-two") {
+    const writers = ["opening", "opening-two", "opening-three", "opening-four"].indexOf(duringCrash ?? "") + 1;
+    if (writers) {
       const say = async (person: string, body: string) => {
         const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body }).returning();
         await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
           requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: comment!.id, mutation: "comment" },
           contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
       };
-      // The run that crashes carries the words of two persons: the second one writes before it starts.
-      t.edits.holdClaim = duringCrash === "opening-two";
+      // The run that crashes carries the words of several persons: the others write before it starts.
+      t.edits.holdClaim = writers > 1;
       await say(owner, "Check the violet ledger");
-      if (duringCrash === "opening-two") {
-        const second = randomUUID();
-        await db.insert(authUsers).values({ id: second, name: "Second", email: `${second}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-        await db.insert(companyMemberships).values({ companyId, principalId: second, principalType: "user", status: "active", membershipRole: "admin" });
-        await say(second, "Check the orange ledger");
-        t.edits.holdClaim = false;
+      for (let writer = 2; writer <= writers; writer++) {
+        const other = randomUUID();
+        await db.insert(authUsers).values({ id: other, name: "Second", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", status: "active", membershipRole: "admin" });
+        await say(other, "Check the orange ledger");
       }
+      t.edits.holdClaim = false;
     }
     const [, crashed] = compaction || duringCrash?.startsWith("opening") ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
