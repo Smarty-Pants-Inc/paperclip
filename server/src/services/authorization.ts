@@ -2335,17 +2335,21 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const runIssueId = input.resource.type === "connection_management" || input.action === "secrets:propose"
       ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
       : null;
-    const { issue, project } = await loadResourceContext(runIssueId
-      ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
-      : input.resource);
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id);
-    const resolution = resolveCoreTrustPreset({
+    const resolveOn = async (resource: AuthorizationResource) => resolveCoreTrustPreset({
       companyId: input.companyId,
       agent: input.actorAgent,
-      project,
-      issue,
+      ...await loadResourceContext(resource),
       run,
     });
+    let resolution = await resolveOn(runIssueId
+      ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
+      : input.resource);
+    // A run that switched tasks asks for a secret on another task than its own: both have to be standard.
+    if (input.action === "secrets:propose" && resolution.kind === "standard" && runIssueId
+      && input.resource.type === "issue" && input.resource.issueId !== runIssueId) {
+      resolution = await resolveOn(input.resource);
+    }
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
     return withHumanDirectedWork(db, resolution, {
       companyId: input.companyId, agentId: input.actorAgent.id, runId: input.actor.runId,

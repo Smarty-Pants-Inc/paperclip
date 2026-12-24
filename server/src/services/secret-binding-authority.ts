@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import {
   agents, authUsers, companies, companyMemberships, heartbeatRuns, issues, projects, type Db,
 } from "@paperclipai/db";
@@ -14,34 +14,59 @@ type BindingRequest = {
   companyId: string;
   proposerAgentId: string;
   targetAgentId: string;
-  originIssueId: string | null;
+  /** The task the request was made on: one its run held then, or else the run's own. */
+  issueId: string | null;
+  /** The person the run worked for when it made the request; null for a run without one. */
+  userId: string | null;
   originRunId: string;
 };
 
 /**
+ * Every task a run holds now. A run may finish or release the task it was
+ * started for and check out another one, or hold both. It holds its own task
+ * from the start, so another one was checked out later and comes first. The
+ * order never depends on how the database returns the rows.
+ */
+export async function tasksHeldByRun(db: Db, companyId: string, runId: string) {
+  const rows = await db.select({ id: issues.id }).from(issues)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+    .where(and(eq(issues.companyId, companyId), or(eq(issues.executionRunId, runId), eq(issues.checkoutRunId, runId))))
+    .orderBy(
+      sql`coalesce(${issues.id}::text = lower(${boundRunIssueIdSql()}), false)`,
+      sql`${issues.startedAt} desc nulls last`,
+      issues.id,
+    );
+  return rows.map((row) => row.id);
+}
+
+/**
  * Called inside the binding transaction, both for a new request and after a
- * wait. A finished run is normal here. Its task and delegated user still
+ * wait. A finished run is normal after a wait, and so is a run that works for
+ * somebody else by then. The task and the person saved with the request
  * identify whose authority we need; today's policy, not the old decision,
  * determines whether the request can proceed.
  */
 export async function bindingAuthority(tx: Db, request: BindingRequest, waiting: boolean) {
-  const { companyId, proposerAgentId, targetAgentId, originIssueId, originRunId } = request;
-  const [run] = await tx.select({
-    responsibleUserId: heartbeatRuns.responsibleUserId, issueId: boundRunIssueIdSql(),
-  }).from(heartbeatRuns).where(and(
+  const { companyId, proposerAgentId, targetAgentId, issueId, userId, originRunId } = request;
+  const [run] = await tx.select({ issueId: boundRunIssueIdSql() }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, proposerAgentId), eq(heartbeatRuns.id, originRunId),
   )).for("share");
-  if (!run || (originIssueId && run.issueId && run.issueId !== originIssueId)) {
-    throw forbidden("The binding no longer belongs to its proposing run and task");
-  }
+  const notItsOwn = "The binding no longer belongs to its proposing run and task";
+  if (!run) throw forbidden(notItsOwn);
 
   // A card updates its task. Serialize that write with closure, even if the
   // company has switched to approval or the run has released checkout.
-  const issueId = originIssueId ?? run.issueId;
+  const taskIds = issueId ? [issueId] : [];
   if (issueId) {
     const [issue] = await tx.select({ status: issues.status, projectId: issues.projectId })
       .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("update");
     if (!issue || issue.status === "done" || issue.status === "cancelled") return "closed";
+    if (!waiting) {
+      // Read again under the task's lock: a release or another run's checkout may have come first.
+      const held = await tasksHeldByRun(tx, companyId, originRunId);
+      if (!held.includes(issueId) && run.issueId?.toLowerCase() !== issueId.toLowerCase()) throw forbidden(notItsOwn);
+      taskIds.push(...held.filter((id) => id !== issueId));
+    }
     if (issue.projectId) {
       const [project] = await tx.select({ id: projects.id }).from(projects)
         .where(and(eq(projects.companyId, companyId), eq(projects.id, issue.projectId))).for("share");
@@ -79,7 +104,6 @@ export async function bindingAuthority(tx: Db, request: BindingRequest, waiting:
 
   // Membership can change while a run is idle. Read and lock it directly;
   // neither a request memo nor a previously authorized role is sufficient.
-  const userId = run.responsibleUserId;
   if (userId) {
     const [member] = await tx.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
       .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
@@ -89,14 +113,17 @@ export async function bindingAuthority(tx: Db, request: BindingRequest, waiting:
       )).for("share");
     if (!member || member.role === "viewer") throw forbidden("The responsible person must be an active non-viewer member");
   }
-  const decision = await authorizationService(tx).decide({
-    actor: {
-      type: "agent", companyId, agentId: proposerAgentId, runId: originRunId,
-      onBehalfOfUserId: userId, source: "agent_jwt", keyScope: { kind: "standard" },
-    },
-    action: "secrets:propose",
-    resource: issueId ? { type: "issue", companyId, issueId } : { type: "company", companyId },
-  });
-  if (!decision.allowed) throw forbidden(decision.explanation);
+  // Each task the run holds has to allow the request, not only the one it is made on.
+  for (const taskId of taskIds.length > 0 ? taskIds : [null]) {
+    const decision = await authorizationService(tx).decide({
+      actor: {
+        type: "agent", companyId, agentId: proposerAgentId, runId: originRunId,
+        onBehalfOfUserId: userId, source: "agent_jwt", keyScope: { kind: "standard" },
+      },
+      action: "secrets:propose",
+      resource: taskId ? { type: "issue", companyId, issueId: taskId } : { type: "company", companyId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation);
+  }
   return company.mode === "automatic" ? "automatic" : "approval";
 }

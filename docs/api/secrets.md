@@ -109,8 +109,9 @@ Under `automatic`, the policy may apply a binding request by itself when all of
 these hold:
 
 - the company is active and the run may propose secrets under the current
-  agent, task and project policies. The person the run acts for must still
-  be an active member, not a viewer;
+  agent, task and project policies. A run that holds more than one task needs
+  each of them to allow it. The person the run acted for when it made the
+  request must still be an active member, not a viewer;
 - the proposer, target and any managers between them are active and have
   standard trust;
 - it names an active company-scope secret, by `secretId` or by the proposing
@@ -123,10 +124,13 @@ these hold:
 - a company admin has sorted the secret as fine for agents (below): every
   company-scope secret starts unsorted, one made later too, unless the admin
   who makes it sorts it in the same request;
-- no connection, grant, app registration or other service uses the secret
-  as its own credential. This includes Slack app and manager credentials,
-  webhooks, managed profiles, bots, network and observability integrations.
-  Access to a connection does not grant access to its raw key.
+- no connection, grant or app registration uses the secret as its own
+  credential. This includes Slack app and manager credentials, webhooks,
+  managed profiles, bots, network and observability integrations. Access to a
+  connection does not grant access to its raw key. The check covers these uses
+  only: a key that an execution environment, a sandbox provider or a plug-in
+  keeps as a company secret is sorted like any other company secret, so mark it
+  if a person should decide each time.
 
 The target gets the version the proposer itself uses: that of the binding the
 request named by `sourceConfigPath`, or else the one version all of the
@@ -154,10 +158,14 @@ own `GET /api/agents/me/secret-proposals`. A session with no task, such as
 a timer session, also counts. If it stays open, the request waits the full
 14 days and expires without applying.
 
-The server checks authority again in the transaction that applies the
-binding. If the proposer loses permission, the server rejects the request
-with a reason. Completing or cancelling the originating task expires the
-pending request, with or without a card. If only the policy changes (for example the company turned to `approval`, the secret was marked as
+A request belongs to the task its run has checked out: the one the run switched
+to, if it holds another besides its own. The server keeps that task and the
+person the run acted for with the request, and checks authority again under both
+in the transaction that applies the binding. It does not matter that the run has
+ended by then, or that somebody else wrote to it and it acts for them now. If the
+proposer or that person loses permission, the server rejects the request with a
+reason. Completing, cancelling or deleting that task expires the pending request,
+with or without a card. If only the policy changes (for example the company turned to `approval`, the secret was marked as
 holding another party's data, or the secret became a connection's credential),
 it gets a person's card, and the card keeps the hold (`approvalWaitsFor:
 "target_conversations"`): approval from the board or a plug-in is refused with `409`
@@ -180,7 +188,13 @@ value, `409`), the whole request is undone and nothing is left pending. An
 `access.*` binding can be fetched at once; an `env.*` binding reaches the agent's
 environment from its next run.
 
-Under `approval`, and for the requests above that do not qualify (for example
+Under `automatic`, a request is refused with `403`, saved nowhere and shown to nobody
+when the company, the proposer, the target or a manager between them is not active, one of
+them is not approved yet, one of them or a task or project has low trust, or the
+person the run acts for is not an active member or is a viewer. No person is asked
+in these cases.
+
+Under `approval`, and for the other requests above that do not qualify (for example
 a marked secret, a secret not sorted yet, a connection's own credential, or a
 person's own main agent as the target), the proposal
 stays `pending` until a person decides. A proposal of a new secret value (kind

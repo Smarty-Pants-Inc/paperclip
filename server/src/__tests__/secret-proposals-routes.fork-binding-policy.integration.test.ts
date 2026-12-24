@@ -395,6 +395,7 @@ describe("agent secret binding policy", () => {
       configPath: input.configPath, bindingTargetPolicySnapshot: "self_and_reports",
       proposerAncestorIdsSnapshot: [], targetAncestorIdsSnapshot: [fixture.leadId],
       proposedByAgentId: fixture.leadId, originIssueId: fixture.issueId, originRunId: fixture.runId,
+      requestedOnIssueId: fixture.issueId, requestedForUserId: fixture.responsibleUserId,
       waitsFor: "target_conversations", expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       ...(input.createdAt ? { createdAt: input.createdAt } : {}),
       ...(input.updatedAt ? { updatedAt: input.updatedAt } : {}),
@@ -1943,10 +1944,10 @@ describe("agent secret binding policy", () => {
     return busy;
   }
 
-  async function settleReport(fixture: Fixture, busy: string) {
+  async function settleReport(fixture: Fixture, busy: string, bound: string[] = []) {
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, busy));
     await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId);
-    expect(await agentEnv(fixture.reportId)).toEqual({});
+    expect(Object.keys(await agentEnv(fixture.reportId))).toEqual(bound);
     expect(await cards(fixture)).toHaveLength(0);
     return (await proposalsOf(fixture))[0];
   }
@@ -2078,6 +2079,151 @@ describe("agent secret binding policy", () => {
       expect(await settleReport(f, busy)).toMatchObject({
         status: "expired", waitsFor: null, resolutionReason: "Issue closed before the secret proposal was resolved",
       });
+    }
+  });
+
+  /** The task routes, called by the lead's run. */
+  function runThreadApp(f: Fixture) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "agent", agentId: f.leadId, companyId: f.companyId, runId: f.runId, source: "agent_jwt",
+        keyScope: { kind: "standard" }, onBehalfOfUserId: f.responsibleUserId,
+        onBehalfOfMemberships: [{ companyId: f.companyId, status: "active", membershipRole: "member" }],
+      };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(path.join(secretsTmpDir, "storage")))));
+    app.use(errorHandler);
+    return app;
+  }
+  /** The lead's run leaves its own task as `own` says and checks out a second one, each through the task routes. */
+  async function switchTask(f: Fixture, own: "finished" | "given back" | "kept") {
+    await db.update(issues).set({ assigneeAgentId: f.leadId, checkoutRunId: f.runId }).where(eq(issues.id, f.issueId));
+    const app = runThreadApp(f);
+    if (own === "finished") {
+      expect((await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "done", comment: "Done." })).status).toBe(200);
+    } else if (own === "given back") {
+      expect((await request(app).post(`/api/issues/${f.issueId}/release`).send({})).status).toBe(200);
+    }
+    const second = randomUUID();
+    await db.insert(issues).values({
+      id: second, companyId: f.companyId, title: "Second task", identifier: `B2-${second.slice(0, 6)}`, status: "todo",
+      assigneeAgentId: f.leadId, responsibleUserId: f.responsibleUserId,
+    });
+    expect((await request(app).post(`/api/issues/${second}/checkout`)
+      .send({ agentId: f.leadId, expectedStatuses: ["todo"] })).status).toBe(200);
+    return second;
+  }
+
+  it.each((["automatic", "approval"] as const).flatMap((mode) =>
+    (["finished", "given back", "kept, and changed last", "kept, and changed first"] as const).map((own) => [mode, own] as const)),
+  )("takes a request from a run that switched tasks (%s; its own task is %s) and makes it on the task it checked out", async (mode, own) => {
+    const f = await seed();
+    await db.update(companies).set({ agentSecretBindingPolicy: mode }).where(eq(companies.id, f.companyId));
+    const second = await switchTask(f, own.startsWith("kept") ? "kept" : own as "finished" | "given back");
+    // Each write makes a new version of the row, so the two cases return the rows in different orders.
+    if (own.startsWith("kept")) {
+      await db.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, own.endsWith("last") ? f.issueId : second));
+    }
+    const asked = await proposeOwn(f);
+    expect(asked).toMatchObject({ status: 201, body: { originIssueId: second } });
+    const onSecond = await cards({ ...f, issueId: second });
+    if (mode === "automatic") {
+      expect(asked.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic" });
+      expect(onSecond).toHaveLength(0);
+      expect(Object.keys(await agentEnv(f.reportId))).toEqual(["DEPLOY_TOKEN"]);
+    } else {
+      expect(asked.body).toMatchObject({ status: "pending", waitsFor: null });
+      expect(onSecond).toHaveLength(1);
+      expect(await agentEnv(f.reportId)).toEqual({});
+    }
+    expect(await cards(f)).toHaveLength(0);
+  });
+
+  it.each(["its own", "the second", "a third"])("refuses a request while one of the tasks a run holds, %s, has low trust", async (which) => {
+    const f = await seed();
+    const third = await switchTask(f, "kept"), second = await switchTask(f, "kept");
+    expect((await proposeOwn(f, { configPath: "env.BEFORE" })).body).toMatchObject({ originIssueId: second, status: "approved" });
+    await db.delete(companySecretProposals).where(eq(companySecretProposals.companyId, f.companyId));
+    await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, f.reportId));
+    await db.update(issues).set({ executionPolicy: lowTrust(f) })
+      .where(eq(issues.id, which === "its own" ? f.issueId : which === "the second" ? second : third));
+    expect((await proposeOwn(f)).status).toBe(403);
+    expect(await proposalsOf(f)).toHaveLength(0);
+    expect(await agentEnv(f.reportId)).toEqual({});
+  });
+
+  it("applies a waiting binding of a second task after the run has ended and holds no task any more", async () => {
+    const f = await seed();
+    const second = await switchTask(f, "finished");
+    const busy = await waitingReport(f);
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, second));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await settleReport(f, busy, ["DEPLOY_TOKEN"])).toMatchObject({ status: "approved", resolvedByPolicy: "automatic", originIssueId: second });
+  });
+
+  it.each(["finished", "deleted", "given low trust"])("does not apply a waiting binding once the second task it was made on is %s, though the run's own task is open", async (change) => {
+    const f = await seed();
+    const second = await switchTask(f, "kept");
+    const busy = await waitingReport(f);
+    if (change === "finished") {
+      await db.update(issues).set({ status: "done", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, second));
+    } else if (change === "deleted") {
+      await db.delete(issues).where(eq(issues.id, second));
+    } else {
+      await db.update(issues).set({ executionPolicy: lowTrust(f) }).where(eq(issues.id, second));
+    }
+    expect(await settleReport(f, busy)).toMatchObject({ status: change === "given low trust" ? "rejected" : "expired", resolvedByPolicy: null });
+  });
+
+  /** Another member writes on the task while the lead's run is live, and the run takes the message up: it works for that person from then on. */
+  async function anotherPersonSteers(f: Fixture) {
+    const { acceptSteeredIdentity, reserveSteeredIdentity } = await import("../services/run-identity.js");
+    const userId = `second-${f.companyId}`;
+    await db.insert(authUsers).values({ id: userId, name: "Second", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member",
+    });
+    const [comment] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body: "Please also look at the logs.",
+    }).returning();
+    const reserved = await reserveSteeredIdentity(db, { companyId: f.companyId, runId: f.runId, messageId: comment!.id, issueId: f.issueId });
+    await db.transaction((tx) => acceptSteeredIdentity(tx, reserved!));
+    const [run] = await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run!.userId).toBe(userId);
+    return userId;
+  }
+
+  it.each([
+    ["the person who asked leaves", true, "rejected"],
+    ["the other person leaves", true, "approved"],
+    ["the other person leaves, and nobody stood behind the request", false, "approved"],
+  ] as const)("checks a waiting binding by the person who asked, though another person writes to the run meanwhile: %s", async (leaves, hasPerson, status) => {
+    const f = await seed();
+    const { initializeRunIdentity } = await import("../services/run-identity.js");
+    const asker = hasPerson ? f.responsibleUserId : null;
+    if (!asker) await db.update(heartbeatRuns).set({ responsibleUserId: null }).where(eq(heartbeatRuns.id, f.runId));
+    await initializeRunIdentity(db, { companyId: f.companyId, runId: f.runId, responsibleUserId: asker, issueId: f.issueId, cause: "wake" });
+    const busy = await waitingReport({ ...f, responsibleUserId: asker as string });
+    const other = await anotherPersonSteers(f);
+    await db.update(companyMemberships).set({ status: "inactive" })
+      .where(eq(companyMemberships.principalId, leaves === "the person who asked leaves" ? f.responsibleUserId : other));
+    expect(await settleReport(f, busy, status === "approved" ? ["DEPLOY_TOKEN"] : []))
+      .toMatchObject({ status, resolvedByPolicy: status === "approved" ? "automatic" : null });
+  });
+
+  it("shows neither the saved person nor the saved task of a request in the answers to agents and members", async () => {
+    const f = await seed();
+    await waitingReport(f);
+    const answers = [
+      await request(agentApp(f)).get("/api/agents/me/secret-proposals"),
+      await request(boardApp(f, "admin")).get(`/api/companies/${f.companyId}/secret-proposals`),
+    ];
+    for (const answer of answers) {
+      expect(answer.status).toBe(200);
+      expect(JSON.stringify(answer.body)).not.toMatch(/requestedForUserId|requestedOnIssueId/);
     }
   });
 

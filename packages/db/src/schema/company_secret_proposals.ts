@@ -35,6 +35,13 @@ export const companySecretProposals = pgTable(
     proposedByAgentId: uuid("proposed_by_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
     originIssueId: uuid("origin_issue_id").references(() => issues.id, { onDelete: "set null" }),
     originRunId: uuid("origin_run_id").notNull().references(() => heartbeatRuns.id, { onDelete: "cascade" }),
+    // Whose authority a binding was requested under: the task its run held (or
+    // else the run's own) and the person the run worked for, null for a run
+    // without one. A waiting binding is checked against these, because its run
+    // may have ended or work for somebody else by then. Kept when the task is
+    // deleted, so the binding expires as on a closed task.
+    requestedOnIssueId: uuid("requested_on_issue_id"),
+    requestedForUserId: text("requested_for_user_id"),
     interactionId: uuid("interaction_id").references(() => issueThreadInteractions.id, { onDelete: "set null" }),
     resolvedByUserId: text("resolved_by_user_id"),
     // The company policy that approved the proposal; null when a person decided.

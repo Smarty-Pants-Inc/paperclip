@@ -20805,6 +20805,18 @@
           "primaryKey": false,
           "notNull": true
         },
+        "requested_on_issue_id": {
+          "name": "requested_on_issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "requested_for_user_id": {
+          "name": "requested_for_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "interaction_id": {
           "name": "interaction_id",
           "type": "uuid",

@@ -31,9 +31,10 @@ import type {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { agentService } from "./agents.js";
-import { bindingAuthority, CLOSED_BINDING_REASON } from "./secret-binding-authority.js";
+import { bindingAuthority, CLOSED_BINDING_REASON, tasksHeldByRun } from "./secret-binding-authority.js";
 import { collectSecretRefs } from "./agent-secret-bindings.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { boundRunIssueId } from "./run-task-binding.js";
 import { normalizeSecretKey, secretService } from "./secrets.js";
 
 const CONFIG_PATH_RE = /^(?:env\.[A-Za-z_][A-Za-z0-9_]*|access\.[A-Za-z_][A-Za-z0-9_]*)$/;
@@ -82,11 +83,8 @@ async function loadRunContext(db: Db, context: Pick<ProposalRunContext, "company
     eq(heartbeatRuns.companyId, context.companyId),
   )).then((rows) => rows[0] ?? null);
   if (!run) throw forbidden("Secret proposals require a verified run-bound agent token");
-  const issue = await db.select({ id: issues.id }).from(issues).where(and(
-    eq(issues.companyId, context.companyId),
-    or(eq(issues.executionRunId, run.id), eq(issues.checkoutRunId, run.id)),
-  )).then((rows) => rows[0] ?? null);
-  return { run, originIssueId: issue?.id ?? null };
+  const [originIssueId = null] = await tasksHeldByRun(db, context.companyId, run.id);
+  return { run, originIssueId };
 }
 
 async function ancestorIds(db: Db, companyId: string, agentId: string, lockForUpdate = false) {
@@ -614,8 +612,11 @@ export function createSecretProposalsService(db: Db) {
           sourceSecretLabel = dependency.proposedName;
         }
         if (!sourceSecretLabel) throw conflict("Binding proposal source secret label is unavailable");
+        // Kept with the request: after a wait the run may hold no task any more and work for another person.
+        const requestedOnIssueId = originIssueId ?? boundRunIssueId(run);
         const authority = await bindingAuthority(txDb, {
-          companyId: context.companyId, proposerAgentId: run.agentId, targetAgentId, originIssueId, originRunId: run.id,
+          companyId: context.companyId, proposerAgentId: run.agentId, targetAgentId, originRunId: run.id,
+          issueId: requestedOnIssueId, userId: run.responsibleUserId,
         }, false);
         if (authority === "closed") throw conflict(CLOSED_BINDING_REASON);
         const decision: PolicyDecision = authority === "automatic" && resolvedSecretId && liveSecret
@@ -643,6 +644,8 @@ export function createSecretProposalsService(db: Db) {
           proposedByAgentId: run.agentId,
           originIssueId,
           originRunId: run.id,
+          requestedOnIssueId,
+          requestedForUserId: run.responsibleUserId,
           waitsFor: decision.kind === "wait" ? WAITS_FOR_TARGET_CONVERSATIONS : null,
           sourceConfigPath: ownSourceConfigPath,
           // The version the named source held when the policy decided; a waiting
@@ -872,15 +875,15 @@ export function createSecretProposalsService(db: Db) {
    * rejects it with the reason if the proposer loses authority or the
    * write fails. Closure expires it just as it expires a linked card.
    */
-  async function settleWaitingBinding(companyId: string, proposalId: string, originIssueId: string | null): Promise<SettleOutcome> {
+  async function settleWaitingBinding(companyId: string, proposalId: string, requestedOnIssueId: string | null): Promise<SettleOutcome> {
     const publications: ActivityPublication[] = [];
     const outcome = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       // Terminal task updates and card answers lock the task before its
       // proposals. Take the same order here, then re-read the proposal.
-      if (originIssueId) {
+      if (requestedOnIssueId) {
         await tx.select({ id: issues.id }).from(issues)
-          .where(and(eq(issues.companyId, companyId), eq(issues.id, originIssueId))).for("update");
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, requestedOnIssueId))).for("update");
       }
       const proposal = await getById(companyId, proposalId, txDb, true);
       if (!proposal || proposal.status !== "pending" || proposal.waitsFor !== WAITS_FOR_TARGET_CONVERSATIONS) {
@@ -904,7 +907,7 @@ export function createSecretProposalsService(db: Db) {
       try {
         authority = await bindingAuthority(txDb, {
           companyId, proposerAgentId: proposal.proposedByAgentId, targetAgentId: proposal.targetId,
-          originIssueId: proposal.originIssueId, originRunId: proposal.originRunId,
+          originRunId: proposal.originRunId, issueId: proposal.requestedOnIssueId, userId: proposal.requestedForUserId,
         }, true);
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 403) throw error;
@@ -982,7 +985,7 @@ export function createSecretProposalsService(db: Db) {
     const recheckBefore = new Date(now.getTime() - WAITING_BINDING_RECHECK_MS);
     const due = sql`(${lte(companySecretProposals.updatedAt, recheckBefore)} or ${targetRunEndedSinceCheck})`;
     const waiting = await db.select({
-      id: companySecretProposals.id, originIssueId: companySecretProposals.originIssueId,
+      id: companySecretProposals.id, requestedOnIssueId: companySecretProposals.requestedOnIssueId,
     }).from(companySecretProposals).where(and(
       eq(companySecretProposals.companyId, companyId),
       eq(companySecretProposals.status, "pending"),
@@ -995,7 +998,7 @@ export function createSecretProposalsService(db: Db) {
     const outcomes: Record<SettleOutcome, number> = { applied: 0, waiting: 0, card: 0, rejected: 0, expired: 0, skipped: 0 };
     for (const row of waiting) {
       try {
-        outcomes[await settleWaitingBinding(companyId, row.id, row.originIssueId)] += 1;
+        outcomes[await settleWaitingBinding(companyId, row.id, row.requestedOnIssueId)] += 1;
       } catch (error) {
         if (error instanceof HttpError && error.status === 409) { outcomes.skipped += 1; continue; }
         throw error;
@@ -1033,6 +1036,8 @@ export function createSecretProposalsService(db: Db) {
       targetAncestorIdsSnapshot: _targetAncestors,
       sourceConfigPath: _sourceConfigPath,
       sourceVersionSelector: _sourceVersionSelector,
+      requestedOnIssueId: _requestedOnIssueId,
+      requestedForUserId: _requestedForUserId,
       ...safe
     } = proposal;
     const waiting = proposal.status === "pending" && proposal.waitsFor === WAITS_FOR_TARGET_CONVERSATIONS;
