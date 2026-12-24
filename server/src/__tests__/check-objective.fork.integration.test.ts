@@ -14,6 +14,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { issueService } from "../services/issues.js";
+import { prepareIssueMonitorUpdate } from "../services/issue-monitors.js";
+import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -32,6 +34,8 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     "due same-second", "due daily cap", "manual daily cap kept", "due orphan", "due during preparation",
     "automatic retry", "automatic retry with other history", "automatic retry with daily cap",
     "pending file", "pending document",
+    "due after reassignment", "due after assignment read", "due after failed reply", "due after cancelled reply",
+    "due after Stop", "due after run history expired",
   ])("%s", async mode => {
     const { companyId, temporary, runtimeRoot } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -39,7 +43,13 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: crossProcessWork,
       canRun: () => true, onError: error => { throw error; } });
     const starts = createRunStartHandover({ db, coordinator, crossProcessWork, canDispatch: () => true });
-    const issueId = randomUUID(), agentId = randomUUID(), person = randomUUID();
+    const issueId = randomUUID(), person = randomUUID();
+    let agentId = randomUUID();
+    const assignment = mode === "due after assignment read";
+    const stopped = mode === "due after Stop";
+    const expired = mode === "due after run history expired";
+    const held = "Send a second build notice.";
+    let heldId: string | undefined;
     const kept = mode.includes("kept"), noNotes = mode.includes("without notes");
     // A loopback mailbox, not a file the next turn could check. The provider follows only
     // the model-facing requirement (literal or a reference to the order in this prompt).
@@ -112,6 +122,18 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
           const idempotencyKey = scheduling ? "watch" : "wait-for-publication";
           await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
             idempotencyKey, monitor: { nextCheckAt: new Date(nextCheckAt.getTime() + (scheduling ? 0 : 3_600_000)).toISOString(), notes } } });
+          if (stopped && !heldId) {
+            // A question queued after the opening is handed back by its author's Stop.
+            heldId = (await issueService(db).addComment(issueId, held, { userId: person }, { authorType: "user", clientRequestId: randomUUID() })).id;
+            await notify(heldId);
+            const runId = execution.binding.runId, pressedAt = new Date().toISOString();
+            const [live] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+            await db.transaction(async tx => {
+              await tx.update(heartbeatRuns).set({ resultJson: { ...live!.resultJson, personStop: { userId: person, requestedAt: pressedAt } } })
+                .where(eq(heartbeatRuns.id, runId));
+              await returnQueuedStopInput(tx, { id: runId, companyId, issueId, agentId }, { userId: person, pressedAt });
+            });
+          }
           return { ...answer, terminal: { ...answer.terminal, reportedWorkDisposition: "yielded" },
             result: { ...answer.result, reportedWorkDisposition: "yielded", summary: "Notice sent. Waiting for the build.",
               completionClaim: { ...answer.result.completionClaim, objectiveSatisfied: false,
@@ -138,12 +160,33 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     async function sendAndSchedule() {
       const comment = await issueService(db).addComment(issueId, order, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
       orderId = comment.id;
-      await notify(comment.id);
+      if (expired) {
+        // Retained comments, but neither the old run nor its wake remains.
+        await request(mailbox).post("/deliver").send({ to: address }).expect(202);
+        await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, body: "Notice sent." });
+        const patch = prepareIssueMonitorUpdate(await task(), { nextCheckAt: nextCheckAt.toISOString(), notes,
+          kind: null, serviceName: null, externalRef: null, timeoutAt: null, maxAttempts: null, recoveryPolicy: null },
+          { type: "board", userId: person });
+        await db.update(issues).set(patch).where(eq(issues.id, issueId));
+        expect(await runs()).toHaveLength(0);
+        return;
+      }
+      if (assignment) {
+        await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+        await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          requestedByActorType: "user", requestedByActorId: person, payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+      } else await notify(comment.id);
       const run = await settle();
+      if (assignment) expect(run.contextSnapshot?.wakeCommentIds ?? []).toEqual([]);
+      if (stopped) expect(run.resultJson?.personStop).toMatchObject({ returned: [heldId] });
       expect(delivered).toEqual([address]);
       const replies = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, run.id)));
       expect(replies.some(row => row.authorAgentId === agentId && row.body.trim())).toBe(true);
       expect((await task()).monitorNextCheckAt).toEqual(nextCheckAt);
+      if (mode.endsWith("reply")) {
+        // Keep the real posted reply and change only the terminal state after publication.
+        await db.update(heartbeatRuns).set({ status: mode.includes("failed") ? "failed" : "cancelled" }).where(eq(heartbeatRuns.id, run.id));
+      }
     }
     try {
       if (crossProcessWork) {
@@ -156,11 +199,22 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         createdAt: new Date(), updatedAt: new Date() });
       await db.insert(companyMemberships).values({ companyId, principalId: person, principalType: "user", status: "active", membershipRole: "owner" });
       await db.update(companies).set({ defaultResponsibleUserId: person }).where(eq(companies.id, companyId));
-      await db.insert(agents).values({ id: agentId, companyId, name: `Worker ${agentId}`, role: "engineer", status: "idle",
+      const addWorker = () => db.insert(agents).values({ id: agentId, companyId, name: `Worker ${agentId}`, role: "engineer", status: "idle",
         adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn" } });
+      await addWorker();
       await db.insert(issues).values({ id: issueId, companyId, title: "Track the build", status: "in_progress",
-        assigneeAgentId: agentId, createdByUserId: person, responsibleUserId: person });
+        assigneeAgentId: assignment ? null : agentId, createdByUserId: person, responsibleUserId: person });
       await sendAndSchedule();
+      if (mode === "due after reassignment") {
+        agentId = randomUUID();
+        await addWorker();
+        await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+        const next = await issueService(db).addComment(issueId, "Keep watching the build.", { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
+        await notify(next.id);
+        expect((await settle()).agentId).toBe(agentId);
+        expect((await task()).monitorNextCheckAt).toEqual(nextCheckAt);
+        expect(delivered).toEqual([address]);
+      }
       scheduling = false;
       if (capped) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns: 1 } } }).where(eq(agents.id, agentId));
       for (const body of questions) {
@@ -221,6 +275,11 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
       expect(run.contextSnapshot?.monitorNotes).toBe(noNotes ? null : notes);
       const turn = turns.at(-1)!;
       const envelope = JSON.parse(turn.text);
+      if (mode.startsWith("due after")) {
+        expect.soft(run.contextSnapshot?.wakeCommentIds ?? []).toEqual([]);
+        expect.soft(turn.requirements).toHaveLength(1);
+        expect.soft(turn.requirements.join("\n")).not.toContain(held);
+      }
       if (otherId) {
         expect.soft((await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [otherId] })).has(otherId)).toBe(false);
         expect.soft(turn.requirements).not.toContain(pending);

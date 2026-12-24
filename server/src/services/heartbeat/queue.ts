@@ -2575,9 +2575,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const reason = readNonEmptyString(claimed.contextSnapshot?.wakeReason);
       const retry = claimed.retryOfRunId && claimed.contextSnapshot?.source === "issue.monitor";
       if (!reason || !isMonitorTurn(reason, retry ? "issue_monitor_due" : null)) return;
+      // No receipt is not evidence of a new request. A prior worker may have answered
+      // from history, published a reply before failing, or returned input on Stop.
+      // Infer only in the gap after this worker's last settled turn on the task.
+      const [previous] = await tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+        finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
+          ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
+        .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (!previous?.finishedAt || previous.status !== "succeeded" || previous.agentId !== run.agentId) return;
       const rows = await tx.select({ id: issueComments.id }).from(issueComments)
         .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
         .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
+          gt(issueComments.createdAt, previous.finishedAt),
+          // A saved wake owns its delivery or refusal. Only a missing wake or a daily
+          // limit skip for this worker can leave the message for the check to pick up.
+          sql`not exists (select 1 from ${agentWakeupRequests} w
+            where w.company_id = ${run.companyId} and w.payload->>'issueId' = ${issueId}
+              and (w.payload->>'commentId' = ${issueComments.id}::text
+                or w.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text)
+              and (w.agent_id is distinct from ${run.agentId} or w.status <> 'skipped'
+                or coalesce(w.reason, '') not in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit')))`,
           isNull(issues.conversationAgentId), eq(issueComments.authorUserId, claimed.responsibleUserId),
           sql`coalesce(${issueComments.authorType}, 'user') = 'user'`, eq(issueComments.origin, "comment"),
           isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.derivedCreatedByRunId),
