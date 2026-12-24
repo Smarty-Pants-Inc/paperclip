@@ -239,17 +239,37 @@ export async function reusableSandboxReplacementPlan(input: {
   return "retire";
 }
 
+/**
+ * Fork: the run whose answered turn this sandbox never gave out: every try to fetch its result was refused, and its files in there
+ * were given up. Asked again in there, the same would happen once more. Null when a later turn came out of it.
+ */
+export async function answerNeverGivenOut(db: Db, lease: EnvironmentLease): Promise<string | null> {
+  if (!lease.issueId || !lease.provider || !lease.providerLeaseId || !lease.executionWorkspaceId) return null;
+  const [last] = await db.select({ runId: nativeRunFinalizations.runId, phase: nativeRunFinalizations.phase, code: nativeRunFinalizations.failureCode,
+    owner: nativeRunFinalizations.leaseOwner, givenUp: sql<boolean>`exists (select 1 from ${executionWorkspaces} workspace where workspace.id = ${lease.executionWorkspaceId}
+      and workspace.metadata->'remoteWorkspaceAbandonedEpochs' @> jsonb_build_array(jsonb_build_object('runId', ${nativeRunFinalizations.runId}::text,
+        'location', jsonb_build_object('providerLeaseId', ${lease.providerLeaseId}::text))))` })
+    .from(environmentLeases).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, environmentLeases.companyId),
+      eq(nativeRunFinalizations.runId, environmentLeases.heartbeatRunId)))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, lease.issueId), eq(environmentLeases.provider, lease.provider),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId), isNotNull(nativeRunFinalizations.resultId)))
+    .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id)).limit(1);
+  return last?.phase === "terminal_failure" && last.code === EXPORT_EXHAUSTED && last.owner === null && last.givenUp ? last.runId : null;
+}
+
+const EXPORT_EXHAUSTED = "native_workspace_sync_out_retry_exhausted";
+
 async function spentExport(db: Db, lease: EnvironmentLease, owner: string) {
   const marker = readReplaceBeforeReuseMarker(lease.metadata);
   // Fork: the handoff only leaves the idle box alone. A late stop receipt
   // cannot make it usable again or authorize running in its old folder.
   if (!lease.issueId || !lease.provider || !lease.providerLeaseId ||
-      marker?.runId !== lease.heartbeatRunId || marker?.predecessorRunId !== owner) return false;
-  const exhausted = "native_workspace_sync_out_retry_exhausted";
+      // Fork: without the mark of a start that met the old session there, only for the run that answerNeverGivenOut names.
+      marker !== null && (marker.runId !== lease.heartbeatRunId || marker.predecessorRunId !== owner)) return false;
   const [writer] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, lease.companyId),
       eq(nativeRunFinalizations.issueId, lease.issueId), eq(nativeRunFinalizations.runId, environmentLeases.heartbeatRunId),
-      eq(nativeRunFinalizations.phase, "terminal_failure"), eq(nativeRunFinalizations.failureCode, exhausted),
+      eq(nativeRunFinalizations.phase, "terminal_failure"), eq(nativeRunFinalizations.failureCode, EXPORT_EXHAUSTED),
       sql`${nativeRunFinalizations.resultId} is not null and ${nativeRunFinalizations.leaseOwner} is null`))
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, lease.issueId),
       eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
