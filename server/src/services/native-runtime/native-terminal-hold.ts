@@ -1,4 +1,5 @@
-import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, ne, notExists, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
@@ -111,9 +112,29 @@ export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
   return Boolean(saved);
 }
 
+/** Fork: the hold names the one run that goes on after the crash. That run can have to wait before it starts, for example for the
+ * agent's account, and then its retry starts in its place. This follows such retries back to the run that the hold names. Each
+ * run between them ended before any provider work and was made for the same hold. */
+async function namedCrashRun(db: Db, binding: RunBinding): Promise<string> {
+  const waited = alias(heartbeatRuns, "waited");
+  let runId = binding.runId;
+  for (let steps = 0; steps < 64; steps++) {
+    const [prior] = await db.select({ id: waited.id }).from(heartbeatRuns).innerJoin(waited, and(eq(waited.companyId, heartbeatRuns.companyId),
+      eq(waited.id, heartbeatRuns.retryOfRunId), eq(waited.agentId, heartbeatRuns.agentId), inArray(waited.status, ["cancelled", "failed"]),
+      isNull(waited.nativeSessionId), sql`${waited.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb`,
+      sql`${waited.contextSnapshot}->'requireSameSession' = 'true'::jsonb`,
+      sql`${waited.contextSnapshot}->>'recoveryActionId' = ${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`))
+      .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, binding.agentId)));
+    if (!prior) break;
+    runId = prior.id;
+  }
+  return runId;
+}
+
 /** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
+  const namedRunId = await namedCrashRun(db, binding);
   const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence })
     .from(heartbeatRuns).innerJoin(issueRecoveryActions, and(
       eq(issueRecoveryActions.companyId, heartbeatRuns.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
@@ -127,7 +148,7 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       eq(agentTaskSessions.taskKey, binding.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
       eq(agentTaskSessions.lastRunId, heartbeatRuns.retryOfRunId),
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${issueRecoveryActions.evidence}#>>'{crashSession,nativeSessionId}'`,
-    )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
+    )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, namedRunId),
       eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
   const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
   const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
