@@ -77,6 +77,8 @@ async function undeliveredCommentIds(
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
       and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+      -- Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
+      and not coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)
       -- A run a manual Pause stopped before provider work sent no prompt: its input waits on the
       -- Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
       -- receipt by its identity, not its wait reason: a later admission may rewrite the reason.
