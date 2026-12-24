@@ -13,6 +13,7 @@ import { eq, sql } from "drizzle-orm";
 import { nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import type { HeadObjectResult, PutFileResult, StorageService } from "../../storage/types.js";
 import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, fail, unwrapNativeHarnessObjectKey,
   type NativeHarnessObjectReference } from "./native-harness-object.js";
@@ -61,6 +62,11 @@ export async function storeCheckOf(storage: StorageService, ref: NativeHarnessOb
   saves.settled++;
   return { versionId: stored.versionId, sha256: stored.sha256, byteSize: ref.byteSize, at: new Date().toISOString() };
 }
+
+/** A save on the store's word alone is opened by then (saved-conversation-reading.fork.ts). */
+export const READ_AFTER_MS = 24 * 3_600_000;
+/** Called with the write of such a save, before it: every server learns when to look, so that none has to ask the database for it. */
+export const bookReading = (tx: object) => notifyDeliveryWork(tx, DELIVERY_QUEUES.savedConversationReading, new Date(Date.now() + READ_AFTER_MS).toISOString());
 
 /** Fetch the whole save and open it, unless exactly the version that the store shows now was fetched and opened before. */
 export async function readBeforeRemoval(db: Db, storage: StorageService, ref: NativeHarnessObjectReference, signal?: AbortSignal): Promise<void> {

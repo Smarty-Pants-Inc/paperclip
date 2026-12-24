@@ -2,13 +2,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { createDb, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { CHECKED_BUCKET, CheckedObjectStore, flipped } from "../../__tests__/helpers/checked-object-store.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { logger } from "../../middleware/logger.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { deploymentNotifications } from "../deployment-notifications.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { countUnreadSaves, openOldSaves, registerSavedConversationReading } from "./saved-conversation-reading.fork.js";
 
@@ -158,5 +161,51 @@ describeEmbeddedPostgres("saved conversations that nobody has opened for a day",
       await expect.poll(async () => (await f.row(save.id)).reference, { timeout: 10_000 }).toHaveProperty("fullRead");
     } finally { await coordinator.stop(); }
     expect(f.fetched()).toEqual([save.key]);
+  });
+
+  /** A server's background work: when it looks next, and how often it asked the database. */
+  function server(db: ReturnType<typeof connect>, crossProcessQueues = false) {
+    const asked = vi.spyOn(db, "execute"), coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, crossProcessQueues, onError: error => { throw error; } });
+    let next: (() => number | null) | undefined;
+    const work = registerSavedConversationReading(db, { ...coordinator, register: (queue, task) => { next = task.nextRunAt; return coordinator.register(queue, task); } }, () => true, 20);
+    const about = (call: unknown[]) => new PgDialect().sqlToQuery(call[0] as SQL).sql;
+    return { work, coordinator, next: () => next!(), questions: () => asked.mock.calls.map(about).filter(text => text.includes("native_harness_backups") && text.includes("storeCheck")).length };
+  }
+
+  it("asks the database once when the server starts, and then only when a save is due", async () => {
+    const f = await fixture(), one = server(f.db);
+    try {
+      await one.work.ready;
+      expect({ questions: one.questions(), next: one.next() }).toEqual({ questions: 1, next: null });
+      // A save books its own reading. No question is needed for that, and a later save changes nothing.
+      const saved = Date.now(), first = await f.save(0);
+      await expect.poll(() => (one.next() ?? 0) - saved, { timeout: 10_000 }).toBeGreaterThanOrEqual(24 * HOUR);
+      const booked = one.next()!;
+      expect(booked - Date.now()).toBeLessThanOrEqual(24 * HOUR);
+      const second = await f.save(0);
+      one.work.wake();
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect({ questions: one.questions(), next: one.next(), fetched: f.fetched() }).toEqual({ questions: 1, next: booked, fetched: [] });
+      // When the hour of a booking comes, every save that is due is opened, and then there is nothing to look for again.
+      await f.db.update(nativeHarnessBackups).set({ createdAt: new Date(Date.now() - 25 * HOUR) });
+      await f.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.savedConversationReading, new Date().toISOString()));
+      await expect.poll(async () => (await f.row(second.id)).reference, { timeout: 10_000 }).toHaveProperty("fullRead");
+      await expect.poll(one.next, { timeout: 10_000 }).toBeNull();
+      expect(f.fetched().sort()).toEqual([first.key, second.key].sort());
+    } finally { await one.coordinator.stop(); }
+  });
+
+  it("books it on every server, so the one that made the save may be gone by then", async () => {
+    const f = await fixture(), directDatabaseUrl = environment.current.temporary.connectionString;
+    const servers = [f.db, connect()].map(db => { const each = server(db, true); return { ...each, signals: deploymentNotifications(db, each.coordinator, { directDatabaseUrl }) }; });
+    try {
+      await Promise.all(servers.flatMap(each => [each.work.ready, each.signals.ready()]));
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(servers.map(each => each.next())).toEqual([null, null]);
+      const before = servers.map(each => each.questions());
+      await f.save(0);
+      await expect.poll(() => servers.map(each => (each.next() ?? 0) > Date.now() + 23 * HOUR), { timeout: 10_000 }).toEqual([true, true]);
+      expect(servers.map(each => each.questions())).toEqual(before);
+    } finally { for (const each of servers) { await each.signals.stop(); await each.coordinator.stop(); } }
   });
 });

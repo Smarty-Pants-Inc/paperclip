@@ -11,10 +11,10 @@ import { isStorageUnavailableError } from "../../storage/storage-unavailable.js"
 import { registerDeadlineWork } from "../deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { READ_AFTER_MS } from "./native-harness-backup-store-check.fork.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 
 const HOUR_MS = 3_600_000;
-export const READ_AFTER_MS = 24 * HOUR_MS;
 /** A save that is still unread by then is a fault: the number of them is in the log and stands at 0. */
 export const OVERDUE_AFTER_MS = 48 * HOUR_MS;
 const PASS = { saves: 20, spacingMs: 60_000 };
@@ -54,7 +54,7 @@ export async function countUnreadSaves(db: Db, now = new Date()) {
 export async function openOldSaves(db: Db, options: { now?: Date; saves?: number; signal?: AbortSignal } = {}) {
   const now = options.now ?? new Date(), result = { opened: 0, notOpened: 0, storeAnswered: true };
   const storage = durableNativeHarnessStorage();
-  if (!storage) return { ...result, ...await countUnreadSaves(db, now) };
+  if (!storage) return { ...result, storeAnswered: false, ...await countUnreadSaves(db, now) };
   for (let count = 0; count < (options.saves ?? PASS.saves) && !options.signal?.aborted; count += 1) {
     const save = await takeOldest(db, now);
     if (!save) break;
@@ -79,19 +79,38 @@ export async function openOldSaves(db: Db, options: { now?: Date; saves?: number
   return { ...result, ...await countUnreadSaves(db, now) };
 }
 
-/** Passes follow each other while there is something to do, and at least once an hour one looks. */
-export function registerSavedConversationReading(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
+/** One question when the server starts. After that the save itself books its reading, so a server with nothing to open asks nothing. */
+export function registerSavedConversationReading(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean, spacingMs = PASS.spacingMs) {
+  let asked = false, due = Number.POSITIVE_INFINITY;
+  async function ask(notBefore = 0) {
+    asked = true; due = Number.POSITIVE_INFINITY; // Before the question: what is told while it runs still counts.
+    try {
+      const [row] = await db.execute<{ due: string | null }>(sql`select extract(epoch from min(${dueAt})) * 1000 as due from ${nativeHarnessBackups} where ${unread}`);
+      if (row?.due != null) due = Math.min(due, Math.max(Number(row.due), notBefore));
+    } catch (error) { asked = false; throw error; }
+  }
   return registerDeadlineWork(coordinator, DELIVERY_QUEUES.savedConversationReading, {
-    canRun, retryMs: PASS.spacingMs, minimumSpacingMs: PASS.spacingMs,
+    canRun, retryMs: spacingMs, minimumSpacingMs: spacingMs,
+    onSettled: hints => {
+      for (const hint of hints ?? [""]) {
+        const at = Date.parse(hint);
+        if (Number.isNaN(at)) asked = false; else due = Math.min(due, at);
+      }
+    },
     run: async signal => {
+      if (!asked) await ask();
+      if (due > Date.now()) return;
+      asked = false;
       const result = await openOldSaves(db, { signal });
       if (result.opened || result.notOpened || result.olderThanADay) {
         logger[result.olderThanTwoDays ? "error" : "info"](result, "native_harness_storage_saves_read: older saved conversations opened, and how many nobody has opened yet");
       }
+      // A store that is away is asked again in an hour, not every minute.
+      await ask(result.storeAnswered ? 0 : Date.now() + HOUR_MS);
     },
     next: async () => {
-      const [row] = await db.execute<{ due: string | null }>(sql`select extract(epoch from min(${dueAt})) * 1000 as due from ${nativeHarnessBackups} where ${unread}`);
-      return Math.min(row?.due == null ? Number.POSITIVE_INFINITY : Number(row.due), Date.now() + HOUR_MS);
+      if (!asked) await ask();
+      return Number.isFinite(due) ? due : null;
     },
   });
 }
