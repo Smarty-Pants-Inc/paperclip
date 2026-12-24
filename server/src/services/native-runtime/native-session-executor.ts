@@ -635,7 +635,7 @@ class NativeResultPendingFinalizationError extends Error {
 
 export class NativeCancellationPendingRecoveryError extends Error {
   /** Fork: the coordinator claim under which this executor ended (stopped-before-runner.fork.ts). */
-  claim?: { leaseOwner: string; attempt: number };
+  claim?: { leaseOwner: string; attempt: number; waitedForSave?: true };
   constructor() {
     super("native_cancellation_pending_recovery");
     this.name = "NativeCancellationPendingRecoveryError";
@@ -17021,6 +17021,13 @@ async function executePaperclipNativeSessionAttempt(
         ...retirementOptions("configuration_changed"),
       }));
       forgetWarmNativeSession(scope, entry);
+    } catch (error) {
+      // A Stop during the save can escape before the dispatch catch. Keep this
+      // executor's claim for the same owner-checked handback after cancellation.
+      if (error instanceof NativeCancellationPendingRecoveryError && !input.restartRecovery && !input.leaseOwner) {
+        error.claim = { leaseOwner, attempt, waitedForSave: true };
+      }
+      throw error;
     } finally { entry.busy = false; }
     if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
     if (input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {

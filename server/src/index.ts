@@ -1219,8 +1219,9 @@ async function startServerWithDatabaseTeardown(
       directDatabaseUrl: deploymentListenUrl, isWarmStandby,
     }) : null;
   const ownsNativeCommands = mayOwnRuns && (deploymentListenUrl !== null || crossProcessWork);
-  const cancellationDelivery = ownsNativeCommands ? registerNativeCancellationDelivery(db as any, deliveryWork,
-    { personStopRunCancellation: accountingHeartbeat }) : null;
+  // Fork: every server that owns runs takes over the held Stops of the one before it. On a plain server that is all this pass does.
+  const cancellationDelivery = mayOwnRuns ? registerNativeCancellationDelivery(db as any, deliveryWork,
+    { personStopRunCancellation: accountingHeartbeat, onlyHeldStops: !ownsNativeCommands }) : null;
   const runtimeResponseDelivery = ownsNativeCommands ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
   const steeringDelivery = mayOwnRuns && crossProcessWork ? registerBoardQueuedCommentSteering(db as any, deliveryWork) : null;
   await deploymentHints?.ready();

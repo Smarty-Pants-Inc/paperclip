@@ -63,15 +63,15 @@ export function registerNativeCommandTopics(db: Db): () => void {
 
 let attachmentListeners: Set<() => void> | undefined;
 
+/** Fork: also on a server of its own, which takes over the runs of the server before it. */
 export function subscribeNativeCommandOwnerAttachment(wake: () => void) {
-  if (!crossProcessWorkEnabled()) return undefined;
   const listeners = attachmentListeners ??= new Set();
   listeners.add(wake);
   return () => { listeners.delete(wake); };
 }
 
 export function notifyNativeCommandOwnerAttached() {
-  if (attachmentListeners && crossProcessWorkEnabled()) for (const wake of attachmentListeners) wake();
+  if (attachmentListeners) for (const wake of attachmentListeners) wake();
 }
 
 export function notifyNativeCommand(tx: object, topic: DeliveryQueue, runId?: string): Promise<void> {

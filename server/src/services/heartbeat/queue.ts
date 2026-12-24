@@ -1,5 +1,7 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { wakeOfNoUnknownAnswer } from "../answer-delivery-states.fork.js";
+import { messageWaitForPersonDecision, PERSON_BLOCK_WAIT } from "../native-runtime/person-block.fork.js";
+import { stoppedTurnNeverEnded } from "../native-runtime/ended-turn-unsaved.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
@@ -82,7 +84,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { heldPersonDecision, noBlockedDecisionSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { heldPersonDecision, noBlockedDecisionSql, noNewerTaskRunSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -221,6 +223,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { savedMessageAwaitsEnvironment, startupStopHasLateWork } from "../native-runtime/startup-stop-release.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
 import { checkPreTurnOpening, preTurnRetrySession, replacementRetryPin, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
@@ -244,6 +247,7 @@ import {
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../execution-control-deadline.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   findExistingIssueBlockersResolvedWakeForReadyState,
@@ -363,14 +367,19 @@ const WAITS_FOR_ITS_END = ["workspace_repair_required", "controller_settling", "
   "cleanup_pending", "process_running"];
 /** Fork: so long after the last sign of the saving, a stopped run's sandbox and session may still be put away. It takes seconds. */
 const PUT_AWAY_MS = 5 * 60_000;
+/** Fork: nobody confirmed a person's Stop, the server ended the run at its deadline, and the run had done nothing. Then the hold leaves no
+ * block and no card, so this is the only thing that still starts what was written after that Stop. */
+const unconfirmedStopHeldNothingSql = sql`(${issueRecoveryActions.outcome} = 'false_positive' and ${issueRecoveryActions.cause} = ${EXECUTION_FINALIZATION_DEADLINE_EXCEEDED})`;
+
 /** Fork: a person's message that waited behind a run that fell, and whose wait names no hold: it was saved while that run worked.
  * The end of that run's hold releases it like one that names the hold, as long as the task has had no newer run. Not after a
- * Stop, and not after a fresh continuation, which releases what waits itself. A run's context can be many megabytes: newer runs are looked
+ * Stop, and not after a fresh continuation or a hold folded into one: that releases what waits itself. A run's context can be many megabytes: newer runs are looked
  * for by their own column first, each by its index, and the context is asked only of a run that has no such column. Not after somebody ended
  * a hold with "blocked" either. A Stop during the end of a run leaves no cancellation: resolvedHoldPersonPick compares its time. */
 const waitedBehindRunSql = (hold: SQL, ended: SQL) => sql`(${hold} and ${issueRecoveryActions.evidence}->'freshContinuation' is null
+  and ${issueRecoveryActions.evidence}->>'coalescedIntoRecoveryActionId' is null
   and ${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' is null
-  and coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
+  and coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') in ('execution_recovery', 'task_blocked')
   and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null
   and coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
   and exists (select 1 from heartbeat_runs fallen
@@ -380,20 +389,20 @@ const waitedBehindRunSql = (hold: SQL, ended: SQL) => sql`(${hold} and ${issueRe
       and fallen.agent_id = ${agentWakeupRequests.agentId} and ${ended}
       and ${agentWakeupRequests.requestedAt} >= fallen.created_at
       and task.execution_run_id is null and task.assignee_agent_id = fallen.agent_id and task.status not in ('done', 'cancelled')
-      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id and newer.native_issue_id = task.id
-        and newer.created_at >= fallen.created_at and (newer.created_at, newer.id) > (fallen.created_at, fallen.id)
-        and not ${endedBeforeStartingWorkSql("newer")})
-      and not exists (select 1 from heartbeat_runs newer where newer.company_id = fallen.company_id and newer.native_issue_id is null
-        and newer.context_snapshot->>'issueId' = task.id::text
-        and newer.created_at >= fallen.created_at and (newer.created_at, newer.id) > (fallen.created_at, fallen.id)
-        and not ${endedBeforeStartingWorkSql("newer")})))`;
-const waitedBehindFallenRunSql = waitedBehindRunSql(sql`${issueRecoveryActions.outcome} = 'restored' and ${noBlockedDecisionSql({
+      and ${noNewerTaskRunSql(sql`fallen`, sql`task.id`)}))`;
+// The last queued comment is the message, even when it joined an earlier request.
+const messageAtSql = sql`coalesce((select message.created_at from issue_comments message
+  where message.company_id = ${agentWakeupRequests.companyId} and message.issue_id = ${issueRecoveryActions.sourceIssueId}
+    and message.id = ${canonicalExecutionUuid(sql`coalesce(${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentIds,-1}', ${agentWakeupRequests.payload}->>'commentId')`)}
+    and message.deleted_at is null), ${agentWakeupRequests.requestedAt})`;
+const waitedBehindFallenRunSql = waitedBehindRunSql(sql`(${issueRecoveryActions.outcome} = 'restored' or ${unconfirmedStopHeldNothingSql}) and ${noBlockedDecisionSql({
   companyId: issueRecoveryActions.companyId, issueId: issueRecoveryActions.sourceIssueId,
-  runId: sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`, messageAt: agentWakeupRequests.requestedAt })}`,
+  runId: sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`, messageAt: messageAtSql })}`,
 sql`fallen.status in ('failed', 'timed_out', 'interrupted')`);
 /** Fork: one Stop does release what somebody else wrote behind it: the one whose turn never ended (native-session-executor.ts, confirmedStop). Its run
- * is cancelled, and the server itself ends that hold with "blocked". The words of the person who pressed Stop stay, as after any Stop. */
-const waitedBehindStoppedTurnSql = waitedBehindRunSql(sql`${issueRecoveryActions.outcome} = 'blocked' and ${issueRecoveryActions.evidence}->'automaticRecovery' is not null`,
+ * is cancelled, and the server itself ends that hold with "blocked", at the moment that it records with it. A person's "blocked" comes later. The words of the person who pressed Stop stay, as after any Stop. */
+const waitedBehindStoppedTurnSql = waitedBehindRunSql(sql`${issueRecoveryActions.outcome} = 'blocked'
+  and date_trunc('milliseconds', ${issueRecoveryActions.resolvedAt}) = (${issueRecoveryActions.evidence}#>>'{automaticRecovery,recordedAt}')::timestamptz`,
   sql`fallen.status = 'cancelled' and fallen.result_json->>'turnStoppedAt' is not null and fallen.result_json->>'cancelledByUserId' <> ${agentWakeupRequests.requestedByActorId}`);
 
 /** A person's saved request that waits on a hold that has since resolved, in dispatch order. */
@@ -412,11 +421,13 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
       // Fork: a hold that turned out to hold nothing also releases a message that waited for the stopped run's proof or its box.
       // No other pass would: those look at messages behind a hold that still stands. So does a Stop that ended the start the server owed after a crash.
-      sql`(coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') = 'execution_recovery' or (${issueRecoveryActions.outcome} = 'false_positive'
-        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup'))
+      sql`(coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') in ('execution_recovery', 'task_blocked')
         or (${agentWakeupRequests.payload}->'executionWait'->>'reason' in (${sql.join(WAITS_FOR_ITS_END.map(reason => sql`${reason}`), sql`, `)})
           and ${issueRecoveryActions.evidence}->>'savedPersonWakeNoticeCommentId' is null)
-        or (${issueRecoveryActions.outcome} = 'cancelled' and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = ${sql.raw(`'${CRASH_START_WAIT}'`)}))`,
+        or (${issueRecoveryActions.outcome} = 'cancelled' and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = ${sql.raw(`'${CRASH_START_WAIT}'`)})
+        or (${issueRecoveryActions.outcome} = 'false_positive'
+        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup'))
+        or (${unconfirmedStopHeldNothingSql} and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'process_identity_missing'))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(...wakeDispatchOrder).limit(50);
@@ -3572,7 +3583,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const needsExecutionWaitComments = !scopedProbe
       || scopedProbe.reason === "task_retry"
-      || (scopedProbe.hasExecutionWait && !scopedProbe.hasQueuedCommentInterrupt && scopedProbe.requestedByActorType === "user");
+      // Fork: also a person's message without a wait on it. An empty startup Stop can leave one that no other pass starts.
+      || (!scopedProbe.hasQueuedCommentInterrupt && scopedProbe.requestedByActorType === "user");
     if (needsExecutionWaitComments) {
       await resumeExecutionWaitComments(scope);
     }
@@ -3744,10 +3756,41 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (inSilence && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
       resolvedPersonQueues.add(key);
       if (!pick) continue;
-      const { wake, predatesStop, followsStop, runnerRun } = pick;
+      const { wake, predatesStop, followsStop, runnerRun, messageAt } = pick;
+      const [task] = await db.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
       if (action.outcome === "cancelled" && parseObject(wake.payload?.executionWait).reason === CRASH_START_WAIT
         && !await mayStartAfterStoppedStart(db, { companyId: hinted.companyId, issueId, runId: action.evidence.runId }, wake)) continue;
       try {
+        // Fork: a person's later Blocked holds a message whose wait names no hold. Nothing else would ask, and the page says so.
+        const wait = parseObject(wake.payload?.executionWait);
+        const unconfirmedStop = action.outcome === "false_positive" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED;
+        // So does one behind somebody else's Stop of a turn that never ended, also when its wait names the hold: the person decided after that Stop.
+        const endedRunId = action.evidence.runId ?? action.evidence.sourceRunId;
+        // Behind such a turn the query finds a message whose wait names no hold, and the person's decision is then written into it with that name. An
+        // earlier message can have been picked in place of the one that was found: that it names no hold says nothing.
+        // A decision that was written into a wait which named its hold holds the message itself: the hold is over, and its name says nothing more.
+        const named = typeof wait.recoveryActionId === "string" && wait.reason !== PERSON_BLOCK_WAIT.reason;
+        const decided = typeof wait.recoveryActionId === "string" && !named;
+        const foundBehindIt = decided || typeof wait.recoveryActionId !== "string" && hinted.id === wake.id;
+        const endlessTurn = action.outcome === "blocked" && (foundBehindIt
+          || typeof endedRunId === "string" && isUuidLike(endedRunId) && await stoppedTurnNeverEnded(db, { companyId: hinted.companyId, runId: endedRunId }));
+        const checkDecision = (unconfirmedStop || endlessTurn || !named);
+        if (!predatesStop && checkDecision && (task?.status === "blocked" || task?.status === "backlog")) {
+          const decision = await messageWaitForPersonDecision(db, { companyId: hinted.companyId, issueId }, messageAt);
+          if (decision) {
+            if (wait.message !== decision.message) await writeDeferredExecutionWait(db, { companyId: hinted.companyId, requestId: wake.id },
+              { ...decision, ...(endlessTurn ? { recoveryActionId: action.id } : {}) });
+            continue;
+          }
+        }
+        // Fork: a message whose wait names a hold is checked again under the task's lock. One that names none is checked in the same way by its guard:
+        // whoever took the task over or closed it since has the last word. An unconfirmed Stop left the task open: if it is blocked or in the backlog
+        // now, somebody put it there after that, and the message waits, also when its wait names that hold. This pass comes by for as long as that lasts, so it looks here first, without
+        // the lock, and asks the queue only when the message could start. A stopped turn that never ended had worked on the task, so a backlog came after that too.
+        const startsOn = unconfirmedStop ? ["todo", "in_progress", "in_review"] : named && !endlessTurn ? null
+          : ["todo", "in_progress", "in_review", ...(task?.status === "blocked" ? ["blocked"] : [])];
+        if (!predatesStop && startsOn && !startsOn.includes(task?.status ?? "")) continue;
         if (!predatesStop) await enqueueWakeup(wake.agentId, {
           source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
@@ -3755,6 +3798,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
           idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
           queuedCommentRequestId: wake.id,
+          ...(startsOn ? { issueStateGuard: { assigneeAgentId: wake.agentId, statuses: startsOn } } : {}),
+          ...(checkDecision ? { savedMessage: { at: messageAt } } : {}),
         }, wake.id, wake.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
         });
@@ -4030,6 +4075,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       eq(heartbeatRuns.companyId, hinted.companyId),
       sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+    // Fork: a message whose wait names no hold has no admission that compares it with a Stop during the end of the run. One from before that
+    // Stop is not sent by itself, and doesn't keep back what the person wrote after it.
+    const pressedAt = source ? personStopPressedAt(source) : null; // Anybody's. What holds a message back is its own author's, below.
+    // What was said before the Stop counts, not when its request was saved: the newest message that is still owed.
+    const saidAt = new Map(!undelivered.size ? [] : (await db.select({ id: issueComments.id, at: issueComments.createdAt }).from(issueComments)
+      .where(and(eq(issueComments.companyId, hinted.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, [...undelivered])))).map(comment => [comment.id, comment.at.getTime()]));
+    const askedAt = (receipt: (typeof saved)[number]) => {
+      const times = queuedCommentIdsFromWakePayload(receipt.payload).flatMap(id => saidAt.get(id) ?? []);
+      return times.length ? Math.max(...times) : receipt.requestedAt.getTime();
+    };
     // Fork: once the stopped run's files are given up, the task goes on with the first message written after the Stop. What came before the Stop, or
     // was only saved after it, does not keep that one back.
     const stopAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
@@ -4038,17 +4093,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), sql`${issueComments.createdAt} > ${stopAt.toISOString()}::timestamptz`)) : [];
     const later = written.length ? saved.find(receipt => !receipt.idempotencyKey?.startsWith("chat-inbound:")
       && queuedCommentIdsFromWakePayload(receipt.payload).some(id => written.some(comment => comment.id === id))) : undefined;
-    if (later) return { wake: later, predatesStop: false, followsStop: true, runnerRun: source?.runtimeMode === "native" };
-    // Fork: a message whose wait names no hold has no admission that compares it with a Stop during the end of the run. One from before that
-    // Stop is not sent by itself, and doesn't keep back what the person wrote after it.
-    const pressedAt = source ? personStopPressedAt(source) : null; // Anybody's. What holds a message back is its own author's, below.
-    // What was said before the Stop counts, not when its request was saved: the newest message that is still owed.
-    const saidAt = new Map(pressedAt === null || !undelivered.size ? [] : (await db.select({ id: issueComments.id, at: issueComments.createdAt }).from(issueComments)
-      .where(and(eq(issueComments.companyId, hinted.companyId), inArray(issueComments.id, [...undelivered])))).map(comment => [comment.id, comment.at.getTime()]));
-    const askedAt = (receipt: (typeof saved)[number]) => {
-      const times = queuedCommentIdsFromWakePayload(receipt.payload).flatMap(id => saidAt.get(id) ?? []);
-      return times.length ? Math.max(...times) : receipt.requestedAt.getTime();
-    };
+    if (later) return { wake: later, messageAt: new Date(askedAt(later)), predatesStop: false, followsStop: true, runnerRun: source?.runtimeMode === "native" };
     const beforePress = (receipt: (typeof saved)[number]) => {
       const own = source ? personStopPressedAt(source, receipt.requestedByActorId) : null;
       return own !== null && !(askedAt(receipt) > own)
@@ -4059,18 +4104,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A receipt with words of several people stays as a whole when those of the one who pressed Stop stand in it.
     for (const receipt of owed) if (!beforePress(receipt) && !(pressedAt !== null && await stoppersWordsAmong(db, { id: source!.id, companyId: hinted.companyId },
       issueId, receipt.requestedByActorId, queuedCommentIdsFromWakePayload(receipt.payload)))) { wake = receipt; break; }
-    if (!wake) return owed[0] ? { wake: owed[0], predatesStop: true } : null;
+    if (!wake) return owed[0] ? { wake: owed[0], predatesStop: true, messageAt: new Date(askedAt(owed[0])) } : null;
     if (wake.idempotencyKey?.startsWith("chat-inbound:")) return null;
     // Fork: the author's own press counts, and somebody else's Stop doesn't hold it back.
     const stop = source && recordedUserStop(source), own = source ? personStopPressedAt(source, wake.requestedByActorId) : null;
     const stoppedAt = stop && (own !== null && Number.isFinite(own) ? new Date(own)
       : stop.initiator.id && stop.initiator.id !== wake.requestedByActorId ? null : userStopBoundaryAt(source));
+    const messageAt = new Date(askedAt(wake));
     const saidBefore = Boolean(stopAt && action.evidence.retainedSourceFallback && queuedCommentIdsFromWakePayload(wake.payload).length);
-    if (!stoppedAt || (wake.requestedAt > stoppedAt && !saidBefore)) return { wake, predatesStop: false, followsStop: Boolean(stop), runnerRun: source?.runtimeMode === "native" };
+    if (!stoppedAt || (messageAt > stoppedAt && !saidBefore)) return { wake, messageAt, predatesStop: false, followsStop: Boolean(stop), runnerRun: source?.runtimeMode === "native" };
     // A Retry can be newer than the source Stop. This is only a hint;
     // admission verifies the same evidence again under the task lock.
     const retry = await returnedPersonRetry(db, issueId, wake);
-    return { wake, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt, followsStop: false };
+    return { wake, messageAt, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt, followsStop: false };
   }
 
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
@@ -5983,6 +6029,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   : eq(agentWakeupRequests.requestedByActorId, opts.requestedByActorId ?? ""),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             ));
+            // Fork: ask before anything below changes the receipt. A refusal must leave it as it was.
+            if (pending && opts.stillAdmissible && !await opts.stillAdmissible(tx as unknown as Db)) return { kind: "deferred" as const };
+            // A person can set the task aside between the look and this lock. The settled hold still finds
+            // the receipt; only a confirmed Stop needs the predecessor named on it.
+            if (pending && lockedIssue && opts.savedMessage && pending.id === opts.queuedCommentRequestId &&
+                (lockedIssue.status === "blocked" || lockedIssue.status === "backlog")) {
+              const { at, afterStopRunId } = opts.savedMessage;
+              const decision = await messageWaitForPersonDecision(tx as unknown as Db, { companyId: pending.companyId, issueId }, at);
+              if (decision) {
+                await writeDeferredExecutionWait(tx as unknown as Db, { companyId: pending.companyId, requestId: pending.id },
+                  { ...decision, ...(afterStopRunId ? { afterStopRunId } : {}) }, { publications: issueActivityPublications });
+                return { kind: "deferred" as const };
+              }
+            }
+            if (pending && lockedIssue && pending.requestedByActorType === "user" && !durableRequest && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+                && await savedMessageAwaitsEnvironment(tx as unknown as Db, agent.companyId, issueId, agentId)) return { kind: "deferred" as const };
             // The issue lock serializes cleanup callbacks and periodic workers.
             // An adopted, discarded, or edited receipt is no longer authority.
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
@@ -6431,6 +6493,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A deferred monitor retains its schedule; do not create a receipt
             // that could suppress its next admission attempt.
             if (issueStateGuard.monitorNextCheckAt !== undefined) return { kind: "skipped" as const };
+            // Fork: nor for a message that is saved already. Its own request stays and is the record of it, and it is asked about again.
+            if (opts.queuedCommentRequestId) return { kind: "skipped" as const };
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
               companyId: agent.companyId,
@@ -8076,6 +8140,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return deferBlockedExecution(continuationHold());
           }
           const { explicitContinuation } = freshRecovery;
+          if (!explicitContinuation && agent.adapterType === "paperclip_runner" && wakeCommentId &&
+              opts.requestedByActorType === "user" &&
+              await startupStopHasLateWork(tx as unknown as Db, issue.companyId, issue.id, agentId)) {
+            enrichedContextSnapshot.forceFreshSession = true;
+          }
           if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
           let differentCommenter = false, stoppedFall = false;
           if (explicitContinuation) {

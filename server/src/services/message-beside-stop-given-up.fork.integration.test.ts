@@ -286,10 +286,20 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
   }, 60_000);
 
   const says = (hold: Awaited<ReturnType<typeof readFacts>>["hold"]) => hold.nextAction.includes("your message continues the task") ? "your message continues" : "you stopped it";
-  it.each(["done", "cancelled", "backlog"].flatMap(status => ["", "true"].map(shared => ({ status, shared }))))("starts the message as before, and promises nothing, when the task is $status before the files are given up, shared work \"$shared\"", async ({ status, shared }) => {
+  it.each(["done", "cancelled"].flatMap(status => ["", "true"].map(shared => ({ status, shared }))))("starts the message as before, and promises nothing, when the task is $status before the files are given up, shared work \"$shared\"", async ({ status, shared }) => {
     const { starts, comments, after } = await stopped({ chat: false, shared, left: "open", messages: ["after"], meanwhile: f => issueService(db).update(f.issueId, { status, actorUserId: "board-user" }) });
     expect((await starts()).map(row => [row.status, row.contextSnapshot?.wakeCommentId])).toEqual([["queued", comments[0]]]);
     expect([after.task.status, says(after.hold)]).toEqual([status, "you stopped it"]);
+  }, 60_000);
+
+  // What a person does with the task after the message is the newer word.
+  it.each(["", "true"])("keeps the message waiting in the backlog until the person takes the task out again, shared work \"%s\"", async shared => {
+    const { f, starts, comments, after, look } = await stopped({ chat: false, shared, left: "open", messages: ["after"], meanwhile: t => issueService(db).update(t.issueId, { status: "backlog", actorUserId: "board-user" }) });
+    expect(await starts()).toEqual([]);
+    expect([after.task.status, says(after.hold)]).toEqual(["backlog", "you stopped it"]);
+    await issueService(db).update(f.issueId, { status: "todo", actorUserId: "board-user" });
+    await look();
+    expect((await starts()).map(row => [row.status, row.contextSnapshot?.wakeCommentId])).toEqual([["queued", comments[0]]]);
   }, 60_000);
 
   it.each([
