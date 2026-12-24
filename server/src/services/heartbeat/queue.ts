@@ -2577,13 +2577,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!reason || !isMonitorTurn(reason, retry ? "issue_monitor_due" : null)) return;
       // No receipt is not evidence of a new request. A prior worker may have answered
       // from history, published a reply before failing, or returned input on Stop.
-      // Infer only in the gap after this worker's last settled turn on the task.
-      const [previous] = await tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-        finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
-          ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
+      // But no turn can have answered a message written after it ended, regardless
+      // of its outcome or who ran it. Without a known end, infer nothing.
+      const [previous] = await tx.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
+        ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
         .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-      if (!previous?.finishedAt || previous.status !== "succeeded" || previous.agentId !== run.agentId) return;
+      if (!previous?.finishedAt) return;
       const rows = await tx.select({ id: issueComments.id }).from(issueComments)
         .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
         .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),

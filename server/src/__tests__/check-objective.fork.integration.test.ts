@@ -36,6 +36,7 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     "pending file", "pending document",
     "due after reassignment", "due after assignment read", "due after failed reply", "due after cancelled reply",
     "due after Stop", "due after run history expired",
+    "due daily cap following failed reply", "due daily cap following cancelled reply", "due daily cap following handoff",
   ])("%s", async mode => {
     const { companyId, temporary, runtimeRoot } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -216,9 +217,23 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         expect(delivered).toEqual([address]);
       }
       scheduling = false;
-      if (capped) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns: 1 } } }).where(eq(agents.id, agentId));
+      const following = mode.includes("following");
+      const previous = following ? (await runs()).at(-1)! : null;
+      const handoff = mode.endsWith("handoff");
+      if (handoff) {
+        agentId = randomUUID();
+        await addWorker();
+        await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+        expect(previous!.agentId).not.toBe(agentId);
+      }
+      if (previous) {
+        expect(previous.status).toBe(handoff ? "succeeded" : mode.includes("failed") ? "failed" : "cancelled");
+        expect(previous.finishedAt).not.toBeNull();
+      }
+      if (capped) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns: handoff ? 0 : 1 } } }).where(eq(agents.id, agentId));
       for (const body of questions) {
         const comment = await issueService(db).addComment(issueId, body, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
+        if (previous) expect(comment.createdAt.getTime()).toBeGreaterThan(previous.finishedAt!.getTime());
         saved.push(comment.id);
         if (racing) delayedWake = comment.id;
         if (capped) await notify(comment.id);
