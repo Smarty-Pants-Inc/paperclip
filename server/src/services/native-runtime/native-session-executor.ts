@@ -39,7 +39,7 @@ import { failedRunnerSignIn, type RunnerIngressSignInProgress } from "../../real
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
-import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
+import { readActiveNativeTurn, notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
@@ -14112,6 +14112,47 @@ export async function settleStalledNativeTurn(input: { runId: string; sessionId:
   return settled;
 }
 
+/** Fork: a provider that has fallen silent doesn't end a stopped turn. The run's executor waits for that end without any limit, and the task's
+ * next message waits behind the executor. The Runner takes one command at a time and waits up to 30 seconds for a provider's answer, and the
+ * Stop's own interrupt can stand before the cancellation's. When the turn is still open after that and its provider shows no sign of life, its
+ * session is settled as a cancelled one, and closed when that brings no proof: then the executor ends, and with it the run's environment.
+ * A provider that still writes, or that answered the Stop and answers when it is asked again, gets more time to end the turn itself, though not
+ * without end. A turn that ends by itself is left alone: the task's next message goes on in the same conversation. */
+export const unansweredStop = { waitMs: 35_000, answerMs: 65_000, livingMs: 300_000, settleMs: 60_000 };
+async function endUnansweredStop(db: Db, runId: string, active: ActiveNativeSession, answered: Promise<unknown>): Promise<void> {
+  const within = async <T>(work: Promise<T> | undefined, ms: number): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([work ?? null, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); timer.unref(); })]); }
+    catch { return null; }
+    finally { clearTimeout(timer); }
+  };
+  const until = Date.now() + unansweredStop.livingMs, pause = () => within(new Promise<never>(() => undefined), unansweredStop.waitMs);
+  const [run] = await db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  if (!run) return;
+  // What the provider wrote itself. The record of an answered interrupt is the server's.
+  const written = async () => (await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, runId), like(heartbeatRunEvents.eventType, "item.%"),
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' is distinct from 'interrupt_acknowledgement'`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1))[0]?.seq ?? 0;
+  let last = await written();
+  let answers = (await Promise.all([within(answered.then(() => true), unansweredStop.answerMs), pause()]))[0] === true;
+  for (;;) {
+    const turnId = activeNativeSessions.get(runId) === active ? await readActiveNativeTurn(db, run.companyId, runId) : null;
+    if (!turnId) return;
+    const now = await written();
+    answers &&= now > last || await within(Promise.resolve().then(() => active.session.interrupt?.({ reason: "stopped_turn_open" })).then(() => true), unansweredStop.answerMs) === true;
+    if ((now === last && !answers) || Date.now() >= until) {
+      if (activeNativeSessions.get(runId) !== active || !await readActiveNativeTurn(db, run.companyId, runId)) return;
+      logger.warn({ runId }, "a stopped turn is still open: its session is closed");
+      if (!await within(active.session.settleCancelledTurn?.({ turnId, reason: "stopped_turn_unanswered" }), unansweredStop.settleMs))
+        await active.session.close({ reason: "stopped_turn_unanswered" });
+      return;
+    }
+    last = now;
+    await pause();
+  }
+}
+
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
 
 export function cancelNativeSession(
@@ -14545,6 +14586,7 @@ async function performNativeCancellation(
               signal: cancellationAbort.signal,
             }).cleanup;
             active.cancellationAnswered = cleanup.then(() => undefined, () => undefined);
+            if (options?.db) void endUnansweredStop(options.db, runId, active, cleanup).catch(error => logger.warn({ err: error, runId }, "could not end the session of a stopped turn"));
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
               cleanup.then(
@@ -20462,6 +20504,13 @@ async function executePaperclipNativeSessionAttempt(
                 lifecyclePolicy.mode === "warm" && !nativeRunsDetachingForRestart.has(runId)) {
               await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
+          });
+          // Fork: this executor is done with its cancelled run. Its claim would only run out by itself, much later, and until
+          // then the run's sandbox is not given back and the task's next message waits for that.
+          if (failure === noFailureSettlement && !ownershipUnverified && !nativeRunsDetachingForRestart.has(runId)) await boundedExecutionCleanup(async () => {
+            await writeEnvironmentCleanup(input.db, tx => tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+              .where(and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId),
+                sql`exists (select 1 from ${heartbeatRuns} where ${boundFailureRun} and ${heartbeatRuns.status} = 'cancelled')`)), { companyId, runId });
           });
           throw failure === noFailureSettlement ? error : failure;
         }
