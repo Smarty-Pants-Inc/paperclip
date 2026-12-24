@@ -258,6 +258,7 @@ export async function runRemoteProviderVerification(
   label: string,
 ): Promise<VerificationCommandResult> {
   let diagnostic = "command unavailable";
+  let timedOut = false;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     if (attempt > 1) await new Promise<void>(resolve => setTimeout(resolve, 1_000));
     let result: VerificationCommandResult;
@@ -265,6 +266,7 @@ export async function runRemoteProviderVerification(
       result = await execute();
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") throw error;
+      timedOut = false;
       const evidence = boatCommandUnconfirmedEvidence(error);
       if (evidence !== null && attempt >= 2) {
         throw new RemoteProviderCommandUnconfirmedError(label, evidence, error);
@@ -272,6 +274,7 @@ export async function runRemoteProviderVerification(
       diagnostic = redactSensitiveText(error instanceof Error ? error.message : String(error)).slice(-1_024);
       continue;
     }
+    timedOut = result.timedOut;
     diagnostic = `exitCode=${result.exitCode}; timedOut=${result.timedOut}; signal=${result.signal ?? "none"}; ${redactSensitiveText([result.stderr, result.stdout].filter(Boolean).join("\n")).trim().slice(-1_024)}`;
     if (result.timedOut || result.exitCode === null || result.signal) continue;
     if (result.exitCode !== 0) {
@@ -279,7 +282,8 @@ export async function runRemoteProviderVerification(
     }
     return result;
   }
-  throw new Error(`runner_remote_provider_verification_unavailable: ${label} unavailable after 2 verification attempts (${diagnostic.slice(-1_536)})`);
+  const error = new Error(`runner_remote_provider_verification_unavailable: ${label} unavailable after 2 verification attempts (${diagnostic.slice(-1_536)})`);
+  throw timedOut ? Object.assign(error, { failureCheck: "verify_timeout" }) : error;
 }
 
 /** Reuse only a pack that passes the same full verification as a new upload. */

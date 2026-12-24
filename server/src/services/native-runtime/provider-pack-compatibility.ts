@@ -26,6 +26,9 @@ export type ProviderPackIdentity = {
     target: { platform: string; architecture: string };
     runnerSourceRevision: string;
     runnerInputsDigest?: string;
+    /** Expanded pack size and file count recorded by the pack builder, used only to scale its verification deadline. */
+    packBytes?: number;
+    fileCount?: number;
     artifacts: { nodeCommand: { path: string; sha256: string }; opencodeCommand: { path: string; sha256: string }; [key: string]: { path: string; sha256: string } };
   };
 };

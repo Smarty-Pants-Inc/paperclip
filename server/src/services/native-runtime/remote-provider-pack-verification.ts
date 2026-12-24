@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
+import { lstatSync, readdirSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
+import { join, posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { runRemoteProviderVerification } from "./remote-provider-pack.js";
 
@@ -13,10 +15,81 @@ async function withProviderPackCheck<T>(step: "pack" | "opencode", verify: () =>
     return await verify();
   } catch (error) {
     if (!(error instanceof Error) || error.name === "AbortError") throw error;
+    const prior = (error as { failureCheck?: unknown }).failureCheck;
     const reported = /paperclip-pack-check=([A-Za-z0-9_.:,@/-]{1,100})/.exec(error.message)?.[1];
-    const check = reported ?? (error.message.startsWith("runner_remote_provider_verification_unavailable")
+    const check = prior === "verify_timeout" ? prior : reported ?? (error.message.startsWith("runner_remote_provider_verification_unavailable")
       ? `${step}_verifier_unavailable` : `${step}_verifier_failed`);
     throw Object.assign(error, { failureCheck: check });
+  }
+}
+
+const PROVIDER_PACK_VERIFY_MIN_TIMEOUT_MS = 30_000;
+const PROVIDER_PACK_VERIFY_MAX_TIMEOUT_MS = 120_000;
+const VERIFY_TIMEOUT_FILES_PER_SECOND = 100;
+
+export type ProviderPackScale = { packBytes?: number; fileCount?: number };
+
+function positiveSafeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * The verify deadline scales with the pack at the archive-transfer rate of
+ * one second per MiB, with the old 30 s floor and a 2 min cap. A recorded
+ * file count is the fallback when the manifest records no byte size.
+ */
+export function providerPackVerifyTimeoutMs(scale: ProviderPackScale): number {
+  const bytes = positiveSafeInteger(scale.packBytes);
+  const files = positiveSafeInteger(scale.fileCount);
+  const scaledMs = bytes !== undefined
+    ? Math.ceil(bytes / 1024 ** 2) * 1_000
+    : files !== undefined
+      ? Math.ceil(files / VERIFY_TIMEOUT_FILES_PER_SECOND) * 1_000
+      : 0;
+  return Math.min(PROVIDER_PACK_VERIFY_MAX_TIMEOUT_MS, Math.max(PROVIDER_PACK_VERIFY_MIN_TIMEOUT_MS, scaledMs));
+}
+
+function measureProviderPackScaleSync(root: string): { packBytes: number; fileCount: number } | null {
+  try {
+    const info = lstatSync(root);
+    if (!info.isDirectory() || info.isSymbolicLink()) return null;
+    let packBytes = 0;
+    let fileCount = 0;
+    const visit = (directory: string): void => {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        const entryInfo = lstatSync(path);
+        if (entryInfo.isDirectory()) visit(path);
+        else { packBytes += entryInfo.size; fileCount += 1; }
+      }
+    };
+    visit(root);
+    return { packBytes, fileCount };
+  } catch {
+    return null;
+  }
+}
+
+/** Measure a local pack tree's expanded bytes and file count for deadline scaling. */
+export async function measureProviderPackScale(root: string | null | undefined): Promise<{ packBytes: number; fileCount: number } | null> {
+  if (!root) return null;
+  try {
+    const info = await lstat(root);
+    if (!info.isDirectory() || info.isSymbolicLink()) return null;
+    let packBytes = 0;
+    let fileCount = 0;
+    const visit = async (directory: string): Promise<void> => {
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        const entryInfo = await lstat(path);
+        if (entryInfo.isDirectory()) await visit(path);
+        else { packBytes += entryInfo.size; fileCount += 1; }
+      }
+    };
+    await visit(root);
+    return { packBytes, fileCount };
+  } catch {
+    return null;
   }
 }
 
@@ -55,11 +128,14 @@ function sealKeyFor(
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
 
-export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal }: {
+export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal, packBytes, packFileCount }: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   packRoot: string;
   manifest: T;
+  /** Expanded pack size and file count measured locally, used when the manifest records neither. */
+  packBytes?: number;
+  packFileCount?: number;
   installation?: ProviderPackInstallation;
   provider?: PackProvider;
   requireExactIdentity?: boolean;
@@ -82,6 +158,15 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     manifest.payload.artifacts.nodeCommand.path,
   );
   const requiredAssets = requiredProviderAssetNames(provider, manifest);
+  const recorded = manifest.payload as ProviderPackIdentity["payload"] & { packBytes?: unknown; fileCount?: unknown };
+  let packScale: ProviderPackScale = {
+    packBytes: positiveSafeInteger(packBytes) ?? positiveSafeInteger(recorded.packBytes),
+    fileCount: positiveSafeInteger(packFileCount) ?? positiveSafeInteger(recorded.fileCount),
+  };
+  if (packScale.packBytes === undefined && packScale.fileCount === undefined) {
+    packScale = measureProviderPackScaleSync(packRoot) ?? {};
+  }
+  const verifyTimeoutMs = providerPackVerifyTimeoutMs(packScale);
   const sealKey = sealKeyFor(seal, packRoot, manifest, acceptProvenance, requiredAssets);
   const sealed = sealKey ? sealedPacks.get(sealKey) : undefined;
   if (sealKey && sealed) {
@@ -89,7 +174,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     const current = await runner.execute({
       command: providerNodeCommand,
       args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\n')`, packRoot],
-      cwd, bypassSession: true, timeoutMs: 30_000,
+      cwd, bypassSession: true, timeoutMs: verifyTimeoutMs,
     }).catch(() => null);
     if (current && current.exitCode === 0 && !current.timedOut && reportedIdentity(current.stdout) === sealed.identity) {
       return structuredClone(sealed.manifest) as T;
@@ -144,7 +229,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     args: verifyArgs,
     cwd: cwd,
     bypassSession: true,
-    timeoutMs: 30_000,
+    timeoutMs: verifyTimeoutMs,
   }), "provider pack verification"));
   const selected = acceptProvenance ? sameContentManifest(manifest, verified.stdout) : manifest;
   // A pi_rpc-only pack (Smarty seam) has no OpenCode to start.

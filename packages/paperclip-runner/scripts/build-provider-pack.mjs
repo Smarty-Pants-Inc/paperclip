@@ -6,6 +6,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -60,6 +61,21 @@ function sha256File(path) {
   return `sha256:${createHash("sha256")
     .update(readFileSync(path))
     .digest("hex")}`;
+}
+
+function packScale(root) {
+  let packBytes = 0, fileCount = 0;
+  const visit = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (path === join(root, "provider-pack.json")) continue;
+      const metadata = lstatSync(path);
+      if (metadata.isDirectory()) visit(path);
+      else { packBytes += metadata.size; fileCount += 1; }
+    }
+  };
+  visit(root);
+  return { packBytes, fileCount };
 }
 
 function writePortableNodeShim(name, entrypoint) {
@@ -269,6 +285,7 @@ try {
   const opencodeProxySha = sha256File(join(temporaryRoot, opencodeProxyPath));
   const acpxSidecarSha = sha256File(join(temporaryRoot, acpxSidecarPath));
   const distDigest = sha256Tree(join(temporaryRoot, "dist"));
+  const { packBytes, fileCount } = packScale(temporaryRoot);
   const configuredRevision =
     process.env.PAPERCLIP_RUNNER_SOURCE_REVISION?.trim();
   const revision =
@@ -312,6 +329,8 @@ try {
     target: { platform: process.platform, architecture: process.arch },
     runnerSourceRevision: `${revision}${dirty ? "-dirty" : ""}`,
     ...(runnerInputsDigest ? { runnerInputsDigest } : {}),
+    packBytes,
+    fileCount,
     distDigest,
     bridgeDigest: `sha256:${createHash("sha256")
       .update(opencodeProxySha)

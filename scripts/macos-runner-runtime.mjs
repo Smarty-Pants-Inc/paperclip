@@ -40,6 +40,21 @@ function shaFile(path, limit = 2 * 1024 ** 3) {
   } finally { closeSync(fd); }
 }
 
+function packScale(root) {
+  let packBytes = 0, fileCount = 0;
+  const visit = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (path === join(root, "provider-pack.json")) continue;
+      const metadata = lstatSync(path);
+      if (metadata.isDirectory()) visit(path);
+      else { packBytes += metadata.size; fileCount += 1; }
+    }
+  };
+  visit(root);
+  return { packBytes, fileCount };
+}
+
 export function createOpenCodeRuntimePack(source, destination) {
   const sourceRoot = realpathSync(source);
   const manifest = JSON.parse(readFileSync(join(sourceRoot, "provider-pack.json"), "utf8"));
@@ -67,6 +82,7 @@ export function createOpenCodeRuntimePack(source, destination) {
   }
   delete manifest.payload.providers;
   delete manifest.payload.candidateProviders;
+  Object.assign(manifest.payload, packScale(destination));
   manifest.digest = sha(canonical(manifest.payload));
   writeFileSync(join(destination, "provider-pack.json"), JSON.stringify(manifest, null, 2) + "\n");
   return manifest;
