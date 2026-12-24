@@ -55,6 +55,8 @@ const GITHUB_OBJECT_TTL_SECONDS = 300;
 const MAX_RATE_LIMIT_BACKOFF_SECONDS = 3_600;
 const PROBE_CACHE_MAX_ENTRIES = 500;
 const RATE_LIMIT_BACKOFF_MAX_ENTRIES = 500;
+const MIN_RATE_LIMIT_BACKOFF_SECONDS = 60;
+const PAUSED_CREDENTIAL_READ_MS = 60_000;
 
 const sharedRateLimitBackoffs = new WeakMap<object, Map<string, number>>();
 
@@ -164,8 +166,10 @@ function clampRetryAfterSeconds(seconds: number): number {
 }
 
 function retryAfterSeconds(response: Response) {
+  // Fork: once the window is spent, only its reset helps; a shorter `retry-after` would be refused again.
+  const spent = response.headers.get("x-ratelimit-remaining") === "0" && response.headers.has("x-ratelimit-reset");
   const retryAfter = response.headers.get("retry-after")?.trim();
-  if (retryAfter) {
+  if (retryAfter && !spent) {
     if (/^[0-9]+$/.test(retryAfter)) return clampRetryAfterSeconds(Number(retryAfter));
     const parsedDate = Date.parse(retryAfter);
     if (Number.isFinite(parsedDate)) {
@@ -610,7 +614,10 @@ export function createGitHubExternalObjectProvider(
     probeCache.set(key, { outcome, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
   }
 
-  function rateLimitKeyFor(identity: GitHubObjectIdentity, headers: Record<string, string>): string {
+  // Fork: the limit each company last asked under, so a sweep learns of a pause without reading a secret per object.
+  const lastAskedUnder = new Map<string, { key: string; readAt: number }>();
+
+  function rateLimitKeyFor(identity: Pick<GitHubObjectIdentity, "host">, headers: Record<string, string>): string {
     return `${identity.host.toLowerCase()}\u0000${credentialFingerprintFor(headers)}`;
   }
 
@@ -624,7 +631,7 @@ export function createGitHubExternalObjectProvider(
   }
 
   function recordRateLimitBackoff(key: string, seconds: number): void {
-    const clampedSeconds = clampRetryAfterSeconds(seconds);
+    const clampedSeconds = Math.max(MIN_RATE_LIMIT_BACKOFF_SECONDS, clampRetryAfterSeconds(seconds));
     const candidateExpiresAt = Date.now() + clampedSeconds * 1000;
     const existingExpiresAt = rateLimitBackoff.get(key);
     const expiresAt = existingExpiresAt !== undefined && existingExpiresAt > candidateExpiresAt
@@ -709,6 +716,23 @@ export function createGitHubExternalObjectProvider(
     return {
       providerKey: "github",
       objectType,
+      async pausedUntil(companyId) {
+        const asked = lastAskedUnder.get(companyId);
+        if (!asked || readRateLimitBackoffSeconds(asked.key) === null) return null;
+        // A new token has a limit of its own: look once a minute whether the company still asks under the spent one.
+        if (asked.readAt + PAUSED_CREDENTIAL_READ_MS <= Date.now()) {
+          let token: string | undefined;
+          try {
+            token = (await credentialProvider(companyId))?.token.trim();
+          } catch {
+            return null; // The refresh itself reports a credential that cannot be read.
+          }
+          asked.key = rateLimitKeyFor({ host: "github.com" }, token ? { authorization: `Bearer ${token}` } : {});
+          asked.readAt = Date.now();
+        }
+        const seconds = readRateLimitBackoffSeconds(asked.key);
+        return seconds === null ? null : Math.min(Date.now() + seconds * 1000, asked.readAt + PAUSED_CREDENTIAL_READ_MS);
+      },
       async resolve({ companyId, object, signal: ownerSignal }) {
         const deadline = AbortSignal.timeout(opts.requestTimeoutMs ?? 10_000);
         const signal = ownerSignal ? AbortSignal.any([ownerSignal, deadline]) : deadline;
@@ -749,6 +773,7 @@ export function createGitHubExternalObjectProvider(
         if (token) headers.authorization = `Bearer ${token}`;
 
         const rateLimitKey = rateLimitKeyFor(identity, headers);
+        lastAskedUnder.set(companyId, { key: rateLimitKey, readAt: Date.now() });
         const activeBackoffSeconds = readRateLimitBackoffSeconds(rateLimitKey);
         if (activeBackoffSeconds !== null) {
           return rateLimitedResult(authenticated, activeBackoffSeconds);
@@ -820,6 +845,10 @@ export function createGitHubExternalObjectProvider(
           };
         }
 
+        // Fork: the answer that spends the window starts the pause; the next question would only be refused.
+        if (response.headers.get("x-ratelimit-remaining") === "0") {
+          recordRateLimitBackoff(rateLimitKey, retryAfterSeconds(response));
+        }
         const etag = response.headers.get("etag");
         if (response.status === 404) {
           // GitHub deliberately returns 404 for repositories the credentials cannot
