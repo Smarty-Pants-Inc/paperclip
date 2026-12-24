@@ -8397,6 +8397,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
           sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
       const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
+        // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.
+        const afterResult = settlement === "accepted_result"
+          ? sql` || case when ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}' = ${pressedAt} then '{"afterResult":true}'::jsonb else '{}'::jsonb end` : sql``;
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
           // Fork: not for update. An event append that holds the run row can need a key share of the task row.
@@ -8404,7 +8407,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
-          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')`
+          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')${afterResult})`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();

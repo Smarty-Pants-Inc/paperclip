@@ -28,6 +28,7 @@ import { pinFailedObservedWorkspace } from "./native-observed-workspace-preserva
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
+import { workerStillSavesRunFiles } from "../workspace-recovery-source.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
 import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
@@ -165,6 +166,10 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!source || source.issueId !== issueId || source.metadata?.remoteCwd !== currentReference.remoteCwd
       || (source.executionWorkspaceId && source.executionWorkspaceId !== currentReference.workspaceId)) return;
     if (exhaustedAcceptedCopyback) {
+      // Fork: the hold which the failed save left already rescues these files. A second one for the same files would outlive
+      // that rescue: nothing settles it once the run has succeeded, and a person's message would wait on it for good.
+      if (!supersededExport && await workerStillSavesRunFiles(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id,
+        cause: "native_workspace_sync_out_retry_exhausted" })) return;
       const remote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
       if (run.status !== "failed" || !run.finishedAt || !run.completionContractId
         || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > Date.now()
