@@ -6,6 +6,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { findEarlierSave, type EarlierSave } from "./earlier-save.fork.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
@@ -26,11 +27,17 @@ export const SAVED_CONVERSATION_LOST_REASON = "the saved copy of the earlier con
 export const SAVED_CONVERSATION_LOST_HANDOFF = "Why this conversation is new: the saved copy of the one before is missing or damaged. The person has been told so. "
   + "The task and its files are the same; the history below is what is left of that conversation.";
 
+const earlierWords = ({ savedAt }: EarlierSave) => `The last saved copy of the agent's conversation is missing or damaged. Paperclip goes on by itself from the copy of ${savedAt}.`;
+
 /** When a save that is gone is believed: at a look this long after the first, with fewer than `atOnce` conversations gone in `within`. */
 export const LOST_SAVE = { secondLookMs: 60_000, atOnce: 3, withinMs: 10 * 60_000 };
 
 /** The failed read of a saved conversation, in the words the task shows. */
-export class SavedConversationUnreadError extends Error { override name = "SavedConversationUnreadError"; }
+export class SavedConversationUnreadError extends Error {
+  override name = "SavedConversationUnreadError";
+  /** The next start goes on from an earlier save. There is nothing to wait for. */
+  atOnce = false;
+}
 export const isUnreadSave = (error: unknown): error is SavedConversationUnreadError => error instanceof SavedConversationUnreadError;
 
 /** `away`: no answer, or too slow. `refused`: any other refusal. `gone`: no such file or version, or other bytes than were saved.
@@ -60,7 +67,7 @@ async function secondLook(db: Db, run: { companyId: string; runId: string }): Pr
 /** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone. */
 async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
   const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
-    .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
+    .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost", "earlier"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
       gte(nativeRunFinalizations.updatedAt, new Date(Date.now() - LOST_SAVE.withinMs))));
   if (gone!.others + 1 >= LOST_SAVE.atOnce) return false;
   const others = await db.select({ companyId: nativeHarnessBackups.companyId, scopeDigest: nativeHarnessBackups.scopeDigest }).from(nativeHarnessBackups)
@@ -88,31 +95,41 @@ export async function unreadSaveError(db: Db, storage: StorageService, run: { co
   const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
     isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : eq(nativeRunFinalizations.attempt, 0),
     or(isNull(nativeRunFinalizations.leaseOwner), owner ? eq(nativeRunFinalizations.leaseOwner, owner) : undefined));
-  let words = WORDS[kind];
+  let words = WORDS[kind], earlier: EarlierSave | "asked again" | null = null;
   if (kind === "gone" && await secondLook(db, run)) {
-    if (await storageIsSound(db, storage, run)) {
+    if (!await storageIsSound(db, storage, run)) {
+      words = WORDS.doubted;
+      logger.error({ err: error, ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
+    } else if ((earlier = await findEarlierSave(db, storage, run, failure => unread(failure) === "gone").catch(failure => {
+      words = WORDS[unread(failure) === "refused" ? "refused" : "away"];
+      logger.warn({ err: failure, ...run }, "A saved conversation is missing or damaged, and an earlier save of it can't be read at the moment; the task waits");
+      return "asked again" as const;
+    })) === "asked again") {
+      earlier = null; // The mark stays "gone", so the next start looks for it again at once.
+    } else if (earlier) {
+      words = earlierWords(earlier);
+      logger.error({ err: error, ...run, ...earlier }, "A saved conversation is missing or damaged in the file storage; the task goes on from an earlier save of it");
+    } else {
       // As before this change, the run that failed for this reason is followed by a new conversation. The damaged save stays where it is.
       const [lost] = await db.update(nativeRunFinalizations).set({ failureDetail: { savedConversationUnread: "lost" }, updatedAt: new Date() }).where(own)
         .returning({ runId: nativeRunFinalizations.runId });
       if (lost) logger.error({ err: error, ...run }, "A saved conversation is missing or damaged in the file storage; the task goes on in a new one");
       return error;
     }
-    words = WORDS.doubted;
-    logger.error({ err: error, ...run }, "The file storage says that saved conversations are missing or damaged; check its address, bucket and keys");
   }
   const [ended] = await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", recoveryState: "blocked", failureCode: STORAGE_UNAVAILABLE_CODE,
-    failureDetail: { originalFailureCode: STORAGE_UNAVAILABLE_CODE, savedConversationUnread: kind, beforeFirstTurn: true, providerEventsExist: false },
+    failureDetail: { originalFailureCode: STORAGE_UNAVAILABLE_CODE, savedConversationUnread: earlier ? "earlier" : kind, ...(earlier ? { earlierSave: earlier } : {}), beforeFirstTurn: true, providerEventsExist: false },
     leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, updatedAt: new Date() }).where(own)
     .returning({ runId: nativeRunFinalizations.runId });
-  return ended ? new SavedConversationUnreadError(words, { cause: error }) : error;
+  return ended ? Object.assign(new SavedConversationUnreadError(words, { cause: error }), { atOnce: earlier !== null }) : error;
 }
 
 const PAUSES_AFTER_TEN = [5, 15, 30];
 /** The storage wait of such a start: ten tries a minute apart, then after 5, 15, 30 and each 60 minutes, for a day in all. */
-export async function savedConversationRetry(run: typeof heartbeatRuns.$inferSelect) {
+export async function savedConversationRetry(run: typeof heartbeatRuns.$inferSelect, unreadSave: SavedConversationUnreadError) {
   const { executionRetryAttemptCount } = await import("../execution-recovery-attempt.js"); // It takes part in the server's import order.
   const tried = executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON);
-  return { ...STORAGE_UNAVAILABLE_RETRY, maxAttempts: 36, delayMs: 60_000 * (tried < 10 ? 1 : PAUSES_AFTER_TEN[tried - 10] ?? 60) };
+  return { ...STORAGE_UNAVAILABLE_RETRY, maxAttempts: 36, delayMs: unreadSave.atOnce ? 1_000 : 60_000 * (tried < 10 ? 1 : PAUSES_AFTER_TEN[tried - 10] ?? 60) };
 }
 
 /** For a failed run that is such a start: `waits` while its next try is scheduled, else `stopped`. */
@@ -121,7 +138,7 @@ export async function unreadSaveOf(db: Pick<Db, "select">, run: { id: string; co
   const [start] = await db.select({ wait: heartbeatRuns.id }).from(nativeRunFinalizations).leftJoin(heartbeatRuns, and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.status, "scheduled_retry"),
     eq(heartbeatRuns.scheduledRetryReason, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON))).where(and(
-    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), inArray(mark, ["away", "refused", "gone"]))).limit(1);
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), inArray(mark, ["away", "refused", "gone", "earlier"]))).limit(1);
   return start ? start.wait ? "waits" : "stopped" : null;
 }
 

@@ -1,0 +1,211 @@
+// Fork: the last save of a conversation is really gone or damaged. The task goes on by itself in the same conversation, from the last
+// earlier save that opens, and the agent and the person read from which hour that is.
+// Real queue, worker, PostgreSQL, executor, Runner and S3 client; the other server is a process of its own.
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
+import { desc, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
+import { heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { deploymentNotifications } from "../deployment-notifications.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { LOST_SAVE, SAVED_CONVERSATION_LOST_HANDOFF } from "./unread-saved-conversation.fork.js";
+
+describeEmbeddedPostgres("a conversation whose last save is gone or damaged", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let fault: "gone" | "wrong byte" = "gone", store = "";
+  const bad = new Set<string>(), refused = new Set<string>(), deleted: string[] = [];
+  // In front of the store: the reads of the bad saves find nothing, or other bytes. Everything else is passed on.
+  const front = createServer((incoming, answer) => {
+    const url = incoming.url!, lies = incoming.method === "GET" && [...bad].some(key => url.includes(key));
+    if (incoming.method === "DELETE") deleted.push(url);
+    if (lies && fault === "gone") {
+      answer.writeHead(404, { "Content-Type": "application/xml" }).end("<Error><Code>NoSuchKey</Code><Message>NoSuchKey</Message></Error>");
+      return;
+    }
+    if (incoming.method === "GET" && [...refused].some(key => url.includes(key))) {
+      answer.writeHead(403, { "Content-Type": "application/xml" }).end("<Error><Code>AccessDenied</Code><Message>AccessDenied</Message></Error>");
+      return;
+    }
+    const passed = request(new URL(url, store), { method: incoming.method, headers: incoming.headers }, reply => {
+      answer.writeHead(reply.statusCode!, reply.headers);
+      let first = lies;
+      reply.on("data", (bytes: Buffer) => { if (first) { first = false; bytes = Buffer.from(bytes); bytes[bytes.length >> 1]! ^= 1; } answer.write(bytes); }).on("end", () => answer.end());
+    });
+    passed.on("error", () => answer.destroy());
+    incoming.pipe(passed);
+  });
+  beforeAll(async () => {
+    LOST_SAVE.secondLookMs = 0; // The cases put the clock of the wait forward.
+    store = process.env.PAPERCLIP_STORAGE_S3_ENDPOINT!;
+    await new Promise<void>(resolve => front.listen(0, "127.0.0.1", resolve));
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", `http://127.0.0.1:${(front.address() as AddressInfo).port}`);
+  });
+  afterAll(async () => { front.closeAllConnections(); await new Promise(resolve => front.close(resolve)); });
+
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, end: undefined | (() => Promise<void>);
+  afterEach(async () => { await end?.(); end = undefined; });
+  async function open() {
+    bad.clear(); refused.clear(); deleted.length = 0;
+    t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
+    // With shared work the task's helper is such a server already.
+    if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") end = () => t.close();
+    else {
+      const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
+      const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
+      end = async () => { await signals.stop(); await coordinator.stop(); await t.close(); };
+      await signals.ready();
+    }
+    // No case finds the wait of an earlier one, or counts its lost saves: three within ten minutes would point to the storage.
+    await t.db.update(nativeRunFinalizations).set({ updatedAt: new Date(Date.now() - 60 * 60_000) }).where(sql`${nativeRunFinalizations.failureDetail} ? 'savedConversationUnread'`);
+    for (const run of await t.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry")))
+      await t.heartbeat.cancelRun(run.id, "The case is over", { expectedStatus: "scheduled_retry" });
+  }
+  const saves = () => t.db.select().from(nativeHarnessBackups).where(sql`${nativeHarnessBackups.issueId} = ${t.issueId} and ${nativeHarnessBackups.status} <> 'pending'`)
+    .orderBy(desc(nativeHarnessBackups.createdAt));
+  const keyOf = (save: Awaited<ReturnType<typeof saves>>[number]) => String(save.reference.objectKey);
+  /** One turn on the other server, saved in the store. */
+  async function turn(words: string, other: Awaited<ReturnType<typeof t.otherServer>>) {
+    await t.say(words, {}, other.wakeup);
+    const run = (await t.drain()).at(-1)!;
+    expect(run.status, run.error ?? words).toBe("succeeded");
+    await expect.poll(async () => (await saves()).find(save => save.status === "current")?.runId, { timeout: 15_000 }).toBe(run.id);
+    return run;
+  }
+  async function neighbour() {
+    await open();
+    await turn("Check another year.", await t.otherServer());
+    await end!();
+  }
+  async function loseBox() {
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    await expect.poll(async () => (await runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId })).length, { timeout: 15_000 }).toBe(1);
+    for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
+  }
+  /** Two turns, then the sandbox goes, and the saves of these runs are bad. */
+  async function twoTurns(which: (first: string, second: string) => string[]) {
+    await neighbour(); // Another conversation in the store, so that the store can be believed.
+    await open();
+    const other = await t.otherServer(), first = await turn("Check March.", other), second = await turn("Now check February.", other);
+    await loseBox();
+    const runs = which(first.id, second.id), before = await saves();
+    expect(before.map(save => save.runId)).toEqual(expect.arrayContaining([first.id, second.id]));
+    for (const save of before) if (runs.includes(save.runId)) bad.add(keyOf(save));
+    return { first, second, before, other };
+  }
+  async function round() {
+    const last = (await t.runs()).at(-1)!, later = new Date(Date.now() + 60 * 60_000);
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.recoverNativeRunsAfterRestart(new Date());
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+    await settleUnrecoverableExecutions(t.db, later);
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.promoteDueScheduledRetries(later);
+    await t.drain();
+  }
+  const answered = async (words: string) => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words) > 0;
+  async function until(done: () => Promise<boolean>) { for (const stop = Date.now() + 120_000; Date.now() < stop && !await done();) await round(); }
+  const story = async () => {
+    const runs = (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
+    return `opens=${JSON.stringify(await t.opens())} knew=${JSON.stringify((await t.turns()).map(turn => turn.before))}\n${runs}`;
+  };
+  const notices = async () => (await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId} and ${issueComments.authorType} = 'system'`)).map(comment => comment.body);
+  const WORDS = "Check April too.";
+
+  boxIt.each(["gone", "wrong byte"] as const)("goes on by itself from the save before it: %s", async how => {
+    fault = how;
+    const { first, second, before } = await twoTurns((_first, second) => [second]);
+    await t.say(WORDS);
+    await t.drain();
+    await until(() => answered(WORDS));
+    const runs = await story(), opens = await t.opens(), turns = await t.turns(), last = (await t.runs()).at(-1)!;
+    // The same conversation, which knows its first turn and not its second.
+    expect(last, runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(new Set(opens.map(open => open.thread)).size, runs).toBe(1);
+    expect(turns.map(turn => turn.before), runs).toEqual([0, 1, 1]);
+    expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
+    // Both read the hour of that save. What was said in the second turn stands before the agent as history.
+    const from = before.find(save => save.runId === first.id)!.createdAt.toISOString();
+    expect(turns.at(-1)!.text).toContain(`You go on from the saved copy of this conversation from ${from}`);
+    expect(turns.at(-1)!.text).toContain("You don't remember your last turn, which came after it.");
+    expect(turns.at(-1)!.text).toContain("Now check February.");
+    expect((await notices()).filter(body => body.includes(`goes on with its memory from ${from}`)), "one line for the person").toHaveLength(1);
+    // Nothing is deleted. The new save is the end of the line.
+    await expect.poll(async () => (await saves()).find(save => save.status === "current")?.runId, { timeout: 15_000 }).toBe(last.id);
+    expect((await saves()).map(save => save.id)).toEqual(expect.arrayContaining(before.map(save => save.id)));
+    expect(deleted.filter(url => before.some(save => url.includes(keyOf(save))))).toEqual([]);
+    expect((await t.holds()).filter(hold => hold.status === "active"), "nothing is left to do").toEqual([]);
+    // The next message goes on from there, and is told nothing again.
+    await t.say("And May?");
+    await t.drain();
+    await until(() => answered("And May?"));
+    const next = (await t.turns()).at(-1)!;
+    expect(next.before, await story()).toBe(2);
+    expect(next.text).not.toContain("You go on from the saved copy");
+    expect(second.nativeSessionId).toBe(first.nativeSessionId);
+  }, 280_000);
+
+  boxIt("waits when the earlier save can't be read just now, and then goes on from it", async () => {
+    fault = "gone";
+    const { first, before } = await twoTurns((_first, second) => [second]), waits = async () => (await t.runs()).filter(run => run.error?.includes("refuses to give out")).length;
+    refused.add(keyOf(before.find(save => save.runId === first.id)!));
+    await t.say(WORDS);
+    await t.drain();
+    await until(async () => await waits() >= 2);
+    expect(await waits(), await story()).toBeGreaterThanOrEqual(2);
+    expect(await t.opens(), await story()).toHaveLength(1);
+    refused.clear();
+    await until(() => answered(WORDS));
+    expect((await t.runs()).at(-1), await story()).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), await story()).toEqual([0, 1, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 280_000);
+
+  boxIt("begins a new conversation when no earlier save opens either", async () => {
+    fault = "wrong byte";
+    await twoTurns((first, second) => [first, second]);
+    await t.say(WORDS);
+    await t.drain();
+    await until(() => answered(WORDS));
+    expect((await t.opens()).filter(open => open.event === "start"), await story()).toHaveLength(2);
+    expect((await t.turns()).at(-1)!.text).toContain(SAVED_CONVERSATION_LOST_HANDOFF);
+  }, 280_000);
+
+  boxIt("does not take a save that belongs to another AI account", async () => {
+    fault = "gone";
+    const { first } = await twoTurns((_first, second) => [second]);
+    await t.db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"aiConnection":{"sessionIdentity":"another account"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.id));
+    await t.say(WORDS);
+    await t.drain();
+    await until(() => answered(WORDS));
+    expect((await t.opens()).filter(open => open.event === "start"), await story()).toHaveLength(2);
+    expect((await t.turns()).at(-1)!.before).toBe(0);
+  }, 280_000);
+
+  boxIt("goes on once when two servers take it up at the same moment", async () => {
+    fault = "gone";
+    const { first, other } = await twoTurns((_first, second) => [second]);
+    await t.say(WORDS);
+    await t.drain();
+    const decided = async () => (await t.db.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, t.issueId)))
+      .some(row => row.detail?.savedConversationUnread === "earlier");
+    for (let n = 0; n < 5 && !await decided(); n++) await round();
+    // This server's next try falls due while the other one takes the person's next message.
+    await Promise.all([t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60 * 60_000)).then(() => t.drain()), t.say("Are you there?", {}, other.wakeup)]);
+    await until(async () => await answered(WORDS) && await answered("Are you there?"));
+    const runs = await story();
+    expect(new Set((await t.opens()).map(open => open.thread)).size, runs).toBe(1);
+    expect((await t.runs()).at(-1), runs).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(await t.heard(WORDS), runs).toBe(1);
+    expect(await t.heard("Are you there?"), runs).toBe(1);
+    expect((await notices()).filter(body => body.includes("goes on with its memory from"))).toHaveLength(1);
+  }, 280_000);
+});

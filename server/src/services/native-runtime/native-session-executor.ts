@@ -54,6 +54,7 @@ import { replacedConversationIn, sessionReplacedConversation } from "./session-r
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
+import { earlierSaveOfRun, lostSaveBehindRun } from "./earlier-save.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -12037,7 +12038,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const stop = completed ? undefined : startupSignal;
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
-    backupRoot: harnessBackupRoot(root), signal: stop,
+    backupId: await earlierSaveOfRun(db, execution.binding), backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
     onRestored: timings => logger.info({ runId: execution.binding.runId, provider: execution.provider.kind, ...timings },
       "Native harness backup downloaded") }).catch(async (error: unknown) => {
@@ -26636,10 +26637,12 @@ async function createRunnerdBackendWithinSessionClaim(
     const sessionId = nativeSessionKey(input.execution);
     if (!backup || !sessionId) return false;
     retiredSourceBackup = backup;
+    const lost = await lostSaveBehindRun(input.db, input.execution.binding);
+    if (lost === null) return false;
     return retiredSourceAuthorizesNativeBackupRestore(input.db, {
       companyId: input.execution.binding.companyId, currentRunId: input.execution.binding.runId,
-      normalizedSessionId: sessionId, manifest: backup.manifest,
-      manifestSha256: nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
+      normalizedSessionId: sessionId, manifest: lost ? { ...backup.manifest, sourceProviderLeaseId: lost.sourceProviderLeaseId } : backup.manifest,
+      manifestSha256: lost ? lost.manifestSha256 : nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
       targetProviderLeaseId: sandboxLeaseAcquisition?.providerLeaseId ?? null,
     });
   };

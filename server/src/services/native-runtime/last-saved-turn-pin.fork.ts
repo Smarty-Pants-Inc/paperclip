@@ -5,7 +5,8 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" };
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" | "save_lost";
+  /** With "save_lost" (earlier-save.fork.ts): the save that this run opens, and when it was made. */ backupId?: string; savedAt?: string };
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, runId: string): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
@@ -41,6 +42,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
   if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
     + "its files are in your folder and may be half done. Look at them before you go on.";
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
+  if (pin.sandbox === "save_lost") return `You go on from the saved copy of this conversation from ${pin.savedAt}: the last copy is missing or damaged in the file storage. `
+    + (pin.answers ? `You don't remember ${turns}, which came after it. What was said in ${one ? "it" : "them"} and since then is in the messages of this turn, your own answers included. `
+      + "Look at the files of your task before you do any of that work again." : "No turn came after it.");
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
     : `${one ? "it was" : "they were"} not saved, and the sandbox with ${one ? "it" : "them"} can't be reached right now`;
   return `You don't remember ${turns} in this conversation: ${why}. `
@@ -52,7 +56,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
  * is gone, so it only says what is true of both. `answeredAt`: when something else was written since the one
  * answer, it is named by its time. The page shows that in the reader's own zone (ui: notice-time.fork.ts).
  */
-export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
+export function lastSavedTurnPersonNotice({ answers, sandbox, savedAt }: Pick<LastSavedTurnPin, "answers" | "sandbox" | "savedAt">, answeredAt: Date | null = null): string {
+  if (sandbox === "save_lost") return `The last saved copy of this conversation is missing or damaged in the file storage. Your agent goes on with its memory from ${savedAt}.`
+    + (answers ? ` It reads ${answers === 1 ? "its last answer" : `its last ${answers} answers`} above again as history.` : "");
   if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
