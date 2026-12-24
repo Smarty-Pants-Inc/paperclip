@@ -263,6 +263,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -8481,6 +8482,43 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
   } catch { return false; }
 }
 
+/** Copy the custody tree without rewriting its unchanged bytes: hardlink every regular file except the two written
+ * fresh below, and fall back to a copy for one file when the link fails (a different filesystem). */
+async function linkWarmCustodyTree(captureRoot: string, backupRoot: string): Promise<void> {
+  const fresh = new Set(["manifest.json", "runner/runner-state.json"]);
+  const visit = async (relative: string, directoryMode: number): Promise<void> => {
+    const source = relative ? resolve(captureRoot, relative) : captureRoot;
+    const target = relative ? resolve(backupRoot, relative) : backupRoot;
+    // Keep the directory writable while its children are linked, then restore its source mode.
+    mkdirSync(target, { recursive: true, mode: directoryMode | 0o700 });
+    chmodSync(target, directoryMode | 0o700);
+    const entries = (await readdir(source, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      if (fresh.has(entryRelative)) continue;
+      const entrySource = resolve(captureRoot, entryRelative);
+      const entryTarget = resolve(backupRoot, entryRelative);
+      const stats = await lstat(entrySource);
+      if (entry.isDirectory()) {
+        await visit(entryRelative, stats.mode & 0o777);
+      } else if (entry.isSymbolicLink()) {
+        await symlink(await readlink(entrySource), entryTarget);
+      } else if (entry.isFile()) {
+        try {
+          linkSync(entrySource, entryTarget);
+        } catch {
+          await cp(entrySource, entryTarget, { preserveTimestamps: true });
+          chmodSync(entryTarget, stats.mode & 0o777);
+        }
+      } else {
+        throw new Error(`runner_harness_backup_unsupported_entry:${entryRelative}`);
+      }
+    }
+    chmodSync(target, directoryMode);
+  };
+  await visit("", (await lstat(captureRoot)).mode & 0o777);
+}
+
 /**
  * #24941: the custody copy of one settled warm capture. The idle Runner stays live and `ready`; only this copy is
  * marked `suspended`, as the warm promotion below marks its copy, so the ordinary restore, custody, retention and
@@ -8496,8 +8534,7 @@ export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestI
     REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8")));
   if (!idleReadyHarnessStateIsSettled(runner, provider)) throw new Error("runner_warm_custody_state_unsettled");
   rmSync(input.backupRoot, { recursive: true, force: true });
-  await cp(captureRoot, input.backupRoot, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
-  rmSync(resolve(input.backupRoot, "manifest.json"), { force: true });
+  await linkWarmCustodyTree(captureRoot, input.backupRoot);
   writeFileSync(resolve(input.backupRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
   const manifest = await buildNativeHarnessBackupManifestStreamed(manifestInput);
   if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
