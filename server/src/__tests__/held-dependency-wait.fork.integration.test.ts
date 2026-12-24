@@ -10,12 +10,15 @@ import {
   authUsers,
   companies,
   companyMemberships,
+  completionContracts,
   createDb,
   heartbeatRuns,
   issueRecoveryActions,
   issueRelations,
   issues,
   nativeRunFinalizations,
+  nativeRunResults,
+  workAssessments,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -27,6 +30,8 @@ import { issueService } from "../services/issues.js";
 import { INTERACTION_DELIVERY_DENIED } from "../services/agent-interaction-delivery.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { ensureFreshContinuation, FRESH_CONTINUATION_SCHEMA, FRESH_CONTINUATIONS_PER_HOUR, recordFreshContinuationCheck } from "../services/fresh-continuation-fallback.js";
+import { arbitrateNativeStatus } from "../services/native-runtime/status-arbiter.js";
+import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
 import { nextNativeTerminalHoldHandOffAt } from "../services/native-runtime/native-terminal-hold.js";
 import { readmitAgentContinuations } from "../services/recovery/continuation-delivery-attempt.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
@@ -663,5 +668,88 @@ suite("a held native task waits for an open dependency blocker", () => {
     expect(await inboxItemsAbout(companyId, task.issueId)).toContainEqual(expect.objectContaining({
       view: "mine", kind: "blocker_attention" }));
     expect(await stallSweepWakesOf(companyId, leadId)).toHaveLength(1);
+  }, 60_000);
+
+  /** The agent's own native run on the task has succeeded, and the server puts the task where the run's result says. */
+  async function nativeRunDecides(companyId: string, issueId: string, agentId: string, disposition: "blocked" | "done") {
+    const done = disposition === "done", summary = done ? "All twelve checks passed." : "Waiting for the prerequisite.";
+    const [task] = await db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issueId));
+    const runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {}, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, issueId, runtimeMode: "native", status: "succeeded",
+      completionContractId: contractId, startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId, taskId: issueId } });
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId, serverFingerprint: resultId,
+      schemaStatus: "accepted", resultJson: { result: { summary } }, canonicalSha256: resultId });
+    await db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId, contractId, resultId, triggerKind: "turn_finished",
+      triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: task!.statusVersion, policyVersion: "test",
+      assessmentJson: {}, inputDigest: assessmentId });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "assessing", resultId, assessmentId });
+    const decision = arbitrateNativeStatus({ agentId, priorIssueStatus: "in_progress", terminalState: "succeeded", workspaceFinalizeStatus: "succeeded",
+      hasUnresolvedIssueBlockers: !done, assessment: { objectiveClaimSatisfied: done, objectiveSatisfied: done, allCriteriaSatisfied: done,
+        verificationPassed: done, hasFailedVerification: false, hasBlockingRemainingWork: !done, reportedDisposition: disposition, summary,
+        contractRevisionMatches: true, criterionAssessments: [], verificationAssessments: [], verificationCaveats: [], acceptedEvidenceRefs: [],
+        missingRequirements: [], rejectedEvidence: [], unverifiableEvidence: [], blocker: null, continuation: null, attentionRequests: [],
+        ignoredAttentionRequests: [] } });
+    await commitNativeStatusDecision({ db, companyId, issueId, runId, assessmentId, priorStatus: "in_progress",
+      priorStatusVersion: task!.statusVersion, priorDecisionId: null, decision });
+  }
+
+  // Both tasks are the agents' own work: the waiting one's run blocked it, a notice about the stalled other one started the run that
+  // failed, and the other one's run finishes that. Such an end saves its wake with the decision, and the server tries it until it is settled.
+  it.each(["before the held run's continuation starts", "while the continuation works", "after the continuation has ended",
+    "for the first time after the continuation has started"])(
+    "starts one run when an agent's own run finishes the awaited task, and its wake is tried %s", async tried => {
+    const { companyId, workerId, leadId } = await company();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Write the dependent summary", status: "in_progress",
+      assigneeAgentId: workerId, createdByUserId: PERSON, originKind: "manual" }).returning();
+    const [carrier] = await db.insert(issues).values({ companyId, title: "Open prerequisite", status: "in_progress",
+      assigneeAgentId: leadId, createdByUserId: PERSON, originKind: "manual" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: carrier!.id, relatedIssueId: issue!.id, type: "blocks" });
+    await nativeRunDecides(companyId, issue!.id, workerId, "blocked");
+    const statusOf = async (id: string) => (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, id)))[0]!.status;
+    expect(await statusOf(issue!.id)).toBe("blocked");
+    const task = await cutOffRunOn(companyId, workerId, issue!.id);
+    await settleUnrecoverableExecutions(db, new Date());
+    expect((await holdOf(task.issueId)).evidence).toMatchObject({ freshContinuationCheck: { kind: "dependency_wait" } });
+
+    const heartbeat = heartbeatService(db);
+    const wake = () => heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    const later = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId))))
+      .filter(run => (run.contextSnapshot as { issueId?: string }).issueId === task.issueId && run.createdAt > task.hold.createdAt);
+    // Nothing is taken from the queue: the continuation starts, works and ends when the case says so.
+    closeProcessRunAdmission();
+    try {
+      await nativeRunDecides(companyId, carrier!.id, leadId, "done");
+      expect(await statusOf(carrier!.id)).toBe("done");
+      if (!tried.startsWith("for the first time")) await wake();
+      // Without the wake's first try the server finds out at its next hourly look.
+      await settleUnrecoverableExecutions(db, new Date(Date.now() + (tried.startsWith("for the first time") ? 65 * 60_000 : 0)));
+      expect(await statusOf(task.issueId), "the end of the awaited task sets it free").toBe("todo");
+      if (tried.startsWith("before")) await wake();
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const [continuation] = await later();
+      expect(continuation, "the held run goes on").toMatchObject({ status: "queued" });
+      if (!tried.startsWith("before")) {
+        await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, continuation!.id));
+        await db.update(issues).set({ status: "in_progress", executionRunId: continuation!.id, checkoutRunId: continuation!.id }).where(eq(issues.id, task.issueId));
+      }
+      if (tried.startsWith("while")) await wake();
+      if (!tried.startsWith("before")) {
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, continuation!.id));
+        await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, task.issueId));
+      }
+      for (let look = 0; look < 2; look++) {
+        await wake();
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+        await settleUnrecoverableExecutions(db, new Date());
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }
+      expect((await later()).map(run => run.id), "one start").toEqual([continuation!.id]);
+      const waiting = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, workerId)))).filter(row => ["claimed", "deferred_issue_execution"].includes(row.status) || row.status === "queued" && !row.runId);
+      expect(waiting, "no wake is left").toEqual([]);
+    } finally { resetProcessRunAdmissionForTests(); }
   }, 60_000);
 });
