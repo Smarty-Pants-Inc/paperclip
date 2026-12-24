@@ -82,25 +82,23 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
     expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000, 60_000], [60_000]]);
     // The next message in the same sandbox finds its pack there. Its disk has to come back all the same, so what is read before the
-    // Runner is launched keeps the longer limit; the reads that watch the new Runner have the short one.
+    // Runner is launched keeps the longer limit; the reads that watch the new Runner have the short one. So has the move of the last
+    // Runner's state: it changes files, a Stop waits for it, and the person would be told that the Stop has to wait.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[], [], [120_000], 60_000]);
-    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[], [60_000, 60_000], [60_000]]);
+    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[], [60_000, 60_000], [10_000]]);
   }, 240_000);
 
-  boxIt.each([
-    ["the look at the saved conversation", isLook],
-    ["the move of the last Runner's state", isStateMove],
-  ] as const)("goes on in the same conversation without a new pack when %s needs 30 seconds", async (_name, which) => {
+  boxIt("goes on in the same conversation without a new pack when the look at the saved conversation needs 30 seconds", async () => {
     await t.say(WORDS, {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     let met = 0;
-    slow = command => which(command) && ++met === 1 ? 30 : 0;
+    slow = command => isLook(command) && ++met === 1 ? 30 : 0;
     await t.say("And May.", {});
     const runs = await t.drain(), last = runs.at(-1)!;
     expect(last.status, last.error ?? "third turn").toBe("succeeded");

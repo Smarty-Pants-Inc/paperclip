@@ -19,5 +19,7 @@ export const packCheckLimitMs = (target: AdapterExecutionTarget): number => isKe
 export const KEPT_SANDBOX_FIRST_READ_LIMIT_MS = 60_000;
 
 /** A short command of a start before its Runner is launched. In a kept sandbox it meets the disk that the provider is still bringing back,
- * with a new pack or without one: a look whether the saved conversation's file is there got no answer in 10 seconds, and the start fell. */
+ * with a new pack or without one: a look whether the saved conversation's file is there got no answer in 10 seconds, and the start fell.
+ * They only read, so a Stop doesn't wait for them. The move of the last Runner's state changes files, and a Stop does wait for it: it has
+ * the longer limit only beside a new pack. */
 export const startCommandLimitMs = (keptSandbox: boolean): number => keptSandbox ? 60_000 : 10_000;

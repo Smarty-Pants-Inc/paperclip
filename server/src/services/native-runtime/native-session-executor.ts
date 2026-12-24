@@ -25737,6 +25737,8 @@ async function createRunnerdBackendWithinSessionClaim(
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
   // Fork: this start is in a kept sandbox, so its disk may still be coming back. It ends with the launch of the Runner, or with a live one.
   let startsInKeptSandbox = remoteTarget !== null && isKeptSandbox(remoteTarget);
+  // Fork: this start also put a new pack into it. Only then may the move of the last Runner's state take longer: it changes files, so a Stop waits for it.
+  let newPackInKeptSandbox = false;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -25974,6 +25976,7 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = prepared.manifest;
       }
       activeRemoteProviderPackRoot = prepared.root;
+      newPackInKeptSandbox = prepared.source === "uploaded" && isKeptSandbox(remoteTarget); // Fork
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -27783,7 +27786,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
-            limitMs: startCommandLimitMs(startsInKeptSandbox),
+            limitMs: startCommandLimitMs(newPackInKeptSandbox),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
@@ -27840,7 +27843,7 @@ async function createRunnerdBackendWithinSessionClaim(
           onSpawn: input.onSpawn,
           onLog: input.onLog,
           trace: input.trace,
-          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; startsInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
+          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; startsInKeptSandbox = false; newPackInKeptSandbox = false; resolveRemoteRunnerProcessSpawned?.(); },
         })
       : undefined;
   const runnerExecution: NativeExecutionInput = remoteTarget
@@ -28166,7 +28169,7 @@ async function createRunnerdBackendWithinSessionClaim(
   if (adoptedProcess && remoteTarget) {
     const markSpawned = resolveRemoteRunnerProcessSpawned as (() => void) | null;
     markSpawned?.();
-    startsInKeptSandbox = false; // Fork: nothing is launched here, the Runner is at work and its reads watch it.
+    startsInKeptSandbox = newPackInKeptSandbox = false; // Fork: nothing is launched here, the Runner is at work and its reads watch it.
   }
   const executeCurrentToolAuthority = (
     call: Parameters<SessionAuthorityEpoch["execute"]>[0],
