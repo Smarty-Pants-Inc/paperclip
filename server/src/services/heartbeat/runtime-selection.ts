@@ -1,4 +1,5 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { wakeWithHomeNotice } from "../home-left-out.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
@@ -1301,7 +1302,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
             // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
             // Fork: masked once for this prompt. It holds the task's whole history.
-            const maskedWake = maskForProvider(finishedCallsIn?.(normalizedSessionId) === false ? { ...parseObject(context.paperclipWake), finishedCalls: null } : context.paperclipWake);
+            const wakeNow = wakeWithHomeNotice(context, normalizedSessionId);
+            const maskedWake = maskForProvider(finishedCallsIn?.(normalizedSessionId) === false ? { ...parseObject(wakeNow), finishedCalls: null } : wakeNow);
             const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,

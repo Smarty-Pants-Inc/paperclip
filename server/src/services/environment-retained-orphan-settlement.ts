@@ -1,4 +1,5 @@
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { homeLeftOutHeld, homeLeftOutHeldSql } from "./home-left-out.fork.js";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
@@ -93,6 +94,8 @@ export function abandonedWarmSandboxCondition() {
     or(
       sql`${environmentLeases.status} = 'failed'`,
       and(sql`${environmentLeases.status} = 'released'`, taskMovedToAnotherWorkspace()),
+      // Fork: a cleanup wanted to destroy it and stopped it for its agent's home instead. Held until that time is over.
+      sql`${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'`,
     ),
     newestRowForSandbox(),
   );
@@ -155,6 +158,7 @@ function brokenOffTurnInSandboxSql() {
 function alwaysHeldSql() {
   return sql`(${localAlwaysHeldSql()}
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
+    or ${homeLeftOutHeldSql()}
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     -- A prepared native workspace bound to this exact sandbox, for a run with
     -- workspace access. This is deliberately no wider than the settle's own
@@ -323,6 +327,7 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
+  if (await homeLeftOutHeld(tx, lease, now)) return "home_left_out_of_save";
   const [broken] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), brokenOffTurnInSandboxSql()));
   if (broken) return "broken_off_turn_not_recorded";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
