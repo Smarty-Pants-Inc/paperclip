@@ -7584,13 +7584,15 @@ async function verifyWarmTransitionRestart(input: {
   const binding = input.execution.binding;
   let finalAuthorityCheck: (() => boolean) | undefined;
   const verified = await input.db.transaction(async (tx) => {
-    const current = await tx
+    // Global row-lock order: issues -> native_run_finalizations -> heartbeat_runs.
+    // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
+    const issue = await tx
       .select()
-      .from(heartbeatRuns)
+      .from(issues)
       .where(
         and(
-          eq(heartbeatRuns.id, binding.runId),
-          eq(heartbeatRuns.companyId, binding.companyId),
+          eq(issues.id, binding.issueId),
+          eq(issues.companyId, binding.companyId),
         ),
       )
       .for("update")
@@ -7608,13 +7610,13 @@ async function verifyWarmTransitionRestart(input: {
       .for("update")
       .limit(1)
       .then((rows) => rows[0]);
-    const issue = await tx
+    const current = await tx
       .select()
-      .from(issues)
+      .from(heartbeatRuns)
       .where(
         and(
-          eq(issues.id, binding.issueId),
-          eq(issues.companyId, binding.companyId),
+          eq(heartbeatRuns.id, binding.runId),
+          eq(heartbeatRuns.companyId, binding.companyId),
         ),
       )
       .for("update")
