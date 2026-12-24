@@ -3341,6 +3341,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              chatOwnerUserId: conversationUserId,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onStopDeferredRun: onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
                 const agent = agentMap.get(issueAssigneeAgentId);
@@ -10576,7 +10577,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue) ?? null}
                   chatViewer={chatViewer}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
