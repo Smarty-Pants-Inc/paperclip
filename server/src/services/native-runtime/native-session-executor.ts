@@ -22217,39 +22217,78 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       const escapedSource = input.sourcePath.replaceAll("'", "'\\''");
       const escapedSnapshot = snapshotPath.replaceAll("'", "'\\''");
       const escapedArchive = archivePath.replaceAll("'", "'\\''");
-      const snapshotResult = await input.runner.execute({
-        command: "sh",
-        args: [
-          "-c",
-          `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
-            `trap "rm -f '${escapedArchive}'" EXIT; ` +
-            `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
-            `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
-            // Preserve child modes for comparison, but never widen the 0700 staging root.
-            `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
-        ],
-        bypassSession: true,
-        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
-      });
-      if (snapshotResult.exitCode !== 0 || snapshotResult.timedOut) {
+      // Fork: the Runner's own state file can change while a reconnect rewrites it.
+      // Retry source_changed twice, taking runner-state.json as a consistent copy first.
+      const stateCopyPath = posix.join(
+        posix.dirname(input.sourcePath),
+        `.paperclip-checkpoint-${checkpointId}.runner-state.json`,
+      );
+      const escapedState = posix.join(input.sourcePath, "runner-state.json").replaceAll("'", "'\\''");
+      const escapedStateCopy = stateCopyPath.replaceAll("'", "'\\''");
+      const snapshotAttempts = 3;
+      let snapshotResult: Awaited<ReturnType<typeof input.runner.execute>> | undefined;
+      for (let attempt = 1; attempt <= snapshotAttempts; attempt++) {
+        // Fork: later tries archive a stable copy instead of the live state file.
+        const consistentState = attempt > 1;
+        const stateExclude = consistentState ? "--exclude=./runner-state.json " : "";
+        // Fork: copy the state file first, archive the rest, then compare the copy with the file: a state file
+        // that changed at any point before the rest was archived (or appeared meanwhile) reads as source_changed,
+        // so a saved snapshot never pairs an older state file with newer files beside it. A source without a
+        // state file (provider homes) has nothing to copy.
+        const changed = `{ echo 'tar: ./runner-state.json: file changed as we read it' >&2; exit 1; }`;
+        const copyState = consistentState
+          ? `if [ -f '${escapedState}' ]; then cp -p '${escapedState}' '${escapedStateCopy}'; fi; `
+          : "";
+        const verifyState = consistentState
+          ? `if [ -f '${escapedStateCopy}' ]; then cmp -s '${escapedState}' '${escapedStateCopy}' || ${changed}; `
+            + `elif [ -e '${escapedState}' ]; then ${changed}; fi; `
+          : "";
+        const restoreState = consistentState
+          ? `if [ -f '${escapedStateCopy}' ]; then cp -p '${escapedStateCopy}' '${escapedSnapshot}/runner-state.json'; fi; `
+          : "";
+        const cleanupState = consistentState ? ` '${escapedStateCopy}'` : "";
+        const result = await input.runner.execute({
+          command: "sh",
+          args: [
+            "-c",
+            `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
+              `trap "rm -f '${escapedArchive}'${cleanupState}" EXIT; ` +
+              copyState +
+              `tar ${excludeArgs} ${stateExclude}-cf '${escapedArchive}' -C '${escapedSource}' .; ` +
+              verifyState +
+              `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
+              // Preserve child modes for comparison, but never widen the 0700 staging root.
+              `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'; ` +
+              restoreState,
+          ],
+          bypassSession: true,
+          timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+        });
+        if (result.exitCode === 0 && !result.timedOut) {
+          snapshotResult = result;
+          break;
+        }
         // A partial copy would hold sandbox disk that the next save needs.
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
+        const first = result.stderr.split("\n", 1)[0] ?? "";
+        const reason = result.timedOut ? "timeout"
+          : first.includes("file changed as we read it") ? "source_changed"
+          : first.includes("Permission denied") ? "permission_denied"
+          : first.includes("Read-only file system") ? "read_only" : "unknown";
+        if (reason === "source_changed" && attempt < snapshotAttempts) continue;
         snapshotPath = null;
         if (
-          snapshotResult.timedOut ||
+          result.timedOut ||
           !SANDBOX_DISK_FULL_PATTERN.test(
-            `${snapshotResult.stderr}\n${snapshotResult.stdout}`,
+            `${result.stderr}\n${result.stdout}`,
           )
         ) {
-          const first = snapshotResult.stderr.split("\n", 1)[0] ?? "";
-          const reason = snapshotResult.timedOut ? "timeout"
-            : first.includes("file changed as we read it") ? "source_changed"
-            : first.includes("Permission denied") ? "permission_denied"
-            : first.includes("Read-only file system") ? "read_only" : "unknown";
           throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
         }
         providerExclude = [...excluded];
-      } else {
+        break;
+      }
+      if (snapshotResult && snapshotPath) {
         syncSourcePath = snapshotPath;
         syncBytes = parsePositiveByteCount(snapshotResult.stdout);
         snapshotStdoutNonEmpty = snapshotResult.stdout.trim().length > 0;
