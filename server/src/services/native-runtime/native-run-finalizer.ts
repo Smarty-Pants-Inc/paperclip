@@ -10,6 +10,7 @@ import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspac
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
+import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, recoveredFailedLivenessFields, settleNativeTerminalWake } from "./native-run-projection.js";
@@ -108,6 +109,7 @@ import { preservedResultHasStop, readPreservedNativeResultFinalization } from ".
 import { issueService } from "../issues.js";
 import { publishChatPublicationCommitSignal } from "../chat-publication-reconciliation.js";
 import { nativeSha256 } from "./canonical.js";
+import { recordedWorkAt, workedAfter } from "./native-run-order.fork.js";
 import { beginRunPhase, measureRunPhase, withRunResponsePresentationTiming } from "../execution-preparation-timing.js";
 import {
   readNativeBoardResponseWaitOrigin,
@@ -378,6 +380,11 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
       + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
+  if (saveRestCause === "unreadable_file") {
+    return "Saving the workspace stopped because it has a file or folder that the save is not allowed to read. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; "
+      + `follow the run's recovery action. Last cause: ${failureCause}`;
+  }
   // Ours: the run's own Runner reported the full disk (native-session-executor.ts marks the run), though the save's
   // last error does not name it.
   if (failureCode === "native_workspace_sync_out_retry_exhausted" && sandboxDiskFull) {
@@ -640,26 +647,21 @@ async function recordRetryableFailure(input: {
           .limit(1)
           .then((rows) => rows[0] ?? null)
       : null;
-    const latestDecisionRun =
-      latestDecision?.runId && latestDecision.runId !== input.run.id
-        ? await tx
-            .select({ createdAt: heartbeatRuns.createdAt })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.id, latestDecision.runId),
-                eq(heartbeatRuns.companyId, input.run.companyId),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null)
-        : null;
     // A finalizer belongs to one immutable run result. If a later run already
     // committed the issue's authoritative decision, this older coordinator is
     // audit-only: retrying or escalating it must never reopen the newer result.
-    const supersededByNewerRun = Boolean(
-      latestDecisionRun && latestDecisionRun.createdAt > input.run.createdAt,
-    );
+    // Fork: later is the run that worked later. A run made earlier can wait and run last; its result still has to be applied.
+    // If neither result has a delivered turn, the two claims alone need not be in work order. Keep the
+    // original creation order then, as when the deciding run has no recorded work at all.
+    const decidingRunId = latestDecision?.runId && latestDecision.runId !== input.run.id ? latestDecision.runId : null;
+    const [deciding] = decidingRunId ? await tx.select({ createdAt: heartbeatRuns.createdAt,
+      recorded: sql<boolean>`${recordedWorkAt()} is not null and exists (
+        select 1 from ${heartbeatRunEvents} delivery where delivery.company_id = ${input.run.companyId}
+          and delivery.run_id in (${input.run.id}, ${decidingRunId}) and delivery.event_type in ('turn.started', 'turn.accepted'))` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, decidingRunId), eq(heartbeatRuns.companyId, input.run.companyId))).limit(1) : [];
+    const supersededByNewerRun = Boolean(deciding && (deciding.recorded
+      ? await workedAfter(tx, { companyId: input.run.companyId, runId: input.run.id, otherRunId: decidingRunId! })
+      : deciding.createdAt > input.run.createdAt));
     const priorFailureDetail = record(input.coordinator.failureDetail);
     const workspaceFinalizeAttempt =
       input.failureScope === "workspace"
@@ -1857,6 +1859,8 @@ export async function finalizeNativeRun(input: {
       })(),
       !input.skipNativeRecoveryNotices
         ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId })
+            // Fork: and the card of the failed start that this run went on from.
+            .then(() => settleAnsweredFailureNotice(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId }))
         : Promise.resolve(),
       input.projectRunStatus && !input.skipExternalAgentSettlement
         ? input.db.select({
@@ -2746,6 +2750,8 @@ export async function finalizeNativeRun(input: {
         })(),
         finalizationPhase === "committed" && !input.skipNativeRecoveryNotices
           ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId })
+            // Fork: and the card of the failed start that this run went on from.
+            .then(() => settleAnsweredFailureNotice(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId }))
           : Promise.resolve(),
         input.projectRunStatus && updatedRun && !input.skipExternalAgentSettlement
           ? reconcileMuseNativeTerminalRun(input.db, updatedRun)
