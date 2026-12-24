@@ -215,6 +215,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { startupStopHasLateWork } from "../native-runtime/startup-stop-release.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
 import { checkPreTurnOpening, preTurnRetrySession, replacementRetryPin, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
@@ -6126,6 +6127,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
+          if (opts.stillAdmissible && !await opts.stillAdmissible(tx as unknown as Db)) return { kind: "deferred" as const };
           const issueStateGuard = opts.issueStateGuard;
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
@@ -7792,6 +7794,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return deferBlockedExecution(continuationHold());
           }
           const { explicitContinuation } = freshRecovery;
+          if (!explicitContinuation && agent.adapterType === "paperclip_runner" && wakeCommentId &&
+              opts.requestedByActorType === "user" &&
+              await startupStopHasLateWork(tx as unknown as Db, issue.companyId, issue.id, agentId)) {
+            enrichedContextSnapshot.forceFreshSession = true;
+          }
           if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
           let differentCommenter = false;
           if (explicitContinuation) {
