@@ -6,6 +6,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, ty
 import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { runActivityTouch } from "./run-activity-clock.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-runtime/native-session-resume.js";
@@ -739,11 +740,12 @@ export async function releaseOwnedSettledNativeRunProcessesAtShutdown(db: Db, op
     for (const companyId of new Set(stopped.map(run => run.companyId))) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
     }
+    // Fork: the release below writes updated_at through runActivityTouch, so a running native run's stop stays a HOT update (legacy runs keep the per-write rule).
     const rows = await tx.execute(sql`with stopped as (
         select * from jsonb_to_recordset(${recorded}::jsonb) as stopped(id uuid, pid integer, pgid integer, started text, started_iso text)
       ), released as (
         update heartbeat_runs r set process_pid = null, process_group_id = null, process_started_at = null,
-          next_event_seq = r.next_event_seq + 1, updated_at = now()
+          next_event_seq = r.next_event_seq + 1, updated_at = ${runActivityTouch(sql`now()`, "latest")}
         from stopped
         where r.id = stopped.id and r.process_pid is not distinct from stopped.pid
           and r.process_group_id is not distinct from stopped.pgid
