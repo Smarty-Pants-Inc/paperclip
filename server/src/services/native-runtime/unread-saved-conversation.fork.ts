@@ -32,6 +32,8 @@ export const LOST_SAVE = { secondLookMs: 60_000, atOnce: 3, withinMs: 10 * 60_00
 
 /** The failed read of a saved conversation, in the words the task shows. */
 export class SavedConversationUnreadError extends Error { override name = "SavedConversationUnreadError"; }
+/** Behind the sentence when a restart had cut the start: the code by which this failure was known before. The page leaves it out. */
+export const UNREAD_AFTER_RESTART = " (runner_harness_state_mismatch: resumed_unavailable)";
 export const isUnreadSave = (error: unknown): error is SavedConversationUnreadError => error instanceof SavedConversationUnreadError;
 
 const LOCAL_FILE_FAILED = /^(?:ENOSPC|EDQUOT|EROFS|EACCES|EPERM|EIO|EMFILE|ENFILE|ENOMEM)$/, DATABASE_FAILED = /^CONNECT(?:ION)?_/;
