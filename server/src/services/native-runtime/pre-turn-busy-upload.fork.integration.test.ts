@@ -24,6 +24,7 @@ import { reconsiderQueuedCommentSteering } from "../../modules/wake-queue/index.
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../run-start-handover.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
@@ -54,7 +55,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  // In three parts: the files with ".part-2" and ".part-3" in their names play the other two thirds of these cases.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
   beforeEach(async () => { WORDS = `Check April too, ${randomUUID()}.`; if (boxSupported) t = await refusingSandboxTask(fixture); });
 
   boxIt("takes a failed start's message into the next task opening without steering it again", async () => {

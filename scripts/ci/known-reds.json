@@ -1603,6 +1603,96 @@
  ],
  "byDesign": [
   {
+   "title": "src/drivers/acpx/runtime-sandbox.test.ts > ACPX runtime sandbox > writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in",
+   "file": "packages/paperclip-runner/src/drivers/acpx/runtime-sandbox.test.ts",
+   "error": "AssertionError: expected { useG#Credits: false } to deeply equal { useG1Credits: true }",
+   "at": "expect(JSON.parse(await readFile(defaultCliSettings, \"utf8\"))).toE…",
+   "twin": "packages/paperclip-runner/src/drivers/acpx/antigravity-managed-credits.fork.integration.test.ts > into a managed sign-in home for missing credential facts",
+   "since": "2026-12-24",
+   "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/antigravity-managed-subscription.test.ts > managed Antigravity subscription projection and writeback > writes a private native token with explicit OAuth settings and saves same-token project resolution under both row locks",
+   "file": "server/src/__tests__/antigravity-managed-subscription.test.ts",
+   "error": "AssertionError: expected { …(#) } to deeply equal { auth: { type: 'oauth-personal' } }",
+   "at": "expect(JSON.parse(await readFile(join(provider, \"antigravity-acp\",…",
+   "twin": "server/src/__tests__/antigravity-managed-credits-transfer.fork.integration.test.ts > when the connection's setting is missing",
+   "since": "2026-12-24",
+   "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/antigravity-plugin-task-credential-writeback.test.ts > Google sign-in task credential writeback for plugin Runners > delivers the sanitized saved sign-in and binds writeback to its exact generation",
+   "file": "server/src/__tests__/antigravity-plugin-task-credential-writeback.test.ts",
+   "error": "AssertionError: expected { …(#) } to match object { …(2) }",
+   "at": "expect(f.transfer).toMatchObject({ writeback: { mode: \"live\", requ…",
+   "twin": "server/src/__tests__/antigravity-plugin-paid-credits.fork.integration.test.ts > a connection that leaves paid credits unset",
+   "since": "2026-12-24",
+   "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/ai-connections.test.ts > managed AI connections > allows hosted Google Antigravity sign-in on an authenticated public deployment with full ownership, redaction, and single-use checks",
+   "file": "server/src/__tests__/ai-connections.test.ts",
+   "error": "AssertionError: expected { …(#) } to match object { provider: 'google', …(4) }",
+   "at": "expect(savedConnection).toMatchObject({",
+   "twin": "server/src/__tests__/antigravity-paid-credits-subscription-only.fork.integration.test.ts > lists a sign-in saved without a paid-credits choice",
+   "since": "2026-12-24",
+   "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
+  },
+  {
+   "title": "@paperclipai/ui src/components/ai-connections/AiConnectionAccountControls.test.tsx > AiConnectionAccountControls > renders the Use paid AI credits toggle defaulting ON for Google Antigravity subscriptions",
+   "file": "ui/src/components/ai-connections/AiConnectionAccountControls.test.tsx",
+   "error": "AssertionError: expected 'false' to be 'true' // Object.is equality",
+   "at": "expect(toggle?.getAttribute(\"aria-checked\")).toBe(\"true\");",
+   "twin": "server/src/__tests__/antigravity-paid-credits-subscription-only.fork.integration.test.ts > lists a sign-in saved without a paid-credits choice",
+   "since": "2026-12-24",
+   "why": "#3327: paid Google AI credits stay off unless somebody turned them on; upstream's test expects them on."
+  },
+  {
+   "title": "@paperclipai/ui src/components/AppErrorBoundary.test.tsx > AppErrorBoundary > reloads for a failed lazy chunk, then shows the prompt once the retries are used up",
+   "file": "ui/src/components/AppErrorBoundary.test.tsx",
+   "error": "AssertionError: expected 'Loading…' to contain 'Reloading Paperclip'",
+   "at": "expect(container.querySelector('[role=\"status\"]')?.textContent).to…",
+   "twin": "ui/src/components/ServerAwayNotice.fork.integration.test.tsx > waits its time before each further reload, and reports the error once when they are used up",
+   "since": "2026-12-24",
+   "why": "#3871: the page says for two seconds that it loads, then that the server is away; upstream's test expects its old words."
+  },
+  {
+   "title": "@paperclipai/ui src/components/RouteErrorBoundary.test.tsx > RouteErrorBoundary > keeps loading through a delayed retry, then reports once if it never leaves the page",
+   "file": "ui/src/components/RouteErrorBoundary.test.tsx",
+   "error": "AssertionError: expected 'We’ll be right backThis page opens ag…' to contain 'Loading'",
+   "at": "expect(container.querySelector('[role=\"status\"]')?.textContent).…",
+   "twin": "ui/src/components/ServerAwayNotice.fork.integration.test.tsx > waits its time before each further reload, and reports the error once when they are used up",
+   "since": "2026-12-24",
+   "why": "#3871: the page says for two seconds that it loads, then that the server is away; upstream's test expects its old words."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/heartbeat-same-run-retry-release.test.ts > same-run retry that fails before its provider starts > does not hold the run for the rest of its lease (workspace_selection)",
+   "file": "server/src/__tests__/heartbeat-same-run-retry-release.test.ts",
+   "error": "AssertionError: expected false to be true // Object.is equality",
+   "at": "expect(notices.some(notice => notice.nextAction?.includes(\"Press R…",
+   "twin": "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts > is started once more by the server by itself (workspace_selection)",
+   "since": "2026-12-24",
+   "why": "#3844, #3845: after a failed start the server starts the run once more by itself; upstream's test expects that a person is asked to press Retry."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/heartbeat-same-run-retry-release.test.ts > same-run retry that fails before its provider starts > does not hold the run for the rest of its lease (run_output)",
+   "file": "server/src/__tests__/heartbeat-same-run-retry-release.test.ts",
+   "error": "AssertionError: expected false to be true // Object.is equality",
+   "at": "expect(notices.some(notice => notice.nextAction?.includes(\"Press R…",
+   "twin": "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts > is started once more by the server by itself (run_output)",
+   "since": "2026-12-24",
+   "why": "#3844, #3845: after a failed start the server starts the run once more by itself; upstream's test expects that a person is asked to press Retry."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/environment-runtime.test.ts > environmentRuntimeService > does not resume released reusable plugin sandbox leases after secret version drift",
+   "file": "server/src/__tests__/environment-runtime.test.ts",
+   "error": "ReusableSandboxResumeError: Reusable sandbox lease \"lease-resolved-provider-key\" could not be resumed (cause=provider_error); the lease was preserved and no replacement was created.",
+   "at": "throw new ReusableSandboxResumeError({",
+   "twin": "server/src/services/native-runtime/new-provider-key-keeps-box.fork.integration.test.ts > the task goes on in its box and its conversation, and the provider is asked with the new key",
+   "since": "2026-12-23",
+   "why": "#3861: a new value of the provider's access key no longer costs the task its sandbox; upstream's test expects a new one."
+  },
+  {
    "title": "[chromium] › tests/e2e/disconnect-resilience.spec.ts › a comment typed during a 20-second outage posts once and loaded task content stays visible",
    "file": "tests/e2e/disconnect-resilience.spec.ts",
    "error": "Error: expect(locator).toBeVisible() failed | Error: element(s) not found",
