@@ -97,12 +97,13 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(await conversation(t)).toHaveLength(1);
   }, 120_000);
 
-  it("a later refusal of the second model goes on over the same connection; a new conversation returns to the agent's own", async () => {
+  it("a later refusal of the second model holds the task; a new conversation returns to the agent's own connection", async () => {
     const { t, openai, claude } = await begin();
     await t.run();
     t.gate.refuses = launch => model(launch) === OPUS ? "Provider declined this request." : null;
     await t.run();
-    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS, OPUS, SONNET]);
+    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS, OPUS]);
+    expect((await task(t)).status).toBe("blocked");
     expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: claude.key });
     expect(await conversation(t)).toHaveLength(1);
     t.gate.refuses = undefined;
@@ -279,8 +280,8 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect((await task(t)).status).toBe("blocked");
     await other.give(t.agentId);
     await t.message("Please go on.");
-    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS, SOL, SOL, OPUS]);
-    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/refused the task's text .*, and Claude Opus 5\.5 refused it too/) } });
+    expect(models(t)).toEqual([SOL, SOL, SOL, OPUS, SOL, SOL]);
+    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/names no model of another provider after it that has not refused this task/) } });
   }, 120_000);
 
   const usedUp = async (t: Seeded, turn: "first" | "last" | "own", provider: string) => {

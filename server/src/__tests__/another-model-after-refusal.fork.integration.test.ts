@@ -24,7 +24,7 @@ import { settingsChangeFixture, support, toldAbout, type Seeded } from "./helper
 
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
 const DECLINED = "Provider declined this request.";
-const FIRST = "gateway/gpt-6.1-sol", SECOND = "gateway/claude-opus-5-5", THIRD = "gateway/gpt-6.3-astra";
+const FIRST = "gateway/gpt-6.1-sol", SECOND = "gateway/claude-opus-5-5", THIRD = "gateway/gpt-6.3-astra", SONNET = "gateway/claude-sonnet-5-5";
 const LINE = "OpenAI refused this text twice. The work goes on with Claude Opus 5.5. The whole conversation goes along.";
 
 describe.skipIf(!support.supported)("after two refusals of the text the task goes on on another model (fork)", () => {
@@ -221,16 +221,16 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     }, 120_000);
 
     /** The refused turns and, for a review, the entry marked for it: the second one of these two. */
-    const BOTH = [{ from: FIRST, to: THIRD, effort: "high" as const }, { from: FIRST, to: SECOND, effort: "high" as const, review: true as const }];
+    const BOTH = [{ from: FIRST, to: SONNET, effort: "high" as const }, { from: FIRST, to: SECOND, effort: "high" as const, review: true as const }];
     const labelled = (t: Seeded, kvLabels: Record<string, string>) => t.db.update(issues).set({ kvLabels }).where(eq(issues.id, t.issueId));
 
     it.each<[string, (t: Seeded) => ModelAfterRefusalReviewers | undefined, Record<string, string>, string]>([
       ["an agent that the list names", t => ({ agents: [t.agentId] }), {}, SECOND],
-      ["another agent than the ones it names", () => ({ agents: [randomUUID()] }), {}, THIRD],
+      ["another agent than the ones it names", () => ({ agents: [randomUUID()] }), {}, SONNET],
       ["a task with the label that it names", () => ({ taskLabel: { key: "work", value: "review" } }), { work: "review", team: "core" }, SECOND],
-      ["the same label with another value", () => ({ taskLabel: { key: "work", value: "review" } }), { work: "write" }, THIRD],
-      ["that label where the list names none", () => ({ agents: [] }), { work: "review" }, THIRD],
-      ["that label in a list of models alone", () => undefined, { work: "review" }, THIRD],
+      ["the same label with another value", () => ({ taskLabel: { key: "work", value: "review" } }), { work: "write" }, SONNET],
+      ["that label where the list names none", () => ({ agents: [] }), { work: "review" }, SONNET],
+      ["that label in a list of models alone", () => undefined, { work: "review" }, SONNET],
     ])("what counts as a review: %s", async (_name, reviewers, kvLabels, next) => {
       const { t } = await begin();
       await listed(t, BOTH, reviewers(t));
@@ -245,9 +245,9 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
       await listed(t, [{ from: FIRST, to: SECOND, effort: "high" }], { agents: [t.agentId] });
       await t.run();
       await expectStopped(t, [FIRST, FIRST, FIRST], /^The model refused this review\. .*The company's list names no model after it for a review\. Change the text/);
-      await listed(t, [{ from: FIRST, to: THIRD, effort: "high", review: true }], { agents: [t.agentId] });
+      await listed(t, [{ from: FIRST, to: SECOND, effort: "high", review: true }], { agents: [t.agentId] });
       await t.message("Please go on.");
-      expect(models(t).slice(3)).toEqual([FIRST, THIRD]);
+      expect(models(t).slice(3)).toEqual([FIRST, SECOND]);
     }, 120_000);
 
     it("a policy that allows it: the task goes on", async () => {

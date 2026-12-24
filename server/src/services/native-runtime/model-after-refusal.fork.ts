@@ -17,7 +17,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { issueContextUsage } from "../issue-context-usage.js";
 import { getModelAnswerNames } from "../model-answer-names.fork.js";
 import { stableHash } from "../tool-catalog-hash.js";
-import { isOpenAiFlagRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { isOpenAiFlagRefusal, isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { type PiRefusal, readRefusedRunsBefore } from "./native-provider-failure-evidence.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { applyPiChatModelCorrection } from "./pi-chat-model-retry.js";
@@ -33,8 +33,12 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * and without a next one the task is held. Any other model has no rule here.
  *
  * The second model is written where a person sees and changes it: the task's own model choice. It holds for the rest of the
- * conversation: a new one, or another model in the agent's settings, ends it (endModelAfterRefusal). A choice that a person
+ * conversation: a new one, or another model in the agent's settings, ends it (modelAfterRefusalForRun). A choice that a person
  * made is never replaced. When the second model refuses too, the task is held; it never goes to a third.
+ *
+ * After one refusal the text may go once to the other provider, and never back to one that refused. So the server changes a task's
+ * model once, however many turns have worked since and in whatever conversation, and an entry that leads to a provider which has
+ * refused on this task, the refusing one among them, does not act.
  *
  * A gateway can answer a name with another model, and two names with one. The model that answered counts, as the provider names
  * it: the list is read by it first and by the asked name second, and a next name that the refusing model answers is passed over.
@@ -56,6 +60,8 @@ export type ServerConnection = {
 
 export type ModelAfterRefusal = {
   from: string; to: string; effort: Effort | null;
+  /** The model that refused, by both its names. */
+  refused: Asked;
   /** The task's settings this was decided on. The committer compares them under the task's lock. */
   overridesDigest: string;
   /** The agent's own model, level and connection at that moment: a later change of them ends the choice. */
@@ -181,18 +187,46 @@ export async function changesOfEntry(db: Pick<Db, "select">, companyId: string, 
   return row!.count;
 }
 
-type NextModel = { entry: ModelAfterRefusalEntry; model: Asked };
-/** The next model by the list. An entry whose name was refused already, or is answered by the refusing model, leads to the one after it. */
-async function nextModel(db: Db, companyId: string, list: readonly ModelAfterRefusalEntry[], from: Asked, refused: readonly Asked[]): Promise<NextModel | "only the same" | null> {
-  const passed = new Set<ModelAfterRefusalEntry>();
-  for (let at = from; ;) {
-    const entry = list.find(item => item.from === at.answered) ?? list.find(item => item.from === at.asked);
-    if (!entry || passed.has(entry)) return passed.size ? "only the same" : null;
-    passed.add(entry);
-    const model = answeredBy(entry.to, await lastAnswer(db, companyId, entry.to, null));
-    if (!refused.some(one => same(one, model))) return { entry, model };
-    at = model;
+/** Every model that refused a turn of this task, whoever ran it and in whatever conversation. */
+async function refusedOnTask(db: Db, issue: Pick<Issue, "id" | "companyId">): Promise<Asked[]> {
+  const failure = sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`;
+  const runs = await db.select({ asked: launchedModel, name: answeringModel, failure }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+    eq(heartbeatRuns.nativeIssueId, issue.id), sql`${failure} is not null`));
+  const models = new Map(runs.flatMap(({ asked, name, failure }) => isQualifiedPiSessionModel(asked) && isPiPolicyRefusal(readProviderFailure(failure)) ? [[`${asked} ${name}`, { asked, name }] as const] : []));
+  return Promise.all([...models.values()].map(async ({ asked, name }) => answeredBy(asked, name ?? await lastAnswer(db, issue.companyId, asked, issue.id))));
+}
+
+/** Whether the server has changed this task's model already. A change to a name that the refusing model itself answered was none. */
+async function changedOnce(db: Db, issue: Pick<Issue, "id" | "companyId">, known: readonly Asked[]): Promise<boolean> {
+  const changes = await db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, ACTOR), sql`${activityLog.details}->>'source' = ${CHOSEN}`));
+  for (const { details } of changes) {
+    const to = parseObject(parseObject(details?.assigneeAdapterOverrides).adapterConfig).model, refused = details?.refused as Asked | undefined;
+    if (typeof to !== "string" || !refused) return true;
+    const model = known.find(one => one.asked === to) ?? answeredBy(to, await lastAnswer(db, issue.companyId, to, issue.id));
+    if (!same(refused, model)) return true;
   }
+  return false;
+}
+
+type NextModel = { entry: ModelAfterRefusalEntry; model: Asked };
+/** The next model by the list: the first entry for the refusing model, by the name that answered and then by the asked one, that leads to
+ * a provider which has not refused this task's text. A next name that the refusing model itself answers leads to the entries after it.
+ * Without one: the entries that lead to a provider that has refused. */
+async function nextModel(db: Db, companyId: string, list: readonly ModelAfterRefusalEntry[], refusing: Asked, refused: readonly Asked[]): Promise<NextModel | { passed: string[] }> {
+  const families = new Set(refused.map(one => familyOf(one, null)).filter(family => family !== null));
+  const seen = new Set<ModelAfterRefusalEntry>(), from = [refusing];
+  for (let at = from.shift(); at; at = from.shift()) {
+    const { answered, asked } = at;
+    for (const entry of [...list.filter(item => item.from === answered), ...list.filter(item => item.from === asked)]) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      const model = answeredBy(entry.to, await lastAnswer(db, companyId, entry.to, null)), family = familyOf(model, null);
+      if (!refused.some(one => same(one, model)) && !(family && families.has(family))) return { entry, model };
+      if (same(refusing, model)) from.push(model);
+    }
+  }
+  return { passed: [...seen].map(entry => entry.to) };
 }
 
 /** What the log says of an error: its class and code. Its message can hold a provider's or a person's own words. */
@@ -317,16 +351,15 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
 
   const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
   if (writer === "person") return held(`${refused} A person chose the task's model, so it was not changed.`);
-  const after = await nextModel(db, run.companyId, list, refusing, [refusing, ...earlier.map(row => row.model)]);
-  if (!after) return held(`${refused} The company's list names no model after it${review ? " for a review" : ""}.`);
-  if (after === "only the same") return held(`${refused} The company's list names no other model after it: the same one answers to the names there.`);
+  const known = [refusing, ...earlier.map(row => row.model)];
+  const after = await nextModel(db, run.companyId, list, refusing, [...known, ...await refusedOnTask(db, issue)]);
+  if ("passed" in after) {
+    if (after.passed.length) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, passed: after.passed }, "The listed models after a refusal belong to a provider that refused");
+    return held(`${refused} The company's list names no model ${after.passed.length ? "of another provider " : ""}after it${review ? " for a review" : ""}${after.passed.length ? " that has not refused this task" : ""}.`);
+  }
   const { entry, model: next } = after;
-  // One change for one refused turn, also when the choice was ended before the second model could run. A second name that the
-  // refusing model answered was no change.
-  const [changed] = before.length && earlier.every(row => row.model.asked === from) ? await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId),
-    eq(activityLog.entityId, issue.id), eq(activityLog.actorId, ACTOR), sql`${activityLog.details}->>'source' = ${CHOSEN}`,
-    inArray(activityLog.runId, before.map(row => row.run.id)))).limit(1) : [];
-  if (changed) return held(`${refused} The task had already gone on on another model once.`);
+  // One change for one task, also when a turn has worked since, or the choice was ended before the second model could run.
+  if (await changedOnce(db, issue, known)) return held(`${refused} The task had already gone on on another model once.`);
   const level = providerOf(run).piRpcThinkingLevel;
   const effort = entry.effort ?? (EFFORTS.includes(level) ? level as Effort : null);
   const overrides = applyPiChatModelCorrection(issue.assigneeAdapterOverrides, entry.to, effort);
@@ -366,7 +399,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   const full = entry.contextWindow ? await noRoom(db, run, entry.contextWindow) : null;
   if (full) return notUsed(full);
   const who = family === "openai" ? `OpenAI refused this text${times}.` : `${modelName(refusing)} refused this turn.`;
-  return { ...result, next: { from, to: entry.to, effort, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
+  return { ...result, next: { from, to: entry.to, effort, refused: refusing, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
     connection, conversation: { agentId: run.agentId, sessionId: run.nativeSessionId },
     entry: { from: entry.from, to: entry.to, ...(entry.review ? { review: true } : {}), ...(entry.perDay ? { perDay: entry.perDay } : {}) }, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
 }
@@ -398,7 +431,7 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   const [last] = await settingsHistory(tx, issue).limit(1);
   const before = isServersChoice(last, issue.assigneeAdapterOverrides) ? last!.details!.before : issue.assigneeAdapterOverrides;
   return { overrides, publications: [
-    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, connection: change.connection, conversation: change.conversation, entry,
+    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, refused: change.refused, connection: change.connection, conversation: change.conversation, entry,
       _previous: { assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? null } } })).publication,
     (await persistActivity(tx, { ...activity, action: "issue.comment_added", details: { commentId: comment!.id, source: CHOSEN } })).publication,
   ] };
