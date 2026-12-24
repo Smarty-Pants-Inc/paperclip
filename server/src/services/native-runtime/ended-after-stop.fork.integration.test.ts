@@ -6,6 +6,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 const CUT = "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
@@ -42,12 +43,13 @@ describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
     { ends: "by itself, a little late", next: "the same server", saved: true },
     { ends: "by itself, a little late", next: "a server that was started after it", saved: true },
     { ends: "with a new Runner, after the old one hung and died", next: "the same server", saved: false },
+    { ends: "with a new Runner, after the old one hung and died in the first turn", next: "the same server", saved: true },
   ] as const;
   boxIt.each(["one server process", "several"].flatMap(processes => cases.map(how => ({ ...how, processes }))))(
     "is followed by the next message: it ends $ends, $next answers, saved: $saved, $processes", async how => {
     if (how.processes === "several") Object.assign(process.env, several); else for (const name of Object.keys(several)) delete process.env[name];
     t = await sandboxConversation(fixture);
-    const { db, companyId, issueId } = t, conversation = t, earlier = 1;
+    const { db, companyId, issueId } = t, conversation = t, earlier = how.ends.includes("in the first turn") ? 0 : 1;
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)).orderBy(asc(heartbeatRuns.createdAt));
     const holder = await t.startController();
@@ -86,6 +88,31 @@ describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
     expect(await t.heard(), "the stopped turn is not taken up again").toHaveLength(earlier + 1);
     const saves = (await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, issueId))).filter(row => row.status === "current").map(row => row.runId);
     expect(saves.includes(stoppedRun), "the stopped turn has its own save").toBe(how.saved);
+    if (how.ends === "with a new Runner, after the old one hung and died" && how.saved && how.next === "the same server") {
+      // The new Runner can also write such an end down as a failed one, with a code of its own. What counts then, on these very rows. Nothing of it stays.
+      const undone = new Error("undone"), [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, stoppedRun));
+      const goesOn = async (change: { code?: string; recoverable?: boolean; saveIsOlder?: boolean; run?: Partial<typeof heartbeatRuns.$inferInsert> }) => {
+        let answer: boolean | undefined;
+        await db.transaction(async tx => {
+          const error = JSON.stringify({ status: "failed", error: { code: change.code ?? "provider_turn_lost_on_restore", message: "The previous turn is no longer active.", recoverable: change.recoverable ?? true } });
+          await tx.execute(sql`update heartbeat_run_events set event_type = 'turn.failed', payload = case when payload ? 'prpEvent' then jsonb_set(payload, '{prpEvent,payload}', ${error}::jsonb) else ${error}::jsonb end
+            where run_id = ${stoppedRun}::uuid and event_type in ('turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled')`);
+          await tx.update(heartbeatRuns).set({ ...change.run, runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,terminal}',
+            ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,terminal}' || '{"runTerminalState":"failed","turnTerminalState":"failed"}'::jsonb)` }).where(eq(heartbeatRuns.id, stoppedRun));
+          if (change.saveIsOlder) await tx.execute(sql`update native_harness_backups set created_at = created_at - interval '1 minute' where run_id = ${stoppedRun}::uuid`);
+          answer = await stoppedTurnEndedAndSaved(tx, { companyId, issueId, runId: stoppedRun, providerLeaseId: lease!.providerLeaseId });
+          throw undone;
+        }).catch(error => { if (error !== undone) throw error; });
+        return answer;
+      };
+      const { resultJson } = (await runs()).find(run => run.id === stoppedRun)!;
+      expect.soft(await goesOn({}), "over with the old Runner, and saved after that").toBe(true);
+      expect.soft(await goesOn({ recoverable: false }), "a conversation that the Runner didn't open again").toBe(false);
+      expect.soft(await goesOn({ code: "provider_process_exited" }), "another failure").toBe(false);
+      expect.soft(await goesOn({ saveIsOlder: true }), "a save from before that end").toBe(false);
+      expect.soft(await goesOn({ run: { status: "failed" } }), "a run that failed").toBe(false);
+      expect.soft(await goesOn({ run: { resultJson: { ...resultJson, cancelledByActorType: "system" } } }), "a run that no person stopped").toBe(false);
+    }
     if (how.next !== "the same server") {
       await (holder as typeof holder & { kill(): Promise<void> }).kill();
       holds = await t.startController();
@@ -110,7 +137,7 @@ describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
     // The same conversation, with the stopped turn in it. Not saved, that turn alone is missing, and the person is told.
     const opens = await t.opens(), told = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId)))).map(comment => comment.body);
     expect.soft(opens.at(-1), seen).toEqual({ event: "resume", thread: opens[0]!.thread });
-    expect.soft(last.before, "what the conversation knows, the stopped turn as well").toBe(how.saved ? 2 : 1);
+    expect.soft(last.before, "what the conversation knows, the stopped turn as well").toBe(how.saved ? earlier + 1 : earlier);
     expect.soft(told.filter(body => body === CUT || body === ENDED || body.startsWith("New session")), JSON.stringify(told)).toEqual(how.saved ? [] : [ENDED]);
     expect.soft(told.filter(body => body.includes("press Retry")), "nothing asks for a Retry that isn't needed").toEqual([]);
     // Never two at once: the old Runner's sandbox was stopped before the conversation opened again, and nothing of it is left.
