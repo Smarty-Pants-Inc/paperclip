@@ -85,8 +85,15 @@
   "server/src/services/native-runtime/pi-plan-mode.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/new-box-keeps-conversation.fork.integration.test.ts",
+  "server/src/services/native-runtime/start-asks-for-open-stop.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
+  "server/src/services/native-runtime/kept-folder-name.fork.integration.test.ts",
+  "server/src/services/native-runtime/given-up-folder-keeps-its-name.fork.integration.test.ts",
+  "server/src/services/native-runtime/retry-keeps-task-folder.fork.integration.test.ts",
+  "server/src/services/native-runtime/late-first-stop.fork.integration.test.ts",
+  "server/src/services/native-runtime/save-begins-again.fork.integration.test.ts",
+  "server/src/services/native-runtime/refused-conversation-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"
 ]
