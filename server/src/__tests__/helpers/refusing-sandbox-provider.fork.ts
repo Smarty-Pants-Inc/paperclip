@@ -88,6 +88,10 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (endless && frame.method && frame.method !== "turn/started") return;
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "The turn was lost when Pi started again." } }];
+  if (existsSync(shared + "/never-end") && ["item/tool/call", "turn/completed"].includes(frame.method)) {
+    appendFileSync(shared + "/ends-held", frame.method + "\\n");
+    return;
+  }
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -232,10 +236,21 @@ createServer(outer => {
     const stopped = new Promise(resolve => init.once("close", resolve));
     try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
     await stopped;
-  } };
+  }, signalRunners: (signal: "SIGSTOP" | "SIGCONT") => signalRunners(pid, signal) };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
 type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+
+/** The Runners of this box stop answering, and live (SIGSTOP), or go on (SIGCONT). */
+function signalRunners(pid: number, signal: "SIGSTOP" | "SIGCONT"): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return 0;
+  const ids = readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })());
+  for (const id of ids) process.kill(Number(id), signal);
+  return ids.length;
+}
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
 export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -293,10 +308,18 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    /** Stands around a command of the server: the sandbox runs it when `run` is called, once, late or never. */
+    around?: (args: string[], run: () => ReturnType<typeof execute>) => ReturnType<typeof execute>;
+    /** The sandbox's answer to a command, in place of the command's own. */
+    answersCommand?: (args: string[]) => { exitCode: number; stdout?: string; stderr?: string; timedOut?: boolean } | undefined;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** What the provider says of the sandbox's own disk when it hands the sandbox over again. */
+    hydrated?: boolean;
+    /** The provider fails to stop a sandbox. */
+    refuseStop?: boolean;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
     inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
     /** When a box last started again by itself, by the provider's clock. Every process in it was gone then; its disk stayed. */
@@ -356,6 +379,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (args[0] === "/proc/uptime" && provider.upSince) {
       return { exitCode: 0, stdout: `${((Date.now() - provider.upSince().getTime()) / 1000).toFixed(2)} 0.00\n`, stderr: "", signal: null, timedOut: false };
     }
+    const answer = provider.answersCommand?.(args);
+    if (answer) return { signal: null, stdout: "", stderr: "", timedOut: false, ...answer };
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -415,7 +440,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
-      return { providerLeaseId: id, metadata: { ...(provider.handsBack ? params.leaseMetadata : {}), remoteCwd } };
+      return { providerLeaseId: id, metadata: { ...(provider.handsBack ? params.leaseMetadata : {}), remoteCwd,
+        ...(provider.hydrated === undefined ? {} : { boatHydration: { hydrated: provider.hydrated } }) } };
     }
     if (method === "environmentReleaseLease") {
       if (provider.cannotStop) {
@@ -426,6 +452,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return undefined;
     }
     if (method === "environmentStopLease") {
+      if (provider.refuseStop) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "stop refused" });
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       if (provider.cannotStop) throw new Error("This provider has no stop");
       await provider.stop?.();
@@ -447,7 +474,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { state: "destroyed", providerLeaseId: id };
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
-    if (method === "environmentExecute") return execute(boxOf(id), params);
+    if (method === "environmentExecute") return provider.around ? provider.around(params.args ?? [], () => execute(boxOf(id), params)) : execute(boxOf(id), params);
     if (method === "environmentSyncIn") return sync(id, "in", params.operations);
     if (method === "environmentSyncOut") return sync(id, "out", params.operations);
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
@@ -493,14 +520,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
 
   const others: ChildProcess[] = [];
   /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
-  async function otherServer() {
+  async function otherServer(options: { sharesWork?: boolean } = {}) {
     const own = join(root, `server${others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
       env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
         PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
-        SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
+        ...(options.sharesWork ? { SERVER_PROCESS_SHARES_WORK: "true" } : {}), SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
     const asked = new Map<number, (error?: string) => void>();
     let ask = 0;
@@ -508,6 +535,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       child.once("exit", code => reject(new Error(`The other server stopped (${code})`)));
       child.on("message", (message: any) => {
         if (message.ready) return resolve();
+        if (message.sharingEnded) return;
         if (message.asked) return asked.get(message.asked)?.(message.error);
         void call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
@@ -516,6 +544,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     });
     return {
       child,
+      /** This server finishes what it does of the shared work, and takes no more of it. It stays up. */
+      endSharing: () => new Promise<void>(resolve => {
+        const ended = (message: any) => { if (message.sharingEnded) { child.off("message", ended); resolve(); } };
+        child.on("message", ended).send({ endSharing: true });
+      }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
@@ -565,6 +598,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Pi stamps each turn as sealed in a history store. */
     stampsHistory: () => writeFile(join(shared, "stamps"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** Every turn is answered and at work, and none ends, until told otherwise. */
+    neverEnd: async (never: boolean) => { await (never ? writeFile(join(shared, "never-end"), "") : rm(join(shared, "never-end"))); },
+    turnIsAtWork: () => existsSync(join(shared, "ends-held")),
+    /** The Runner's saved state of the conversation in every box. */
+    providerStates: async () => (await Promise.all([...boxes.keys()].map(async (_, n) => {
+      const files = join(root, `b${n}`, "files");
+      return (await readdir(files, { recursive: true })).filter(name => name.endsWith("codex-provider-state.json")).map(name => join(files, name));
+    }))).flat(),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),

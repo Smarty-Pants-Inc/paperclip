@@ -33,6 +33,7 @@
   "server/src/services/native-runtime/expired-is-not-gone.fork.integration.test.ts",
   "server/src/services/native-runtime/woken-box-is-put-down.fork.integration.test.ts",
   "server/src/services/native-runtime/startup-stop-keeps-conversation.fork.integration.test.ts",
+  "server/src/services/native-runtime/stop-during-slow-start-message.fork.integration.test.ts",
   "server/src/realtime/runner-dial-window.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
   "server/src/__tests__/stop-during-warm-attach-server-path.fork.integration.test.ts",
@@ -99,5 +100,8 @@
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
   "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts",
   "server/src/services/native-runtime/suspended-runner-lets-go.fork.integration.test.ts",
-  "server/src/services/native-runtime/ended-after-stop.fork.integration.test.ts"
+  "server/src/services/native-runtime/ended-after-stop.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-earlier-runner-mark.fork.integration.test.ts",
+  "server/src/services/native-runtime/restart-start-hears-stop.pi.fork.integration.test.ts",
+  "server/src/__tests__/environment-reattach-disk-restoring.fork.integration.test.ts"
 ]
