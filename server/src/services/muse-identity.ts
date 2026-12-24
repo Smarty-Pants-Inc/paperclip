@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { agents, companies, companyMemberships, authUsers, mcpOauthGrants, mcpOauthTokens, museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museMailboxItems as mailbox, externalAgentHolds as holds, type Db } from "@paperclipai/db";
+import { agentApiKeys, agents, companies, companyMemberships, authUsers, mcpOauthGrants, mcpOauthTokens, museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museMailboxItems as mailbox, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { MUSE_ACCESS_TTL_MS, MUSE_REFRESH_INACTIVITY_MS, MUSE_RESOURCE_PATH, MUSE_CLEANUP_TTL_MS, type AgentConnectionSubject, type MuseCredentials } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { musePublicOrigin } from "./muse-setup.js";
@@ -44,11 +44,19 @@ export async function assertMuseCurrentAuthority(db: MuseIdentityDatabase, b: ty
   const [agentMember] = await db.select({id:companyMemberships.id}).from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"agent"),eq(companyMemberships.principalId,b.agentId),eq(companyMemberships.status,"active")));
   if (b.qualificationExpiresAt && b.qualificationExpiresAt<=new Date())throw forbidden("Muse qualification deadline elapsed; native effects are fenced.");
   if (!user || !agentMember || !member || member.membershipRole==="viewer" || !agent || company?.status!=="active"
-    || agent.adapterType!=="paperclip_runner" || agent.adapterConfig.provider!=="muse" || agent.adapterConfig.museBindingId!==b.id
+    || agent.adapterType!=="paperclip_runner" || agent.adapterConfig.provider!==b.kind || agent.adapterConfig.museBindingId!==b.id
     || ["terminated","pending_approval"].includes(agent.status)
     || (!allowPaused && (allowSetup ? !canConfigureAgentConnection(agent) : agent.status==="paused"))
     || (!allowSetup && b.status!=="ready")) throw forbidden("Muse connection authority is unavailable.");
   return agent;
+}
+
+/** The fixed key of a person's own computer, while it still works. */
+async function activeComputerKey(db:MuseIdentityDatabase,b:Pick<typeof bindings.$inferSelect,"apiKeyId"|"companyId"|"agentId"|"operatorId">) {
+  if(!b.apiKeyId)return null;
+  const [key]=await db.select().from(agentApiKeys).where(and(eq(agentApiKeys.id,b.apiKeyId),eq(agentApiKeys.companyId,b.companyId),
+    eq(agentApiKeys.agentId,b.agentId),eq(agentApiKeys.responsibleUserId,b.operatorId),isNull(agentApiKeys.revokedAt)));
+  return key&&(!key.expiresAt||key.expiresAt>new Date())?key:null;
 }
 
 function expectedMuseResource(value?:string) {
@@ -64,7 +72,11 @@ export async function assertMuseSubjectCredential(db: MuseIdentityDatabase, s: A
   const [b] = await db.select().from(bindings).where(and(eq(bindings.id,s.bindingId),eq(bindings.companyId,s.companyId),
     eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),eq(bindings.operatorId,s.authorizingUserId),isNull(bindings.revokedAt)));
   if (!b || (b.qualificationExpiresAt && b.qualificationExpiresAt <= new Date())) throw unauthorized("Muse authority was fenced.");
-  if (s.credentialSource === "oauth") {
+  if ((s.credentialSource === "computer_key") !== (b.kind === "own_computer")) throw unauthorized("This credential does not belong to this connection.");
+  if (s.credentialSource === "computer_key") {
+    const key = await activeComputerKey(db, b);
+    if (!key || key.id !== s.credentialId) throw unauthorized("This computer's key was cancelled.");
+  } else if (s.credentialSource === "oauth") {
     const [row] = await db.select({grant:mcpOauthGrants}).from(mcpOauthTokens).innerJoin(mcpOauthGrants,eq(mcpOauthGrants.id,mcpOauthTokens.grantId))
       .where(and(eq(mcpOauthTokens.id,s.credentialId),eq(mcpOauthTokens.grantId,s.grantId),eq(mcpOauthTokens.kind,"access"),
         isNull(mcpOauthTokens.usedAt),gt(mcpOauthTokens.expiresAt,new Date()),isNull(mcpOauthGrants.revokedAt),
@@ -82,6 +94,7 @@ export async function assertMuseSubjectCredential(db: MuseIdentityDatabase, s: A
 /** Disabled OAuth cannot refresh. Do not wake a worker for stop control when
  * no live access credential remains; resuming the feature can restore refresh. */
 export async function hasMuseStopControlAccess(db:MuseIdentityDatabase,b:typeof bindings.$inferSelect) {
+  if(b.kind==="own_computer")return !!await activeComputerKey(db,b);
   const now=new Date();
   const [access]=b.grantId
     ? await db.select({id:mcpOauthTokens.id}).from(mcpOauthTokens).where(and(eq(mcpOauthTokens.grantId,b.grantId),eq(mcpOauthTokens.kind,"access"),isNull(mcpOauthTokens.usedAt),gt(mcpOauthTokens.expiresAt,now))).limit(1)
@@ -107,6 +120,7 @@ export async function revokeMuseOAuthGrant(db: Db, grant: typeof mcpOauthGrants.
 export async function inspectMuseConnectionCredential(db:MuseIdentityDatabase,b:typeof bindings.$inferSelect,expectedResource?:string):Promise<{state:"pending"|"active"|"expired"|"revoked";refreshExpiresAt:string|null}> {
   const now=new Date(),result=(state:"pending"|"active"|"expired"|"revoked",refreshExpiresAt:Date|null=null)=>({state,refreshExpiresAt:refreshExpiresAt?.toISOString()??null});
   if(b.revokedAt)return result("revoked");
+  if(b.kind==="own_computer")return result(await activeComputerKey(db,b)?"active":"revoked");
   if(!b.pairedAt)return result(b.ticketExpiresAt&&b.ticketExpiresAt>now?"pending":"expired");
   if(!b.workerActivityAt||b.workerActivityAt.getTime()+MUSE_REFRESH_INACTIVITY_MS<=now.getTime())return result("expired");
   if(b.grantId){
@@ -136,7 +150,7 @@ export async function assertMuseReceiverAuthority(db:MuseIdentityDatabase,b:type
  * Only the legacy test lane has a dedicated bounded post-revocation token. */
 export async function assertMuseCleanupCredential(db:MuseIdentityDatabase,s:AgentConnectionSubject,expectedResource?:string) {
   if(s.provider!=="muse")throw unauthorized("Muse cleanup identity is unavailable.");
-  if(s.credentialSource==="oauth") {
+  if(s.credentialSource!=="legacy") {
     const b=await assertMuseSubjectCredential(db,s,expectedResource);
     await assertMuseReceiverAuthority(db,b,expectedResource);
     return b;
@@ -157,10 +171,10 @@ export async function assertMuseCleanupCredential(db:MuseIdentityDatabase,s:Agen
 }
 
 export function museIdentity(db: Db) {
-  async function enabled(queryOwner?: Pick<Db, "select">) {
+  async function enabled(queryOwner?: Pick<Db, "select">, kind: "muse" | "own_computer" = "muse") {
     const settings = instanceSettingsService(db);
     const s = queryOwner ? await settings.getExperimentalReadOnly(queryOwner) : await settings.getExperimental();
-    return s.enableMuse && s.enableNativeRunner;
+    return (kind === "own_computer" ? s.enableOwnComputer === true : s.enableMuse) && s.enableNativeRunner;
   }
   async function issue(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, familyId: string=randomUUID()): Promise<MuseCredentials> {
     const accessToken=token(), refreshToken=token(), cleanupToken=token(), detectorCleanupToken=token();
@@ -177,6 +191,22 @@ export function museIdentity(db: Db) {
   }
   return {
     enabled,
+    async authenticateComputerKey(value:string,options:{stopControl?:boolean}={}):Promise<AgentConnectionSubject> {
+      const refused=()=>unauthorized("Connect this computer again.");
+      const [row]=await db.select({b:bindings,keyId:agentApiKeys.id}).from(agentApiKeys)
+        .innerJoin(bindings,and(eq(bindings.apiKeyId,agentApiKeys.id),eq(bindings.kind,"own_computer"),isNull(bindings.revokedAt)))
+        .where(and(eq(agentApiKeys.keyHash,museCredentialHash(value)),isNull(agentApiKeys.revokedAt)));
+      if(!row)throw refused();
+      const b=row.b,subject:AgentConnectionSubject={provider:"muse",credentialSource:"computer_key",companyId:b.companyId,agentId:b.agentId,
+        bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,credentialId:row.keyId};
+      await assertMuseSubjectCredential(db,subject);await assertMuseReceiverAuthority(db,b);
+      if(!await enabled(undefined,"own_computer")) {
+        if(!options.stopControl)throw forbidden("Connecting a person's own computer is switched off on this server.");
+        await assertMuseDisabledStopControlCredential(db,subject);
+      }
+      await db.update(bindings).set({workerActivityAt:new Date()}).where(and(eq(bindings.id,b.id),isNull(bindings.revokedAt)));
+      return subject;
+    },
     async authenticateOAuthAccess(value:string,publicOrigin?: LiveOrigin<string | undefined>,options:{stopControl?:boolean}={}):Promise<AgentConnectionSubject> {
       const {museOAuth}=await import("./muse-oauth.js");
       const oauth=museOAuth(db,publicOrigin);

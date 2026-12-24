@@ -146,6 +146,12 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     icon: Bot,
     experimental: true,
   },
+  own_computer: {
+    label: "A person's own computer",
+    description: "Claude Code or Codex on one person's computer. It works only for that person.",
+    icon: Bot,
+    experimental: true,
+  },
   cursor_cloud: {
     label: "Cursor Cloud",
     description: "Managed remote Cursor agent",
@@ -223,7 +229,8 @@ export function agentDisplayAdapterType(agent: { adapterType: string; adapterCon
   const pendingSetup = pendingAgentSetupDisplayAdapter(agent);
   if (pendingSetup) return pendingSetup;
   if (agent.adapterType !== "paperclip_runner") return agent.adapterType;
-  if (agent.adapterConfig.provider === "openai_dot" || agent.adapterConfig.provider === "grok_bot" || agent.adapterConfig.provider === "muse") {
+  if (agent.adapterConfig.provider === "openai_dot" || agent.adapterConfig.provider === "grok_bot" || agent.adapterConfig.provider === "muse"
+    || agent.adapterConfig.provider === "own_computer") {
     return agent.adapterConfig.provider;
   }
   const harness = agentHarnessType(agent.adapterType, agent.adapterConfig);

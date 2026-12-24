@@ -30,6 +30,10 @@ export function museTransportRoutes(db:Db,publicOrigin?: LiveOrigin<string | und
   async function authenticateWorker(req:Request,kind:"access"|"cleanup"|"detector_cleanup"="access",stopControl=false) {
     const value=bearer(req);
     try {
+      if(!value.startsWith("pcmcp_at_")&&!options.allowLegacyCredentials) {
+        if(kind==="detector_cleanup")throw unauthorized("A Muse bearer credential is required.");
+        return await identity.authenticateComputerKey(value,{stopControl});
+      }
       return await (options.allowLegacyCredentials&&!value.startsWith("pcmcp_at_") ? identity.authenticate(value,kind,{stopControl}) : identity.authenticateOAuthAccess(value,publicOrigin,{stopControl}));
     }catch(error){
       // Worker transport uses REST errors. OAuth protocol errors retain their

@@ -9,6 +9,7 @@ import { authApi } from "../api/auth";
 import { describeError } from "../api/errors";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { queryKeys } from "../lib/queryKeys";
+import { OwnComputerAnswered, OwnComputerApproval } from "./OwnComputerApproval";
 
 function cliAuthRetryDelay(error: unknown): number {
   const body = error instanceof ApiError && error.body && typeof error.body === "object"
@@ -102,6 +103,12 @@ export function CliAuthPage() {
     return <div className="mx-auto max-w-xl py-10 text-sm text-destructive">CLI auth challenge unavailable.</div>;
   }
 
+  const ownComputer = challenge.challengeKind === "own_computer";
+  const computerName = challenge.clientName ?? "This computer";
+  if (ownComputer && (challenge.status === "approved" || challenge.status === "cancelled")) {
+    return <OwnComputerAnswered computerName={computerName} allowed={challenge.status === "approved"} />;
+  }
+
   if (challenge.status === "approved") {
     return (
       <div className="mx-auto max-w-xl py-10">
@@ -147,6 +154,15 @@ export function CliAuthPage() {
         </Card>
       </div>
     );
+  }
+
+  if (ownComputer) {
+    const failure = approveMutation.error ?? cancelMutation.error;
+    return <OwnComputerApproval computerName={computerName} organizationName={challenge.requestedCompanyName ?? "your organization"}
+      command={challenge.command} canApprove={challenge.canApprove}
+      busy={approveMutation.isPending ? "allow" : cancelMutation.isPending ? "refuse" : null}
+      error={failure ? describeError(failure as unknown).body : undefined}
+      onAllow={() => approveMutation.mutate()} onRefuse={() => cancelMutation.mutate()} />;
   }
 
   return (

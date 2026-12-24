@@ -1,3 +1,4 @@
+import { isMuseWireProvider } from "@paperclipai/shared";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { agentApiKeyScopeSchema } from "@paperclipai/shared";
@@ -158,7 +159,7 @@ export async function assertCaseHandoffDispatchAuthority(db: Db, row: Handoff, i
   const sourceAuthorizer = await assertCaseHandoffSourceAuthority(db, row, issue);
   let recipientAuthorizer: string | undefined;
   const [recipient] = await db.select({ config: agents.adapterConfig }).from(agents).where(and(eq(agents.id, row.toAgentId), eq(agents.companyId, row.companyId)));
-  if (recipient?.config.provider === "muse") {
+  if (recipient && isMuseWireProvider(recipient.config.provider)) {
     const bindingId = recipient.config.museBindingId;
     if (typeof bindingId !== "string") throw forbidden("Recipient external authorizer is unavailable");
     const [binding] = await db.select().from(museAgentBindings).where(and(eq(museAgentBindings.id, bindingId), eq(museAgentBindings.companyId, row.companyId),

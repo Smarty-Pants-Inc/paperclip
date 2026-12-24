@@ -517,7 +517,8 @@ export function resolvePaperclipRunnerProviderProfile(
   } = {},
 ): PaperclipRunnerProviderProfile {
   const config = asRecord(adapterConfig);
-  const candidate = config.provider ?? "codex";
+  // A person's own computer is served by the Muse worker protocol, so its runs use that profile.
+  const candidate = config.provider === "own_computer" ? "muse" : config.provider ?? "codex";
   if (!isPaperclipRunnerProvider(candidate)) {
     throw new PaperclipRunnerProviderProfileError(
       "paperclip_runner_provider_unsupported",

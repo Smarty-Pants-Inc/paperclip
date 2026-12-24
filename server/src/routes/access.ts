@@ -2726,15 +2726,15 @@ export function accessRoutes(
 
   const createCliAuthChallengeBodySchema = createCliAuthChallengeSchema
     .extend({
-      challengeKind: z.enum(["board", "agent_key"]).optional().default("board"),
+      challengeKind: z.enum(["board", "agent_key", "own_computer"]).optional().default("board"),
       agentName: z.string().trim().min(1).max(120).optional().nullable(),
       agentRole: z.string().trim().min(1).max(60).optional().nullable(),
     })
     .superRefine((value, ctx) => {
-      if (value.challengeKind === "agent_key" && !value.agentName?.trim()) {
+      if (value.challengeKind !== "board" && !value.agentName?.trim()) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "agentName is required when challengeKind is 'agent_key'",
+          message: `agentName is required when challengeKind is '${value.challengeKind}'`,
           path: ["agentName"],
         });
       }
