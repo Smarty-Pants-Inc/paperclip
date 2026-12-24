@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { chatConversations, chatEndpoints, chatMessageLinks, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns, subscribeDatabaseWork } from "@paperclipai/db";
+import { chatConversations, chatEndpoints, chatGitHubConfigurations, chatMessageLinks, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns, subscribeDatabaseWork } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.js";
 import { loadNativeChatProgressScopes } from "../services/chat-native-progress.js";
@@ -70,33 +70,49 @@ describe.skipIf(!support.supported)("progress for outside chats", () => {
     expect({ all, searches }).toEqual({ all: 1, searches: 0 });
   });
 
+  /** A GitHub entry with a configuration tells its chats itself. */
+  const configured = (chat: Chat) => db.insert(chatGitHubConfigurations).values({ companyId: chat.companyId, endpointId: chat.endpointId,
+    revision: 1, configuration: {} as never, updatedByUserId: chat.userId });
+
+  it("asks once for a company whose GitHub entries tell their chats themselves or were removed", async () => {
+    const chats = [await fixtures.create()];
+    chats.push(await fixtures.create(chats[0]!.companyId), await fixtures.create(chats[0]!.companyId));
+    for (const chat of chats) await runAtWork(chat);
+    await db.update(chatEndpoints).set({ provider: "github", status: "verifying" }).where(eq(chatEndpoints.companyId, chats[0]!.companyId));
+    await configured(chats[0]!); await configured(chats[1]!);
+    await db.update(chatEndpoints).set({ status: "archived" }).where(eq(chatEndpoints.id, chats[2]!.endpointId));
+    await db.update(chatConversations).set({ state: "endpoint_removed" }).where(eq(chatConversations.id, chats[2]!.conversationId));
+    const work = nativeChatProgressWork(db);
+    const { all, searches } = await sent(async () => { for (let hint = 0; hint < 200; hint++) await work.check(entry(chats[hint % 3]!)); });
+    expect({ all, searches }).toEqual({ all: 1, searches: 0 });
+  });
+
   it("never leaves out a search that would find something, in any combination", async () => {
-    const left: string[] = [];
-    let found = 0;
+    let found = 0, left = 0;
     const chat = await fixtures.create();
     await runAtWork(chat);
+    await fixtures.create(); // another company with a service of its own
     const scope = { companyId: chat.companyId, issueId: chat.issueId };
-    for (const neighbour of [false, true]) {
-      if (neighbour) await fixtures.create();
+    for (const configuration of [false, true]) {
+      if (configuration) await configured(chat);
       for (const provider of ["slack", "telegram", "github"] as const) for (const publicationMode of ["automatic", "explicit"] as const)
-        for (const endpoint of ["active", "paused", "draft"] as const) for (const conversation of ["active", "waiting", "completed"] as const)
+        for (const status of ["active", "verifying", "paused", "archived"] as const) for (const conversation of ["active", "waiting", "completed"] as const)
           for (const run of ["running", "succeeded"]) {
-            await db.update(chatEndpoints).set({ provider, publicationMode, status: endpoint }).where(eq(chatEndpoints.id, chat.endpointId));
+            await db.update(chatEndpoints).set({ provider, publicationMode, status }).where(eq(chatEndpoints.id, chat.endpointId));
             await db.update(chatConversations).set({ state: conversation }).where(eq(chatConversations.id, chat.conversationId));
             await db.update(heartbeatRuns).set({ status: run }).where(eq(heartbeatRuns.companyId, chat.companyId));
             const finds = (await loadNativeChatProgressScopes(db, scope)).length > 0;
             const company = await nativeChatProgressWork(db).load({ companyId: chat.companyId });
             const task = await sent(() => nativeChatProgressWork(db).check(entry(chat)));
-            const name = [provider, publicationMode, endpoint, conversation, run, neighbour && "neighbour"].join(" ");
-            if (task.searches === 0) left.push(name);
+            const name = [provider, publicationMode, status, conversation, run, configuration && "configured"].join(" ");
+            const takes = publicationMode === "automatic" && !(provider === "github" && configuration) && !(status === "archived" && conversation === "completed");
             if (finds) found += 1;
-            expect({ name, searched: finds ? task.searches > 0 : true, company: company.length > 0 }).toEqual({ name, searched: true, company: finds });
+            if (!takes) left += 1;
+            expect({ name, searched: task.searches > 0, company: company.length > 0 }).toEqual({ name, searched: takes, company: finds });
+            if (finds) expect({ name, takes }).toEqual({ name, takes: true });
           }
     }
-    expect(found).toBe(36);
-    // What is left out: a service that publishes only what it is told to. Everything else is searched as before.
-    expect(left.every(name => name.includes("explicit"))).toBe(true);
-    expect(left).toHaveLength(108);
+    expect({ found, left }).toEqual({ found: 40, left: 178 });
   }, 120_000);
 
   it("looks again on every server as soon as a company sets up its first chat service", async () => {

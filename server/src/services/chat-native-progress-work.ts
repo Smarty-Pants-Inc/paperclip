@@ -1,9 +1,9 @@
-import { and, eq } from "drizzle-orm";
-import { chatEndpoints, type Db } from "@paperclipai/db";
+import { and, eq, exists, inArray, ne, or } from "drizzle-orm";
+import { chatConversations, chatEndpoints, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
-import type { ChatRunProjectionScope } from "./chat-run-publication-policy.js";
+import { allowsAutomaticRunPublication, type ChatRunProjectionScope } from "./chat-run-publication-policy.js";
 import { loadNativeChatProgressScopes, reconcileNativeChatProgress } from "./chat-native-progress.js";
 
 type Entry = { id: string; companyId: string; issueId: string; dueAt: number };
@@ -13,12 +13,17 @@ const SERVICE_MEMORY_MS = 60_000;
 export function nativeChatProgressWork(db: Db) {
   // Fork: every step of every run asks for progress to publish, and most companies have no chat service that could take
   // it. So first whether there is one, remembered for a short while. A new service wakes the whole company (load).
+  // All it demands the search demands too, so it never rules out what the search would find. That is why a removed service
+  // still counts while one of its conversations is open.
   const services = new Map<string, { any: boolean; until: number }>();
   async function hasService(companyId: string): Promise<boolean> {
     const known = services.get(companyId);
     if (known && known.until > Date.now()) return known.any;
     const rows = await db.select({ id: chatEndpoints.id }).from(chatEndpoints)
-      .where(and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.publicationMode, "automatic"))).limit(1);
+      .where(and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.publicationMode, "automatic"), allowsAutomaticRunPublication(),
+        or(ne(chatEndpoints.status, "archived"), exists(db.select({ id: chatConversations.id }).from(chatConversations).where(and(
+          eq(chatConversations.companyId, companyId), eq(chatConversations.endpointId, chatEndpoints.id),
+          inArray(chatConversations.state, ["active", "waiting"]))))))).limit(1);
     services.set(companyId, { any: rows.length > 0, until: Date.now() + SERVICE_MEMORY_MS });
     return rows.length > 0;
   }
