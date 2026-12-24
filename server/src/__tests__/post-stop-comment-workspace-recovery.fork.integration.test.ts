@@ -1442,6 +1442,24 @@ describe("a person's message after a startup Stop starts a run once the task's r
       });
     }
 
+    it("in a chat, a person's block with a text, then their next message: the run starts, and the text is gone", async () => {
+      const f = await stoppedPiStartup({ chat: true });
+      const { commentId } = await savedWhileRepairing(f);
+      await completeSave(f);
+      await passes(f);
+      await start(f);
+      expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["succeeded"]);
+      // From here on an ordinary chat: nothing was stopped.
+      await decide(f, BLOCK);
+      const next = await comment(f, PERSON, "Hello again?");
+      await waitForReal(async () => expect((await commentRuns(f, next)).map(run => run.status)).toEqual(["queued"]), { timeout: 10_000 });
+      await start(f);
+      expect((await commentRuns(f, next)).map(run => run.status)).toEqual(["succeeded"]);
+      const chat = (await app(PERSON).get(`/api/issues/${f.issueId}`).expect(200)).body;
+      expect(chat.status).not.toBe("blocked");
+      expect(chat.unblockDescriptor ?? null).toBeNull();
+    });
+
     for (const status of ["todo", "in_review"] as const) {
       it(`in a chat, a message that waited on another hold, the chat in ${status}: its run starts too`, async () => {
         const f = await stoppedPiStartup({ chat: true });
@@ -1537,6 +1555,31 @@ describe("a person's message after a startup Stop starts a run once the task's r
         // The stopped run's log was final before that start, and right after the save unless that try failed.
         expect([before.final, await logIsFinal(f)]).toEqual([!away, true]);
         await expectRecordsKept(f, { [commentId]: "Only April, please.", ...(next ? { [next]: "Hello again?" } : {}) });
+      });
+    }
+  });
+
+  // Every person's block of an open chat has a text. Nobody reopens the chat for the next message: the turn's own start does,
+  // and has to clear that text, or the next hold's block reads as the person's.
+  describe("in a chat that went on after a block with a text", () => {
+    for (const [name, before] of [["a person blocked it and wrote again", (f: Stopped) => decide(f, BLOCK)],
+      ["an older server started it and left the text", (f: Stopped) => db.update(issues).set({ unblockDescriptor: BLOCK.unblockDescriptor }).where(eq(issues.id, f.issueId))]] as const) {
+      it(`${name}: a message during the save of the next stopped run starts, and the one after it waits its turn`, async () => {
+        const f = await stoppedPiStartup({ chat: true, beforeBlock: async early => {
+          await before(early);
+          // The stopped run had opened its chat before it prepared its workspace.
+          await prepareConversationTurn(db, (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, early.runId)))[0]!);
+          expect(await taskOf(early)).toMatchObject({ status: "in_progress" });
+        } });
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        await completeSave(f);
+        await passes(f);
+        const next = await comment(f, PERSON, "Hello again?");
+        await passes(f);
+        const started = await laterRuns(f);
+        expect(started.map(run => [run.status, run.wakeupRequestId, run.contextSnapshot?.wakeCommentIds])).toEqual([["queued", wakeId, [commentId]]]);
+        expect((await wakesOf(f)).filter(row => row.status === "deferred_issue_execution").map(row => row.payload?.commentId)).toEqual([next]);
+        await expectRecordsKept(f, { [commentId]: "Only April, please.", [next]: "Hello again?" });
       });
     }
   });

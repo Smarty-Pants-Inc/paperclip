@@ -191,6 +191,8 @@ task lock:
   person changed the chat since the claim, it writes nothing, and dispatch hands
   the message back. Otherwise the run's decision moves to the version that the
   turn's own step made, so no later check takes that step for a person's change.
+  That step also clears the text of the block it ends. A text left on an open chat
+  would make the next hold's block look like a person's, and nothing would lift it.
 - A newer message that already waits is such input, whether it was written before
   or after the change. The older message then starts first, so a newer one never
   overtakes it.

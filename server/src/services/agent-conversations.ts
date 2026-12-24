@@ -339,6 +339,9 @@ export async function prepareConversationTurn(
       .set({
         conversationState: "active",
         status: "in_progress",
+        // The turn ends a block, and its text goes with it, also one that an earlier turn left on an open chat. Otherwise the
+        // next block by a stopped run's hold would read as somebody's own, and nothing would lift it for a saved message.
+        unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null,
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id))
