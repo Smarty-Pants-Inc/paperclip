@@ -2,10 +2,11 @@
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { returnQueuedStopInput, returnWakeComments } from "../person-stop-before-turn.js";
+import { returnOthersInputOfStoppedFall } from "./crash-start-returned.fork.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 
 /** Ends that start for good and gives the person's own unread messages back to them, as a Stop of a run that is opening does. Another
- * person's message stays saved and goes its own way. False when the server owes no start for this run. */
+ * person's message stays saved and goes its own way, also one that the fallen run carried itself. False when the server owes no start for this run. */
 export async function stopCrashStart(db: Db, stopped: { id: string; companyId: string }, stop: { userId: string | null; pressedAt: string }): Promise<boolean> {
   const { userId, pressedAt } = stop, { companyId } = stopped;
   if (!userId) return false;
@@ -32,6 +33,7 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
     // The message this run itself was started with was never read either.
     const [current] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stopped.id));
     await returnWakeComments(tx as unknown as Db, current!, { userId, pressedAt });
+    await returnOthersInputOfStoppedFall(tx as unknown as Db, { ...stopped, issueId }, ended[0]!.id, userId, now);
     await tx.update(agentWakeupRequests).set({ status: "cancelled", error: "Stopped by a person", finishedAt: now, updatedAt: now })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run!.agentId), isNull(agentWakeupRequests.runId),
         inArray(agentWakeupRequests.status, ["deferred_issue_execution"]), eq(agentWakeupRequests.reason, "task_retry"),
