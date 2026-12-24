@@ -1,3 +1,5 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -6,7 +8,10 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { adapterExecutionControls } from "../adapter-execution-control.js";
+import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import { heartbeatService } from "../heartbeat.js";
+import { readProcessStartedAt } from "../hot-restart.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 
 type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
@@ -21,8 +26,12 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     db = createDb(database.connectionString);
     closeProcessRunAdmission();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  const children: ChildProcess[] = [];
   afterEach(async () => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
+    adapterExecutionControls.clear();
+    for (const child of children.splice(0)) child.kill("SIGKILL");
     db.$client.options.debug = false;
     await db.update(agentWakeupRequests).set({ status: "cancelled" });
   });
@@ -114,10 +123,15 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(await f.newRuns()).toEqual([]);
   }, 120_000);
 
-  it.each(["the hold", "the task", "the agent", "a comment", "the start itself", "a hint that names it"])(
+  it.each(["the hold", "the task", "the agent", "a comment", "the start itself", "a hint that names it", "its run", "its run's lease"])(
     "is tried at the very next pass after a change: %s", async change => {
     const f = await seed({ behind: "hold", run: "stopped", status: "blocked" }), passes = server(f.companyId);
+    // The database's own clock ends a lease, so this one ends in real time.
+    const leaseEnds = vi.getRealSystemTime() + 4_000;
+    if (change === "its run's lease") await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(leaseEnds) }).where(eq(heartbeatRuns.id, f.runId));
     expect((await passes(6)).releases).toEqual([2, 2, 2, 0, 0, 0]);
+    if (change === "its run") await db.update(heartbeatRuns).set({ errorCode: "changed" }).where(eq(heartbeatRuns.id, f.runId));
+    if (change === "its run's lease") await new Promise(done => setTimeout(done, leaseEnds + 200 - vi.getRealSystemTime()));
     if (change === "the hold") await f.settleHold();
     if (change === "the task") await db.update(issues).set({ priority: "high" }).where(eq(issues.id, f.issueId));
     if (change === "the agent") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
@@ -169,6 +183,49 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     console.info("pages a look:", pages);
     // One unpacking of this start is about 10 pages; one for each comment were 2,091 here.
     expect(pages).toBeLessThan(300);
+  }, 60_000);
+
+  /** A start on hold only because the process of an ended run may still work, on this machine. */
+  async function behindProcess(which: "its last run" | "an earlier run") {
+    const f = await seed({ behind: "queue", run: which === "its last run" ? "failed" : "succeeded" });
+    const child = spawn("sleep", ["600"], { detached: true, stdio: "ignore" });
+    children.push(child);
+    await once(child, "spawn");
+    const pid = child.pid!, at = new Date(Date.now() - 7_200_000), ended = { status: "failed", processPid: pid, processGroupId: pid,
+      processStartedAt: new Date((await readProcessStartedAt(pid))!), processHostHash: currentProcessSpaceHash(),
+      resultJson: { conversationContinuation: "continue_conversation_v1" } };
+    if (which === "its last run") await db.update(heartbeatRuns).set(ended).where(eq(heartbeatRuns.id, f.runId));
+    else await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, runtimeMode: "legacy", issueId: f.issueId,
+      responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId }, createdAt: at, startedAt: at, finishedAt: at, ...ended });
+    const started = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, f.wake.id))).length;
+    return { ...f, pid, started, end: async () => { const gone = once(child, "exit"); child.kill("SIGKILL"); await gone; } };
+  }
+
+  it.each(["its last run", "an earlier run"] as const)("starts at the next pass once the process it waits for has ended: of %s", async which => {
+    const f = await behindProcess(which), passes = server(f.companyId);
+    const seen = (await passes(8)).releases;
+    console.info(`releases a pass behind a process of ${which}:`, seen.join(" "));
+    expect(await f.started()).toBe(0);
+    await f.end();
+    await passes(1);
+    expect(await f.started()).toBe(1);
+  }, 60_000);
+
+  it("starts once, at the next pass of either of two servers, when the process has ended", async () => {
+    const f = await behindProcess("an earlier run"), [first, second] = [server(f.companyId), server(f.companyId)];
+    await first(5); await second(5);
+    expect(await f.started()).toBe(0);
+    await f.end();
+    await Promise.all([first(1), second(1)]);
+    expect(await f.started()).toBe(1);
+  }, 60_000);
+
+  it("is tried at every pass while this server still works on an ended run of its task", async () => {
+    const f = await seed({ behind: "queue", run: "stopped", status: "done" }), passes = server(f.companyId);
+    adapterExecutionControls.set(f.runId, {} as never);
+    expect((await passes(6)).releases).toEqual([1, 1, 1, 1, 1, 1]);
+    adapterExecutionControls.delete(f.runId);
+    expect((await passes(5)).releases).toEqual([1, 1, 1, 0, 0]);
   }, 60_000);
 
   it("is remembered by each server for itself, and starts once", async () => {
