@@ -341,10 +341,11 @@ const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredSc
 
 /** Fork: a person's message that waited behind a run that fell, and whose wait names no hold: it was saved while that run worked.
  * The end of that run's hold releases it like one that names the hold, as long as the task has had no newer run. Not after a
- * Stop, and not after a fresh continuation, which releases what waits itself. A run's context can be many megabytes: newer runs are looked
+ * Stop, and not after a fresh continuation or a hold folded into one: that releases what waits itself. A run's context can be many megabytes: newer runs are looked
  * for by their own column first, each by its index, and the context is asked only of a run that has no such column. Not after somebody ended
  * a hold with "blocked" either. A Stop during the end of a run leaves no cancellation: resolvedHoldPersonPick compares its time. */
 const waitedBehindFallenRunSql = sql`(${issueRecoveryActions.outcome} = 'restored' and ${issueRecoveryActions.evidence}->'freshContinuation' is null
+  and ${issueRecoveryActions.evidence}->>'coalescedIntoRecoveryActionId' is null
   and ${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' is null
   and coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
   and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null

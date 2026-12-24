@@ -29,10 +29,10 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
   beforeEach(() => { vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared); closeProcessRunAdmission(); });
   afterEach(() => { resetProcessRunAdmissionForTests(); vi.unstubAllEnvs(); });
 
-  type Shape = { hold: "restored" | "blocked" | "board" | "person_blocked" | "restored_then_person_blocked"; wait?: "nameless" | "none"; stopped?: boolean;
+  type Shape = { hold: "restored" | "blocked" | "board" | "person_blocked" | "restored_then_person_blocked"; continued?: Record<string, unknown>; wait?: "nameless" | "none"; stopped?: boolean;
     /** Minutes ago that a person pressed Stop while the run was ending. The run then failed, and no cancellation is on record. */
     pressed?: number; /** And pressed it again. The run's mark keeps the first press. */ pressedAgain?: number; later?: boolean; newer?: boolean; task?: "done" | "moved" };
-  async function saved({ hold, wait = "none", stopped, pressed, pressedAgain, later, newer, task }: Shape) {
+  async function saved({ hold, continued, wait = "none", stopped, pressed, pressedAgain, later, newer, task }: Shape) {
     const issueId = randomUUID(), runId = randomUUID(), at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: task === "done" ? "done" : "in_progress", assigneeAgentId: task === "moved" ? otherAgentId : agentId, responsibleUserId: person });
     const run = { companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", invocationSource: "automation", triggerDetail: "system",
@@ -52,7 +52,7 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     if (hold.endsWith("person_blocked")) await db.insert(issueRecoveryActions).values({ ...action, ownerType: "board", status: "resolved", outcome: "blocked", resolvedAt: at(13), evidence: { runId } } as never);
     if (hold !== "person_blocked") await db.insert(issueRecoveryActions).values({ ...action,
       ...(hold === "board" ? { ownerType: "board", status: "active" } : { ownerType: "system", status: "resolved", outcome: hold === "blocked" ? hold : "restored", resolvedAt: at(15) }),
-      evidence: { runId, ...(hold === "blocked" ? { automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked",
+      evidence: { runId, ...continued, ...(hold === "blocked" ? { automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked",
         actionOutcome: "unknown", recordedAt: at(15).toISOString() } } : {}) } } as never);
     const write = async (body: string, minutes: number) => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body, createdAt: at(minutes), updatedAt: at(minutes) }).returning();
@@ -134,6 +134,16 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
       const t = await saved({ hold: "restored", pressed: 22, later: true, wait });
       await t[way]();
       expect((await t.starts()).map(start => start.context?.wakeCommentId)).toEqual([t.laterId]);
+    }
+  }, 60_000);
+
+  it.each([["the hold itself went on in", { freshContinuation: { delivery: "saved_input" } }],
+    ["the hold was folded into", { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: randomUUID() }],
+  ] as const)("is left to the fresh continuation that %s", async (_what, continued) => {
+    for (const wait of ["none", "nameless"] as const) {
+      const t = await saved({ hold: "restored", continued, wait });
+      await t.pass();
+      expect(await t.starts()).toEqual([]);
     }
   }, 60_000);
 
