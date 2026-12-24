@@ -54,26 +54,26 @@ async function runBeforeOpening(db: Db, start: Start) {
       where own.company_id = ${start.companyId} and own.id = ${start.runId})`)).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return writer;
 }
-async function currentSave(db: Db, start: Start) {
-  const [save] = await db.select({ runId: nativeHarnessBackups.runId, createdAt: heartbeatRuns.createdAt })
-    .from(nativeHarnessBackups).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, nativeHarnessBackups.companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId)))
-    .where(and(eq(nativeHarnessBackups.companyId, start.companyId), eq(nativeHarnessBackups.scopeDigest, start.scopeDigest), eq(nativeHarnessBackups.status, "current"),
-      eq(heartbeatRuns.nativeSessionId, start.nativeSessionId))).limit(1);
-  return save;
+/** The run that made the session's current save. */
+async function currentSaveRunId(db: Db, start: Start): Promise<string | undefined> {
+  const [save] = await db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, start.companyId),
+    eq(nativeHarnessBackups.scopeDigest, start.scopeDigest), eq(nativeHarnessBackups.status, "current"))).limit(1);
+  return save?.runId;
 }
 
 /** Whether that run made the session's current save. If it could not save, the copy of a start that never opened the conversation can be
  * the newest one there is, and is taken as before. */
 export async function savedByRunBeforeOpening(db: Db, start: Start): Promise<boolean> {
   const writer = await runBeforeOpening(db, start);
-  return !!writer && (await currentSave(db, start))?.runId === writer.id;
+  return !!writer && await currentSaveRunId(db, start) === writer.id;
 }
 
 /** Whether a start that fell before its turn made the current save of its own Runner's state (`savedRunId`), and nobody worked in the
  * conversation since. An earlier version of the server let such a save take the place of the good one. */
 export async function savedByFallenOpening(db: Db, start: Start, savedRunId: string): Promise<boolean> {
-  const save = await currentSave(db, start);
-  if (save?.runId !== savedRunId || !await noTurnBegan(db, start.companyId, save.runId)) return false;
+  if (await currentSaveRunId(db, start) !== savedRunId || !await noTurnBegan(db, start.companyId, savedRunId)) return false;
   const writer = await runBeforeOpening(db, start);
-  return !!writer && writer.createdAt < save.createdAt;
+  const [fallen] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, start.companyId),
+    eq(heartbeatRuns.id, savedRunId), eq(heartbeatRuns.nativeSessionId, start.nativeSessionId))).limit(1);
+  return !!writer && !!fallen && writer.createdAt < fallen.createdAt;
 }
