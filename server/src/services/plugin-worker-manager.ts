@@ -970,6 +970,27 @@ export interface PluginWorkerManager {
  *
  * @internal Exported for testing; consumers should use `createPluginWorkerManager`.
  */
+/** Fork: responses that a worker sent, and the errors made of them: their words are the worker's. */
+const workerAnswers = new WeakSet<object>();
+
+/**
+ * Fork: why a worker did not start, for the log, the plugin's status and whoever asked. A worker gets the plugin's
+ * settings with that call, keys among them, and its answer can hold any of them ("invalid key abc"). So its own words
+ * and data go nowhere: only which known kind of error it named. Words of the host itself stay.
+ */
+function startFailure(error: unknown): Error {
+  if (!(error instanceof JsonRpcCallError) || !workerAnswers.has(error)) return error instanceof Error ? error : new Error(String(error));
+  const kind = Object.entries(PLUGIN_RPC_ERROR_CODES).find(([, code]) => code === error.code)?.[0];
+  return new JsonRpcCallError({ code: kind ? error.code : PLUGIN_RPC_ERROR_CODES.UNKNOWN,
+    message: `the worker answered with ${kind ?? "an error of its own"}; its words are left out, because they can hold a setting` });
+}
+
+/** Fork: a failed read of the stored settings, by its kind alone: a database error can hold the row's values. */
+function loadFailure(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code, name = error instanceof Error ? error.name : typeof error;
+  return [name, code].filter(part => typeof part === "string" && /^[A-Za-z0-9_]{1,40}$/.test(part)).join(" ") || "unknown";
+}
+
 export function createPluginWorkerHandle(
   pluginId: string,
   options: WorkerStartOptions,
@@ -1277,6 +1298,7 @@ export function createPluginWorkerHandle(
     }
     clearTimeout(pending.timer);
     pendingRequests.delete(id);
+    workerAnswers.add(response); // Fork: the host answers for a lost worker itself, without coming here.
     pending.resolve(response);
     maybeRetireAbandonedFastResponseWorker();
   }
@@ -3541,7 +3563,7 @@ export function createPluginWorkerHandle(
         );
       } catch (loadErr) {
         log.warn(
-          { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
+          { pluginId, err: loadFailure(loadErr) }, // Fork
           "worker restart could not refresh stored configs before spawn",
         );
       }
@@ -3578,11 +3600,11 @@ export function createPluginWorkerHandle(
       supportedMethods = result.supportedMethods ?? [];
     } catch (err) {
       // Initialize failed — kill the process and propagate
-      const msg = err instanceof Error ? err.message : String(err);
+      const failure = startFailure(err), msg = failure.message; // Fork
       log.error({ err: msg }, "worker initialize failed");
       await killProcess();
       setStatus("crashed");
-      throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: err });
+      throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: failure });
     }
 
     // Replay persisted company configurations after automatic restart outside
@@ -3605,7 +3627,7 @@ export function createPluginWorkerHandle(
             );
           } catch (loadErr) {
             log.warn(
-              { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
+              { pluginId, err: loadFailure(loadErr) }, // Fork
               "worker restart could not reload stored configs; falling back to cached snapshot",
             );
             if (preSpawnStoredConfigs) {
@@ -3651,17 +3673,17 @@ export function createPluginWorkerHandle(
               return;
             }
             if (childProcess !== child) {
-              const msg = configErr instanceof Error ? configErr.message : String(configErr);
+              const failure = startFailure(configErr), msg = failure.message; // Fork
               log.error({ pluginId, err: msg }, "worker exited during restart config replay");
               setStatus("crashed");
-              throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: configErr });
+              throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: failure });
             }
             const code = (configErr as { code?: number } | null)?.code;
             const details = {
               pluginId,
               companyId: savedConfig.companyId,
               code,
-              err: configErr instanceof Error ? configErr.message : String(configErr),
+              err: startFailure(configErr).message, // Fork
             };
             if (code === PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG) {
               const rejectedScope = typeof savedConfig.companyId === "string" ? savedConfig.companyId : "";
@@ -4082,7 +4104,9 @@ export function createPluginWorkerHandle(
             }
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
-            settle(reject, new JsonRpcCallError(withHostPolicyRefusal(method, invocation, response.error)));
+            const answer = new JsonRpcCallError(withHostPolicyRefusal(method, invocation, response.error));
+            if (workerAnswers.has(response)) workerAnswers.add(answer); // Fork
+            settle(reject, answer);
           } else {
             settle(reject, new Error(`Unexpected response format for "${method}"`));
           }
