@@ -112,7 +112,7 @@ describe.skipIf(!support.supported).each([["one process", false], ["servers that
     expect(await s.pass()).toEqual([run.id]);
   }, 60_000);
 
-  it("still asks an agent whose runs all wait, after the others", async () => {
+  it("asks an agent whose runs all wait by the age of its oldest run", async () => {
     const s = await server(2), a = await s.agent("A"), b = await s.agent("B");
     const run = await s.waits(a, 50, "in_progress"), other = await s.waits(b, 30);
     // The other task is done between the order and the claim.
@@ -122,7 +122,7 @@ describe.skipIf(!support.supported).each([["one process", false], ["servers that
       await db.update(issues).set({ status: "done" }).where(eq(issues.id, run.first!.id));
       return readiness;
     });
-    expect(await s.pass()).toEqual([other.id, run.id]);
+    expect(await s.pass()).toEqual([run.id, other.id]);
   }, 60_000);
 
   it("leaves the places kept for a person's chat as they are", async () => {
@@ -142,10 +142,25 @@ describe.skipIf(!support.supported).each([["one process", false], ["servers that
     expect(s.deps.issuesSvc.listDependencyReadiness.mock.calls.every(([, ids]) => ids.length === 1)).toBe(true);
   }, 60_000);
 
-  it("lets a person's message on such a task begin, after the agents whose runs wait for nothing", async () => {
+  it("lets a person's message on such a task begin by its age when its agent has nothing else", async () => {
     const s = await server(2), a = await s.agent("A"), b = await s.agent("B");
     const message = await s.waits(a, 50, "in_progress", { wakeReason: "issue_commented", wakeCommentId: randomUUID() }), other = await s.waits(b, 30);
-    expect(await s.pass()).toEqual([other.id, message.id]);
+    expect(await s.pass()).toEqual([message.id, other.id]);
+  }, 60_000);
+
+  it("doesn't let new runs of the others pass that message for ever on a server that stays full", async () => {
+    const s = await server(), a = await s.agent("A"), b = await s.agent("B");
+    await s.waits(a, 60, "in_progress");
+    const message = await s.waits(a, 50, "in_progress", { wakeReason: "issue_commented", wakeCommentId: randomUUID() });
+    const older = await s.waits(b, 90), newer: string[] = [];
+    let begun: string[] = [];
+    // Whenever the one place is free again, B already has a new run.
+    for (let round = 0; round < 3; round++) {
+      newer.push((await s.waits(b, 10 - round)).id);
+      begun = await s.pass();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.status, "running"));
+    }
+    expect(begun).toEqual([older.id, message.id, newer[0]]);
   }, 60_000);
 
   it("asks the database as often for many waiting runs as for a few", async () => {
