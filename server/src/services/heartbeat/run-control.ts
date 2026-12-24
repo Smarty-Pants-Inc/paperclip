@@ -14,6 +14,8 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
+import { settleSupersededReviewHold } from "../superseded-review-stop.js";
+import { settleStoppedFilesHold } from "../fresh-continuation-fallback.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
@@ -71,6 +73,7 @@ import {
   isUserCommentContinuationReason,
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+import { personStoppedAfterDirection, readAgentDirection } from "../agent-direction.fork.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -330,12 +333,14 @@ export async function cancelHeartbeatNativeRun(input: {
   cancellationRequestId?: string;
   /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
+  /** Fork: see CancelRunOptions.nativeStopRecovery. */
+  beforeProviderTurn?: boolean;
   /** See CancelRunOptions.nativeAckWaitMs. */
   ackWaitMs?: number;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean; ackWaitMs?: number },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean; beforeProviderTurn?: boolean; ackWaitMs?: number },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -346,6 +351,7 @@ export async function cancelHeartbeatNativeRun(input: {
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
     ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+    ...(input.beforeProviderTurn ? { beforeProviderTurn: true } : {}),
     ...(input.ackWaitMs !== undefined ? { ackWaitMs: input.ackWaitMs } : {}),
   };
   const cancellation = input.cancel
@@ -810,7 +816,8 @@ export type CancelRunOptions = {
     suppressImmediateRecovery?: boolean;
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
-    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean;
+      /** Fork: the run's records show that no Runner was asked for, so no turn can have begun. */ askedForNoRunner?: boolean };
     /** Finish the Stop this caller already recorded on the run. Its fence keeps the run's
      * recorded cancellation, with any budget Stop committed since, instead of replacing it. */
     finishRecordedStop?: boolean;
@@ -1257,6 +1264,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         !(await recordedLocalExecutionStopped(db, run))) return;
     const issueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     if (!issueId) return;
+    // Fork: a files hold that was given up before this proof came is settled into the continuation that already moved on.
+    if (run.runtimeMode === "native" && run.status === "cancelled" && !activeRunExecutions.has(run.id))
+      await settleStoppedFilesHold(db, { companyId: run.companyId, issueId, runId: run.id });
+    // Fork: the cleanup that proves a native stop resumes the task here. The proof ends the system's hold of a superseded
+    // review, also when no saved request can be admitted now.
+    const reviewEnded = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
+      !activeRunExecutions.has(run.id) && await settleSupersededReviewHold(db, { companyId: run.companyId, issueId, runId: run.id }) &&
+      !(await getExecutionBlocker(db, run.companyId, issueId));
     const currentRun = run.runtimeMode === "native" ? await readNativeStopExecutionEvidence(db, run.companyId, run.id) : null;
     const [coordinator] = currentRun ? await db.select({ phase: nativeRunFinalizations.phase,
       resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
@@ -1294,7 +1309,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const pending = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]),
+      // Fork: and of an agent only the comment that broke this very run off. Another one waiting must not count as this run's follow-up.
+      or(inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]), run.runtimeMode === "native"
+        ? and(eq(agentWakeupRequests.requestedByActorType, "agent"), sql`${agentWakeupRequests.payload}->>'interruptedRunId' = ${run.id}`) : undefined),
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(...wakeDispatchOrder).limit(50);
@@ -1327,8 +1344,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const chatWake = (wake: typeof pending[number]) => wake.idempotencyKey?.startsWith("chat-inbound:") === true;
     const newestReviewFirst = run.runtimeMode === "native" && run.status === "cancelled" &&
       run.errorCode === "github_review_superseded" && !run.resultJson?.cancelledByActorType && !run.resultJson?.cancelledByUserId;
-    const newestChat = newestReviewFirst ? pending.filter(chatWake).reverse() : [];
-    const ordered = newestReviewFirst ? pending.map(wake => chatWake(wake) ? newestChat.shift()! : wake) : pending;
+    // Fork: a person's comment follows the newest review, also when it was saved before that review's request.
+    const ordered = newestReviewFirst ? [...pending.filter(chatWake).reverse(), ...pending.filter(wake => !chatWake(wake))] : pending;
     for (const wake of ordered) {
       if (chatWake(wake)) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
@@ -1337,7 +1354,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         });
         continue;
       }
-      if (wake.requestedByActorType !== "user") continue;
+      // Fork: an agent's own comment too, if it broke this run off.
+      let fromAgent = wake.requestedByActorType === "agent";
+      if (wake.requestedByActorType !== "user" && !fromAgent) continue;
       if (readTaskRetryIntent(wake.payload)) { await resumeTaskRetry(wake.companyId, wake.id); continue; }
       let payload = parseObject(wake.payload);
       if (payload.queuedCommentInterrupt) {
@@ -1357,12 +1376,28 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         commentId = ids.at(-1)!;
         // A coalesced queue can contain several authors. Its saved comments,
         // not the outer wake's first author, authorize the remaining input.
-        const [author] = await db.select({ id: issueComments.authorUserId }).from(issueComments).where(and(
+        const [author] = await db.select({ id: issueComments.authorUserId, agentId: issueComments.authorAgentId }).from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId),
         ));
-        requestedByActorId = author?.id ?? null;
+        // Fork: the same for a queue that a direction leads or joins: of an agent only a proven direction is still owed here.
+        fromAgent = !author?.id && Boolean(author?.agentId);
+        requestedByActorId = author?.id ?? author?.agentId ?? null;
       }
-      if (legacyContinuation || stoppedNativeContinuation) {
+      if (reviewEnded) {
+        // Fork: nobody stopped this task, so a comment from before the system's Stop is still input. No hold is left that
+        // could admit it, so it starts here. A later run of the task (the review admitted above) starts it when it ends.
+        const [later] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+          or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+          sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select source.created_at, source.id from heartbeat_runs source
+            where source.company_id = ${run.companyId} and source.id = ${run.id})`)).limit(1);
+        if (later) break;
+      } else if (fromAgent && stoppedNativeContinuation) {
+        // Fork: nothing else holds the task, so this run's end alone lets the comment go on. It must be the end that the comment made, and no
+        // person may have stopped the task since: their Stop is the newer word.
+        const direction = commentId && requestedByActorId
+          ? await readAgentDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, actorId: requestedByActorId, commentId }) : null;
+        if (direction?.runId !== run.id || await personStoppedAfterDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, comment: direction.comment })) continue;
+      } else if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
         const [comment] = await db.select().from(issueComments).where(and(
@@ -1378,7 +1413,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
-          agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
+          agentId: run.agentId, actorType: fromAgent ? "agent" : "user", actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
           queuedCommentRequestId: wake.id,
           onBlocked: (reason, message) => { wait = { reason, message }; },
@@ -1402,7 +1437,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // atomically adopts the deferred comments and still applies every gate.
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
         reason, payload, contextSnapshot: context,
-        requestedByActorType: "user", requestedByActorId,
+        requestedByActorType: fromAgent ? "agent" : "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
@@ -2358,6 +2393,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
                   ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeStopRecovery?.askedForNoRunner ? { beforeProviderTurn: true } : {}),
                   ...(options.nativeAckWaitMs !== undefined ? { ackWaitMs: options.nativeAckWaitMs } : {}),
                 });
               } catch (error) {
@@ -2554,7 +2590,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,
-        });
+        }, run.id);
         await appendRunEvent(cancelled, {
           eventType: "lifecycle",
           stream: "system",

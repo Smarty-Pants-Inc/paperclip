@@ -3,7 +3,7 @@
 // its own network namespace, files and runnerd. The provider can refuse one named file transfer, as it does with 429.
 import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
@@ -62,6 +62,9 @@ async function sealPack(root: string, shared: string, previous?: string) {
     return { path, sha256: sha(text) };
   };
   const nodeCommand = await artifact("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`);
+  // The same model behind a Codex program, which the server copies into the box on its own.
+  await artifact("codex", `#!/bin/sh\n[ "$1" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }\n`
+    + `exec '${process.execPath}' '${join(root, "dist/cli/pi-app-server-proxy.cjs")}'\n`);
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
@@ -71,12 +74,12 @@ const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFi
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
+const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 // Pi's own contract: a new process names the turn its predecessor left open as failed, lost on restore.
-let lost = null, endless = false, stopping;
+let lost = null, endsWhenTold = false;
 if (existsSync(home + "/provider.json")) {
   const saved = JSON.parse(readFileSync(home + "/provider.json", "utf8"));
   lost = saved.activeTurnId;
@@ -85,18 +88,48 @@ if (existsSync(home + "/provider.json")) {
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, endless = false, turn, stopping;
+const steered = [];
+/** Frames that wait for as long as their file lies there. */
+const waiting = [];
+const unless = (name, go) => existsSync(shared + "/" + name) ? void waiting.push({ name, go }) : go();
+/** A call the model makes in its running turn, when a file names one. */
+let calls = 0, turnId;
+setInterval(() => {
+  if (!turnId || !existsSync(shared + "/call.json")) return;
+  renameSync(shared + "/call.json", shared + "/called.json");
+  const call = JSON.parse(readFileSync(shared + "/called.json", "utf8")), id = "model-call-" + ++calls;
+  log({ event: "call", thread, text: call.tool });
+  process.stdout.write(JSON.stringify({ id, method: "item/tool/call", params: { threadId: thread, turnId, callId: id, ...call } }) + "\\n");
+}, 25).unref();
+setInterval(() => { for (const entry of waiting.splice(0)) unless(entry.name, entry.go); }, 25).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (frame.method === "turn/started") turnId = frame.params.turn.id;
+  if (frame.method === "item/tool/call" || waiting.some(entry => entry.name === "hold-answer")) return unless("hold-answer", () => told(line));
+  told(line);
+});
+function told(line) {
+  const frame = JSON.parse(line);
+  if (frame.method === "turn/started") turn = frame.params.turn.id;
+  if (existsSync(shared + "/never-end") && ["item/tool/call", "turn/completed"].includes(frame.method)) {
+    appendFileSync(shared + "/ends-held", frame.method + "\\n");
+    return;
+  }
   // An endless turn has begun, and never says that it ended.
-  if (endless && frame.method && frame.method !== "turn/started") return;
   if (stopping && frame.method === "turn/completed") {
-    // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off. Neither has an answer.
-    frame.params.turn.status = stopping === "person_stop" ? "completed" : "interrupted";
-    stopping = undefined;
+    // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off.
+    const byPerson = stopping === "person_stop", stoppedTurn = frame.params.turn.id;
+    frame.params.turn.status = byPerson ? "completed" : "interrupted";
+    // With a word of its own.
+    if (byPerson) process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: thread, turnId: stoppedTurn, item: {
+      id: stoppedTurn + ":stopped", type: "agentMessage", status: "completed", phase: "final_answer", text: "Stopped." } } }) + "\\n");
+    endless = false; stopping = undefined;
     process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
     return;
   }
+  if (stopping && frame.method && !endless) return;
+  if (endless && frame.method && frame.method !== "turn/started") return;
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "The turn was lost when Pi started again." } }];
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
@@ -112,14 +145,12 @@ createInterface({ input: child.stdout }).on("line", line => {
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
-});
+}
 createInterface({ input: process.stdin }).on("line", line => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, ...answer } = JSON.parse(line);
+  if (String(id).startsWith("model-call-")) return log({ event: "answer", thread, text: JSON.stringify(answer) });
   // Pi ends the turn it works on when it is told to.
-  if (method === "turn/interrupt" && endless) {
-    endless = false;
-    stopping = params.reason ?? "cancel";
-  }
+  if (method === "turn/interrupt" && endless && endsWhenTold) stopping = params.reason ?? "cancel";
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -127,6 +158,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/crash-next-resume")) {
+      renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
+      process.exit(1);
+    }
     if (existsSync(shared + "/hold-next-resume")) {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
@@ -138,12 +173,15 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  // The model server behind this stand-in hears the Stop too: when the conversation is opened again, no turn of it runs.
+  if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) stopping = params.reason ?? "cancel";
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     lost = null;
-    endless = existsSync(shared + "/next-turn-endless");
-    if (endless) {
+    endsWhenTold = existsSync(shared + "/next-turn-endless");
+    endless = endsWhenTold || existsSync(shared + "/endless");
+    if (endsWhenTold) {
       renameSync(shared + "/next-turn-endless", shared + "/turn-endless");
       write({ type: "message", message: { role: "assistant", content: "Halfway through." } });
     }
@@ -176,6 +214,18 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  // Pi hands back what it has not read when a person stops the turn.
+  if (method === "turn/start") stopping = undefined;
+  if (method === "turn/interrupt" && !endless) stopping = params.reason ?? "cancel";
+  if (method === "turn/interrupt" && steered.length && existsSync(shared + "/return-steers")) process.stdout.write(JSON.stringify({ method: "warning",
+    params: { threadId: thread, turnId, code: "pi_stop_returned_input", message: "Returned.", returned: steered.splice(0).map(commentId => ({ commentId })) } }) + "\\n");
+  if (method === "turn/steer") {
+    log({ event: "steer", thread, text: JSON.stringify(params.input) });
+    steered.push(params.correlationId);
+    // The model has the words. Its answer to them reaches the server when the file is gone.
+    return unless("hold-steer", () => process.stdout.write(JSON.stringify({ id, ...(existsSync(shared + "/refuse-steer")
+      ? { error: { code: -32000, message: readFileSync(shared + "/refuse-steer", "utf8") } } : { result: { turnId: params.expectedTurnId } }) }) + "\\n"));
+  }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
@@ -204,13 +254,14 @@ child.on("exit", code => process.exit(code ?? 0));
   return root;
 }
 
-/** Everything that runs on the network of this box: a stop leaves nothing alive, and keeps the files. */
-function killAll(pid: number) {
+/** Everything that runs on the network of this box: a stop leaves nothing alive, and keeps the files. With a name, only that. */
+function killAll(pid: number, named?: string) {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   if (!own || own === network(process.pid)) return;
   const first = Number(/PPid:\s*(\d+)/.exec(readFileSync(`/proc/${pid}/status`, "utf8"))![1]);
   for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && Number(id) !== first && network(id) === own) {
+    if (named && !(() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").includes(named); } catch { return false; } })()) continue;
     try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
   }
 }
@@ -223,9 +274,10 @@ function runnersOf(pid: number): number[] {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | "gone", ownProcesses = false, ownServices = false) {
-  const files = join(root, "files");
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false) {
+  const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
+  await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
@@ -252,7 +304,7 @@ createServer({ allowHalfOpen: true }, asked => {
   });
 }).listen(${JSON.stringify(`${socket}.exec`)});
 `);
-  const init = spawn("bwrap", [...boxArguments(files, ownProcesses), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const init = spawn("bwrap", [...boxArguments(files, ownProcesses), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
   const said = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
@@ -261,9 +313,14 @@ createServer({ allowHalfOpen: true }, asked => {
   const pid = ownProcesses ? childrenOf(childrenOf(init.pid!)[0]!)[0]! : said;
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
-    const how = answers();
-    if (how === "gone") { outer.destroy(); return; }
-    if (!how) {
+    const answer = answers();
+    if (answer === "gone") { outer.destroy(); return; }
+    if (typeof answer === "number") {
+      // The provider's edge turns the dial away itself and asks for a wait longer than a start has.
+      outer.on("error", () => outer.destroy()).once("data", () => outer.end(`HTTP/1.1 ${answer} Refused\r\nRetry-After: 180\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`));
+      return;
+    }
+    if (!answer) {
       // The connection stands and nothing behind it speaks, as while the Runner still waits for its files.
       sockets.add(outer.on("error", () => outer.destroy()).on("close", () => sockets.delete(outer)).resume());
       return;
@@ -275,6 +332,8 @@ createServer({ allowHalfOpen: true }, asked => {
       end.on("error", () => { outer.destroy(); inner.destroy(); });
     }
     outer.pipe(inner).pipe(outer);
+    // What the Runner says still arrives. Once cut off, nothing more reaches it.
+    inner.on("data", () => { if (cutOff()) outer.unpipe(inner).resume(); });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -282,7 +341,7 @@ createServer({ allowHalfOpen: true }, asked => {
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
   return { pid, service: ownProcesses ? `${socket}.exec` : undefined, outside, /** Every connection into the box breaks. */
-    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid).length,
+    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid).length,
     /** The Runner crashes: whatever it had started is left to itself. */
     crashRunner: () => { for (const id of runnersOf(pid)) process.kill(id, "SIGKILL"); }, async stop() {
     killAll(pid);
@@ -291,10 +350,21 @@ createServer({ allowHalfOpen: true }, asked => {
     const stopped = new Promise(resolve => init.once("close", resolve));
     try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
     await stopped;
-  } };
+  }, signalRunners: (signal: "SIGSTOP" | "SIGCONT") => signalRunners(pid, signal) };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
 type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+
+/** The Runners of this box stop answering, and live (SIGSTOP), or go on (SIGCONT). */
+function signalRunners(pid: number, signal: "SIGSTOP" | "SIGCONT"): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return 0;
+  const ids = readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })());
+  for (const id of ids) process.kill(Number(id), signal);
+  return ids.length;
+}
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
 export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -321,7 +391,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean;
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean;
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
@@ -344,6 +414,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "controller"));
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", pack);
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", options.codex ? join(pack, "codex") : "");
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
   /** The boxes that run, and so cost money. A wake starts a box also when its answer is "expired". */
@@ -353,13 +424,23 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** While true the provider answers no call and no box can be reached. */
     outage?: boolean;
-    /** Whether a Runner in a box answers a new connection. */
-    answers: (providerLeaseId: string) => boolean;
+    /** Whether a Runner in a box answers a new connection. A number: the provider's edge refuses it with that HTTP status. */
+    answers: (providerLeaseId: string) => boolean | number;
+    /** Asked at each word of a Runner. True: from then on nothing of the server reaches it. */
+    cutOff?: () => boolean;
+    /** A stopped box comes back with a new boot, as a real one does. */
+    bootsAnew?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
+    /** How long the box needs for a command, in milliseconds. A command whose limit is shorter is cut, as the provider cuts it. */
+    needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** Any call, before it is answered. */
+    before?: (method: string, providerLeaseId: string | undefined) => Promise<void>;
+    /** Between a release and the word that the box has stopped: a real one takes up to a minute, or throws when it can't confirm it. */
+    beforeStopped?: (providerLeaseId: string) => void | Promise<void>;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
     inspect?: () => "active" | "stopped" | "destroyed" | "unknown" | "unproven" | undefined;
     /** When a box last started again by itself, by the provider's clock. Every process in it was gone then; its disk stayed. */
@@ -417,6 +498,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
+    const needed = await provider.needs?.([command, ...args].join(" "), timeoutMs ?? 30_000) ?? 0;
+    if (needed > (timeoutMs ?? 30_000)) return { exitCode: null, stderr: "", stdout: "", signal: null, timedOut: true };
     if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
     if (args[0] === "/proc/uptime" && provider.upSince) {
       return { exitCode: 0, stdout: `${((Date.now() - provider.upSince().getTime()) / 1000).toFixed(2)} 0.00\n`, stderr: "", signal: null, timedOut: false };
@@ -471,13 +554,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+    await provider.before?.(method, id);
     if (provider.outage) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat could not be reached" });
     await writeResult();
     if (method === "environmentAcquireLease") {
       if (await provider.create?.()) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "create refused" });
       const providerLeaseId = randomUUID();
       running.add(providerLeaseId);
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId), options.ownProcesses, options.ownServices));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId), () => provider.cutOff?.() === true, () => provider.bootsAnew === true, options.ownProcesses, options.ownServices));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -501,8 +585,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         expect(params.config.reuseLease, "put away for its next use, not destroyed").toBe(true);
         boxes.get(id)?.halt();
         running.delete(id);
+        return undefined;
       }
-      return undefined;
+      // As the real plug-ins: a box in which no Runner lives is stopped when it is released, and the answer says so. Without
+      // that word the server holds the task's folder for the ended run, and no later start gets it.
+      const box = boxes.get(id);
+      if (!box || box.runners()) return undefined;
+      await provider.beforeStopped?.(id);
+      box.halt();
+      running.delete(id);
+      return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentStopLease") {
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
@@ -557,7 +649,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeFile(join(agentFiles, "AGENTS.md"), "Check the ledger.\n");
   }
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 600_000,
+    adapterConfig: { ...(options.codex ? { provider: "codex", model: "test-model" } : { provider: "pi_rpc", model: "example/first" }), lifecycleMode: "warm", idleTimeoutMs: 600_000,
       ...(options.agentFiles ? { instructionsBundleMode: "managed", instructionsRootPath: agentFiles, instructionsEntryFile: "AGENTS.md" } : {}) },
     runtimeConfig: {}, permissions: {}, defaultEnvironmentId: environmentId });
   if (options.agentFiles) {
@@ -594,13 +686,18 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
+    const asks = (what: Record<string, unknown>) => new Promise<void>((resolve, reject) => {
+      asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+      child.send({ ask, ...what });
+    });
     return {
       child,
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
-      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
-        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
-        child.send({ ask, wake });
-      }),
+      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => asks({ wake }),
+      /** A person presses Steer on a page of this server. */
+      press: (...press: unknown[]) => asks({ press }),
+      /** This server takes over what a dead server has left, and brings it to its end. */
+      takesOver: () => asks({ takesOver: true }),
     };
   }
 
@@ -628,7 +725,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer" | "call" | "answer"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, running, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -639,15 +736,42 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Another task of the same agent: from now on a person writes there. */
     workOn: (other: string) => { task = other; },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** While on, a turn begins and then goes on without an end. */
+    endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
+    /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
+    answersStop: () => writeFile(join(shared, "answers-stop"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** The next turn begins and goes on without an end, until it is stopped or its Runner is gone. */
     endlessNextTurn: () => writeFile(join(shared, "next-turn-endless"), ""),
     /** Pi stamps each turn as sealed in a history store. */
     stampsHistory: () => writeFile(join(shared, "stamps"), ""),
+    /** Pi's own process ends in the middle of its turn. The Runner stays. */
+    crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },
+    /** Pi's own process ends while it opens the saved conversation, once. */
+    crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     refuseNextTurn: (when: "at once" | "after work") => writeFile(join(shared, "refuse-next-turn"), when),
+    /** Every turn is answered and at work, and none ends, until told otherwise. */
+    neverEnd: async (never: boolean) => { await (never ? writeFile(join(shared, "never-end"), "") : rm(join(shared, "never-end"))); },
+    turnIsAtWork: () => existsSync(join(shared, "ends-held")),
+    /** The Runner's saved state of the conversation in every box. */
+    providerStates: async () => (await Promise.all([...boxes.keys()].map(async (_, n) => {
+      const files = join(root, `b${n}`, "files");
+      return (await readdir(files, { recursive: true })).filter(name => name.endsWith("codex-provider-state.json")).map(name => join(files, name));
+    }))).flat(),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
-    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    /** The turn goes on, and its answer waits; the model takes a steered message, and its acceptance waits. */
+    hold: (what: "answer" | "steer") => writeFile(join(shared, `hold-${what}`), ""),
+    release: (what: "answer" | "steer") => rm(join(shared, `hold-${what}`), { force: true }),
+    /** On a Stop the model hands back the steered messages, unread. */
+    returnSteers: () => writeFile(join(shared, "return-steers"), ""),
+    refuseSteer: (error = "pi_steer_not_delivered: no turn takes it") => writeFile(join(shared, "refuse-steer"), error),
+    /** The model calls a tool in its running turn. Its answers: the tool's own, in order. */
+    calls: async (tool: string, args: Record<string, unknown>) => { await writeFile(join(shared, "call.next"), JSON.stringify({ tool, arguments: args }));
+      await rename(join(shared, "call.next"), join(shared, "call.json")); },
+    toolAnswers: async () => (await model()).filter(e => e.event === "answer").map(e => e.text!),
+    steers: async () => (await model()).filter(e => e.event === "steer"),
+    opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
     histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
