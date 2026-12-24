@@ -153,13 +153,18 @@ export async function startServer(extraEnv: Record<string, string> = {}) {
           await exitedWithin(10_000);
         }
       }
-      for (const entry of readdirSync("/proc")) {
-        if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+      // A provider process can outlive the server and still write here: ACPX's saves its session as it ends. Wait for the
+      // end of each process that has this folder in its command, its working directory or its environment.
+      const left = () => readdirSync("/proc").filter(entry => {
+        if (!/^\d+$/.test(entry) || Number(entry) === process.pid) return false;
         try {
-          if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(work) && !readlinkSync(`/proc/${entry}/exe`).endsWith("/bash"))
-            process.kill(Number(entry), "SIGTERM");
-        } catch { /* gone */ }
-      }
+          return !readlinkSync(`/proc/${entry}/exe`).endsWith("/bash") && (readlinkSync(`/proc/${entry}/cwd`).startsWith(work)
+            || ["cmdline", "environ"].some(file => readFileSync(`/proc/${entry}/${file}`, "utf8").includes(work)));
+        } catch { return false; /* gone */ }
+      });
+      const signalLeft = (name: NodeJS.Signals) => { for (const entry of left()) try { process.kill(Number(entry), name); } catch { /* gone */ } };
+      signalLeft("SIGTERM");
+      await until("the server's processes to end", async () => left().length === 0, 20_000, 50).catch(() => signalLeft("SIGKILL"));
     } finally {
       if (process.env.MOVED_TASK_KEEP_WORK !== "1") {
         try { execFileSync("chmod", ["-R", "u+rwX", work], { stdio: "ignore" }); } catch { /* removed below as far as it can be */ }
