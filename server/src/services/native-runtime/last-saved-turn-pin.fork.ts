@@ -8,7 +8,8 @@ export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRu
   /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" | "save_lost";
   /** With "save_lost" (earlier-save.fork.ts): the save that this run opens, when it was made, and the hours of the turns that are missing from it. */
   backupId?: string; savedAt?: string; missingFrom?: string; missingTo?: string;
-  /** Somebody ended the newest turn, and this server stopped its sandbox (ended-turn-unsaved.fork.ts). `tools`: one had run to its end in it. */ ended?: { person: boolean; tools: boolean } };
+  /** Somebody ended the newest turn, and this server stopped its sandbox (ended-turn-unsaved.fork.ts). `tools`: one had run to its end in it. */ ended?: { person: boolean; tools: boolean };
+  /** Its sandbox was gone before its files were saved: of when the save is that the folder has now. */ filesSavedAt?: string };
 /** Which turns are missing, by their hours. */
 const missingTurns = ({ answers, missingFrom, missingTo }: Pick<LastSavedTurnPin, "answers" | "missingFrom" | "missingTo">) =>
   `${answers === 1 ? "last turn" : `last ${answers} turns`}${missingFrom && missingTo ? ` (from ${missingFrom} to ${missingTo})` : ""}`;
@@ -50,7 +51,8 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
   const pin = await readLastSavedTurnPin(db, runId);
   if (!pin) return null;
   if (pin.ended) return `${pin.ended.person ? "A person ended your last turn" : "Your last turn was ended"} before it was finished, and you don't remember it. What was said in it is in the messages of this turn. `
-    + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + "Its files are in your folder and may be half done, and so may be any work outside it. Look at both before you go on.";
+    + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + (pin.sandbox === "destroyed" ? `Its sandbox is gone, and the files it changed are gone with it: your folder is as it was saved last${pin.filesSavedAt ? `, at ${pin.filesSavedAt}` : ""}. Work outside it may be half done. Look at both before you go on.`
+      : "Its files are in your folder and may be half done, and so may be any work outside it. Look at both before you go on.");
   if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
     + "its files are in your folder and may be half done. Look at them before you go on.";
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;

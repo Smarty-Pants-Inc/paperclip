@@ -18,12 +18,14 @@ export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_
  * can no longer publish. The published root and any migration root are
  * forgotten, so the next preparation restores the saved version into a new
  * directory and never reuses or overwrites the root that holds the unverified
- * files. The caller holds the task, run and recovery locks; this locks the
+ * files. Fork: only when the provider no longer has that sandbox does the
+ * workspace keep the path: a new sandbox has no such folder, and a saved
+ * conversation opens at its own path only. The caller holds the task, run and recovery locks; this locks the
  * workspace last.
  */
 export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, input: {
   companyId: string; workspaceId: string; runId: string; epoch: number; snapshotId: string | null;
-  location: NonNullable<RemoteWorkspaceAuthority["location"]>;
+  location: NonNullable<RemoteWorkspaceAuthority["location"]>; sandboxGone?: boolean;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
     eq(executionWorkspaces.companyId, input.companyId))).for("update");
@@ -57,7 +59,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
   await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
-  const [saved] = await tx.update(executionWorkspaces).set({ providerRef: null, cwd: `/workspaces/${workspace.id}`, metadata,
+  const [saved] = await tx.update(executionWorkspaces).set({ providerRef: input.sandboxGone ? location.remoteCwd : null, cwd: `/workspaces/${workspace.id}`, metadata,
     updatedAt: new Date() }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, input.companyId))).returning();
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",
     action: "workspace.remote_epoch_abandoned", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
