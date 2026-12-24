@@ -2828,15 +2828,19 @@ function invalidateActivityQueries(
         }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
+        // A comment its author deleted (for example a message a Stop returned to
+        // the author's draft) leaves every open page now, not on a reload.
+        const commentDeleted = action === "issue.comment_deleted";
         if (
           action === "issue.comment_added" ||
           isBoardCommentAction ||
           action === "issue.conversation_session_started" ||
-          refreshVisibleIssueComments
+          refreshVisibleIssueComments ||
+          commentDeleted
         ) {
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(ref),
-            ...(refreshVisibleIssueComments || isBoardCommentAction ? undefined : invalidationOptions),
+            ...(refreshVisibleIssueComments || isBoardCommentAction || commentDeleted ? undefined : invalidationOptions),
           });
         }
         // Continuous replies update run receipts without ending the run.
@@ -2845,7 +2849,7 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.
-        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
+        if (action === "issue.comment_added" || commentDeleted || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {
