@@ -1,7 +1,7 @@
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, chatExternalPrincipals, chatMessageLinks, heartbeatRunEvents, heartbeatRuns, issueComments,
-  nativeHarnessBackups, runIdentityContexts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+  issueThreadInteractions, nativeHarnessBackups, runIdentityContexts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -74,10 +74,11 @@ async function continuedRunId(tx: Db, run: { companyId: string; agentId: string 
   return parent?.id ?? null;
 }
 
-/** Whether the run took in words of somebody else: in its opening, or as a message that reached it while it worked. */
+/** Whether the run took in words of somebody else: in its opening, or as a message or a card's answer that reached it while it worked. */
 async function heardAnother(tx: Db, run: { id: string; companyId: string; contextSnapshot: Record<string, unknown> | null }, issueId: string, person: string) {
   const context = run.contextSnapshot;
-  const opening = [context?.wakeCommentId, context?.commentId, ...queuedCommentIdsFromRunContext(context)].filter((id): id is string => typeof id === "string");
+  const opening = [context?.wakeCommentId, context?.commentId, ...queuedCommentIdsFromRunContext(context),
+    context?.interactionId, ...(Array.isArray(context?.interactionIds) ? context.interactionIds : [])].filter((id): id is string => typeof id === "string");
   const reached = await tx.select({ id: runIdentityContexts.messageId }).from(runIdentityContexts).where(and(
     eq(runIdentityContexts.companyId, run.companyId), eq(runIdentityContexts.runId, run.id), ne(runIdentityContexts.status, "rejected")));
   const ids = [...new Set([...opening, ...reached.flatMap(({ id }) => id ?? [])])].filter(isUuidLike);
@@ -87,7 +88,12 @@ async function heardAnother(tx: Db, run: { id: string; companyId: string; contex
     eq(issueComments.issueId, issueId), inArray(issueComments.id, ids), sql`${issueComments.authorUserId} is distinct from ${person}`,
     or(eq(issueComments.authorType, "user"), sql`exists (select 1 from ${chatMessageLinks} where ${chatMessageLinks.companyId} = ${run.companyId}
       and ${chatMessageLinks.commentId} = ${issueComments.id} and ${chatMessageLinks.direction} = 'inbound')`))).limit(1);
-  return other !== undefined;
+  if (other) return true;
+  // Fork: the answer to a card is its person's words too, and its id is the card's, not a comment's.
+  const [card] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+    inArray(issueThreadInteractions.id, ids), ne(issueThreadInteractions.resolvedByUserId, person))).limit(1);
+  return card !== undefined;
 }
 
 export type ChatRetryPerson = "no_chat" | "same" | "another" | "unproven";

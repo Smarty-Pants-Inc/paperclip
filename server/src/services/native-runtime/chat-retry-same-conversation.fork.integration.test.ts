@@ -2,9 +2,10 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { authUsers, companyMemberships, heartbeatRuns } from "@paperclipai/db";
+import { authUsers, companyMemberships, heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
+import { acceptSteeredIdentity, reserveSteeredIdentity } from "../run-identity.js";
 
 describeEmbeddedPostgres("Retry in a task with an outside chat", () => {
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -76,6 +77,40 @@ describeEmbeddedPostgres("Retry in a task with an outside chat", () => {
     const others = [{ words: "Check June.", by: t.owner }, { words: "Check July.", by: member }, { words: "Check August.", by: t.owner }];
     await failsAfterItsTurn(() => server.sayAll([{ words: "Check May.", by: t.owner }, ...others.slice(0, when === "last" ? 2 : 3)]), 2);
     expect(await press("the owner")).toMatchObject(succeeded);
+    await expectNewConversation();
+    expect(await reason()).toBe("another person works on this task now");
+  }, 300_000);
+
+  /** This person's answer to a card of the task. */
+  async function answered(by: Person) {
+    const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, kind: "ask_user_questions",
+      status: "answered", resolvedByUserId: account(by), resolvedAt: new Date(), payload: { version: 1, questions: [{ id: "q", prompt: "Which ledger?",
+        selectionMode: "single", options: [{ id: "a", label: "Payroll" }] }] }, result: { version: 1, answers: [{ questionId: "q", optionIds: ["a"] }] } }).returning();
+    return card!.id;
+  }
+  const failedRuns = () => t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.agentId, t.agentId),
+    eq(heartbeatRuns.status, "failed"))).orderBy(asc(heartbeatRuns.createdAt));
+  boxIt.each([
+    { by: "a member", into: "the person's own run while it worked" }, { by: "a member", into: "the server's own run at its start" },
+    { by: "the owner", into: "the person's own run while it worked" }, { by: "the owner", into: "the server's own run at its start" },
+  ] as const)("asks whose answer to a card the failed run took in: $by answered, into $into", async ({ by, into }) => {
+    const { say, press } = await started("the owner");
+    await failsAfterItsTurn(() => say("Check May."));
+    const [first, last] = await failedRuns(), card = await answered(by);
+    if (into === "the server's own run at its start") {
+      await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...last!.contextSnapshot, interactionId: card } }).where(eq(heartbeatRuns.id, last!.id));
+    } else {
+      // The stand-in model's turn is over at once. The product's own two steps of taking the answer in are done with the run open once more.
+      await t.db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, first!.id));
+      const identity = await reserveSteeredIdentity(t.db, { companyId: t.companyId, issueId: t.issueId, runId: first!.id, messageId: card, source: "interaction" });
+      await t.db.transaction(tx => acceptSteeredIdentity(tx, identity!));
+      await t.db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, first!.id));
+    }
+    expect(await press("the owner")).toMatchObject(succeeded);
+    if (by === "the owner") {
+      expect((await t.turns()).map(({ before }) => before)).toEqual([0, 1, 2, 3, 4]);
+      return;
+    }
     await expectNewConversation();
     expect(await reason()).toBe("another person works on this task now");
   }, 300_000);
