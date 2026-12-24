@@ -264,6 +264,7 @@ type ActiveRecoveryActionFact = {
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
   systemHeld: boolean;
   fileHold: boolean;
+  ownQuestionHold: boolean;
   makerHeld: boolean;
   providerRunId: string | null;
 };
@@ -321,12 +322,12 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
   const recoveryRows: RecoveryLaneRow[] = [];
   const activeRecoveryActionFacts: ActiveRecoveryActionFact[] = [];
   for (const row of allRows) {
-    // Resolved file saves cover blockers only; they are not open actions.
+    // Resolved file saves and own-question holds cover blockers only; they are not open actions.
     if (row.status !== "resolved") allActiveRecoveryIssueIds.add(row.sourceIssueId);
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
-      systemHeld: row.systemHeld, fileHold: row.fileHold, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
+      systemHeld: row.systemHeld, fileHold: row.fileHold, ownQuestionHold: row.ownQuestionHold, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
     });
     // Fork: a resolved save can name the board while a check is pending. It is not an open board action.
     if (row.status !== "resolved" && HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);

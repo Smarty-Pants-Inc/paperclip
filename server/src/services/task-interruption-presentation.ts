@@ -58,6 +58,7 @@ import type {
   ObservedPhaseAttributes,
   ObservedSubphaseRunner,
 } from "./issue-list-timing.js";
+import { ownQuestionOnlyRuns } from "./own-question-only.fork.js";
 import {
   loadActiveInterruptionContextAndGates,
   loadAdmissionWaits,
@@ -1481,7 +1482,19 @@ export async function taskInterruptionPresentations(
       )
     : Promise.resolve(null);
 
-  const [, redactionOutcome] = await Promise.all([restoreHoldsPromise, redactionPromise]);
+  // Fork: no Retry beside the agent's own open question while that question is all the cut-off run waits for. Taken off
+  // the final presentation, so every read above still sees the Retry it offered.
+  const questionHoldIssueIds = new Set(recoveryRows.flatMap(row => row.ownQuestionHold ? [row.sourceIssueId] : []));
+  const ownQuestionPromise = ownQuestionOnlyRuns(db, companyId, [...questionHoldIssueIds].filter(issueId => {
+    const presentation = result.get(issueId);
+    return presentation?.userAction === "question" && presentation.canRetry;
+  }));
+
+  const [ownQuestionRuns, redactionOutcome] = await Promise.all([ownQuestionPromise, redactionPromise, restoreHoldsPromise]);
+  for (const [issueId, runId] of ownQuestionRuns) {
+    const presentation = result.get(issueId);
+    if (presentation?.userAction === "question" && presentation.observedRunId === runId) presentation.canRetry = false;
+  }
 
   applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
   await emitTaskInterruptionFailures({
