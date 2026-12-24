@@ -7,6 +7,7 @@ import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { leaveChatListToRead } from "../lib/pending-chat-reads";
 import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
+import { reconcileEarlyAgentChat } from "../lib/early-agent-chat-bootstrap";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
@@ -3725,6 +3726,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         const openAt = Date.now();
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
+          void reconcileEarlyAgentChat(queryClient, liveCompanyId, () => !closed && socket === nextSocket);
         }
         const reconcile = initialHealthyOpen
           ? (query: Query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query, {
