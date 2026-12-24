@@ -44,7 +44,7 @@ export const boxSupported = process.platform === "linux" && existsSync(defaultCa
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
-async function sealPack(root: string, shared: string, modelArgs: readonly string[] | null) {
+async function sealPack(root: string, shared: string) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -68,15 +68,12 @@ mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
-  ...${JSON.stringify(modelArgs)} ?? ["--terminal-result-file", shared + "/result.json"], "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+  "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
 let thread = lines()[0]?.id;
-// As Pi's driver does it: the turn that a person's Stop ends is a completed one, not an interrupted one.
-let personStopped = false;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
-  if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
 });
@@ -96,7 +93,6 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
-  if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
@@ -203,9 +199,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>,
-  /** Options for the stand-in model server, in place of the result it reports: the turn then ends as the server ends it. */
-  { modelArgs = null }: { modelArgs?: readonly string[] | null } = {}) {
+export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -215,7 +209,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
   const tls = { key: await readFile(join(root, "k")), cert: await readFile(join(root, "c")) };
   await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
-  const pack = await sealPack(join(root, "pack"), shared, modelArgs);
+  const pack = await sealPack(join(root, "pack"), shared);
 
   const boxes = new Map<string, Box>();
   let loseNextSave = false;
@@ -326,7 +320,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serve: () => ask("serve"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -335,7 +329,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, companyId, issueId, owner, startController,
+  return { db, companyId, issueId, startController,
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */

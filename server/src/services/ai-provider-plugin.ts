@@ -24,7 +24,6 @@ import {
   type AiProviderRuntimeRequest,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
-import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
@@ -448,7 +447,7 @@ export function aiProviderPluginService(
         await ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
-          { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
+          { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
           "Failed to auto-enable managed AI provider connection for company",
         );
       }
@@ -474,7 +473,7 @@ export function aiProviderPluginService(
         await ensureManagedConnection(company.id, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
-          { companyId: company.id, pluginKey, ...boundedErrorFields(error) },
+          { companyId: company.id, pluginKey, err: error instanceof Error ? error.message : String(error) },
           "Failed to auto-enable managed AI provider connection for company",
         );
       }
@@ -588,7 +587,7 @@ export function aiProviderPluginService(
           if (ensured) candidatesByPluginKey.set(plugin.pluginKey, [ensured]);
         } catch (error) {
           logger.warn(
-            { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
+            { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
             "Failed to resolve managed AI provider connection",
           );
         }
@@ -642,7 +641,7 @@ export function aiProviderPluginService(
                 if (candidates.length > 0) candidatesByPluginKey.set(pluginKey, candidates);
               }
             } catch (error) {
-              logger.warn({ companyId, ...boundedErrorFields(error) }, "Failed to resolve managed AI provider connection");
+              logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
             }
           })()
         : Promise.resolve(),
@@ -694,7 +693,7 @@ export function aiProviderPluginService(
         return accessible ? { ...entry.summary, managedConnection: accessible } : entry.summary;
       });
     } catch (error) {
-      logger.warn({ companyId, ...boundedErrorFields(error) }, "Failed to resolve managed AI provider connection");
+      logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
       return prepared.map((entry) => entry.summary);
     }
   }

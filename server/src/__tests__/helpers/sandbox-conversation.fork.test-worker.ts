@@ -16,8 +16,6 @@ export type Controller = {
   retry(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
-  /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
-  serve(): Promise<string>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
 type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
@@ -58,11 +56,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
-  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
+  const heartbeat = heartbeatService(db, { pluginWorkerManager: { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
     call: (_plugin: string, method: string, params: unknown) => provider(method, params).catch((error: Error) => {
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
-    }) } as unknown as PluginWorkerManager;
-  const heartbeat = heartbeatService(db, { pluginWorkerManager });
+    }) } as unknown as PluginWorkerManager });
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
@@ -93,22 +90,6 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       return settled();
     },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
-    async serve() {
-      const [{ default: express }, { agentRoutes }, { issueRoutes }, { errorHandler }, { getStorageService }] = await Promise.all([
-        import("express"), import("../../routes/agents.js"), import("../../routes/issues.js"), import("../../middleware/error-handler.js"),
-        import("../../storage/index.js")]);
-      const app = express();
-      app.use(express.json());
-      app.use((req, _res, next) => {
-        req.actor = { type: "board", userId: owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never;
-        next();
-      });
-      app.use("/api", agentRoutes(db, { pluginWorkerManager }), issueRoutes(db, getStorageService(), { pluginWorkerManager }));
-      app.use(errorHandler);
-      const server = createServer(app);
-      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-      return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    },
   };
 }
 

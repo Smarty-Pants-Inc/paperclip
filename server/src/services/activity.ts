@@ -540,7 +540,6 @@ export function activityService(db: Db) {
       const {
         _resultBundle,
         _ctxBundle,
-        _automaticSuccessorRunId: _asr,
         _driverKind: _dk,
         _executionControlDeadlineAt: _ecda,
         _lastOutputAt: _loa,

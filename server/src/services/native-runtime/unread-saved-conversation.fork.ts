@@ -4,7 +4,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
-import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, DrizzleQueryError, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -33,14 +33,16 @@ export const LOST_SAVE = { secondLookMs: 60_000, atOnce: 3, withinMs: 10 * 60_00
 export class SavedConversationUnreadError extends Error { override name = "SavedConversationUnreadError"; }
 export const isUnreadSave = (error: unknown): error is SavedConversationUnreadError => error instanceof SavedConversationUnreadError;
 
-/** `away`: no answer, or too slow. `refused`: any other refusal. `gone`: no such file or version, or other bytes than were saved.
- * Null: the failure is not about the save, for example a stop, the database or this server's own disk. */
-function unread(error: unknown): "away" | "refused" | "gone" | null {
-  const text = error instanceof Error ? error.message : "";
-  if (isStorageUnavailableError(error) || /^native_harness_storage_(?:download_stalled|restore_deadline_exceeded)$/.test(text)) return "away";
-  if (error instanceof HttpError || /^native_harness_(?:storage|archive)_|unable to authenticate data/.test(text)) return "gone";
-  return recordedStorageFailureDiagnostics(error) ? "refused" : null;
+/** `away`: the storage gave no answer, or too slowly. `refused`: it answered, and refuses for now. Neither says anything against the save.
+ * `gone`: everything else. There is no such file, or not the one that was saved, or nobody can open it, whatever the reason: every start
+ * after this one would end the same way. So a reason that nobody has thought of yet ends in a new conversation, and not in a task that never answers. */
+export function unreadSave(error: unknown): "away" | "refused" | "gone" {
+  if (isStorageUnavailableError(error) || error instanceof Error && /^native_harness_storage_(?:download_stalled|restore_deadline_exceeded)$/.test(error.message)) return "away";
+  return !(error instanceof HttpError) && recordedStorageFailureDiagnostics(error) ? "refused" : "gone";
 }
+
+/** Somebody else looked at the save, and couldn't read it. That says nothing yet: the start that needs it reads it itself, waits, and judges (unreadSaveError). */
+export const saveIsReadByStart = (error: unknown): boolean => !(error instanceof DrizzleQueryError);
 
 const mark = sql<string | null>`${nativeRunFinalizations.failureDetail}->>'savedConversationUnread'`;
 const runOf = and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id));
@@ -53,6 +55,8 @@ async function secondLook(db: Db, run: { companyId: string; runId: string }): Pr
   const before = await db.select({ mark, at: nativeRunFinalizations.updatedAt }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, runOf)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, own.session), lt(heartbeatRuns.createdAt, own.at)))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(20);
+  // A start after one that was given up for good has nothing to wait for.
+  if (before[0]?.mark === "lost") return true;
   const since = before.findIndex(row => row.mark !== "gone"), first = before[(since < 0 ? before.length : since) - 1];
   return !!first?.at && Date.now() - first.at.getTime() >= LOST_SAVE.secondLookMs;
 }
@@ -83,8 +87,7 @@ export type UnreadStart = { leaseOwner?: string | null; restartRecovery?: { kind
  * the conversation (preTurnFailure), so the next one opens that same one. A run that already had a turn is left to its own recovery. */
 export async function unreadSaveError(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }, start: UnreadStart,
   error: unknown): Promise<unknown> {
-  const kind = unread(error), owner = start.restartRecovery?.leaseOwner ?? start.leaseOwner;
-  if (!kind) return error;
+  const kind = unreadSave(error), owner = start.restartRecovery?.leaseOwner ?? start.leaseOwner;
   const own = and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.runId), eq(nativeRunFinalizations.phase, "observed"),
     isNull(nativeRunFinalizations.resultId), start.restartRecovery?.kind === "bootstrap_incomplete" ? undefined : eq(nativeRunFinalizations.attempt, 0),
     or(isNull(nativeRunFinalizations.leaseOwner), owner ? eq(nativeRunFinalizations.leaseOwner, owner) : undefined));

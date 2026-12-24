@@ -609,7 +609,7 @@ export function projectExecution(
     nextAction: text(detail.nextAction) ?? run.nextAction,
     permittedActions: ["inspect_run"],
     predecessorRunId: run.retryOfRunId,
-    successorRunId: successorRunId ?? run.automaticSuccessorRunId ?? null,
+    successorRunId,
   };
   const set = (phase: ExecutionProjection["phase"], label: string) =>
     Object.assign(projection, { phase, label });

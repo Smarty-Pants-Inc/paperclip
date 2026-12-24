@@ -58,11 +58,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
-    // The label rules say which pull requests this bot reviews at all. One
-    // outside them gets no check, which GitHub would show as not passing,
-    // whichever reason refused it: an earlier rule can give the reason.
-    if (!admitted && (policy.requiredLabels.some(label => !event.labels.includes(label)) ||
-      policy.excludedLabels.some(label => event.labels.includes(label)))) return;
     // GitHub does not merge a draft, and marking it ready sends a new event
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;

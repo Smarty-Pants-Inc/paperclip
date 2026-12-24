@@ -7,16 +7,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { deflateRawSync } from "node:zlib";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, aroundEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, authUsers, closeRegisteredClients, companies, companyMemberships, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { createMaintenanceS3Boundary } from "../__tests__/helpers/maintenance/s3-boundary.js";
-import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server-harness.js";
-import { createS3StorageProvider } from "../storage/s3-provider.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
 import { readCustomerSuccessResource } from "./customer-success-inspection.js";
@@ -24,11 +22,10 @@ import { createRemoteWorkspaceFiles } from "./remote-workspace-files.js";
 import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 import { restoreRemoteWorkspaceArchive, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
-import { beginWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive,
-  retireWorkspaceSnapshot, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
+import { beginWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, retireWorkspaceSnapshot,
+  uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
-import { postgresErrorCode } from "./transient-lock-contention.js";
 import { workspaceFileResourceService } from "./workspace-file-resources.js";
 
 const exec = promisify(execFile);
@@ -89,24 +86,9 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   let ids: { company: string; agent: string; issue: string; environment: string };
   /** Whether sandboxes save in the compressed format. Nothing in the product can ask them to yet. */
   let compressing = false;
-  /** Alter an archive before the sandbox reports it, with a matching receipt. */
+  /** Alter a compressed archive before the sandbox reports it, with a matching receipt. */
   let damaging: ((archive: Buffer) => Buffer) | null = null;
-  const excludedCompanyIds: string[] = [];
-  let beforeGet: ((key: string) => Promise<void>) | undefined;
-  let s3: ReturnType<typeof createMaintenanceS3Boundary>;
-  aroundEach(async run => {
-    beforeGet = undefined;
-    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key) });
-    await withMaintenanceProvider(s3.server, async endpoint => {
-      storage = createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint, forcePathStyle: true }));
-      await run();
-      expect(s3.snapshot().errors).toEqual([]);
-    });
-  });
   beforeAll(async () => {
-    vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
-    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
-    vi.stubEnv("AWS_SESSION_TOKEN", undefined);
     directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "compressed-save-")));
     database = await startEmbeddedPostgresTestDatabase("compressed-save-");
     db = createDb(database.connectionString);
@@ -121,8 +103,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
   beforeEach(async () => {
-    if (ids) excludedCompanyIds.push(ids.company); // Other tests used separate buckets.
     ids = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), environment: randomUUID() };
+    storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(directory, ids.company))), provider: "s3" };
     compressing = false; damaging = null;
     await db.insert(companies).values({ id: ids.company, name: "TEST compressed saves", issuePrefix: `C${ids.company.slice(0, 7)}` });
     await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "TEST worker", adapterType: "paperclip_runner" });
@@ -150,18 +132,18 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
         const { stdout, stderr } = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
           env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, maxBuffer: 4 * 1024 * 1024 });
         const [, , helper, root, staging] = input.args ?? [], captured = stdout.includes('"layout":"captured"');
-        if ((!compressing && !damaging) || !captured || !helper?.endsWith("archive.cjs")) return { ...receipt, stdout, stderr, exitCode: 0 };
+        if (!compressing || !captured || !helper?.endsWith("archive.cjs")) return { ...receipt, stdout, stderr, exitCode: 0 };
         const archivePath = path.join(staging!, "captured", "workspace.pcws");
         await fs.rm(archivePath);
-        const capture = await workspaceArchive({ kind: "capture", cwd: root!, archivePath, compressFiles: compressing });
+        const compressed = await workspaceArchive({ kind: "capture", cwd: root!, archivePath, compressFiles: true });
         if (damaging) {
           const bytes = damaging(await fs.readFile(archivePath));
           await fs.writeFile(archivePath, bytes);
-          Object.assign(capture, { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+          Object.assign(compressed, { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
             manifestDigest: createHash("sha256").update(bytes.subarray(10, 10 + bytes.readUInt32BE(6))).digest("hex") });
         }
-        await fs.writeFile(path.join(staging!, "captured", "receipt.json"), JSON.stringify(capture));
-        return { ...receipt, stdout: JSON.stringify({ ...JSON.parse(stdout), ...capture }), stderr, exitCode: 0 };
+        await fs.writeFile(path.join(staging!, "captured", "receipt.json"), JSON.stringify(compressed));
+        return { ...receipt, stdout: JSON.stringify({ ...JSON.parse(stdout), ...compressed }), stderr, exitCode: 0 };
       } catch (error) {
         const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
         return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? "" };
@@ -183,14 +165,13 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId, source: { kind: "empty" } });
     return { runId, remoteCwd, workspaceId: workspace.id, prepare: async () => {
       const prepared = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease, target });
-      const save = async (options: { assertOwned?: () => Promise<void>; boundary?: string } = {}) => {
-        const saved = await saveRemoteWorkspace({ db, storage, workspace: prepared.workspace, runId, lease: prepared.lease,
+      const save = async (options: { assertOwned?: () => Promise<void>; store?: StorageService; boundary?: string } = {}) => {
+        const saved = await saveRemoteWorkspace({ db, storage: options.store ?? storage, workspace: prepared.workspace, runId, lease: prepared.lease,
           target, assertOwned: options.assertOwned ?? (async () => undefined), ...(options.boundary ? { boundary: options.boundary } : {}) });
         if (options.boundary) return snapshot(saved.snapshotId);
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
         // The sandbox is gone: from here on every reader has only the save.
         await setAuthority(workspace.id, { location: null });
-        await exec("chmod", ["-R", "u+w", remoteCwd]);
         await fs.rm(remoteCwd, { recursive: true, force: true });
         return snapshot(saved.snapshotId);
       };
@@ -252,11 +233,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   }
 
   /** One pass of the cleanup of replaced saves, which an operator has to switch on. */
-  const cleanUp = (at = new Date()) => remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", excludedCompanyIds, now: () => at }).tick();
+  const cleanUp = (at = new Date()) => remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", now: () => at }).tick();
 
   const load = async (workspaceId: string, snapshotId: string) => {
     const archivePath = path.join(directory, `${randomUUID()}.pcws`);
-    await loadWorkspaceSnapshotArchive({ storage, targetPath: archivePath, bypassCache: true,
+    await loadWorkspaceSnapshotArchive({ storage, targetPath: archivePath,
       reference: (await getWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId }))! });
     return archivePath;
   };
@@ -342,26 +323,6 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await cleanUp(due.deleteAfter!);
   };
   const isStored = async (saved: { objectKey: string | null }) => (await storage.headObject(ids.company, saved.objectKey!)).exists;
-  const state = async (saved: Awaited<ReturnType<typeof snapshot>>) => [(await snapshot(saved.id)).status, await isStored(saved)];
-  const canReplace = async (id: string) => {
-    try {
-      const rows = await db.transaction(tx => tx.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots)
-        .where(eq(executionWorkspaceSnapshots.id, id)).for("update", { noWait: true }));
-      expect(rows).toHaveLength(1);
-      return true;
-    } catch (error) {
-      if (postgresErrorCode(error) !== "55P03") throw error;
-      return false;
-    }
-  };
-  // Read the actual object even if a previous preparation populated the archive cache.
-  const expectFirstNote = async (workspaceId: string, id: string) => {
-    const older = await snapshot(id);
-    expect(await isStored(older)).toBe(true);
-    const targetDir = path.join(directory, randomUUID());
-    await restoreRemoteWorkspaceArchive({ archivePath: await load(workspaceId, id), targetDir, expectedManifestDigest: older.manifestDigest! });
-    expect(await fs.readFile(path.join(targetDir, "notes.txt"), "utf8")).toBe("first\n".repeat(2000));
-  };
   const expectKept = async (id: string) => {
     const kept = await snapshot(id);
     expect(kept).toMatchObject({ status: "committed", deleteAfter: null });
@@ -369,241 +330,67 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(await isStored(kept)).toBe(true);
   };
 
-  /** The cleanup runs with a temporary folder of its own, and must leave nothing in it. */
-  const cleanUpInOwnFolder = async (work: () => Promise<unknown>) => {
-    const temporary = await fs.mkdtemp(path.join(directory, "cleanup-"));
-    vi.stubEnv("TMPDIR", temporary);
-    try { await work(); expect(await fs.readdir(temporary)).toEqual([]); } finally { vi.stubEnv("TMPDIR", undefined); }
-  };
-
-  it("deletes a replaced save once the compressed save that replaced it restores, and a compressed save like any other", async () => {
+  it("neither deletes a compressed save nor counts it as a replacement for an older save", async () => {
     const { workspaceId, saved: ordinary } = await saveNext(null, "first\n", false);
-    // A read-only folder, as Go's module cache has them, is restored with its mode and must still be removable.
-    const run = await nextRun(workspaceId), { root, save } = await run.prepare();
-    await fs.mkdir(path.join(root, "cache/module"), { recursive: true });
-    await fs.writeFile(path.join(root, "cache/module/code.txt"), "read only\n".repeat(100), { mode: 0o444 });
-    await fs.chmod(path.join(root, "cache/module"), 0o555);
-    await fs.writeFile(path.join(root, "notes.txt"), "second\n".repeat(2000));
-    compressing = true;
-    const compressed = await save();
+    const { saved: compressed } = await saveNext(workspaceId, "second\n", true);
     expect(ordinary.format).toBe(PLAIN);
     expect(compressed).toMatchObject({ format: COMPRESSED, parentSnapshotId: ordinary.id });
-    // Whether the workspace's next save could replace the compressed one at each moment that the cleanup reads it: yes
-    // while it is restored, no while its bytes are checked again. Two saves are due, this one and the workspace's first,
-    // empty one. Each is checked when it is claimed and when it is deleted, and one restore serves both.
-    const replaceable: boolean[] = [];
-    beforeGet = async key => { if (key === compressed.objectKey) replaceable.push(await canReplace(compressed.id)); };
-    await cleanUpInOwnFolder(() => cleanUpWhenDue(ordinary.id));
-    beforeGet = undefined;
-    expect(replaceable).toEqual([true, false, false, false, false]);
-    expect([await state(ordinary), await state(compressed)]).toEqual([["deleted", false], ["committed", true]]);
+
+    // Publication scheduled the older save. Even a readable compressed replacement cannot release it.
+    await cleanUpWhenDue(ordinary.id);
+    await expectKept(ordinary.id);
     expect((await download("notes.txt")).toString()).toBe("second\n".repeat(2000));
 
-    // Replaced by another compressed save, and that one by an ordinary save.
-    let replaced = compressed;
-    for (const [note, format] of [["third\n", COMPRESSED], ["fourth\n", PLAIN]] as const) {
-      const { saved: latest } = await saveNext(workspaceId, note, format === COMPRESSED);
-      expect(latest).toMatchObject({ format, parentSnapshotId: replaced.id });
-      await cleanUpInOwnFolder(() => cleanUpWhenDue(replaced.id));
-      expect([await state(replaced), await state(latest)]).toEqual([["deleted", false], ["committed", true]]);
-      replaced = latest;
-    }
-    expect((await download("notes.txt")).toString()).toBe("fourth\n".repeat(2000));
-  }, 120_000);
+    // A later ordinary save counts across the compressed link. Only the first save goes.
+    const { saved: latest } = await saveNext(workspaceId, "third\n", false);
+    expect(latest).toMatchObject({ format: PLAIN, parentSnapshotId: compressed.id });
+    await cleanUp();
+    await cleanUpWhenDue(ordinary.id);
+    expect([(await snapshot(ordinary.id)).status, await isStored(ordinary)]).toEqual(["deleted", false]);
+    await expectKept(compressed.id);
+    expect((await snapshot(latest.id)).status).toBe("committed");
+    expect((await download("notes.txt")).toString()).toBe("third\n".repeat(2000));
 
-  it("keeps the last readable save when the captured path fits but cold extraction has too long a prefix", async () => {
-    const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
-    const { root, save } = await (await nextRun(workspaceId)).prepare();
-    // Leave room for the captured name but not .restoring-XXXXXX/.workspace-restore-XXXXXX.
-    // No individual component is too long. A restore with a short staging path succeeds.
-    const length = (process.platform === "darwin" ? 1024 : 4096) - 16;
-    let parent = root;
-    while (length - Buffer.byteLength(parent) > 240) parent = path.join(parent, "d".repeat(199));
-    await fs.mkdir(parent, { recursive: true });
-    await fs.writeFile(path.join(parent, "x".repeat(length - Buffer.byteLength(parent) - 1)), "deep\n".repeat(2000));
-    compressing = true;
-    const replacement = await save();
-    expect(replacement).toMatchObject({ format: COMPRESSED, parentSnapshotId: older.id });
-    await restoreRemoteWorkspaceArchive({ archivePath: await load(workspaceId, replacement.id),
-      targetDir: path.join(directory, "short"), expectedManifestDigest: replacement.manifestDigest! });
-    const cold = await nextRun(workspaceId);
-    await expect(cold.prepare()).rejects.toThrow(/stage=extract .*code=ENAMETOOLONG/);
-    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, cold.runId));
-    await cleanUpInOwnFolder(() => cleanUpWhenDue(older.id));
-    await expectKept(older.id);
-    await expectFirstNote(workspaceId, older.id);
-  }, 120_000);
-
-  it("deletes a compressed save that its owner retires, without a replacement that restores", async () => {
-    const { workspaceId, saved: retired } = await saveNext(null, "first\n", true);
-    const { saved: latest } = await saveNext(workspaceId, "second\n", false);
-    expect(retired.format).toBe(COMPRESSED);
-    await storage.deleteObject(ids.company, latest.objectKey!);
-    await cleanUpWhenDue(retired.id);
-    await expectKept(retired.id);
-
+    // Retirement waives the need for a successor, not the check on the save being deleted.
     const actorId = randomUUID();
-    await db.insert(authUsers).values({ id: actorId, name: "Owner", email: `${actorId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(authUsers).values({ id: actorId, name: "Owner", email: "owner@example.invalid", createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ principalType: "user", principalId: actorId, companyId: ids.company, membershipRole: "owner" });
-    await retireWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId: retired.id, actorId });
+    await retireWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId: compressed.id, actorId });
     await cleanUp();
-    expect(await state(retired)).toEqual(["superseded", true]);
-    await cleanUpWhenDue(retired.id);
-    expect(await state(retired)).toEqual(["deleted", false]);
+    await expectKept(compressed.id);
   }, 120_000);
 
-  // Pause the restore's HTTP response until the next save has actually committed. Its own
-  // preparation and upload also read the store, so observe only the cleanup's requests.
-  it.each([
-    ["uses the newest save when a publication overtakes the restore", 1, "due"],
-    ["defers the deletion when two publications overtake successive restores", 2, "due"],
-    ["gives a committed save its seven days after two publications overtook successive restores", 2, "committed"],
-    ["keeps the later deadline of a superseded save after two publications overtook successive restores", 2, "held"],
-  ] as const)("%s", async (_, publications, standing) => {
+  it.each(["a damaged file", "a trailing newline in the manifest"])("keeps the last readable save when a compressed replacement has %s", async fault => {
     const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
-    await cleanUpWhenDue(older.parentSnapshotId!);
-    const chain = [(await saveNext(workspaceId, "second\n", true)).saved];
-    // Clear the current save's upload deadline before the race. Otherwise the page can
-    // include that row too, and revisit it after publication has superseded it.
-    await cleanUp();
-    const due = (await snapshot(older.id)).deleteAfter!;
-    // An earlier pass leaves a save that is not due in one of two ways. Without a scratch folder no replacement restores,
-    // and the older save returns to committed. If a run still needs the save, the pass notes its deadline and holds it.
-    if (standing === "committed") {
-      vi.stubEnv("TMPDIR", path.join(directory, "missing"));
-      try { await cleanUp(due); } finally { vi.stubEnv("TMPDIR", undefined); }
-      await expectKept(older.id);
-    }
-    if (standing === "held") {
-      const setRun = (status: string) => db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, older.sourceRunId!));
-      await setRun("scheduled_retry");
-      await cleanUp(due);
-      await setRun("succeeded");
-    }
-    const before = await snapshot(older.id);
-    expect(before).toMatchObject(standing === "due" ? { status: "superseded", deleteAfter: due }
-      : standing === "committed" ? { status: "committed", deleteAfter: null }
-        : { status: "superseded", deleteAfter: null, metadata: { retentionDueAt: due.toISOString() } });
-    const reads: Array<[number, boolean]> = [];
-    const observe = async (key: string) => {
-      const index = chain.findIndex(save => save.objectKey === key);
-      if (index < 0) return;
-      const replaceable = await canReplace(chain[index]!.id);
-      reads.push([index, replaceable]);
-      if (chain.length > publications) return;
-      expect(replaceable).toBe(true);
-      beforeGet = undefined;
-      const { saved } = await saveNext(workspaceId, `new ${chain.length}\n`, true);
-      expect(saved).toMatchObject({ format: COMPRESSED, status: "committed", parentSnapshotId: chain.at(-1)!.id });
-      chain.push(saved);
-      beforeGet = observe;
-    };
-    beforeGet = observe;
-    let now = standing === "due" ? due : new Date();
-    const service = remoteWorkspaceSnapshotRetentionService(db, { mode: "on", storage, excludedCompanyIds, now: () => now });
-    const result = await service.tick();
-    beforeGet = undefined;
-    expect(chain).toHaveLength(publications + 1);
-    if (publications === 1) {
-      expect(result).toMatchObject({ checked: 1, deleted: 1, failed: 0 });
-      expect(await state(older)).toEqual(["deleted", false]);
-    } else {
-      expect(result).toMatchObject({ checked: 1, deleted: 0, failed: 1, truncated: false });
-      // Only a save that was due gets the retry time. Any other keeps what it had.
-      expect(await snapshot(older.id)).toEqual({ ...before, lastError: "snapshot_cleanup_failed",
-        deleteAfter: standing === "due" ? new Date(due.getTime() + 15 * 60_000) : null });
-      await expectFirstNote(workspaceId, older.id);
-    }
-    expect(reads).toEqual(publications === 1
-      ? [[0, true], [1, true], [1, false], [1, false]]
-      : [[0, true], [1, true]]);
-    for (const save of chain.slice(0, -1)) expect(await state(save)).toEqual(["superseded", true]);
-    expect(await state(chain.at(-1)!)).toEqual(["committed", true]);
-    expect((await download("notes.txt")).toString()).toBe(`new ${publications}\n`.repeat(2000));
-    if (standing === "due") return;
-
-    // The failure asks for no pass of its own. The next one finds a replacement that restores, but the save is not due yet.
-    now = new Date(now.getTime() + 15 * 60_000);
-    expect(await service.nextDeadlineAt()).toBeGreaterThan(now.getTime());
-    await service.tick();
-    expect(await snapshot(older.id)).toMatchObject({ status: "superseded", lastError: null,
-      deleteAfter: standing === "held" ? due : new Date(now.getTime() + 7 * 86400_000) });
-    await expectFirstNote(workspaceId, older.id);
-    await cleanUpWhenDue(older.id);
-    expect(await state(older)).toEqual(["deleted", false]);
-  }, 120_000);
-
-  it.each(["superseded", "delete_requested"])("keeps the %s save if the replacement disappears on the locked read after restore", async status => {
-    const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
-    await cleanUpWhenDue(older.parentSnapshotId!);
-    const { saved: replacement } = await saveNext(workspaceId, "second\n", true);
-    const replaceable: boolean[] = [];
-    beforeGet = async key => {
-      if (key !== replacement.objectKey) return;
-      replaceable.push(await canReplace(replacement.id));
-      if (!replaceable.at(-1) && (await snapshot(older.id)).status === status) await storage.deleteObject(ids.company, key);
-    };
-    await cleanUpInOwnFolder(() => cleanUpWhenDue(older.id));
-    expect(replaceable).toEqual(status === "superseded" ? [true, false] : [true, false, false]);
-    expect(await isStored(replacement)).toBe(false);
-    await expectKept(older.id);
-    await expectFirstNote(workspaceId, older.id);
-  }, 120_000);
-
-  // Each list and each file is one that the restore refuses. Some pass every check that does not restore.
-  it.each([
-    ["a damaged file", COMPRESSED, /remote_workspace_archive_file_(hash_mismatch|size_exceeded)/],
-    ["a line break behind the list", COMPRESSED, /remote_workspace_archive_manifest_mismatch/],
-    ["one file too large for the free space", COMPRESSED, /remote_workspace_archive_no_room_to_expand/],
-    ["a name that is too long for the disk", COMPRESSED, /ENAMETOOLONG/],
-    ["a line break behind the list", PLAIN, /remote_workspace_archive_manifest_mismatch/],
-  ] as const)("keeps the last readable save when its replacement has %s (%s)", async (fault, format, refusal) => {
-    const { workspaceId, saved: older } = await saveNext(null, "first\n", format === PLAIN);
-    await cleanUpWhenDue(older.parentSnapshotId!);
-    expect(older.format).toBe(format === PLAIN ? COMPRESSED : PLAIN);
     damaging = archive => {
       if (fault === "a damaged file") return openCompressed(archive).withBody("notes.txt", body => { body[body.length >> 1]! ^= 0xff; return body; });
-      const end = 10 + archive.readUInt32BE(6), head = Buffer.from(archive.subarray(0, 10)), behind = Buffer.from(archive.subarray(end));
-      const list = JSON.parse(archive.subarray(10, end).toString()) as { entries: Array<{ path: string; size: number }> };
-      const notes = list.entries.find(entry => entry.path === "notes.txt")!;
-      if (fault === "a name that is too long for the disk") notes.path = "n".repeat(300);
-      if (fault === "one file too large for the free space") {
-        behind.writeBigUInt64BE(behind.readBigUInt64BE() - BigInt(notes.size) + 2n ** 52n);
-        notes.size = 2 ** 52;
-      }
-      // The restore hashes the list as it writes it itself, so a line break behind it gives another digest.
-      const written = Buffer.from(JSON.stringify(list) + (fault === "a line break behind the list" ? "\n" : ""));
-      head.writeUInt32BE(written.length, 6);
-      return Buffer.concat([head, written, behind]);
+      // The stored list still parses, but a restore hashes the reserialized list without the newline.
+      const length = archive.readUInt32BE(6), end = 10 + length;
+      archive.writeUInt32BE(length + 1, 6);
+      return Buffer.concat([archive.subarray(0, end), Buffer.from("\n"), archive.subarray(end)]);
     };
-    const { saved: replacement } = await saveNext(workspaceId, "second\n", format === COMPRESSED);
-    expect(replacement).toMatchObject({ status: "committed", format, parentSnapshotId: older.id });
+    const { saved: replacement } = await saveNext(workspaceId, "second\n", true);
+    expect(replacement).toMatchObject({ status: "committed", format: COMPRESSED, parentSnapshotId: older.id });
     await expect(restoreRemoteWorkspaceArchive({ archivePath: await load(workspaceId, replacement.id), targetDir: path.join(directory, randomUUID()),
-      expectedManifestDigest: replacement.manifestDigest! })).rejects.toThrow(refusal);
-    // Explicit scans, not timed wakes: a refusal is reused until a scan starts at least 15 minutes later.
-    let reads = 0, now = (await snapshot(older.id)).deleteAfter!;
-    beforeGet = async key => { if (key === replacement.objectKey) reads++; };
-    const service = remoteWorkspaceSnapshotRetentionService(db, { mode: "on", storage, excludedCompanyIds, now: () => now });
-    for (const [minutes, expected] of [[0, 1], [14, 1], [1, 2]] as const) {
-      now = new Date(now.getTime() + minutes * 60_000);
-      await cleanUpInOwnFolder(() => service.tick());
-      await expectKept(older.id);
-      expect(reads).toBe(expected);
-    }
-    await expectFirstNote(workspaceId, older.id);
+      expectedManifestDigest: replacement.manifestDigest! })).rejects.toThrow(fault === "a damaged file"
+      ? /remote_workspace_archive_file_(hash_mismatch|size_exceeded)/ : "remote_workspace_archive_manifest_mismatch");
+    await cleanUpWhenDue(older.id);
+    await expectKept(older.id);
+    const targetDir = path.join(directory, randomUUID());
+    await restoreRemoteWorkspaceArchive({ archivePath: await load(workspaceId, older.id), targetDir, expectedManifestDigest: older.manifestDigest! });
+    expect(await fs.readFile(path.join(targetDir, "notes.txt"), "utf8")).toBe("first\n".repeat(2000));
   }, 120_000);
 
   it("finishes a compressed save whose upload was stored before the server stopped", async () => {
     compressing = true;
     const first = await nextRun(), { root, save } = await first.prepare();
     await work(root);
-    let checks = 0;
-    const uploads = () => s3.snapshot().requests.filter(request => request.method === "PUT").length;
-    const initial = uploads();
-    await expect(save({ assertOwned: async () => { if (++checks === 3) throw new Error("server stopped"); } })).rejects.toThrow("server stopped");
-    expect(uploads()).toBe(initial + 1);
-    expect(await save()).toMatchObject({ status: "committed", format: COMPRESSED });
-    expect(uploads()).toBe(initial + 1);
+    let checks = 0, uploads = 0;
+    const store: StorageService = { ...storage, putFile: async file => { uploads++; return storage.putFile(file); } };
+    await expect(save({ store, assertOwned: async () => { if (++checks === 3) throw new Error("server stopped"); } })).rejects.toThrow("server stopped");
+    expect(uploads).toBe(1);
+    expect(await save({ store })).toMatchObject({ status: "committed", format: COMPRESSED });
+    expect(uploads).toBe(1);
     expect((await download("large.log")).toString()).toContain("line 89999 of a large log\n");
   }, 120_000);
 

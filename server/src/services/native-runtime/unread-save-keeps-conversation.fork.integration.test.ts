@@ -3,6 +3,7 @@
 // damaged at a second look, while the storage gives out another one, ends it.
 // Real queue, worker, PostgreSQL, executor, Runner and S3 client; the dying server is a process of its own.
 import { randomUUID } from "node:crypto";
+import { readdir, rm } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { LOST_SAVE, SAVED_CONVERSATION_LOST_HANDOFF, SAVED_CONVERSATION_LOST_REASON } from "./unread-saved-conversation.fork.js";
 
 const WORDS = "Check April too.";
@@ -83,9 +85,8 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
   }
   const save = async () => (await t.db.select().from(nativeHarnessBackups)
     .where(sql`${nativeHarnessBackups.issueId} = ${t.issueId} and ${nativeHarnessBackups.status} = 'current'`))[0];
-  async function firstTurn() {
-    const other = await t.otherServer();
-    await t.say("Check March.", {}, other.wakeup);
+  async function firstTurn(here = false) {
+    await t.say("Check March.", {}, here ? undefined : (await t.otherServer()).wakeup);
     const first = (await t.drain())[0]!;
     expect(first.status, first.error ?? "first turn").toBe("succeeded");
     await expect.poll(save, { timeout: 15_000 }).toBeTruthy();
@@ -185,14 +186,24 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     expect(await t.db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before!.id))).toHaveLength(1);
     expect(deleted.filter(url => url.includes(String(before!.reference.objectKey)))).toEqual([]);
   }
-  async function sendWith(status: Fault | null, onlyThis = false) {
-    await firstTurn();
-    await loseBox();
-    const saved = await save();
+  async function sendWith(status: Fault | null, onlyThis = false, found?: "gone" | "expired") {
+    await firstTurn(found !== undefined);
+    // The server has settled the loss before the next message, or the start itself finds that its idle sandbox is gone, or that it is said to be.
+    if (!found) await loseBox();
+    else {
+      expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ failed: 0 });
+      // A server that was replaced since has no copy of its own.
+      for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
+      let asked = 0;
+      if (found === "expired") t.provider.resume = () => asked++ ? undefined as never : "expired";
+      else for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
+    }
+    const [old] = t.boxes.keys(), saved = await save();
     only = onlyThis ? String(saved!.reference.objectKey) : null;
     fault = status;
     await t.say(WORDS);
     await t.drain();
+    if (old && status) expect(t.boxes.has(old), "it can hold the only copy").toBe(true);
     return saved;
   }
 
@@ -216,6 +227,17 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectSameConversation();
   }, 280_000);
 
+  boxIt.each((["gone", "expired"] as const).flatMap(found => ([[null, ""], ["refused", "refuses to give out"], ["no answer", "can't be reached at the moment"],
+    ["gone", "the storage itself probably has a fault"], ["wrong byte", "the storage itself probably has a fault"]] as const).map(([status, reason]) => [found, status, reason] as const)))(
+    "does the same when the start itself finds its sandbox %s, with this answer of the store: %s", async (found, status, reason) => {
+    if (status === "gone" || status === "wrong byte") await neighbour();
+    await open();
+    await sendWith(status, false, found);
+    if (status) await expectWaiting(reason);
+    fault = null;
+    await expectSameConversation();
+  }, 280_000);
+
   boxIt("goes on when the save is back at the second look", async () => {
     await open();
     await sendWith("gone", true);
@@ -235,10 +257,11 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectSameConversation();
   }, 280_000);
 
-  boxIt.each(["gone", "wrong byte"] as const)("begins a new conversation, and says so, when only this save is still so at the second look: %s", async status => {
+  boxIt.each([["gone", "lost before"], ["wrong byte", "lost before"], ["gone", "expired"]] as const)(
+    "begins a new conversation, and says so, when only this save is still so at the second look: %s, the sandbox %s", async (status, box) => {
     await neighbour();
     await open();
-    await expectNewConversation(await sendWith(status, true));
+    await expectNewConversation(await sendWith(status, true, box === "expired" ? box : undefined));
   }, 280_000);
 
   boxIt("stops for a person after a day, and goes on at the next message", async () => {

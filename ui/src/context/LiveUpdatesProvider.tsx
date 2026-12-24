@@ -2088,7 +2088,7 @@ function buildRunStatusToast(
   // Interrupt is an intentional conversation control. Its caller gives
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
-  if (status === "cancelled" && (errorCode === "provider_limit_wait" || payload.scheduledRetrySuppressed === true)) return null;
+  if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
   if (
     errorCode === "workspace_busy" ||
     errorCode === "agent_directory_busy" ||
@@ -2317,18 +2317,6 @@ function invalidateHeartbeatQueries(
   const runId = readString(payload.runId);
   if (runId) {
     queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
-    if (runStatus === "cancelled" || runStatus === "interrupted") {
-      // The list refresh above cannot supersede a hydrated terminal detail.
-      // Re-read only runs that named this successor: another may take its place.
-      queryClient.invalidateQueries({
-        queryKey: ["heartbeat-run"],
-        predicate: ({ queryKey, state }) => {
-          if (queryKey.length !== 2) return false;
-          const run = state.data as HeartbeatRun | undefined;
-          return run?.companyId === companyId && run.execution?.successorRunId === runId;
-        },
-      });
-    }
   }
 }
 
