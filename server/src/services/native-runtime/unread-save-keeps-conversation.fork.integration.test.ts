@@ -318,7 +318,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectNewConversation(await sendWith(status, true, box === "expired" ? box : undefined));
   }, 280_000);
 
-  boxIt("stops for a person after a day, and goes on at the next message", async () => {
+  boxIt.each(["it is back at the next message", "it is not back yet at the next message", "it is not back yet at the next Retry"])("stops for a person after a day, and goes on when the store is back: %s", async when => {
     await open();
     await sendWith("refused");
     // The pauses it will have made. The clock is put forward through most of them.
@@ -337,6 +337,18 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     const runs = await story("STOPPED");
     expect(await t.opens(), runs).toHaveLength(1);
     expect((await t.holds()).at(-1)?.nextAction, "what the task says").toContain("could not be read in 36 tries");
+    if (when !== "it is back at the next message") {
+      // That start finds the store as it was. It is followed by a try of its own again, and nobody has to write once more.
+      const before = (await t.runs()).length;
+      if (when.endsWith("Retry")) await board("retry", { observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID() });
+      else await t.say("Are you there?");
+      await expect.poll(async () => { await t.drain(); return (await t.runs())[before]?.errorCode; }, { timeout: 60_000 }).toBe("storage_unavailable");
+      const again = await story("NOT BACK YET");
+      expect((await t.runs()).slice(before).map(run => run.scheduledRetryReason), again).toEqual([null, "storage_unavailable_wait"]);
+      fault = null;
+      await expectSameConversation();
+      return;
+    }
     fault = null;
     await t.say("The store is back.");
     await t.drain();

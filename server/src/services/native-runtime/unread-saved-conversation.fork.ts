@@ -71,13 +71,14 @@ async function secondLook(db: Db, run: { companyId: string; runId: string }): Pr
   const [own] = await db.select({ session: heartbeatRuns.nativeSessionId, at: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
   if (!own?.session) return false;
-  const before = await db.select({ mark, at: nativeRunFinalizations.updatedAt }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, runOf)
+  // By the end of the run: a person's message or Retry writes into the row of the start before it, and must not begin the minute anew.
+  const before = await db.select({ mark, at: nativeRunFinalizations.updatedAt, ended: heartbeatRuns.finishedAt }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, runOf)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, own.session), lt(heartbeatRuns.createdAt, own.at)))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(20);
   // A start after one that was given up for good has nothing to wait for.
   if (before[0]?.mark === "lost") return true;
   const since = before.findIndex(row => row.mark !== "gone"), first = before[(since < 0 ? before.length : since) - 1];
-  return !!first?.at && Date.now() - first.at.getTime() >= LOST_SAVE.secondLookMs;
+  return !!first?.at && Date.now() - (first.ended ?? first.at).getTime() >= LOST_SAVE.secondLookMs;
 }
 
 /** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone. */
