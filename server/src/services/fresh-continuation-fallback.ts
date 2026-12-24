@@ -1216,7 +1216,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
-    ownsBlock = failureOwnsBlock(holds, issue, run);
+    // Fork: the note of this run's own block can stand on another run's hold: one that was still open on the task when this run fell.
+    ownsBlock = failureOwnsBlock(holds, issue, run) || (await tx.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`))).some(hold => holdOwnsBlockedStatus(hold, issue, run));
     if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
