@@ -5,7 +5,7 @@ import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
-import { readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
+import { readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
@@ -79,6 +79,27 @@ export function workspaceRecoverySourceEligible(includeCompleted = false) {
       or ${issueRecoveryActions.evidence}->'historicalWorkspaceSource'->>'schema' = 'paperclip.historical-workspace-source.v1'
       or ${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`,
   );
+}
+
+/** Fork: a hold whose files the file worker saves: it can start the save now, or once the next try is due. */
+export function workspaceSaveOwed() {
+  return and(workspaceRecoverySourceEligible(),
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`)!;
+}
+
+/** Fork: whether the file worker still saves this run's files under a hold with this cause. The worker's own questions decide, so nobody
+ * leaves files to a hold which the worker passes over: it must be able to adopt the hold, or to read its record and take a try from it. */
+export async function workerStillSavesRunFiles(db: Db, source: Omit<WorkspaceRecoverySourceIdentity, "actionId"> & { cause: string }) {
+  const holds = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, source.runId)))
+    .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.sourceIssueId, source.issueId),
+      eq(issueRecoveryActions.cause, source.cause), sql`${issueRecoveryActions.evidence}->>'runId' = ${source.runId}`,
+      or(workspaceSaveOwed(), awaitingWorkspaceAdoption("restore_or_export"))));
+  return holds.some(({ evidence }) => {
+    if (!("systemRecovery" in evidence)) return true;
+    const recovery = readSystemRecovery(evidence);
+    return recovery !== null && reserveSystemRecoveryAttempt(recovery, Math.max(Date.now(), recovery.nextAttemptAt ?? 0)) !== null;
+  });
 }
 
 /** The preservation owner may reopen only its exact stop-only allocation.

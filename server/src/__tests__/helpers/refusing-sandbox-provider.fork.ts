@@ -57,6 +57,9 @@ async function sealPack(root: string, shared: string, previous?: string) {
     return { path, sha256: sha(text) };
   };
   const nodeCommand = await artifact("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`);
+  // The same model behind a Codex program, which the server copies into the box on its own.
+  await artifact("codex", `#!/bin/sh\n[ "$1" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }\n`
+    + `exec '${process.execPath}' '${join(root, "dist/cli/pi-app-server-proxy.cjs")}'\n`);
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
@@ -66,20 +69,23 @@ const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = requ
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
+const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, endless = false, turn;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (frame.method === "turn/started") turn = frame.params.turn.id;
   if (existsSync(shared + "/never-end") && ["item/tool/call", "turn/completed"].includes(frame.method)) {
     appendFileSync(shared + "/ends-held", frame.method + "\\n");
     return;
   }
+  // An endless turn has begun, and never says that it ended.
+  if (endless && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -107,9 +113,16 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) {
+    endless = false;
+    process.stdout.write(JSON.stringify({ id, result: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: thread, turn: { id: turn, status: "interrupted", items: [], error: null } } }) + "\\n");
+    return;
+  }
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
+    endless = existsSync(shared + "/endless");
     log({ event: "turn", thread, text, before });
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
@@ -214,10 +227,21 @@ createServer(outer => {
     const stopped = new Promise(resolve => init.once("close", resolve));
     try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
     await stopped;
-  } };
+  }, signalRunners: (signal: "SIGSTOP" | "SIGCONT") => signalRunners(pid, signal) };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
 type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+
+/** The Runners of this box stop answering, and live (SIGSTOP), or go on (SIGCONT). */
+function signalRunners(pid: number, signal: "SIGSTOP" | "SIGCONT"): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return 0;
+  const ids = readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })());
+  for (const id of ids) process.kill(Number(id), signal);
+  return ids.length;
+}
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
 export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -244,7 +268,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -263,6 +287,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "controller"));
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", pack);
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", options.codex ? join(pack, "codex") : "");
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
   let made = 0;
@@ -378,6 +403,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
+      if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
@@ -417,7 +443,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeFile(join(agentFiles, "AGENTS.md"), "Check the ledger.\n");
   }
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 600_000,
+    adapterConfig: { ...(options.codex ? { provider: "codex", model: "test-model" } : { provider: "pi_rpc", model: "example/first" }), lifecycleMode: "warm", idleTimeoutMs: 600_000,
       ...(options.agentFiles ? { instructionsBundleMode: "managed", instructionsRootPath: agentFiles, instructionsEntryFile: "AGENTS.md" } : {}) },
     runtimeConfig: {}, permissions: {}, defaultEnvironmentId: environmentId });
   if (options.agentFiles) {
@@ -495,6 +521,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** While on, a turn begins and then goes on without an end. */
+    endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
+    /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
+    answersStop: () => writeFile(join(shared, "answers-stop"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     /** Every turn is answered and at work, and none ends, until told otherwise. */
