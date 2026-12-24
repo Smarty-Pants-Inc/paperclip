@@ -13,6 +13,17 @@ export const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
 // The reaper stores its retry attempt count under this key in the lease metadata.
 export const PENDING_CLEANUP_ATTEMPTS_METADATA_KEY = "pendingCleanupRetryAttempts";
 
+// Bound recovery attempts for a pending creation operation whose run is not
+// terminal; after the cap it needs operator reconciliation instead of retrying.
+export const SANDBOX_CREATION_RECOVERY_ATTEMPT_CAP = 5;
+export const SANDBOX_CREATION_RECOVERY_ATTEMPTS_METADATA_KEY = "sandboxCreationRecoveryAttempts";
+
+export function readSandboxCreationRecoveryAttempts(metadata: Record<string, unknown> | null | undefined): number {
+  const value = metadata?.[SANDBOX_CREATION_RECOVERY_ATTEMPTS_METADATA_KEY];
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(Math.floor(value), SANDBOX_CREATION_RECOVERY_ATTEMPT_CAP);
+}
+
 /**
  * Whether a lease's `pendingCleanupInFlight` claim is still actively fencing
  * other callers. Missing or non-numeric expiry fails closed (treated as
@@ -68,7 +79,7 @@ export function recoverableSandboxCreationCondition() {
       sql`${sandboxCreationOperations.state} = 'pending'`,
       and(
         sql`${sandboxCreationOperations.state} = 'needs_reconciliation'`,
-        sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') <> 'company_deleted'`,
+        sql`coalesce(${sandboxCreationOperations.metadata}->>'creationReconciliationReason', '') not in ('company_deleted', 'run_terminal', 'recovery_attempts_exhausted')`,
         sql`${sandboxCreationOperations.metadata}->>'runnerTaskLease' = 'true'`,
         sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'runnerTaskCreationContextId') = 'string' and ${sandboxCreationOperations.metadata}->>'runnerTaskCreationContextId' <> ''`,
         or(sql`jsonb_typeof(${sandboxCreationOperations.metadata}->'creationProviderLeaseId') = 'string' and ${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' <> ''`,
