@@ -2,6 +2,8 @@
 // unpacks some 18,000 files. The sandbox's own disk can be slow then, because the provider is still bringing it back. Slow is not
 // broken: a delete took 52 seconds and an unpacking 96, and three more were cut at their limit of 120 and lost the conversation.
 // So these commands get more time in a kept sandbox. In every other one, and on another transport, the limits are what they were.
+import { randomUUID } from "node:crypto";
+import { posix } from "node:path";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 
 /** The provider gave back the sandbox of an earlier run, with its files. */
@@ -23,3 +25,16 @@ export const KEPT_SANDBOX_FIRST_READ_LIMIT_MS = 60_000;
  * They only read, so a Stop doesn't wait for them. The move of the last Runner's state changes files, and a Stop does wait for it: it has
  * the longer limit only beside a new pack. */
 export const startCommandLimitMs = (keptSandbox: boolean): number => keptSandbox ? 60_000 : 10_000;
+
+const quoted = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
+
+/** Puts a link to a pack that lies ready in the sandbox where the last pack was. That one has thousands of files, and on a disk that is
+ * still coming back their delete took longer than this command may: the ready pack was then uploaded once more. So the last pack only
+ * gets another name here, and is deleted behind the command. */
+export function linkReadyPackCommand(ready: string, target: string): string {
+  const aside = quoted(`${target}.old-${randomUUID()}`), place = quoted(target);
+  return `umask 077; mkdir -p ${quoted(posix.dirname(target))} && `
+    + `if [ -e ${place} ] || [ -L ${place} ]; then mv -- ${place} ${aside} || exit 1; fi; ln -s ${quoted(ready)} ${place} || exit 1; `
+    + `if command -v setsid >/dev/null 2>&1; then (setsid rm -rf -- ${aside} </dev/null >/dev/null 2>&1 &); `
+    + `else (rm -rf -- ${aside} </dev/null >/dev/null 2>&1 &); fi`;
+}
