@@ -24,22 +24,24 @@ const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
  * carries their message, or one beside their saved request on the same task)
  * and for a wait on another gate than execution recovery. */
 const heldStartState = (() => {
-  const wake = agentWakeupRequests, issueId = sql`${wake.payload}->>'issueId'`;
-  const task = sql`case when ${issueId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${issueId})::uuid end`;
+  const wake = agentWakeupRequests, task = sql`saved.task`;
+  // PostgreSQL unpacks the payload at each use, which can be once for every row it compares: so use it once, first.
+  const saved = sql`select body, issue_id, case when issue_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then issue_id::uuid end as task
+    from (select ${wake.payload}::text as body, ${wake.payload}->>'issueId' as issue_id) payload`;
   const latest = (table: string, column: string, on: SQL) =>
     sql`(select max(t.${sql.identifier(column)}) from ${sql.identifier(table)} t where t.company_id = ${wake.companyId} and ${on})`;
-  const state = sql`case when ${wake.requestedByActorType} in ('agent', 'system')
+  const state = sql`(with saved as materialized (${saved}) select case when ${wake.requestedByActorType} in ('agent', 'system')
       and coalesce(${wake.idempotencyKey}, '') not like 'chat-inbound:%' and coalesce(${wake.reason}, '') <> 'task_retry'
       and coalesce(${wake.payload}->>'mutation', '') not in ('interaction', 'annotation_reaction')
       and ${wake.payload}->'queuedCommentInterrupt' is null
       and coalesce(${wake.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
       and not exists (select 1 from ${wake} other where other.company_id = ${wake.companyId}
-        and other.status = 'deferred_issue_execution' and other.payload->>'issueId' = ${issueId}
+        and other.status = 'deferred_issue_execution' and other.payload->>'issueId' = saved.issue_id
         and (other.requested_by_actor_type is distinct from 'agent' and other.requested_by_actor_type is distinct from 'system'
           or other.idempotency_key like 'chat-inbound:%'))
       and not exists (select 1 from ${issueComments} c where c.company_id = ${wake.companyId} and c.issue_id = ${task}
-        and c.author_user_id is not null and position(c.id::text in ${wake.payload}::text) > 0)
-    then concat_ws('|', md5(${wake.payload}::text),
+        and c.author_user_id is not null and position(c.id::text in saved.body) > 0)
+    then concat_ws('|', md5(saved.body),
       (select i.xmin::text from ${issues} i where i.company_id = ${wake.companyId} and i.id = ${task}),
       (select concat_ws(',', a.status, a.lifecycle_state, md5(a.runtime_config::text)) from ${agents} a where a.id = ${wake.agentId}),
       (select co.status from ${companies} co where co.id = ${wake.companyId}),
@@ -47,7 +49,7 @@ const heldStartState = (() => {
       ${latest("issue_comments", "created_at", sql`t.issue_id = ${task}`)},
       ${latest("environment_leases", "updated_at", sql`t.issue_id = ${task}`)},
       ${latest("native_run_finalizations", "updated_at", sql`t.issue_id = ${task}`)},
-      ${latest("issue_tree_holds", "updated_at", sql`true`)}) end`;
+      ${latest("issue_tree_holds", "updated_at", sql`true`)}) end from saved)`;
   // Nested once: a select from one table drops the table's name from the columns of its own fields.
   return sql<string | null>`${state}`;
 })();
