@@ -1661,6 +1661,7 @@ async function prepareHeartbeatWorkspaceLocked(
   // requests (never its files); see executionWorkspaceRepositoryService.
   let createdExecutionWorkspaceThisRun = false;
   let savedConversationFolder: ConversationFolder | null = null;
+  let judgeSavedConversationFolder: (() => Promise<ConversationFolder>) | undefined;
   try {
     if (remoteAuthority) {
       if (!remoteSourceState.value || !issueId) throw new Error("remote_workspace_source_missing");
@@ -1698,8 +1699,10 @@ async function prepareHeartbeatWorkspaceLocked(
       // Fork: before a sandbox is taken. Only a start that was allowed to go on in a saved session has one here.
       const savedSessionId = input.config.runnerTaskResumeSessionId;
       if (savedSessionId && agent.adapterType === "paperclip_runner" && !runOptions.nativeRestartRecovery) {
-        savedConversationFolder = await conversationFolderForStart(db, { companyId: agent.companyId, agentId: agent.id, issueId,
-          sessionId: savedSessionId, run, workspace: persistedExecutionWorkspace, model: readNonEmptyString(mergedConfig.model) });
+        const workspace = persistedExecutionWorkspace;
+        judgeSavedConversationFolder = () => conversationFolderForStart(db, { companyId: agent.companyId, agentId: agent.id, issueId,
+          sessionId: savedSessionId, run, workspace, model: readNonEmptyString(mergedConfig.model) });
+        savedConversationFolder = await judgeSavedConversationFolder();
       }
     } else persistedExecutionWorkspace =
       pluginPrepared
@@ -2092,6 +2095,9 @@ async function prepareHeartbeatWorkspaceLocked(
           },
           resume: finishFromAcquisition } satisfies PredecessorStopDeferral;
       }
+      // Fork: this start has asked for the stop of the sandbox before it since. Once that is confirmed, its save may open elsewhere.
+      if (predecessorStopArbitration && savedConversationFolder?.reason === "not_openable_elsewhere" && judgeSavedConversationFolder)
+        savedConversationFolder = await judgeSavedConversationFolder();
       acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
         ...acquisitionRequest, ...(predecessorStopArbitration ? { predecessorStopArbitration } : {}),
       })).catch(async (error: unknown) => {
