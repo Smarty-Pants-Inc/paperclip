@@ -1684,6 +1684,25 @@ describe("agent-facing reads of a held answer", () => {
     return { ...f, agent, person };
   }
 
+  it("keeps a stopped answer with the person when loading two tasks together", async () => {
+    const { default: request } = await import("supertest");
+    const f = await held("DAMSON");
+    const other = id();
+    await db.insert(issues).values({ companyId: f.companyId, id: other, title: "Another task", status: "in_progress",
+      assigneeAgentId: f.agentId, responsibleUserId: f.userId });
+    const path = `/api/companies/${f.companyId}/issues/chat-bootstrap`;
+    const ids = `${f.issueId},${other}`;
+    const person = await request(f.person).get(path).query({ ids }).expect(200);
+    expect(person.body.items).toMatchObject([{ ref: f.issueId, interactions: [{ id: f.interactionId }] }, { ref: other, interactions: [] }]);
+    expect(JSON.stringify(person.body.items[0].interactions)).toContain("DAMSON");
+    const single = await request(f.agent).get(path).query({ ids: f.issueId }).expect(200);
+    expect(single.body.items).toMatchObject([{ ref: f.issueId, interactions: [{ id: f.interactionId }] }]);
+    expect(JSON.stringify(single.body)).not.toContain("DAMSON");
+    const batch = await request(f.agent).get(path).query({ ids }).expect(200);
+    expect(JSON.stringify(batch.body)).not.toContain("DAMSON");
+    expect(batch.body.items).toMatchObject([{ ref: f.issueId, interactions: single.body.items[0].interactions }, { ref: other, interactions: [] }]);
+  });
+
   it.each(["interactions", "chat-bootstrap", "queued-comments"])("GET /issues/:id/%s withholds it from the agent, not the person", async path => {
     const { default: request } = await import("supertest");
     const word = { "interactions": "MANGO", "chat-bootstrap": "PAPAYA", "queued-comments": "GUAVA" }[path]!;
