@@ -1,6 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import { parseObject } from "../../adapters/utils.js";
 
@@ -13,6 +13,8 @@ export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
+  /** Fork: a failed start saved a person's message on this task, and no turn has taken it yet. */
+  hasParkedInput: boolean;
 };
 
 export interface ClaimedRunPrefetchEntry {
@@ -89,10 +91,31 @@ export async function readIssueConversationIdentity(
     .select({
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
+      // Answered by agent_wakeup_requests_company_active_issue_idx.
+      hasParkedInput: sql<boolean>`exists (select 1 from ${agentWakeupRequests} parked
+        where parked.company_id = ${companyId} and parked.payload->>'issueId' = ${issueId}
+          and parked.status = 'deferred_issue_execution' and parked.run_id is null
+          and parked.payload->'preDispatchInputOnly' = 'true'::jsonb)`,
     })
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
     .then((rows) => rows[0] ?? null);
+}
+
+/**
+ * Fork: whether a task's run first takes the messages that a failed start saved, as every run of a chat does
+ * (takeParkedInputIntoOpening). Without it the message stays open, and the running turn gets it once more.
+ */
+export function taskTakesParkedInput(
+  run: Pick<ClaimedRunRow, "contextSnapshot" | "runnerProfileJson">,
+  agent: Pick<ClaimedAgentRow, "adapterType" | "adapterConfig">,
+  issue: Pick<ConversationIdentityRow, "hasParkedInput">,
+): boolean {
+  if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc") return false;
+  // An attempt that copied an earlier one's take looks again: what was answered since is no longer its input.
+  if (parseObject(run.contextSnapshot).parkedInputTaken !== undefined) return true;
+  // A run that an earlier release admitted keeps the opening it was admitted with.
+  return issue.hasParkedInput && parseObject(run.runnerProfileJson).nativeExecutionInput === undefined;
 }
 
 export async function readWakeupActionIsFailedRunRetry(

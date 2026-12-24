@@ -324,6 +324,7 @@ import {
   readIssueConversationIdentity,
   readWakeupActionIsFailedRunRetry,
   settleWorkspaceAndContextWave,
+  taskTakesParkedInput,
 } from "./heartbeat/claimed-run-prefetch.js";
 
 import {
@@ -2675,7 +2676,8 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
-      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
+      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity)
+        && !taskTakesParkedInput(run, agent, conversationIdentity);
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));
