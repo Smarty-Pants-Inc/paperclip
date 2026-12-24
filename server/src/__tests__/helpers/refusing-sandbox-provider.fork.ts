@@ -354,6 +354,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
+    /** How long the box needs for a command, in milliseconds. A command whose limit is shorter is cut, as the provider cuts it. */
+    needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
     /** Any call, before it is answered. */
@@ -399,6 +401,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
+    const needed = await provider.needs?.([command, ...args].join(" "), timeoutMs ?? 30_000) ?? 0;
+    if (needed > (timeoutMs ?? 30_000)) return { exitCode: null, stderr: "", stdout: "", signal: null, timedOut: true };
     if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
