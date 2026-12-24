@@ -6,6 +6,7 @@ import { createDecipheriv, createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
+import { createZstdDecompress } from "node:zlib";
 import type { nativeHarnessBackups } from "@paperclipai/db/schema/native_harness_backups";
 import type { GetObjectResult } from "../../storage/types.js";
 import type { NativeProviderArtifactReceipt } from "./native-provider-artifacts.js";
@@ -13,15 +14,21 @@ import { MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive
 
 export const NATIVE_HARNESS_OBJECT_SCHEMA = "paperclip.native-harness-object.v1";
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
+/** The same object with its archive compressed before encryption. A server from before this schema refuses it by name. */
+export const NATIVE_HARNESS_OBJECT_SCHEMA_V2 = "paperclip.native-harness-object.v2";
+export type NativeHarnessObjectFormat = { schema: typeof SCHEMA; encoding?: undefined }
+  | { schema: typeof NATIVE_HARNESS_OBJECT_SCHEMA_V2; encoding: "zstd" };
 export type NativeHarnessObjectBinding = { companyId: string; scopeDigest: string; id: string };
-export type NativeHarnessObjectReference = NativeHarnessObjectBinding & {
-  schema: typeof SCHEMA; objectKey: string; sha256: string; byteSize: number;
+export type NativeHarnessObjectReference = NativeHarnessObjectBinding & NativeHarnessObjectFormat & {
+  /** v2 only: the size of the archive once decompressed. `byteSize` is the stored, compressed size. */
+  plaintextBytes?: number;
+  objectKey: string; sha256: string; byteSize: number;
   material: Record<string, unknown>; manifestSha256: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
 };
 /** The unwrapped per-object key record. `key` is secret: never log, return or retain it. */
 export type NativeHarnessObjectKeyRecord = {
-  schema?: unknown; id?: unknown; companyId?: unknown; scopeDigest?: unknown;
+  schema?: unknown; encoding?: unknown; id?: unknown; companyId?: unknown; scopeDigest?: unknown;
   key: string; iv: string; tag: string; plaintext?: { sha256?: unknown; byteSize?: unknown };
 };
 type Row = typeof nativeHarnessBackups.$inferSelect;
@@ -29,15 +36,19 @@ type Binding = NativeHarnessObjectBinding;
 type Reference = NativeHarnessObjectReference;
 
 export function fail(reason: string): never { throw new Error(`native_harness_storage_${reason}`); }
-export const aad = (binding: Binding) => Buffer.from(JSON.stringify([SCHEMA, binding.companyId, binding.scopeDigest, binding.id]));
+export const aad = (ref: Binding & NativeHarnessObjectFormat) => Buffer.from(JSON.stringify([ref.schema, ...(ref.encoding ? [ref.encoding] : []),
+  ref.companyId, ref.scopeDigest, ref.id]));
+const archiveBytes = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_NATIVE_HARNESS_OBJECT_BYTES;
 
 export function reference(row: Row): Reference {
   const ref = row.reference as Reference;
-  if (ref.schema !== SCHEMA || ref.id !== row.id || ref.companyId !== row.companyId || ref.scopeDigest !== row.scopeDigest
+  const known = ref.schema === SCHEMA ? ref.encoding === undefined && ref.plaintextBytes === undefined
+    : ref.schema === NATIVE_HARNESS_OBJECT_SCHEMA_V2 && ref.encoding === "zstd" && archiveBytes(ref.plaintextBytes);
+  if (!known || ref.id !== row.id || ref.companyId !== row.companyId || ref.scopeDigest !== row.scopeDigest
     || !/^[a-f0-9]{64}$/.test(ref.scopeDigest) || !/^[a-f0-9]{64}$/.test(ref.sha256)
     || ref.manifestSha256 !== row.manifestSha256 || !/^sha256:[a-f0-9]{64}$/.test(ref.manifestSha256)
     || ref.objectKey !== `${row.companyId}/native-harness-backups/${row.scopeDigest}/${row.id}.pchn`
-    || !Number.isSafeInteger(ref.byteSize) || ref.byteSize <= 0 || ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES
+    || !archiveBytes(ref.byteSize)
     || !ref.material || typeof ref.material !== "object") fail("reference_invalid");
   return ref;
 }
@@ -72,19 +83,34 @@ export async function receiveObject(object: GetObjectResult, ref: Reference, tar
 /** Unwrap the per-object key record with the server's master-key cipher and check it names this object. */
 export function unwrapNativeHarnessObjectKey(ref: Reference, cipher: { decrypt(material: never): string }): NativeHarnessObjectKeyRecord {
   const wrapped = JSON.parse(cipher.decrypt(ref.material as never));
-  if (wrapped.schema !== SCHEMA || wrapped.id !== ref.id || wrapped.companyId !== ref.companyId
-    || wrapped.scopeDigest !== ref.scopeDigest) fail("binding_mismatch");
+  if (wrapped.schema !== ref.schema || wrapped.encoding !== ref.encoding || wrapped.id !== ref.id || wrapped.companyId !== ref.companyId
+    || wrapped.scopeDigest !== ref.scopeDigest || ref.encoding && wrapped.plaintext?.byteSize !== ref.plaintextBytes) fail("binding_mismatch");
   return wrapped;
 }
 
 /** AES-256-GCM decipher bound to this object's AAD and tag. Its `final()` authenticates every byte. */
-export function createNativeHarnessObjectDecipher(ref: Binding, wrapped: Pick<NativeHarnessObjectKeyRecord, "iv" | "tag">, key: Buffer) {
+export function createNativeHarnessObjectDecipher(ref: Binding & NativeHarnessObjectFormat, wrapped: Pick<NativeHarnessObjectKeyRecord, "iv" | "tag">, key: Buffer) {
   const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(wrapped.iv, "base64"));
   decipher.setAAD(aad(ref)); decipher.setAuthTag(Buffer.from(wrapped.tag, "base64"));
   return decipher;
 }
 
-/** The decrypted archive must have the size and SHA-256 the writer recorded. */
+/**
+ * Decompress a v2 archive and stop at the size its key record names. Give it
+ * only bytes whose GCM tag was already checked.
+ */
+export function nativeHarnessArchiveDecoder(ref: Reference): Transform[] {
+  if (!ref.encoding) return [];
+  let bytes = 0;
+  return [createZstdDecompress(), new Transform({ transform(chunk: Buffer, _encoding, callback) {
+    bytes += chunk.length;
+    callback(bytes > ref.plaintextBytes! ? new Error("native_harness_storage_plaintext_mismatch") : null, chunk);
+  } })];
+}
+/** Whether zlib refused the bytes: cut, or not the recorded encoding. */
+export const isNativeHarnessDecodeFailure = (error: unknown) => /^(ZSTD|Z)_/.test(String((error as NodeJS.ErrnoException | null)?.code ?? ""));
+
+/** The archive must have the size and SHA-256 the writer recorded. */
 export function assertNativeHarnessPlaintext(actual: { sha256: string; byteSize: number }, wrapped: Pick<NativeHarnessObjectKeyRecord, "plaintext">) {
   if (actual.sha256 !== wrapped.plaintext?.sha256 || actual.byteSize !== wrapped.plaintext?.byteSize) fail("plaintext_mismatch");
 }
