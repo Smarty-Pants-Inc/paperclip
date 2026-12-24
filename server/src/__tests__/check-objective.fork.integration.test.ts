@@ -37,7 +37,8 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     "due after reassignment", "due after assignment read", "due after failed reply", "due after cancelled reply",
     "due after Stop", "due after run history expired",
     "due daily cap following failed reply", "due daily cap following cancelled reply", "due daily cap following handoff",
-    "due with queued limit", "due with promoted limit",
+    "due with queued limit", "due with promoted limit", "due with queued limit together",
+    "due after queued limit and later answer", "due after queued limit and assignment",
   ])("%s", async mode => {
     const { companyId, temporary, runtimeRoot } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -63,8 +64,11 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     let orderId: string;
     const nextCheckAt = new Date(Date.now() + 3_600_000);
     const capped = mode.includes("daily cap"), racing = mode.includes("same-second");
-    const queuedLimit = mode.endsWith("queued limit"), promotedLimit = mode.endsWith("promoted limit");
-    const questions = capped ? [pending, "Did the tests pass?"] : racing || mode.includes("orphan") || queuedLimit || promotedLimit ? [pending] : [];
+    const queuedLimit = mode.includes("queued limit"), promotedLimit = mode.endsWith("promoted limit");
+    const byAssignment = mode.endsWith("and assignment"), together = mode.endsWith("together");
+    const laterAnswer = mode.endsWith("later answer") || byAssignment;
+    const both = "Build 42. Its tests passed.";
+    const questions = capped || together ? [pending, "Did the tests pass?"] : racing || mode.includes("orphan") || queuedLimit || promotedLimit ? [pending] : [];
     const output = mode === "pending file" ? "Create report.pdf and attach it."
       : mode === "pending document" ? "Save a document on this task." : null;
     let feedback: string | undefined;
@@ -82,8 +86,8 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
     let delayedWake: string | undefined;
     const limit = (maxDailyRuns = 1) => db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns } } }).where(eq(agents.id, agentId));
     let sentAt: Date;
-    async function queueQuestion() {
-      const comment = await issueService(db).addComment(issueId, pending, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
+    async function queueQuestion(body = pending) {
+      const comment = await issueService(db).addComment(issueId, body, { userId: person }, { authorType: "user", clientRequestId: randomUUID() });
       saved.push(comment.id);
       sentAt = comment.createdAt;
       await notify(comment.id);
@@ -105,7 +109,9 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         // A recorded acceptance lets the next turn use the compact continuation.
         async *events(input) {
           for await (const event of session.events(input)) {
-            yield kept && event.eventType === "turn.started" ? { ...event, eventType: "turn.accepted" as const } : event;
+            if (laterAnswer && scheduling && saved.length && event.eventType === "item.completed") {
+              yield { ...event, payload: { ...event.payload, text: both } };
+            } else yield kept && event.eventType === "turn.started" ? { ...event, eventType: "turn.accepted" as const } : event;
           }
         },
         startTurn: async input => {
@@ -151,7 +157,8 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
             });
           }
           return { ...answer, terminal: { ...answer.terminal, reportedWorkDisposition: "yielded" },
-            result: { ...answer.result, reportedWorkDisposition: "yielded", summary: "Notice sent. Waiting for the build.",
+            result: { ...answer.result, reportedWorkDisposition: "yielded",
+              summary: laterAnswer && saved.length ? both : "Notice sent. Waiting for the build.",
               completionClaim: { ...answer.result.completionClaim, objectiveSatisfied: false,
                 remainingWork: [{ description: "Inspect the build", blocksCompletion: true }] },
               continuation: { kind: "monitor", summary: "Wait for the check", idempotencyKey } } };
@@ -251,8 +258,10 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         const busy = randomUUID();
         await db.insert(heartbeatRuns).values({ id: busy, companyId, agentId, status: "running", invocationSource: "automation",
           startedAt: new Date(), contextSnapshot: { issueId: randomUUID() } });
-        await queueQuestion();
-        expect((await runs()).some(row => row.status === "queued" && row.contextSnapshot?.wakeCommentId === saved[0])).toBe(true);
+        for (const question of questions) await queueQuestion(question);
+        const queued = (await runs()).filter(row => row.status === "queued");
+        expect(queued).toHaveLength(1);
+        expect(queued[0]!.contextSnapshot?.wakeCommentIds).toEqual(saved);
         await limit();
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy));
       }
@@ -276,12 +285,35 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         else expect(sentAt!.getTime()).toBeGreaterThan(end);
         expect(skipped?.reason).toBe(queuedLimit ? "issue_commented" : "issue_execution_promoted");
         expect(cut).toMatchObject({ status: "cancelled", startedAt: null, errorCode: "heartbeat.daily_run_limit" });
+        if (together) {
+          expect((await wakes()).find(w => w.payload?.commentId === saved[1])).toMatchObject({ status: "coalesced", runId: cut!.id });
+          expect(cut!.contextSnapshot?.wakeCommentIds).toEqual(saved);
+        }
         await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, agentId));
       }
       if (capped) {
         const skipped = (await wakes()).filter(w => w.status === "skipped" && w.reason === "heartbeat.daily_run_limit");
         expect(skipped.map(w => w.payload?.commentId)).toEqual(expect.arrayContaining(saved));
         await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, agentId));
+      }
+      if (laterAnswer) {
+        // A later turn can answer the skipped question from history without a delivery receipt for it.
+        scheduling = true;
+        const next = byAssignment ? null : await issueService(db).addComment(issueId, "Did its tests pass?", { userId: person },
+          { authorType: "user", clientRequestId: randomUUID() });
+        if (next) await notify(next.id);
+        else await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          requestedByActorType: "user", requestedByActorId: person, payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+        const later = await settle();
+        scheduling = false;
+        expect(later.startedAt!.getTime()).toBeGreaterThan(sentAt!.getTime());
+        expect(later.contextSnapshot?.wakeCommentIds ?? []).toEqual(next ? [next.id] : []);
+        expect(turns.at(-1)!.text).toContain(pending);
+        if (next) expect(turns.at(-1)!.text).toContain(next.body);
+        else expect(turns.at(-1)!.requirements.join("\n")).toContain(pending);
+        const replies = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, later.id));
+        expect(replies.some(row => row.authorAgentId === agentId && row.body.includes(both))).toBe(true);
+        expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: saved })).toEqual(new Set());
       }
       if (noNotes) await db.update(issues).set({ monitorNotes: null }).where(eq(issues.id, issueId));
       if (retry) {
@@ -345,7 +377,10 @@ describeEmbeddedPostgres("the request delivered on a task monitor", () => {
         expect(run.contextSnapshot?.firstTurnQueuedInput).toMatchObject({ commentIds: [lateId] });
         expect(turns).toHaveLength(2);
       }
-      if (saved.length) {
+      if (laterAnswer) {
+        expect.soft(turn.requirements).not.toContain(pending);
+        expect.soft(turns).toHaveLength(3);
+      } else if (saved.length) {
         const received = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: saved });
         if (racing) expect((await wakes()).some(w => w.reason === "issue_execution_deferred")).toBe(true);
         expect(run.responsibleUserId).toBe(person);

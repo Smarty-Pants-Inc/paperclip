@@ -2579,25 +2579,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // from history, published a reply before failing, or returned input on Stop.
       // But no turn can have answered a message written after it ended, regardless
       // of its outcome or who ran it. Without a known end, infer nothing.
-      const [previous] = await tx.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+      const [previous] = await tx.select({ startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
         ne(heartbeatRuns.id, claimed.id), isNotNull(heartbeatRuns.startedAt)))
         .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-      const newer = previous?.finishedAt ? gt(issueComments.createdAt, previous.finishedAt) : sql`false`;
+      if (!previous?.startedAt) return;
+      const newer = previous.finishedAt ? gt(issueComments.createdAt, previous.finishedAt) : sql`false`;
       const rows = await tx.select({ id: issueComments.id }).from(issueComments)
         .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
         .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
+          // Even a cancelled start cannot rule out a later turn answering from history.
+          gt(issueComments.createdAt, previous.startedAt),
           // At enqueue the limit is on the wake. At claim the skipped wake keeps its
-          // old reason; the limit is on its cancelled, never-started run. Only this
-          // explicit proof can carry a message from before the previous turn ended.
-          // Every other wake still owns its delivery or refusal.
+          // old reason and other messages joined to it keep their coalesced status.
+          // Only a proven cut can carry a message from before the previous turn ended.
           sql`(select (${newer} or count(cut.id) > 0) and coalesce(bool_and(
-              w.agent_id is not distinct from ${run.agentId} and w.status = 'skipped'
-              and (cut.id is not null or coalesce(w.reason, '') in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit'))
+              w.agent_id is not distinct from ${run.agentId} and (
+                (w.status = 'skipped' and coalesce(w.reason, '') in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit'))
+                or (w.status in ('skipped', 'coalesced') and cut.id is not null))
             ), true)
             from ${agentWakeupRequests} w
             left join ${heartbeatRuns} cut on cut.company_id = w.company_id and cut.agent_id = w.agent_id
-              and cut.id = w.run_id and cut.wakeup_request_id = w.id
+              and cut.id = w.run_id and (cut.wakeup_request_id = w.id or w.status = 'coalesced')
               and cut.status = 'cancelled' and cut.started_at is null
               and cut.error_code in ('heartbeat.daily_run_limit', 'heartbeat.daily_cost_limit')
               and cut.context_snapshot->>'issueId' = ${issueId}
