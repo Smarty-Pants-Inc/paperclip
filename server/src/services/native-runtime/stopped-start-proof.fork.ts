@@ -23,7 +23,11 @@ export async function startEndedByStop(db: Db, start: Start): Promise<typeof hea
  * `mayBeHeld` is for a caller that opens nothing itself: the server that ran the start may not have let go of it yet. */
 export async function startStoppedBeforeRunner(db: Db, start: Start, mayBeHeld = false): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const run = await stoppedWithoutWork(db, start, mayBeHeld);
-  if (!run || run.processPid || run.processGroupId) return null;
+  if (!run) return null;
+  // The number of the process before it, given to this start when it was admitted, stays on it for a while after its end. One of its own is
+  // recorded together with an event, asked for below.
+  const inherited = typeof run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
+  if ((run.processPid || run.processGroupId) && !inherited) return null;
   const [heard] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, start.companyId),
     eq(heartbeatRunEvents.runId, start.runId), executionStartedEventPredicate(), ne(heartbeatRunEvents.eventType, PROCESS_START_REQUESTED))).limit(1);
   if (heard) return null;

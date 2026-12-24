@@ -35,6 +35,15 @@ vi.mock("../../modules/wake-queue/index.js", async importOriginal => {
   } };
 });
 
+/** While true, this server hasn't got round to taking the process number off an ended run. */
+const processNumbers = vi.hoisted(() => ({ stay: false }));
+vi.mock("../native-local-process-stop.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../native-local-process-stop.js")>();
+  return { ...real, settleNativeRunProcess: async (...args: Parameters<typeof real.settleNativeRunProcess>) => processNumbers.stay ? "pending" as const : real.settleNativeRunProcess(...args),
+    inspectSettledNativeRunProcess: async (...args: Parameters<typeof real.inspectSettledNativeRunProcess>) => processNumbers.stay ? { outcome: "pending" as const, remoteStop: false } : real.inspectSettledNativeRunProcess(...args),
+    discoverSettledNativeRunProcesses: async (...args: Parameters<typeof real.discoverSettledNativeRunProcesses>) => processNumbers.stay ? { released: 0 } : real.discoverSettledNativeRunProcesses(...args) };
+});
+
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a message after a person's Stop during a slow start", () => {
@@ -46,6 +55,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     for (const box of t?.boxes.values() ?? []) box.signalRunners("SIGCONT");
     t.provider.refuseStop = false;
     beforeRelease.wait = null;
+    processNumbers.stay = false;
     await endWork();
     await t?.close();
     await working;
@@ -403,6 +413,19 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
       await barrier.execute(sql`drop function lets_go_late()`);
       await barrier.$client.end();
     }
+  }, 500_000);
+
+  // A start in the same session is given the process number of the turn before it. The server takes that number off some time after the start has ended:
+  // at once, or only at a later sweep. A message that comes before finds it there, and no process of the stopped start ever had it.
+  boxIt("goes on in the same conversation when the message comes while the stopped start still has the process number of the turn before it", async () => {
+    processNumbers.stay = true;
+    await stopAtTheMove(held => slowStart("the same", "is whole", held));
+    await allEnded();
+    const [first, stopped] = await t.runs();
+    expect({ number: typeof stopped!.processPid, from: stopped!.runnerProfileJson?.inheritedProcessIdentityRunId }).toEqual({ number: "number", from: first!.id });
+    await as(t.owner).write("Only April, please.");
+    await heardOnce("Only April, please.", "the same");
+    expect(await outcome(), await report()).toEqual(["succeeded", "cancelled", "succeeded"]);
   }, 500_000);
 
   // The sandbox is slow: the server has sent the order to start the Runner, got no answer in time, and the Stop is confirmed. By then the journal names

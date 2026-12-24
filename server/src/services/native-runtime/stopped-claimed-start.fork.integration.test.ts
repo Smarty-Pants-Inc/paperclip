@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { personStartupStopDidNoProviderWork } from "./stopped-follower.js";
 import { startStoppedBeforeRunner } from "./stopped-start-proof.fork.js";
@@ -24,12 +24,12 @@ describe.skipIf(!support.supported)("a person's Stop of a start that was claimed
   }, 120_000);
   afterAll(async () => { await (db as unknown as ReturnType<typeof createDb>)?.$client.end(); await database?.cleanup(); });
 
-  async function stoppedStart({ sandbox, heard, processPid }: { sandbox: "stopped" | "not confirmed" | "none"; heard?: string; processPid?: number }) {
+  async function stoppedStart({ sandbox, heard, processPid, inherited }: { sandbox: "stopped" | "not confirmed" | "none"; heard?: string; processPid?: number; inherited?: true }) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), at = new Date();
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: person });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, invocationSource: "automation", triggerDetail: "system", responsibleUserId: person,
       runtimeMode: "native", driverKind: "pi_rpc", status: "cancelled", nativeSessionId: sessionId, runnerInstanceId: randomUUID(), processPid, startedAt: at, finishedAt: at,
-      runnerProfileJson: { sessionCheckpoint: { identity: { runId } } }, resultJson: { cancelledByActorType: "user", cancelledByUserId: person,
+      runnerProfileJson: { sessionCheckpoint: { identity: { runId } }, ...(inherited ? { inheritedProcessIdentityRunId: randomUUID() } : {}) }, resultJson: { cancelledByActorType: "user", cancelledByUserId: person,
         startupCancellation: { errorCode: "cancelled", requestedAt: at.toISOString() }, nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId,
           scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: false, intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() } } });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", attempt: 1, controllerGeneration: 1, controllerBootId: randomUUID(), failureCode: "native_retry_cancelled" });
@@ -48,12 +48,20 @@ describe.skipIf(!support.supported)("a person's Stop of a start that was claimed
     expect(await personStartupStopDidNoProviderWork(db, await stoppedStart({ sandbox: "stopped" }))).toBe(true);
   });
 
+  // A start in the same session is given the process number of the run before it. It is taken off again only some time after the start has ended.
+  it("keeps the conversation while the number of the process before it is still on record", async () => {
+    const { sessionId, issueId, ...stopped } = await stoppedStart({ sandbox: "stopped", processPid: 4242, inherited: true });
+    expect(await personStartupStopDidNoProviderWork(db, stopped)).toBe(true);
+    expect(await startStoppedBeforeRunner(db, { companyId, agentId, issueId, normalizedSessionId: sessionId, runId: stopped.runId })).not.toBeNull();
+  });
+
   it.each([
     ["nothing confirms that its sandbox stopped", { sandbox: "not confirmed" }],
     ["no sandbox is on record", { sandbox: "none" }],
     ["its Runner was heard from", { sandbox: "stopped", heard: "adapter.invoke" }],
     ["its session was opened", { sandbox: "stopped", heard: "session.started" }],
     ["a process of it is on record", { sandbox: "stopped", processPid: 4242 }],
+    ["a process of its own has taken the place of the one before it", { sandbox: "stopped", processPid: 4242, inherited: true, heard: PROCESS_IDENTITY_RECORDED }],
   ] as const)("proves nothing when %s", async (_what, how) => {
     expect(await personStartupStopDidNoProviderWork(db, await stoppedStart(how))).toBe(false);
   });
