@@ -53,6 +53,7 @@ import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { isUnreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -5079,7 +5080,8 @@ export function heartbeatService(
           logger.warn({ err: error, runId: run.id }, "could not prepare a fresh sandbox for the next attempt; keeping the failed workspace");
           return null;
         });
-        const workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure({ error: err });
+        // Fork: a start that couldn't read its saved conversation changed no file. failRun hands its folder on once the run has ended.
+        const workspacePreserved = Boolean(predecessorRetirementFallback) || isUnreadSave(err) || await preserveNativeWorkspaceOnFailure({ error: err });
         if (resumeHandedBack) return;
         if (!predecessorRetirementFallback && !workspacePreserved) {
           const claim = runOptions.nativeRestartRecovery;
