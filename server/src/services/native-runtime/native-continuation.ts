@@ -134,12 +134,21 @@ export function buildNativeContinuationPrompt(input: {
     // a resumed turn sees the current selection as well as the new comment.
     ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
   };
+  // A queued comment wake whose comments the session already delivered whole
+  // keeps the compact turn: there is nothing new to send, and the full framing
+  // would replay that delivered history. A wake with no comments keeps the full
+  // framing as before.
+  const deliveredCommentWake = wake.reason === "issue_commented" && wake.commentIds.length > 0 &&
+    wake.cutCount === 0 && wake.missingCount === 0 && wake.cutCommentIds.length === 0 &&
+    !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length &&
+    !Object.keys(taskChanges).length;
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
   // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const carried = new Set(events.messages.map((message) => message.id));
-  const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));
+  const deliveredIds = deliveredCommentWake ? new Set(wake.commentIds) : new Set<string>();
+  const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id) && !deliveredIds.has(id));
   if (notCarried.length > 0 || wake.missingCount > 0) {
     Object.assign(events, { commentsNotInThisTurn: {
       ...(notCarried.length ? { messageIds: notCarried } : {}),
@@ -148,11 +157,11 @@ export function buildNativeContinuationPrompt(input: {
       note: "Comments of this wake that are not in this turn: read them with get_task_history before acting on the wake.",
     } });
   }
-  if (framedWake) {
+  if (framedWake || deliveredCommentWake) {
     Object.assign(events, { wake: { reason: wake.reason,
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
-  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
+  if (!framedWake && !deliveredCommentWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
   const compact = JSON.stringify({ ...events, messages: events.messages.map((message) =>
