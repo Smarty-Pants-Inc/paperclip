@@ -2677,7 +2677,8 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
-      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
+      // Fork: not in a task where a message waits because its start failed: the preparation opens this turn with it.
+      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity) && !conversationIdentity.inputWaits;
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));
