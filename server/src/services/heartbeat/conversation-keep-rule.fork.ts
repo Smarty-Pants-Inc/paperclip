@@ -9,6 +9,7 @@ import type { EffectiveRunConfigSecretManifestEntry } from "../effective-run-con
 import { stableHash } from "../tool-catalog-hash.js";
 import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON } from "./run-state.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import { sameModelRoute } from "./model-route.fork.js";
 
 /**
  * Fork: a change of settings starts the PROCESS anew, never the CONVERSATION (Pi).
@@ -92,13 +93,6 @@ export function resetReasonForPerson(input: {
   if (decision.lowTrust) return "the settings of an agent that reads unreviewed input changed";
   if (decision.sameAccount === false) return "the agent's AI account changed";
   return "the saved conversation could not be matched with the agent's settings";
-}
-
-/** The route is the part of a Pi model name before the first slash. Another route is another account. On the same route every
- * model continues the conversation, another provider's behind one gateway key included. */
-export function sameModelRoute(before: string | null, after: string | null): boolean {
-  return before === null || after === null || before.split("/", 1)[0] === after.split("/", 1)[0]
-    || !before.includes("/") || !after.includes("/");
 }
 
 type Trust = "standard" | "low";

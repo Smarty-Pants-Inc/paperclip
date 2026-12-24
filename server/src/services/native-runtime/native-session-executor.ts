@@ -398,6 +398,7 @@ import {
   nativeHarnessBackups,
   nativeRunFinalizations,
   nativeRunResults,
+  runIdentityContexts,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
@@ -444,13 +445,14 @@ import {
 } from "./native-runner-file-handoff.js";
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
-  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
+  matchesNativeSessionProviderLevelVariant, matchesSavedNativeSessionProvider, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   piInstructionsOnlyChanged, piSettingsOnlyChanged, piSkillVersionsAndInstructionsChanged,
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piLiveAppComparison, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
   savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
@@ -8410,11 +8412,12 @@ async function verifiedWarmNativeCheckpoint(input: {
   db: Db; execution: NativeExecutionInput; currentRunId: string; currentProviderLeaseId?: string;
 }, root: string, identity: RunnerdDurableIdentity, controllerRoot = root) {
   const privateRoot = resolve(harnessBackupRoot(root), "warm");
-  const backup = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId },
+  const saved = { db: input.db, recordRefusal: false, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId };
+  const backup = await verifyNativeHarnessBackupStreamed(saved,
     [resolve(privateRoot, "current"), resolve(privateRoot, "previous")]);
   if (!backup || !Number.isFinite(Date.parse(backup.manifest.completedAt))
     || backup.manifest.sourceProviderLeaseId === input.currentProviderLeaseId) return;
-  const current = await verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
+  const current = await verifyNativeHarnessBackupStreamed(saved);
   if (current && Date.parse(current.manifest.completedAt) >= Date.parse(backup.manifest.completedAt)) return;
   const runner = record(JSON.parse(readBoundedNativeFile(resolve(backup.root, "runner", "runner-state.json"),
     NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
@@ -8833,7 +8836,7 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
     notInArray(heartbeatRuns.id, [prior.id, binding.runId]), gt(heartbeatRuns.createdAt, prior.createdAt))).limit(1);
   if (newer) return null;
   // The latest verified backup is A's: its suspended Runner record names A, and it holds A's Pi history.
-  const backup = await verifyNativeHarnessBackupStreamed({ root: input.root, execution, runnerInstanceId: identity.runnerInstanceId });
+  const backup = await verifyNativeHarnessBackupStreamed({ db: db as Db, recordRefusal: false, root: input.root, execution, runnerInstanceId: identity.runnerInstanceId });
   if (!backup || backup.manifest.normalizedSessionId !== identity.normalizedSessionId
     || record(backup.manifest.providerSessionIdentity).providerSessionId !== providerSessionId) return null;
   if (runnerdAuthorityLifecycle(backup.root, { ...identity, runId: prior.id }) !== "suspended") return null;
@@ -9170,8 +9173,8 @@ async function migrateRunnerdStateRoot(input: {
     }
     if (input.allowVerifiedBackup) {
       const backupIdentity = readRunnerdDurableIdentity(scoped);
-      if (typeof backupIdentity?.runnerInstanceId === "string") await recordedCompatibleNativeHarnessBackupManifests({
-        db: input.db, root: scoped, execution: input.execution, runnerInstanceId: backupIdentity.runnerInstanceId,
+      if (typeof backupIdentity?.runnerInstanceId === "string") await resumableNativeHarnessBackupManifests({
+        db: input.db, recordRefusal: true, root: scoped, execution: input.execution, runnerInstanceId: backupIdentity.runnerInstanceId,
       });
     }
     await assertCleanupActivationCommitted(input.db, scoped, input.execution);
@@ -12033,6 +12036,7 @@ function compatibleNativeHarnessBackupManifests(input: {
   execution: NativeExecutionInput;
   runnerInstanceId: string;
   mismatchedFields?: Set<string>;
+  earlierModels?: readonly string[];
 }, candidateRoots?: string[]): Array<{ root: string; manifest: NativeHarnessBackupManifest }> {
   const profile = resolveNativeHarnessPersistenceProfile(input.execution);
   const expectedNames = profile.directories
@@ -12042,7 +12046,6 @@ function compatibleNativeHarnessBackupManifests(input: {
     root: string;
     manifest: NativeHarnessBackupManifest;
   }> = [];
-  let expectedFingerprint: string | undefined;
   for (const candidateRoot of candidateRoots ?? harnessBackupCandidates(input.root)) {
     const manifestPath = resolve(candidateRoot, "manifest.json");
     if (!existsSync(manifestPath)) continue;
@@ -12060,9 +12063,8 @@ function compatibleNativeHarnessBackupManifests(input: {
       ["runnerInstanceId", manifest.runnerInstanceId !== input.runnerInstanceId],
       ["providerKind", manifest.providerKind !== profile.providerKind],
       ["driverKind", manifest.driverKind !== profile.driverKind],
-      ["environmentFingerprint", manifest.environmentFingerprint !== (expectedFingerprint ??= nativeHarnessEnvironmentFingerprint(input.execution)) &&
-        !matchesNativeSessionProviderLevelVariant(input.execution.provider, provider =>
-          manifest.environmentFingerprint === nativeHarnessEnvironmentFingerprint({ ...input.execution, provider } as NativeExecutionInput))],
+      ["environmentFingerprint", !matchesSavedNativeSessionProvider(input.execution.provider, input.earlierModels ?? [], provider =>
+        manifest.environmentFingerprint === nativeHarnessEnvironmentFingerprint({ ...input.execution, provider } as NativeExecutionInput))],
       ["runnerContractVersion", manifest.runnerContractVersion !== RUNNERD_BINARY_CONTRACT_VERSION],
       ["providerSessionIdentity", !providerSessionIdentityIsPresent(manifest.providerSessionIdentity)],
       ["directories", !Array.isArray(manifest.directories) || canonicalJson(expectedNames) !==
@@ -12078,13 +12080,37 @@ function compatibleNativeHarnessBackupManifests(input: {
   return compatible;
 }
 
-/** Await the run warning before state classification can archive this backup. */
-async function recordedCompatibleNativeHarnessBackupManifests(input: {
+/** Fork: the models that this conversation was run with before; a save of it can have been made under any of them. None when any
+ * of its runs acted for somebody else than this one does: a change of model never carries a save over to another person. */
+async function earlierNativeSessionModels(db: Db, execution: NativeExecutionInput): Promise<string[]> {
+  const { companyId, agentId, issueId, runId } = execution.binding;
+  // This run by its own id: it can still be without a session of its own here.
+  const session = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), or(eq(heartbeatRuns.id, runId),
+    and(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, nativeSessionKey(execution)))));
+  const persons = await db.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(session)
+    .union(db.select({ person: runIdentityContexts.responsibleUserId }).from(runIdentityContexts)
+      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, runIdentityContexts.companyId), eq(heartbeatRuns.id, runIdentityContexts.runId)))
+      .where(session)).limit(2);
+  if (persons.length !== 1) return [];
+  const runs = await db.select({ model: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,model}'` })
+    .from(heartbeatRuns).where(session).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  return [...new Set(runs.flatMap(run => run.model ?? []))];
+}
+
+/** The saves this run may continue from, newest first. As at a resume, the model may have changed since. */
+async function resumableNativeHarnessBackupManifests(input: {
   db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string;
-}) {
+  /** Await the run warning before state classification can archive this backup. */
+  recordRefusal?: boolean;
+}, candidateRoots?: string[]) {
   const mismatchedFields = new Set<string>();
-  const compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields });
-  if (mismatchedFields.size) {
+  let compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields }, candidateRoots);
+  if (mismatchedFields.has("environmentFingerprint") && input.execution.provider.kind === "pi_rpc") {
+    const earlierModels = await earlierNativeSessionModels(input.db, input.execution);
+    mismatchedFields.clear();
+    compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields, earlierModels }, candidateRoots);
+  }
+  if (input.recordRefusal && mismatchedFields.size) {
     const fields = [...mismatchedFields].sort();
     const { binding } = input.execution;
     await appendHeartbeatRunEvent(input.db, {
@@ -12164,9 +12190,11 @@ export async function verifyNativeHarnessBackupStreamed(input: {
   execution: NativeExecutionInput;
   runnerInstanceId: string;
   db?: Db;
+  /** False where a refusal here is no news for the run. */
+  recordRefusal?: boolean;
 }, candidateRoots?: string[]): Promise<VerifiedHarnessBackup | null> {
   const candidates = input.db
-    ? await recordedCompatibleNativeHarnessBackupManifests({ ...input, db: input.db })
+    ? await resumableNativeHarnessBackupManifests({ recordRefusal: true, ...input, db: input.db }, candidateRoots)
     : compatibleNativeHarnessBackupManifests(input, candidateRoots);
   for (const {
     root: candidateRoot,
@@ -26133,8 +26161,9 @@ async function createRunnerdBackendWithinSessionClaim(
       }) : "";
       throw new Error(`runner_harness_state_mismatch: provider_identity_incomplete (${durableProviderCheckpointFailureReason(input.execution, providerState)}${restartRefusal})`);
     }
-    const previousManifest = (await recordedCompatibleNativeHarnessBackupManifests({
+    const previousManifest = (await resumableNativeHarnessBackupManifests({
       db: input.db,
+      recordRefusal: true,
       root,
       execution: input.execution,
       runnerInstanceId: expectedHarnessRunnerInstanceId,
@@ -26304,7 +26333,7 @@ async function createRunnerdBackendWithinSessionClaim(
       runner: idleHash(before.runnerBytes), provider: idleHash(before.providerBytes) };
     const recheck = async () => {
       if (!await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return refuse("idle_save_archive_mismatch");
-      const [saved] = compatibleNativeHarnessBackupManifests({ root, execution: input.execution,
+      const [saved] = await resumableNativeHarnessBackupManifests({ db: input.db, root, execution: input.execution,
         runnerInstanceId: identity.runnerInstanceId }, [current]);
       if (!saved || saved.manifest.completedAt !== stamp.completedAt ||
           canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return refuse("idle_save_manifest_mismatch");
@@ -26356,7 +26385,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const loadInterruptedStartBackup = async (): Promise<VerifiedHarnessBackup | null> => {
-    const verify = () => verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
+    const verify = () => verifyNativeHarnessBackupStreamed({ db: input.db, recordRefusal: false, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
     const local = await verify();
     if (local) return local;
     await restoreInterruptedStartHarness(input, root, { replaceLocal: true });
