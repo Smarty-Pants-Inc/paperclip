@@ -3,9 +3,10 @@
 // its own network namespace, files and runnerd. The provider can refuse one named file transfer, as it does with 429.
 import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -73,7 +74,7 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, stoppable;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
@@ -89,9 +90,17 @@ createInterface({ input: process.stdin }).on("line", line => {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
+    if (existsSync(shared + "/hold-next-start")) {
+      renameSync(shared + "/hold-next-start", shared + "/held");
+      return;
+    }
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/crash-next-resume")) {
+      renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
+      process.exit(1);
+    }
     if (existsSync(shared + "/hold-next-resume")) {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
@@ -112,10 +121,24 @@ createInterface({ input: process.stdin }).on("line", line => {
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
       appendFileSync("month.txt", "March");
     }
+    if (existsSync(shared + "/hold-next-answer")) {
+      renameSync(shared + "/hold-next-answer", shared + "/answer-held");
+      stoppable = "turn-" + randomUUID();
+      const turn = { id: stoppable, status: "inProgress", items: [] };
+      for (const frame of [{ id, result: { turn } }, { method: "turn/started", params: { threadId: thread, turn } }]) process.stdout.write(JSON.stringify(frame) + "\\n");
+      return;
+    }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
       return;
     }
+  }
+  if (method === "turn/interrupt" && stoppable) {
+    // Pi says of a stopped turn that it has completed.
+    for (const frame of [{ id, result: {} }, { method: "turn/completed", params: { threadId: thread, turn: { id: stoppable, status: "completed", items: [] } } }])
+      process.stdout.write(JSON.stringify(frame) + "\\n");
+    stoppable = undefined;
+    return;
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -163,9 +186,10 @@ function runnersOf(pid: number): number {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
-  const files = join(root, "files");
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
+  const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
+  await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
@@ -175,7 +199,7 @@ createServer(outer => {
   outer.pipe(inner).pipe(outer);
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
 `);
-  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const init = spawn("bwrap", [...boxArguments(files), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
   const pid = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
@@ -194,13 +218,15 @@ createServer(outer => {
       end.on("error", () => { outer.destroy(); inner.destroy(); });
     }
     outer.pipe(inner).pipe(outer);
+    // What the Runner says still arrives. Once cut off, nothing more reaches it.
+    inner.on("data", () => { if (cutOff()) outer.unpipe(inner).resume(); });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -221,6 +247,15 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
   const storage = createMaintenanceS3Boundary();
+  /** True: this request to the storage gets no answer of use. A number is the answer: 404 for a file that is gone. */
+  const control: { refuse?: (method: string, path: string) => boolean | number } = {};
+  const [answer] = storage.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
+  storage.server.removeAllListeners("request").on("request", (req: IncomingMessage, res: ServerResponse) => {
+    const refused = control.refuse?.(req.method!, req.url!);
+    if (!refused) return answer!(req, res);
+    res.statusCode = refused === true ? 503 : refused;
+    res.end();
+  });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -235,6 +270,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
+  return control;
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
@@ -263,12 +299,18 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
+    /** Asked at each word of a Runner. True: from then on nothing of the server reaches it. */
+    cutOff?: () => boolean;
+    /** A stopped box comes back with a new boot, as a real one does. */
+    bootsAnew?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
+    /** True: the provider gives no answer to this command, and it never ran. */
+    loseCommand?: (args: string[]) => boolean;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
+    resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | undefined } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -304,6 +346,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    if (provider.loseCommand?.(args)) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command got no answer" });
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
     const refused = phase ? provider.refusePack?.(phase) : false;
@@ -348,12 +391,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId), () => provider.cutOff?.() === true, () => provider.bootsAnew === true));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
-      const unavailable = provider.resume?.();
+      const unavailable = provider.resume?.(id);
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
@@ -482,7 +525,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
+    /** Pi's own process ends while it opens the saved conversation, once. */
+    crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** The turn begins and gives no answer until it is stopped. */
+    holdNextAnswer: () => writeFile(join(shared, "hold-next-answer"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
