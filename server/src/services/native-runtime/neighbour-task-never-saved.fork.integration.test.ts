@@ -81,13 +81,10 @@ describeEmbeddedPostgres("a saved task beside one without a save that opens, in 
     expect(await t.heard(WORDS), seen).toBe(1);
     expect.soft(runs, seen).toHaveLength(3);
     const told = (await t.db.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system")))).map(row => row.body);
-    if (neighbour === "never saved") {
-      expect.soft(runs.at(-1)!.nativeSessionId, "its own conversation").toBe(first.nativeSessionId);
-      expect.soft((await t.turns()).at(-1)!.before, "it knows the turn before").toBe(1);
-      expect.soft(told, "nothing is lost, and nothing is said").toEqual([]);
-    }
-    // A damaged save on the sandbox's last lease still begins the conversation anew, for either task. But nobody has tried this one's save.
-    else expect.soft(told).toEqual(["New session · Earlier messages are still available."]);
+    // The other task's save, damaged or missing, says nothing about this one's: its own newest save opens.
+    expect.soft(runs.at(-1)!.nativeSessionId, "its own conversation").toBe(first.nativeSessionId);
+    expect.soft((await t.turns()).at(-1)!.before, "it knows the turn before").toBe(1);
+    expect.soft(told, "nothing is lost, and nothing is said").toEqual([]);
     expect([...t.boxes.keys()].filter(id => id !== box), "in another sandbox").toHaveLength(1);
     expect(t.boxes.has(box!), "the only copy of the other task's turn is there").toBe(true);
   }, 240_000);

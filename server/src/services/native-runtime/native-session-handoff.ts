@@ -86,8 +86,10 @@ export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null; excludeCommentIds?: string[];
   /** Fork: only what belongs to these runs: their messages, their answers and cards, and what was written from `since` on, up to
-   * `throughCommentId`. What was written after that still waits for its own turn. The runs' own answers can be newer. */
-  missing?: { runIds: string[]; commentIds: string[]; since: Date };
+   * `throughCommentId`. What was written after that still waits for its own turn. The runs' own answers can be newer.
+   * A card belongs to them also when they brought its answer (`cardIds`), or when it was answered since, whoever had asked. Not the one that
+   * this very run brings (`ownCardIds`): that is in its own text. */
+  missing?: { runIds: string[]; commentIds: string[]; cardIds: string[]; ownCardIds: string[]; since: Date };
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId, missing } = input;
   const [issue] = await db.select({
@@ -158,7 +160,10 @@ export async function buildNativeSessionHandoff(input: {
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
-      missing ? inArray(issueThreadInteractions.sourceRunId, missing.runIds) : undefined,
+      missing ? or(inArray(issueThreadInteractions.sourceRunId, missing.runIds),
+        and(missing.ownCardIds.length ? notInArray(issueThreadInteractions.id, missing.ownCardIds) : undefined,
+          or(missing.cardIds.length ? inArray(issueThreadInteractions.id, missing.cardIds) : undefined, and(gte(issueThreadInteractions.resolvedAt, missing.since),
+            cutoff ? lte(issueThreadInteractions.resolvedAt, cutoff.createdAt) : input.throughCommentId ? sql`false` : undefined)))) : undefined,
       lte(issueThreadInteractions.resolvedAt, input.before), afterBoundary(issueThreadInteractions.createdAt),
       cutoff && !missing ? and(lte(issueThreadInteractions.createdAt, cutoff.createdAt), lte(issueThreadInteractions.resolvedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),
