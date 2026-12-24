@@ -77,6 +77,7 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id, endless = false, turn, stopping;
+const steered = [];
 /** Frames that wait for as long as their file lies there. */
 const waiting = [];
 const unless = (name, go) => existsSync(shared + "/" + name) ? void waiting.push({ name, go }) : go();
@@ -106,11 +107,16 @@ function told(line) {
   // An endless turn has begun, and never says that it ended.
   if (stopping && frame.method === "turn/completed") {
     // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off.
-    frame.params.turn.status = stopping === "person_stop" ? "completed" : "interrupted";
+    const byPerson = stopping === "person_stop", stoppedTurn = frame.params.turn.id;
+    frame.params.turn.status = byPerson ? "completed" : "interrupted";
+    // With a word of its own.
+    if (byPerson) process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: thread, turnId: stoppedTurn, item: {
+      id: stoppedTurn + ":stopped", type: "agentMessage", status: "completed", phase: "final_answer", text: "Stopped." } } }) + "\\n");
     endless = false; stopping = undefined;
     process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
     return;
   }
+  if (stopping && frame.method && !endless) return;
   if (endless && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
@@ -161,8 +167,14 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  // Pi hands back what it has not read when a person stops the turn.
+  if (method === "turn/start") stopping = undefined;
+  if (method === "turn/interrupt" && !endless) stopping = params.reason ?? "cancel";
+  if (method === "turn/interrupt" && steered.length && existsSync(shared + "/return-steers")) process.stdout.write(JSON.stringify({ method: "warning",
+    params: { threadId: thread, turnId, code: "pi_stop_returned_input", message: "Returned.", returned: steered.splice(0).map(commentId => ({ commentId })) } }) + "\\n");
   if (method === "turn/steer") {
     log({ event: "steer", thread, text: JSON.stringify(params.input) });
+    steered.push(params.correlationId);
     // The model has the words. Its answer to them reaches the server when the file is gone.
     return unless("hold-steer", () => process.stdout.write(JSON.stringify({ id, ...(existsSync(shared + "/refuse-steer")
       ? { error: { code: -32000, message: readFileSync(shared + "/refuse-steer", "utf8") } } : { result: { turnId: params.expectedTurnId } }) }) + "\\n"));
@@ -588,6 +600,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The turn goes on, and its answer waits; the model takes a steered message, and its acceptance waits. */
     hold: (what: "answer" | "steer") => writeFile(join(shared, `hold-${what}`), ""),
     release: (what: "answer" | "steer") => rm(join(shared, `hold-${what}`), { force: true }),
+    /** On a Stop the model hands back the steered messages, unread. */
+    returnSteers: () => writeFile(join(shared, "return-steers"), ""),
     refuseSteer: (error = "pi_steer_not_delivered: no turn takes it") => writeFile(join(shared, "refuse-steer"), error),
     /** The model calls a tool in its running turn. Its answers: the tool's own, in order. */
     calls: async (tool: string, args: Record<string, unknown>) => { await writeFile(join(shared, "call.next"), JSON.stringify({ tool, arguments: args }));
