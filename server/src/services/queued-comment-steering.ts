@@ -1,7 +1,8 @@
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { providerInputRedactor } from "./provider-input-redaction.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { queuedCommentIdsFromRunContext } from "./issue-queued-comment-queue.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 import {
@@ -179,8 +180,8 @@ export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
 export async function steeredOpeningInstruction(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string;
 }) {
-  const [run] = await executor.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const [run] = await executor.select({ context: heartbeatRuns.contextSnapshot, driverKind: heartbeatRuns.driverKind }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).catch(keepQueued);
   const context = (run?.context ?? {}) as Record<string, unknown>;
   const issueId = typeof context.issueId === "string" ? context.issueId : typeof context.taskId === "string" ? context.taskId : null;
   if (!issueId) return null;
@@ -189,8 +190,13 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
     ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: context })?.commentIds ?? []),
   ].filter((id): id is string => typeof id === "string" && id.length > 0 && id !== input.messageId))];
   if (!opening.length) return null;
+  // A failed read means no note for an opening of one message. Behind several, the message stays queued.
+  const unread = (error: unknown): never => {
+    if (opening.length > 1) keepQueued();
+    throw error;
+  };
   const [issue] = await executor.select({ conversationAgentId: issues.conversationAgentId })
-    .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
+    .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId))).catch(unread);
   if (!issue?.conversationAgentId) return null;
   const [replied] = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
@@ -202,17 +208,58 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
       cross join lateral jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
         then progress_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
       where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
-        and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1);
+        and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1).catch(unread);
   if (replied) return null;
   const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
-    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
+    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))).catch(unread);
   if (!earlier.length) return null;
   const many = earlier.length > 1;
   return {
     text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
-    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+    // Names the opening this message is answered with: a sole opening by its own id, several by severalMessageOpening.
+    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : (await severalMessageOpening(executor, {
+      id: input.runId, companyId: input.companyId, driverKind: run!.driverKind, contextSnapshot: context }).catch(unread))?.name ?? undefined,
   };
+}
+
+/**
+ * The one rule for a later message and a turn that several messages opened; null for an opening of at most one. One reply
+ * can be shown to cover them all only when the run's wake message is one of them (its name stands for them all), every
+ * carried message is one of them, every one that still stands is the person's and none was saved after the wake message
+ * (the chat would count it as still waiting), and the session's replies list what they answer (only the Pi driver writes
+ * that list). Otherwise the name is null and the later message waits for the next turn.
+ */
+export async function severalMessageOpening(executor: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "driverKind" | "contextSnapshot">): Promise<{ name: string | null } | null> {
+  const context = run.contextSnapshot ?? {};
+  const opening = [...new Set([...queuedCommentIdsFromRunContext(context),
+    ...(readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: context })?.commentIds ?? [])])];
+  if (opening.length < 2) return null;
+  const name = context.wakeCommentId;
+  if (run.driverKind !== "pi_rpc" || typeof name !== "string" || !opening.includes(name) ||
+      queuedCommentIdsFromRunContext({ wakeCommentIds: context.carriedQuestionCommentIds }).some(id => !opening.includes(id))) {
+    return { name: null };
+  }
+  // In saved order, as settleConversationTurn compares them.
+  const saved = await executor.select({ id: issueComments.id, authorAgentId: issueComments.authorAgentId,
+    authorType: issueComments.authorType, deletedAt: issueComments.deletedAt }).from(issueComments)
+    .where(and(eq(issueComments.companyId, run.companyId), inArray(issueComments.id, opening)))
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  const wake = saved.findIndex(comment => comment.id === name);
+  return { name: wake >= 0 && saved.every((comment, at) => comment.deletedAt ||
+    at <= wake && !comment.authorAgentId && (comment.authorType ?? "user") === "user") ? name : null };
+}
+
+function keepQueued(): never {
+  throw new NativeSessionSteeringError("steering_temporarily_unavailable",
+    "Your message stays queued for this turn's next chance or the next turn.");
+}
+
+/** For the callers of steeredOpeningInstruction: a failed read means no note, unless the message must stay queued. */
+export function noOpeningNote(error: unknown) {
+  if (error instanceof NativeSessionSteeringError) throw error;
+  return null;
 }
 
 /** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
@@ -231,8 +278,7 @@ async function steerableCopy(executor: Pick<Db, "select">, input: {
     return mask(input.message);
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
-    throw new NativeSessionSteeringError("steering_temporarily_unavailable",
-      "Your message stays queued for this turn's next chance or the next turn.");
+    keepQueued();
   }
 }
 
@@ -257,7 +303,7 @@ export async function deliverSteeredMessage(db: Db, input: {
   // Only the delivered copy changes. The stored comment, digests and receipts keep the person's words.
   const copy = await steerableCopy(input.executor ?? db, input);
   const note = input.openingInstruction === undefined
-    ? await steeredOpeningInstruction(input.executor ?? db, input).catch(() => null) : input.openingInstruction;
+    ? await steeredOpeningInstruction(input.executor ?? db, input).catch(noOpeningNote) : input.openingInstruction;
   const message = note ? copy + note.text : copy;
   const attribution = note?.combinedOpeningId ? { combinedOpeningId: note.combinedOpeningId } : {};
 
