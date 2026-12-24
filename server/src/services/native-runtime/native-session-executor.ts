@@ -20311,6 +20311,13 @@ async function executePaperclipNativeSessionAttempt(
               await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
           });
+          // Fork: this executor is done with its cancelled run. Its claim would only run out by itself, much later, and until
+          // then the run's sandbox is not given back and the task's next message waits for that.
+          if (failure === noFailureSettlement && !ownershipUnverified && !nativeRunsDetachingForRestart.has(runId)) await boundedExecutionCleanup(async () => {
+            await writeEnvironmentCleanup(input.db, tx => tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+              .where(and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId),
+                sql`exists (select 1 from ${heartbeatRuns} where ${boundFailureRun} and ${heartbeatRuns.status} = 'cancelled')`)), { companyId, runId });
+          });
           throw failure === noFailureSettlement ? error : failure;
         }
         // Emit after rollback so the diagnostic sink cannot deadlock on the
