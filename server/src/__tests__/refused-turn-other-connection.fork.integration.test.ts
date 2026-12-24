@@ -271,7 +271,7 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect((await task(t)).assigneeAdapterOverrides).toBeNull();
   }, 120_000);
 
-  it("both models refused the other agent, and the task goes back: the first agent begins at its own model, and no third one is asked", async () => {
+  it("both models refused the other agent, and the task goes back: the first agent's own model is asked once, not twice, and no third one", async () => {
     const { t } = await begin(), other = await colleague(t);
     t.gate.refuses = launch => model(launch) === SOL ? FLAGGED : model(launch) === OPUS ? "Provider declined this request." : null;
     await other.give(other.id);
@@ -280,8 +280,8 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect((await task(t)).status).toBe("blocked");
     await other.give(t.agentId);
     await t.message("Please go on.");
-    expect(models(t)).toEqual([SOL, SOL, OPUS, SOL, SOL]);
-    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/names no model of another provider after it that has not refused this task/) } });
+    expect(models(t)).toEqual([SOL, SOL, OPUS, SOL]);
+    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/ refused the task's text.* It went on once on a Claude model\. /) } });
   }, 120_000);
 
   const usedUp = async (t: Seeded, turn: "first" | "last" | "own", provider: string) => {

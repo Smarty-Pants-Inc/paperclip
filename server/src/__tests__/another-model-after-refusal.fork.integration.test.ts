@@ -110,7 +110,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
     await t.run();
     expect(models(t)).toEqual([FIRST, FIRST, SECOND]);
     expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
-      action: `gpt-6.1-sol refused the task's text ("${FLAGGED}"), and Claude Opus 5.5 refused it too ("${DECLINED}"). ${STEP}` } });
+      action: `gpt-6.1-sol refused the task's text ("${FLAGGED}"), and Claude Opus 5.5 refused it too ("${DECLINED}"). It went on once on a Claude model. ${STEP}` } });
     expect((await t.runs()).at(-1)!.resultJson?.finalizationReasonCode).toBe("provider_policy_refusal");
     expect(await lines(t)).toEqual([LINE]);
   }, 120_000);

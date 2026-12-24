@@ -313,7 +313,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     it("a list that names only the refusing model again: one hold that names one model", async () => {
       const next = unknown(), t = await answered([{ from: FABLE, to: next }, { from: next, to: FABLE }], { by: { [FABLE]: NEWER, [next]: NEWER } });
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, next], /^claude-opus-5-6 refused the task's text .*names no model of another provider after it/);
+      await expectHeld(t, [FABLE, FABLE, next], /^claude-opus-5-6 refused the task's text .*names no model after it that has not refused this task\./);
       expect((await task(t)).unblockDescriptor!.action).not.toMatch(/refused it too/);
     }, 120_000);
 
@@ -448,7 +448,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       refusing(t, [SOL]);
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, SOL, SOL], /names no model of another provider after it that has not refused this task/);
+      await expectHeld(t, [FABLE, FABLE, SOL, SOL], /It went on once on an OpenAI model\./);
       t.gate.refuses = undefined;
       await t.run({ forceFreshSession: true });
       expect(models(t).at(-1)).toBe(FABLE);

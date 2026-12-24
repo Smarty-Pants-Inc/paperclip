@@ -27,7 +27,7 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * Fork: after a provider refused a task's turn, the task goes on by itself on another model, in the same conversation. The
  * company's list (general setting `modelAfterRefusal`) names the model that follows a refusing one; an empty list changes nothing.
  *
- * A model that the list has an entry for, to a provider that may still have the text, gets a refused text no second time: it goes on
+ * A model that the list has an entry for, to one that has not refused the text, gets a refused text no second time: it goes on
  * there at the first refusal, or the task is held. Without such an entry the model that ran decides. A Claude model's refusal holds the
  * task, because it repeats. An OpenAI model's first flag is often a false alarm that the same model passes on the next try: after
  * some work it gets one more turn, and the second flag in a row holds the task. A text that is flagged before any work is not asked
@@ -37,9 +37,9 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * conversation: a new one, or another model in the agent's settings, ends it (modelAfterRefusalForRun). A choice that a person
  * made is never replaced. When the second model refuses too, the task is held; it never goes to a third.
  *
- * After one refusal the text may go once to the other provider, and never back to one that refused. So the server changes a task's
- * model once, however many turns have worked since and in whatever conversation, and an entry that leads to a provider which has
- * refused on this task, the refusing one among them, does not act.
+ * After one refusal the text may go once to another model, of the same provider or of another one, and never back to a model that
+ * refused it. So the server changes a task's model once, however many turns have worked since and in whatever conversation. The next
+ * refusal holds the task, whichever model it comes from, and an entry that leads to a model which has refused on this task does not act.
  *
  * A gateway can answer a name with another model, and two names with one. The model that answered counts, as the provider names
  * it: the list is read by it first and by the asked name second, and a next name that the refusing model answers is passed over.
@@ -205,33 +205,41 @@ async function refusedOnTask(db: Db, issue: Pick<Issue, "id" | "companyId">): Pr
   return Promise.all([...models.values()].map(async ({ asked, name }) => answeredBy(asked, name ?? await lastAnswer(db, issue.companyId, asked, issue.id))));
 }
 
-/** Whether the server has changed this task's model already. A change to a name that the refusing model itself answered was none. */
-async function changedOnce(db: Db, issue: Pick<Issue, "id" | "companyId">, known: readonly Asked[]): Promise<boolean> {
+/** The server's one change of this task's model: the model that had refused and the next one, as far as the history tells them. */
+type Change = { from: Asked; to: Asked } | "unknown";
+/** That change, or null. A change to a name that the refusing model itself answered was none. */
+async function changeMade(db: Db, issue: Pick<Issue, "id" | "companyId">, known: readonly Asked[]): Promise<Change | null> {
   const changes = await db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
     eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, ACTOR), sql`${activityLog.details}->>'source' = ${CHOSEN}`));
   for (const { details } of changes) {
     const to = parseObject(parseObject(details?.assigneeAdapterOverrides).adapterConfig).model, refused = details?.refused as Asked | undefined;
-    if (typeof to !== "string" || !refused) return true;
+    if (typeof to !== "string" || !refused) return "unknown";
     const model = known.find(one => one.asked === to) ?? answeredBy(to, await lastAnswer(db, issue.companyId, to, issue.id));
-    if (!same(refused, model)) return true;
+    if (!same(refused, model)) return { from: refused, to: model };
   }
-  return false;
+  return null;
+}
+
+/** That change in one sentence, for the person who reads why the task is held. */
+function wentOn(change: Change): string {
+  const next = change === "unknown" ? null : familyOf(change.to, null);
+  const another = change !== "unknown" && familyOf(change.from, null) === next;
+  return `It went on once on ${next === "claude" ? `${another ? "another" : "a"} Claude model` : next === "openai" ? `${another ? "another" : "an"} OpenAI model` : "another model"}.`;
 }
 
 type NextModel = { entry: ModelAfterRefusalEntry; model: Asked };
 /** The next model by the list: the first entry for the refusing model, by the name that answered and then by the asked one, that leads to
- * a provider which has not refused this task's text. A next name that the refusing model itself answers leads to the entries after it.
- * Without one: the entries that lead to a provider that has refused. */
+ * a model which has not refused this task's text. Whose it is does not matter. A next name that the refusing model itself answers leads
+ * to the entries after it. Without one: the models that the entries lead to, which have all refused. */
 async function nextModel(db: Db, companyId: string, list: readonly ModelAfterRefusalEntry[], refusing: Asked, refused: readonly Asked[]): Promise<NextModel | { passed: string[] }> {
-  const families = new Set(refused.map(one => familyOf(one, null)).filter(family => family !== null));
   const seen = new Set<ModelAfterRefusalEntry>(), from = [refusing];
   for (let at = from.shift(); at; at = from.shift()) {
     const { answered, asked } = at;
     for (const entry of [...list.filter(item => item.from === answered), ...list.filter(item => item.from === asked)]) {
       if (seen.has(entry)) continue;
       seen.add(entry);
-      const model = answeredBy(entry.to, await lastAnswer(db, companyId, entry.to, null)), family = familyOf(model, null);
-      if (!refused.some(one => same(one, model)) && !(family && families.has(family))) return { entry, model };
+      const model = answeredBy(entry.to, await lastAnswer(db, companyId, entry.to, null));
+      if (!refused.some(one => same(one, model))) return { entry, model };
       if (same(refusing, model)) from.push(model);
     }
   }
@@ -349,28 +357,29 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   if (keepsItsModel(issue, agent)) return family ? held(`${refused} This work is marked to stay on its model.`) : result;
 
   const earlier = (await Promise.all(before.map(async row => ({ run: row.run, model: await refusingModel(db, row.run, row.refusal) })))).flatMap(({ run, model }) => model ? [{ run, model }] : []);
+  const known = [refusing, ...earlier.map(row => row.model)], change = await changeMade(db, issue, known), once = change ? ` ${wentOn(change)}` : "";
   const other = earlier.find(row => !same(row.model, refusing));
   if (other) {
     const first = readProviderFailure(other.run.resultJson?.providerFailure);
-    return held(`${modelName(other.model)} refused the task's text${reason(first)}, and ${modelName(refusing)} refused it too${reason(failure)}.`);
+    return held(`${modelName(other.model)} refused the task's text${reason(first)}, and ${modelName(refusing)} refused it too${reason(failure)}.${once}`);
   }
   if (!family) return result;
   // Anthropic: this one needs another prompt, and another model does not help.
   // Nor does another turn on the same model: it is held also at a first flag.
   if (refusal.category === "reasoning_extraction") return { ...result, stop: `${refused} This refusal asks for other words, not another model. ${STEP}` };
-  const known = [refusing, ...earlier.map(row => row.model)];
+  // One change for one task, also when a turn has worked since, or the choice was ended before the second model could run. After it no
+  // model is asked again, also not by a first flag.
+  if (change) return { ...result, stop: `${refused}${once} ${STEP}` };
   const after = await nextModel(db, run.companyId, list, refusing, [...known, ...await refusedOnTask(db, issue)]);
   if ("passed" in after) {
-    if (after.passed.length) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, passed: after.passed }, "The listed models after a refusal belong to a provider that refused");
-    return held(`${refused} The company's list names no model ${after.passed.length ? "of another provider " : ""}after it${review ? " for a review" : ""}${after.passed.length ? " that has not refused this task" : ""}.`);
+    if (after.passed.length) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, passed: after.passed }, "The listed models after a refusal have refused this task's text themselves");
+    return held(`${refused} The company's list names no model after it${review ? " for a review" : ""}${after.passed.length ? " that has not refused this task" : ""}.`);
   }
   // From here on the list names who comes next: the same model is not asked a second time, whatever stands in the way.
   onceMore = false;
   const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
   if (writer === "person") return held(`${refused} A person chose the task's model, so it was not changed.`);
   const { entry, model: next } = after;
-  // One change for one task, also when a turn has worked since, or the choice was ended before the second model could run.
-  if (await changedOnce(db, issue, known)) return held(`${refused} The task had already gone on on another model once.`);
   const level = providerOf(run).piRpcThinkingLevel;
   const effort = entry.effort ?? (EFFORTS.includes(level) ? level as Effort : null);
   const overrides = applyPiChatModelCorrection(issue.assigneeAdapterOverrides, entry.to, effort);
