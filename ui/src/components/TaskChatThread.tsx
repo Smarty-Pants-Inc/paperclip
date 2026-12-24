@@ -940,6 +940,7 @@ function durableInputLabel(
 const HELD_BY_RECOVERY_REASONS = new Set([
   "execution_recovery", "controller_settling", "execution_settling", "process_running", "process_identity_missing",
   "cleanup_pending", "local_cleanup", "remote_cleanup", "finalizing_saved_result", "execution_owner_active",
+  "crash_continuation_pending", // Fork: the server goes on by itself after a crash (crash-start-owed.fork.ts).
 ]);
 
 // The projection rebuilds plain presentation data when any transcript changes.
