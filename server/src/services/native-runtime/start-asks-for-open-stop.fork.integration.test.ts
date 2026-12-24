@@ -42,7 +42,7 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
 
   /** One finished turn. The next start signs its Runner in and never opens the conversation; its files are saved, and from then on
    * the provider doesn't confirm the stop of that box. `asked`: what it is asked about that box once the second start is there. */
-  async function fallen(answer: () => Promise<Answer>) {
+  async function fallen(answer: () => Promise<Answer>, savesConversation = false, before: () => Promise<unknown> = async () => undefined) {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status),
@@ -67,10 +67,11 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       if (method === "environmentAcquireLease") events.push("new box");
       return call(plugin, method, params, ...rest);
     };
+    await before();
     await t.holdNextResume();
     await t.say(WORDS);
     await expect.poll(async () => (await t.opens()).length, { timeout: 60_000 }).toBeGreaterThan(1);
-    t.provider.refuse = ({ providerLeaseId, direction, to }) => providerLeaseId === old && direction === "out" && to.includes("/failover-backups/");
+    t.provider.refuse = ({ providerLeaseId, direction, to }) => !savesConversation && providerLeaseId === old && direction === "out" && to.includes("/failover-backups/");
     await t.drain();
     expect((await t.runs())[1]!.status, "the start fell").toBe("failed");
     ended = true;
@@ -169,6 +170,29 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     // The old sandbox still holds the state of the crashed start's Runner. Only the server that led that start can go on from it.
     if (which === "this server") expect([...t.boxes.keys()], "in the same sandbox").toEqual([old]);
     else expect([...t.boxes.keys()].at(-1), "in a new sandbox").not.toBe(old);
+  }, 280_000);
+
+  // The other cases let the crashed start's own save of the conversation fail. Here the provider takes it.
+  boxIt.each(["this server", "another server"])("opens the save of the run before when the crashed start could save too: on %s", async which => {
+    const wakeup = await server(which), { first } = await fallen(async () => await started() ? "yes" : "no", true);
+    expect((await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")))).map(row => row.runId),
+      "the save that the next start opens").toEqual([first.id]);
+    await minutes(answered, wakeup);
+    await expectSameConversation(first);
+  }, 280_000);
+
+  // As an earlier version of the server left it, or when the run before could not save.
+  boxIt.each(["this server", "another server"])("answers the message in a new conversation when only the crashed start could save: on %s", async which => {
+    const saves = () => t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")));
+    const wakeup = await server(which), { first } = await fallen(async () => await started() ? "yes" : "no", true, () => t.db.update(nativeHarnessBackups)
+      .set({ status: "superseded" }).where(eq(nativeHarnessBackups.issueId, t.issueId)));
+    expect((await saves()).map(row => row.runId), "the crashed start's own save").toEqual([(await t.runs())[1]!.id]);
+    await minutes(answered, wakeup);
+    const runs = await t.runs();
+    expect(runs.at(-1), JSON.stringify(runs.map(run => [run.status, run.errorCode, run.error]))).toMatchObject({ status: "succeeded" });
+    expect(runs.at(-1)!.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
+    expect((await t.holds()).filter(hold => hold.status === "active"), "nothing waits for a person").toEqual([]);
   }, 280_000);
 
   boxIt("goes back only over starts in which no turn began, and only for the start that its own hold delivered", async () => {
