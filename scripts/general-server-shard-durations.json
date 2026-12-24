@@ -265,6 +265,7 @@
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,
     "server/src/__tests__/chat-channels/github-settled-request-revisit.fork.integration.test.ts": 30000,
+    "server/src/__tests__/chat-channels/github-settled-request.fork.integration.test.ts": 80000,
     "server/src/__tests__/chat-channels/github-superseded-first-review.fork.integration.test.ts": 113708,
     "server/src/__tests__/chat-channels/github-review.fork-admission-refusal.integration.test.ts": 30014,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,
