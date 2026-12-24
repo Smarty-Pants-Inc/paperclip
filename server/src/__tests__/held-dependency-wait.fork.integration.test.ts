@@ -511,6 +511,32 @@ suite("a held native task waits for an open dependency blocker", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId))).toEqual([]);
   }, 60_000);
 
+  it.each([["was cut off", "native_session_interrupted"], ["crashed", "native_provider_process_crashed"]])(
+    "stays with the person whose action already stood on the task when its run %s", async (_, code) => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const issue = await blockedTask(companyId, workerId, { parentId: parent.id, blockedTransitionAt: new Date(Date.now() - 120_000), statusVersion: 5 });
+    const carrier = await openBlocker(companyId, issue.id);
+    const entered = await request(issueRouteApp(companyId, boardActor(companyId, PERSON))).patch(`/api/issues/${issue.id}`)
+      .send({ unblockDescriptor: { owner: { userId: PERSON }, action: "Wait for the bank." } });
+    expect(entered.status, JSON.stringify(entered.body)).toBe(200);
+    const task = await cutOffRunOn(companyId, workerId, issue.id, code);
+    await settleUnrecoverableExecutions(db, new Date());
+
+    await finish(carrier.id, issue.id, workerId, { requestedByActorType: "user", requestedByActorId: PERSON });
+    const heartbeat = heartbeatService(db);
+    closeProcessRunAdmission();
+    try {
+      for (const minutes of [0, 65]) {
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + minutes * 60_000));
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+    const [kept] = await db.select({ status: issues.status, unblockDescriptor: issues.unblockDescriptor }).from(issues).where(eq(issues.id, issue.id));
+    expect(kept).toMatchObject({ status: "blocked", unblockDescriptor: { action: "Wait for the bank." } });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, task.runId))).toEqual([]);
+  }, 60_000);
+
   it("continues at once when a person finishes the carrier of a held task", async () => {
     const { companyId, workerId, leadId } = await company();
     const parent = await waitingParent(companyId, leadId);

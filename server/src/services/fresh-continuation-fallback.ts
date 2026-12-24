@@ -1738,8 +1738,8 @@ async function awaitedTasks(tx: Db, issue: typeof issues.$inferSelect, run: type
   return finished?.at ? { finishedAt: finished.at } : null;
 }
 
-/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or said what else
- * it waits for and that still stands. The status and the time of the block can both be unchanged by that. */
+/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for, or has said, before
+ * or after, what else it waits for and that still stands. The status and the time of the block can both be unchanged by that. */
 async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
   const names = sql<boolean>`coalesce(jsonb_typeof(${activityLog.details}->'blockedByIssueIds') = 'array'
     and ${activityLog.details}->'blockedByIssueIds' <> '[]'::jsonb, false)`;
@@ -1748,10 +1748,11 @@ async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: t
     eq(activityLog.entityId, issue.id), gt(activityLog.createdAt, run.createdAt));
   // The other tasks can't bring that action about, also when somebody names them again beside it.
   if (issue.unblockDescriptor) {
-    const [entered] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(sinceRun, action,
-      inArray(activityLog.action, ["kept_task_blocked", "issue.updated"]), or(eq(activityLog.actorType, "user"),
-        and(eq(activityLog.actorType, "agent"), sql`${activityLog.agentId} is distinct from ${issue.assigneeAgentId}`)))).limit(1);
-    if (entered) return true;
+    const [entered] = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId }).from(activityLog).where(and(
+      eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), action,
+      inArray(activityLog.action, ["kept_task_blocked", "issue.updated"]), inArray(activityLog.actorType, ["user", "agent"])))
+      .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+    if (entered && (entered.actorType === "user" || entered.agentId !== issue.assigneeAgentId)) return true;
   }
   const blocks = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId, names }).from(activityLog).where(and(
     sinceRun, or(and(eq(activityLog.action, "kept_task_blocked"), sql`(${action}) is not true`),
