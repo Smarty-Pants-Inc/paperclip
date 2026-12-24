@@ -1347,6 +1347,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       let context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
       let commentId = deriveCommentId(context, payload);
       let requestedByActorId = wake.requestedByActorId;
+      let settledBefore = false;
       const reason = readNonEmptyString(context.wakeReason) ?? wake.reason;
       if (run.runtimeMode === "native" || cancelledPreparation) {
         const ids = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId,
@@ -1386,7 +1387,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
         // and nothing would look at the message again: ordinary admission decides, on an open task this agent still has. A Stop still needs a
         // message written after it, and a hold that ended in any other way than restored keeps the message.
-        const settledBefore = !admitted && !waitNamed && commentId && await messageMayFollowSettledHold(db, run, issueId, commentId)
+        settledBefore = !admitted && !waitNamed && Boolean(commentId) && await messageMayFollowSettledHold(db, run, issueId, commentId!)
           && !(await getExecutionBlocker(db, run.companyId, issueId))
           && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
             eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
@@ -1411,6 +1412,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         reason, payload, contextSnapshot: context,
         requestedByActorType: "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
+        // Fork: the look above holds no lock. The queue looks once more under the task's lock: whoever took the task over or closed it since has
+        // the last word, and the message stays saved.
+        ...(settledBefore ? { issueStateGuard: { assigneeAgentId: run.agentId, statuses: ["backlog", "todo", "in_progress", "in_review", "blocked"] } } : {}),
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }

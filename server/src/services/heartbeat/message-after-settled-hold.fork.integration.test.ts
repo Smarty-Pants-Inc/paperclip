@@ -8,6 +8,16 @@ import { heartbeatService } from "../heartbeat.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 
+/** What another request does to the task between the look at a waiting message and the queue's own transaction. */
+const beforeAdmission = vi.hoisted(() => ({ change: null as null | (() => Promise<void>) }));
+vi.mock("../../modules/wake-queue/index.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../../modules/wake-queue/index.js")>();
+  return { ...real, createWakeQueue: (...args: Parameters<typeof real.createWakeQueue>) => {
+    const queue = real.createWakeQueue(...args);
+    return { ...queue, admitIssueWake: async (...input: Parameters<typeof queue.admitIssueWake>) => { const { change } = beforeAdmission; beforeAdmission.change = null; await change?.(); return queue.admitIssueWake(...input); } } as typeof queue;
+  } };
+});
+
 // A person writes while a run works, and the run falls. Its recovery hold can be settled before the message is looked at. Then nothing
 // is left to recover from, yet the message was put down as waiting for the recovery, without a name of what it waited for: no pass
 // came back to it, and it was never answered. Real PostgreSQL and the product's own look and pass; no run starts here.
@@ -27,7 +37,7 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
   }, 120_000);
   afterAll(async () => { await (db as unknown as ReturnType<typeof createDb>)?.$client.end(); await database?.cleanup(); });
   beforeEach(() => { vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared); closeProcessRunAdmission(); });
-  afterEach(() => { resetProcessRunAdmissionForTests(); vi.unstubAllEnvs(); });
+  afterEach(() => { beforeAdmission.change = null; resetProcessRunAdmissionForTests(); vi.unstubAllEnvs(); });
 
   type Shape = { hold: "restored" | "blocked" | "board" | "person_blocked" | "restored_then_person_blocked"; continued?: Record<string, unknown>; wait?: "nameless" | "none"; stopped?: boolean;
     /** Minutes ago that a person pressed Stop while the run was ending. The run then failed, and no cancellation is on record. */
@@ -67,7 +77,8 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     const heartbeat = heartbeatService(db);
     const starts = async () => (await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ? 'wakeReason'`)));
-    return { commentId: first.commentId, laterId: second?.commentId, starts,
+    const request = async () => (await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, first.id)))[0]!;
+    return { issueId, request, commentId: first.commentId, laterId: second?.commentId, starts,
       /** What the end of the run, its sandbox given back and the end of its recovery do. */
       look: async () => {
         const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -161,4 +172,20 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
       expect((await t.starts()).filter(start => start.agentId === agentId)).toEqual([]);
     }
   }, 60_000);
+
+  // The look finds an open task that the agent has. Before the queue takes the message, somebody hands the task over or closes it.
+  it.each([["handed over", { assigneeAgentId: otherAgentId }], ["closed", { status: "done" }], ["cancelled", { status: "cancelled" }]] as const)(
+    "starts nothing when the task is %s while the message is let in, and keeps the message saved", async (_what, change) => {
+      for (const wait of ["none", "nameless"] as const) {
+        const t = await saved({ hold: "restored", wait });
+        let changed = 0;
+        beforeAdmission.change = async () => { changed += (await db.update(issues).set(change).where(eq(issues.id, t.issueId)).returning({ id: issues.id })).length; };
+        await t.look();
+        expect(changed, "the look let the message in").toBe(1);
+        expect(await t.starts()).toEqual([]);
+        expect(await t.request()).toEqual({ status: "deferred_issue_execution", runId: null });
+        const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(eq(issues.id, t.issueId));
+        expect(task).toMatchObject(change);
+      }
+    }, 60_000);
 });
