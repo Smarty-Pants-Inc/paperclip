@@ -176,7 +176,8 @@ describeEmbeddedPostgres("the picture of a message sent before Stop", () => {
       const paths = pathsIn(text);
       if (scenario === "kept turn") {
         expect((await t.turns()).at(-1)!.thread).toBe(thread);
-        await expect(stagedFile(t, oldPath!)).rejects.toMatchObject({ code: "ENOENT" });
+        // Cleanup empties the old file in place. The old path still exists, but no longer supplies the picture.
+        expect(await stagedFile(t, oldPath!)).toHaveLength(0);
         expect(paths).not.toContain(oldPath);
       } else if (scenario !== "other writer") expect(text.includes(april)).toBe(true);
       const earlierPicture = scenario !== "full" && scenario !== "other writer";
