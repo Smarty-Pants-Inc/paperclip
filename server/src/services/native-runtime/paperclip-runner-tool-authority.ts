@@ -4156,6 +4156,8 @@ export class PaperclipRunnerToolAuthority {
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
         details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint,
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
+          // Fork: the history says who chose the task's model, as for an edit of the task.
+          ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
           assigneeAgentId, assigneeUserId, reason, changed, receipt },
       });
       publication = activity.publication;

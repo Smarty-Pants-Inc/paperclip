@@ -101,9 +101,12 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
   // full framing would give the session its whole history, messages it has already answered among them.
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
+  const finishedCalls = asString(rawWake.finishedCalls, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
+    // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
+    ...(finishedCalls ? { finishedCalls } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.

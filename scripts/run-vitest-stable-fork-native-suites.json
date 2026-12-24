@@ -50,6 +50,7 @@
   "server/src/__tests__/policy-refusal-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-session.fork.integration.test.ts",
+  "server/src/services/native-runtime/another-model-real-runner.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-resume-runner-sign-in.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-archived-sign-in.fork.integration.test.ts",
   "server/src/services/native-runtime/native-authority-epoch-archive.fork.integration.test.ts",

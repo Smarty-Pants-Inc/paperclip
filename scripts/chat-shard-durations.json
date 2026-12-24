@@ -23,6 +23,7 @@
     "server/src/__tests__/chat-channels/github-review-label-gate.fork.integration.test.ts": 8000,
     "server/src/__tests__/chat-channels/github-review-order.integration.test.ts": 191220,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
+    "server/src/__tests__/chat-channels/github-review-refused.fork.integration.test.ts": 21372,
     "server/src/__tests__/chat-channels/github-review-stop-settle.integration.test.ts": 30000,
     "server/src/__tests__/chat-channels/github-review-release.integration.test.ts": 15595,
     "server/src/__tests__/chat-channels/github-review-return-read.integration.test.ts": 20000,
