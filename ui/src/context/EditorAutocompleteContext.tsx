@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
 import { companySkillsAutocompleteQueryOptions } from "../lib/companySkillsAutocompleteQuery";
 import { routinesApi } from "../api/routines";
+import { useMessageBoxSettings } from "../hooks/useMessageBoxSettings";
 import { useCompany } from "./CompanyContext";
 
 export interface SkillCommandOption {
@@ -115,23 +116,25 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
       });
     }
   }, [queryClient, selectedCompanyId]);
+  // Fork: where the server hides these names, "/" offers only the page's own actions and nothing is read for them.
+  const listed = !useMessageBoxSettings().skillCommandsHidden;
   const skillsAutocompleteQuery = companySkillsAutocompleteQueryOptions(selectedCompanyId);
   const { data: companySkills = [] } = useQuery({
     ...skillsAutocompleteQuery,
-    enabled: skillsAutocompleteQuery.enabled && requested,
+    enabled: listed && skillsAutocompleteQuery.enabled && requested,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
       ? ["editor-autocomplete", "routines", selectedCompanyId]
       : ["editor-autocomplete", "routines", "__none__"],
     queryFn: () => routinesApi.listAutocomplete(selectedCompanyId!),
-    enabled: requested && Boolean(selectedCompanyId),
+    enabled: listed && requested && Boolean(selectedCompanyId),
     staleTime: AUTOCOMPLETE_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 
   const value = useMemo<EditorAutocompleteContextValue>(() => ({
-    slashCommands: [
+    slashCommands: !listed ? [] : [
       ...companySkills.map((skill) => ({
         id: `skill:${skill.id}`,
         kind: "skill" as const,
@@ -157,7 +160,7 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
         })),
     ],
     requestSlashCommands,
-  }), [companySkills, requestSlashCommands, routines]);
+  }), [companySkills, listed, requestSlashCommands, routines]);
 
   return (
     <TaskMentionPickerContext.Provider value={taskPicker}>
