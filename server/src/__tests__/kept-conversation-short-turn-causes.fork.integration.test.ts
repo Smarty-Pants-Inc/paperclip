@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
+import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
 import { settingsChangeFixture, support, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
 describe.skipIf(!support.supported)("what makes a kept conversation's turn long (fork)", () => {
@@ -301,5 +302,84 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     const third = await say(t, "And the blue ones.");
     await expectShort(t, third);
     expect(await reasons(t, third)).toEqual([]);
+  }, 120_000);
+
+  /** A task with a parent, and that parent with its own. Each title and status stands in the task's brief. */
+  const family = (tag: string, status = "in_progress") => {
+    const parent = randomUUID(), above = randomUUID();
+    const set = (t: Seeded, id: string, fields: Partial<typeof issues.$inferInsert>) => t.db.update(issues).set(fields).where(eq(issues.id, id));
+    return { parent, above, set, prepare: async (t: Seeded) => {
+      const common = { companyId: t.companyId, priority: "medium" as const, responsibleUserId: t.owner };
+      await t.db.insert(issues).values({ ...common, id: above, identifier: `${tag}-2`, title: "Grand plan", status: "in_progress" });
+      await t.db.insert(issues).values({ ...common, id: parent, identifier: `${tag}-1`, title: "Stocktaking", status, parentId: above });
+      await set(t, t.issueId, { parentId: parent });
+    } };
+  };
+
+  // What a short turn cannot say for certain takes the long one: something else would go unsaid.
+  it.each([false, true])("two parents' titles that exchange a line are told, with a new status beside them: %s", async withStatus => {
+    const tag = withStatus ? "SWB" : "SWA", tree = family(tag), line = `- Ancestor 2: ${tag}-2`;
+    const { t, first } = await started({}, async t => {
+      await tree.prepare(t);
+      await tree.set(t, tree.parent, { title: `Stock [medium]\n${line} keep cyan` });
+      await tree.set(t, tree.above, { title: "Exclude cyan" });
+    });
+    await tree.set(t, tree.parent, { title: "Stock" });
+    await tree.set(t, tree.above, { title: `keep cyan [medium]\n${line} Exclude cyan` });
+    if (withStatus) await tree.set(t, t.issueId, { status: "in_review" });
+    const second = await say(t, "Now the red ones.");
+    expectSameConversation(first, second);
+    expect(short(second), JSON.stringify(short(second))).toBeNull();
+    expect(second.turn!.message).toContain("Exclude cyan");
+    expect(await reasons(t, second)).toEqual(["assignment_changed"]);
+  }, 120_000);
+
+  it.each([[2, 140_000], [3, 100_000]])("a task that became blocked names its blocker beside %i messages of %i characters", async (count, size) => {
+    const { t, first } = await started();
+    const blocker = randomUUID(), tag = `PASTE-${count}`;
+    await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, identifier: tag, title: "Repair the scale", status: "in_progress", priority: "medium",
+      assigneeAgentId: await helper(t), responsibleUserId: t.owner });
+    await issueService(t.db).update(t.issueId, { status: "blocked", blockedByIssueIds: [blocker] });
+    const paste = (index: number) => issueService(t.db).addComment(t.issueId, `Paste ${index}: ${"q".repeat(size)}`, { userId: t.owner },
+      { clientRequestId: randomUUID(), authorType: "user" });
+    for (let index = 1; index < count; index++) await paste(index);
+    const last = await paste(count);
+    const second = await wake(t, "issue_commented", { commentId: last.id, wakeCommentId: last.id, source: "issue.comment" });
+    expectSameConversation(first, second);
+    expect(second.turn!.message).toContain(`${tag} Repair the scale (in_progress)`);
+    expect(short(second), Object.keys(short(second) ?? {}).join()).toBeNull();
+    expect(second.turn!.message).toContain(`Paste ${count}: `);
+    expect(await reasons(t, second)).toEqual(["too_large"]);
+  }, 120_000);
+
+  // The mask leaves a protocol value such as a status as it is, or refuses the whole input. So a status that is a registered secret's value is not told in short.
+  it.each([
+    ["the new status", "blocked", "in_progress", "blocked"],
+    ["the earlier status, registered since", "in_review", "in_review", "done"],
+    ["the new status, which the wake's own data holds", "in_review", "in_progress", "in_review"],
+  ] as const)("a registered secret that is a status word stays hidden: %s", async (name, secret, before, after) => {
+    const tree = family(`MASK${name.length}`, before);
+    const { t, first } = await started({}, tree.prepare);
+    await createRunOutputSecretStore(t.db).registerAll(t.companyId, first.row.id, [secret]);
+    await tree.set(t, tree.parent, { status: after });
+    const second = await say(t, "Now the red ones.");
+    expectSameConversation(first, second);
+    expect(second.turn!.message).toContain("Now the red ones.");
+    expect(second.turn!.message).not.toContain(secret);
+    expect(short(second)).toBeNull();
+    expect(await reasons(t, second)).toEqual(["assignment_changed"]);
+  }, 120_000);
+
+  it("a parent's status that is a registered secret's value stops no turn, and nothing changed keeps it short", async () => {
+    const tree = family("MASKSAME", "in_review");
+    const { t, first } = await started({}, tree.prepare);
+    await createRunOutputSecretStore(t.db).registerAll(t.companyId, first.row.id, ["in_review"]);
+    for (const body of ["Now the red ones.", "And the blue ones."]) {
+      const ran = await say(t, body);
+      expectSameConversation(first, ran);
+      await expectShort(t, ran);
+      expect(said(ran)).toEqual([body]);
+      expect(ran.turn!.message).not.toContain("in_review");
+    }
   }, 120_000);
 });
