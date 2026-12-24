@@ -3,11 +3,13 @@
 // the files are asked for again. Real queue, PostgreSQL, executor, Runner, file save and hold; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
-import { eq, ne, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { authUsers, companyMemberships, environmentLeases, environments, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 
@@ -29,6 +31,8 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared ? "true" : "");
     t = await refusingSandboxTask(fixture);
     // The cases share one database and one company: what an earlier one left open is over.
+    await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(ne(agentWakeupRequests.agentId, t.agentId));
+    await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
     await t.db.update(issueRecoveryActions).set({ evidence: {} }).where(ne(issueRecoveryActions.sourceIssueId, t.issueId));
     t.provider.reopenRecordedFolder = true;
     if (earlierTurn) {
@@ -76,6 +80,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
       return { run, sandbox, lease };
     }
     await t.heartbeat.cancelRun(run.id, "Stopped", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+    if (writer === "nobody") return { run, sandbox, lease };
     if (writer === "the same") await t.say("Go on with April.");
     else {
       const other = randomUUID();
@@ -148,6 +153,99 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
       from jsonb_each(${issueRecoveryActions.evidence}->'systemRecovery') where key in ('firstFailureAt', 'deadlineAt', 'nextAttemptAt') and jsonb_typeof(value) = 'number'))` })
     .where(sql`${issueRecoveryActions.evidence}->'systemRecovery' is not null`);
 
+  /** Retry on the page, pressed by the person, or by an agent that may retry for them. */
+  async function press(ownPress = true) {
+    const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "session",
+      idempotencyKey: randomUUID(), observedRunId: (await t.runs()).at(-1)!.id, ownPress });
+    expect(receipt).toMatchObject({ accepted: true });
+    await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
+  }
+  /** What the page gets from the server. */
+  const page = async () => {
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    const blocker = await getExecutionBlocker(t.db, t.companyId, t.issueId), shown = await taskInterruptionPresentation(t.db, issue as never);
+    return { says: blocker?.workspaceRecovery?.message, retry: Boolean(blocker?.canRetry && blocker.workspaceRecovery?.canRetry && shown?.canRetry !== false) };
+  };
+  const LOST = /^Paperclip can't fetch the unsaved files from the previous run: the provider says that their sandbox no longer exists\. Retry continues the task from the last saved version, of \w+ \d+, \d{4} at .+ UTC, without those files\.$/;
+
+  /** The same without a Retry that the page doesn't offer. */
+  const LOST_ONLY = "Paperclip can't fetch the unsaved files from the previous run: the provider says that their sandbox no longer exists.";
+
+  boxIt("the only sandbox is really lost after a run that failed by itself: the page says so, and advises no Retry that it doesn't offer", async () => {
+    const { run } = await stopped({ neighbour: false, ends: "it fails", before: lost => { missing = id => id === lost; } });
+    await expectNothingGivenUp(run, "NO_OTHER_ON_RECORD");
+    expect(await page()).toEqual({ says: LOST_ONLY, retry: false });
+  }, 600_000);
+
+  boxIt.each([["a message waits", false], ["a message waits", true], ["nobody has written yet", false]] as const)(
+    "the only sandbox is really lost: the page says so, and the person's Retry goes on at once from the last save; %s, after the two hours: %s", async (how, late) => {
+    const { run, sandbox } = await stopped({ neighbour: false, ...(how === "nobody has written yet" ? { writer: "nobody" } : {}) });
+    missing = id => id === sandbox;
+    await expectNothingGivenUp(run, "NO_OTHER_ON_RECORD");
+    for (let passed = 0; late && passed < 200 && (await recovery(run.id))!.state !== "exhausted"; passed += 5) { await minutesLater(5); await passes(); }
+    expect((await recovery(run.id))!.state).toBe(late ? "exhausted" : "scheduled");
+    if (how === "nobody has written yet") {
+      expect(await page()).toEqual({ says: LOST_ONLY, retry: false });
+      await t.say("Go on with April.");
+      await passes();
+    }
+    expect(await page()).toEqual({ says: expect.stringMatching(LOST), retry: true });
+    const turns = (await t.turns()).length;
+    await press();
+    await expect.poll(async () => { await passes(); return [(await t.turns()).length, (await t.runs()).at(-1)!.status]; }, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([turns + 1, "succeeded"]);
+    const [first, ...later] = await t.opens();
+    expect(later.at(-1)).toEqual({ event: "resume", thread: first!.thread });
+    expect((await t.holds()).find(({ evidence }) => evidence.retainedSourceFallback)!.nextAction).toMatch(/Their sandbox no longer exists\./);
+    for (let n = 0; n < 3; n++) await passes();
+    expect((await t.turns()).length, "once").toBe(turns + 1);
+  }, 600_000);
+
+  boxIt("really gone, and the person writes only after the files were given up: the same conversation goes on from the last save", async () => {
+    const { sandbox } = await stopped({ writer: "nobody" });
+    missing = id => id === sandbox;
+    await expect.poll(async () => { await passes(); return (await t.holds()).some(({ evidence }) => evidence.retainedSourceFallback); }, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toBe(true);
+    const turns = (await t.turns()).length;
+    await t.say("Go on with April.");
+    await expect.poll(async () => { await passes(); return [(await t.turns()).length, (await t.runs()).at(-1)!.status]; }, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([turns + 1, "succeeded"]);
+    const [first, ...later] = await t.opens();
+    expect(later.at(-1)).toEqual({ event: "resume", thread: first!.thread });
+    for (let n = 0; n < 3; n++) await passes();
+    expect((await t.turns()).length, "once").toBe(turns + 1);
+  }, 600_000);
+
+  boxIt("the only sandbox, and the key is mended before the press: the files are fetched", async () => {
+    const { run } = await stopped({ neighbour: false });
+    missing = () => true;
+    await expectNothingGivenUp(run, "NO_OTHER_ON_RECORD");
+    missing = () => false;
+    await press();
+    await expect.poll(answered, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
+    expect((await recovery(run.id))!.state).toBe("complete");
+    expect(monthsSaved()).not.toEqual([]);
+  }, 600_000);
+
+  boxIt.each(["the key sees none of several sandboxes", "one was reported destroyed today", "the list gives no answer after the press", "an agent retried for the person"] as const)(
+    "Retry gives up nothing: %s", async why => {
+    const several = why === "the key sees none of several sandboxes" || why === "one was reported destroyed today";
+    const { run, sandbox } = await stopped({ neighbour: several });
+    if (why === "one was reported destroyed today") await t.db.update(environmentLeases).set({ updatedAt: new Date(), metadata: sql`${environmentLeases.metadata} || '{"remoteExecutionTermination":{"state":"destroyed"}}'::jsonb` })
+      .where(and(eq(environmentLeases.environmentId, t.environmentId), ne(environmentLeases.providerLeaseId, sandbox)));
+    missing = () => true;
+    await expectNothingGivenUp(run, several ? "KEY_SEES_NO_OTHER" : "NO_OTHER_ON_RECORD");
+    if (several) expect(await page()).toEqual({ says: "Recovering saved work… The provider reports its sandbox gone.", retry: false });
+    const before = (await recovery(run.id))!.attempts, runs = (await t.runs()).length;
+    if (why === "the list gives no answer after the press") listSays = "error";
+    await press(why !== "an agent retried for the person");
+    await expect.poll(async () => { await passes(); return (await recovery(run.id))!.attempts; }, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toBeGreaterThan(before);
+    // The list is back, and says "destroyed" again. The press is over by then.
+    listSays = null;
+    for (let n = 0; n < 6; n++) { await minutesLater(5); await passes(); }
+    expect((await recovery(run.id))!.attempts).toBeGreaterThan(before + 1);
+    expect(await recovery(run.id)).toMatchObject({ state: "scheduled", failure: { code: "provider_unavailable" } });
+    expect((await t.runs()).length).toBe(runs);
+    expect(await t.heard("Go on with April.")).toBe(0);
+  }, 600_000);
+
   boxIt.each(["a person stopped", "failed"])("a key that stays wrong: the doubt uses up no tries, is asked at growing distances for more than two hours, and then a person decides; a run that %s", async how => {
     const { run } = await stopped(how === "failed" ? { ends: "it fails", before: () => { missing = () => true; } } : {});
     missing = () => true;
@@ -171,7 +269,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     expect((await t.holds()).find(hold => hold.evidence.systemRecovery)).toMatchObject({ ownerType: "board" });
   }, 1_200_000);
 
-  boxIt("a person mends the key after an hour of doubt and presses Retry: the files are asked for at once, not at the far next question", async () => {
+  boxIt.each([false, true])("a person mends the key after an hour of doubt and presses Retry: the files are asked for at once, not at the far next question; after the two hours: %s", async late => {
     const { run } = await stopped();
     missing = () => true;
     await expectNothingGivenUp(run, "KEY_SEES_NO_OTHER");
@@ -179,11 +277,11 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
     // Until the next question is far away.
     for (let n = 0; n < 40 && (await recovery(run.id))!.nextAttemptAt! < Date.now() + 8 * 60_000; n++) { await minutesLater(1); await passes(); }
     expect((await recovery(run.id))!.nextAttemptAt).toBeGreaterThan(Date.now() + 8 * 60_000);
+    expect((await page()).retry).toBe(false);
+    for (let passed = 60; late && passed < 200 && (await recovery(run.id))!.state !== "exhausted"; passed += 5) { await minutesLater(5); await passes(); }
+    if (late) expect(await page()).toEqual({ says: expect.stringMatching(/ after \d+ tries\. Press Retry to try again; the agent will not repeat its work\.$/), retry: true });
     missing = () => false;
-    const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "session",
-      idempotencyKey: randomUUID(), observedRunId: (await t.runs()).at(-1)!.id });
-    expect(receipt).toMatchObject({ accepted: true });
-    await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
+    await press();
     // The last question was just now, and between two there are 60 seconds.
     await expect.poll(answered, { timeout: SECOND_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
     expect((await recovery(run.id))!.state).toBe("complete");
@@ -219,7 +317,7 @@ describeEmbeddedPostgres("files of a stopped run whose sandbox no longer exists"
   boxIt("gone, and there is no other sandbox that the key could show: an empty list proves nothing, and the files come back when the sandbox does", async () => {
     const { run, sandbox } = await stopped({ neighbour: false });
     missing = id => id === sandbox;
-    await expectNothingGivenUp(run, "KEY_SEES_NO_OTHER");
+    await expectNothingGivenUp(run, "NO_OTHER_ON_RECORD");
     missing = () => false;
     await expect.poll(answered, { timeout: THIRD_LOOK_MS, interval: 1_000 }).toEqual([1, "succeeded"]);
     expect(monthsSaved()).not.toEqual([]);

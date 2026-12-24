@@ -15,7 +15,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { savesBehindRun } from "../lost-sandbox.fork.js";
+import { savesBehindRun, workspaceWithoutLostFiles } from "../lost-sandbox.fork.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
@@ -223,6 +223,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
       eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  // Somebody ended the newest run, and its files are given up because its sandbox no longer exists: goBackToLastSavedTurn decides, as for a
+  // message that waited. No event need tell of its turn.
+  const [newest] = earlier;
+  if (!kept && newest?.status === "cancelled" && newest.driver === "pi_rpc" && await workspaceWithoutLostFiles(db, { companyId, issueId, runId: newest.id })
+    && await actsForTheSamePerson(db, input, newest.actedFor)) return "again";
   // A start that failed without a turn can stand between.
   const cut = earlier.find(run => run.turn !== null);
   if (!cut || cut.driver !== "pi_rpc") return null;

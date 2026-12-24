@@ -27,7 +27,7 @@ import { resolveEnvironmentExecutionTarget } from "./environment-execution-targe
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { confirmSandboxRecoveryRestart, hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, settleAbsentSandbox, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { requestSandboxAbsenceProof } from "./sandbox-absence-proof.js";
-import { judgeSandboxAbsence, listedSandbox, takeBackDestroyedReceipt } from "./lost-sandbox.fork.js";
+import { judgeSandboxAbsence, listedSandbox, sayOnlySandboxLost, takeBackDestroyedReceipt } from "./lost-sandbox.fork.js";
 import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
@@ -608,6 +608,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ...(absence ? { evidenceFingerprint: absence.evidenceFingerprint, retryAfterAt: absence.retryAfterAt, notBefore: absence.notBefore } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
+      if (recorded && absence) await sayOnlySandboxLost(db, input, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
       // A permanent refusal of the recorded source repeats on every retry.
       // Continue from the last save in this same pass, under this ownership.

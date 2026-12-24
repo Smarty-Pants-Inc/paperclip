@@ -272,6 +272,8 @@ type TaskRetryRequest = {
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+  /** Fork: a person pressed Retry on the page, with their own session. Not a message, and not an agent that may retry for them. */
+  ownPress?: boolean;
   /** Validated input from a lost runner, before its first provider turn. */
   restartCommentIds?: string[];
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
@@ -527,6 +529,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }
     const retrySources = !busy ? await taskRetryRunAncestry({ db, companyId: issue.companyId,
       issueId: issue.id, agentId: issue.assigneeAgentId, sourceRunId: latest.id }) : null;
+    // Fork: before the holds are read, so that what follows keeps the answers these already have.
+    if (!busy && !input.initiatedBy) await askInDoubtNow(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      ...(input.ownPress && input.actorSource !== "board_key" ? { ownPressOf: input.actorId } : {}) });
     const records = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, retrySources ?? [latest.id]))).for("update");
@@ -707,7 +712,6 @@ function admitTaskRetry(input: TaskRetryRequest) {
         await updateSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id, runId: previous.sourceRunId,
           actionId: action.id }, previous, next);
       }
-      if (!input.initiatedBy) await askInDoubtNow(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
     }
     await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,

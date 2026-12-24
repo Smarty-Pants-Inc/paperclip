@@ -1,3 +1,4 @@
+import { lostWithTheirSandbox, workspaceWithoutLostFiles } from "./lost-sandbox.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "./native-runtime/native-turn-start-refusal.js";
 import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
@@ -255,6 +256,9 @@ export async function canSelectFreshWorkspace(input: {
   const system = readSystemRecovery(input.evidence);
   const requestId = input.taskRetryRequestId ?? input.queuedRequestId;
   if (!requestId || !system || system.sourceRunId !== input.sourceRunId || system.freshAttemptRunId) return null;
+  // Fork: files lost with their sandbox are settled on the last save, in the same place (workspace-recovery-fallback.ts). A Retry waits for that,
+  // as a message does. A new place would cost the conversation too.
+  if (lostWithTheirSandbox(system.failure)) return null;
   if (system.providerCooldownAt !== null && system.providerCooldownAt > Date.now()) return null;
   const [wake] = await input.db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, requestId),
@@ -482,7 +486,9 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
         sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${source.id}`,
         sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}' = 'remote_epoch'`)).limit(1);
-      const fenced = (fencedHold?.evidence.freshContinuation as { workspace?: { workspaceId?: unknown } } | undefined)?.workspace;
+      const fenced = (fencedHold?.evidence.freshContinuation as { workspace?: { workspaceId?: unknown } } | undefined)?.workspace
+        // Fork: so did the recovery of files that were lost with their sandbox.
+        ?? await workspaceWithoutLostFiles(db, { companyId: run.companyId, issueId, runId: source.id });
       if (fenced && typeof fenced.workspaceId === "string") {
         const [bound] = await db.select({ id: executionWorkspaces.id, cwd: executionWorkspaces.cwd }).from(issues)
           .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),

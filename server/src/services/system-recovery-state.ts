@@ -1,3 +1,4 @@
+import { onlySandboxLostText } from "./only-sandbox-lost.fork.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -203,6 +204,8 @@ export function stopProofRearmPending(state: SystemRecoveryState, evidence: Reco
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
+  const onlySandbox = onlySandboxLostText({ ...evidence, systemRecovery: state });
+  if (onlySandbox) return onlySandbox;
   // R53: a refused Git-state Retry already restored the saved files; only a message continues.
   if (evidence?.gitStateRestored !== undefined) return GIT_STATE_RESTORED_TEXT;
   // Another Retry cannot release a copyback owner that stopped without reporting.
