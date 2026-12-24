@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -8,6 +8,7 @@ import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { startEndedByStop } from "./stopped-start-proof.fork.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
@@ -17,6 +18,9 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
 type Run = { db: Db; execution: NativeExecutionInput };
+/** What names a start, also before its input is written. */
+type RunName = { db: Db; execution: { binding: Pick<NativeExecutionInput["binding"], "companyId" | "agentId" | "issueId" | "runId">;
+  provider: Pick<NativeExecutionInput["provider"], "kind">; session: Pick<NativeExecutionInput["session"], "normalizedSessionId"> } };
 
 /** The delivered crash decision chooses B, never a filename or an incoming wake. The saved
  * provider session predates B; its presence isn't an accepted turn. Require B's own failed
@@ -104,6 +108,107 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
+/** Fork: a person's Stop ended the start of the run before this one, before there was a session. Its Runner stopped in order: it was told
+ * to open the conversation, to drain and to suspend, and nothing else. The conversation is as the run before it left it. Require that very
+ * run, directly before this one, on the same Runner, lease and session, without a turn, an event of work or a result. */
+async function stoppedStartIdentity({ db, execution }: RunName, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+  if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId || typeof live.runId !== "string") return null;
+  const { companyId, agentId, issueId } = execution.binding, runId = live.runId;
+  const [before] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, agentId),
+      ne(heartbeatRuns.id, execution.binding.runId))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (before?.id !== runId) return null;
+  const stopped = await startEndedByStop(db, { companyId, agentId, issueId, normalizedSessionId: prior.normalizedSessionId, runId });
+  if (!stopped || stopped.runnerInstanceId !== prior.runnerInstanceId) return null;
+  const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
+  if (!journal || journal.predecessor) return null;
+  const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
+  if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId
+    || identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== prior.normalizedSessionId) return null;
+  const commands = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
+  const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).map(key => JSON.parse(journal.records.get(key)!) as Record<string, unknown>)
+    .sort((a, b) => Number(a.controllerSeq) - Number(b.controllerSeq));
+  if (!commands || live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null
+    || live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length !== 0
+    || live.lastControllerCommandSeq !== sent.length || Object.keys(commands).length !== sent.length) return null;
+  // A close that was asked for twice drains twice.
+  if (sent.length < 3 || !sent.every((command, index) => {
+    const receipt = commands[String(command.commandId)], type = index === 0 ? "run.attach" : index === sent.length - 1 ? "runner.suspend" : "runner.drain";
+    return command.type === type && command.status === (index === 0 ? "failed" : "completed") && Number(command.controllerSeq) === index + 1
+      && receipt?.commandType === type && receipt.controllerSeq === index + 1 && receipt.status === command.status;
+  })) return null;
+  return identity;
+}
+
+type StoppedStartLook = { runner: Pick<CommandManagedRuntimeRunner, "execute">; stateDirectory: string;
+  prior: DurableRecoveryIdentity; live: Record<string, unknown>; current: RunName };
+
+const priorOf = ({ prior }: Pick<StoppedStartLook, "prior">) => Object.fromEntries(fields.map(key => [key, prior[key]])) as Record<(typeof fields)[number], string>;
+const asidePath = (input: Pick<StoppedStartLook, "stateDirectory" | "prior">) =>
+  posix.join(posix.dirname(input.stateDirectory), "authority-epochs", `epoch-${keyOf(priorOf(input))}`, "runner-state.json");
+
+/** Fork: the state of `prior` that a later start has put aside in the sandbox. False: nothing lies there, or something else. Null: no answer. */
+async function stateSetAside(input: Pick<StoppedStartLook, "runner" | "stateDirectory" | "prior">): Promise<{ state: Record<string, unknown>; sha256: string } | false | null> {
+  const prior = priorOf(input);
+  const result = await input.runner.execute({ command: "node", args: ["-e", `
+const fs = require('node:fs'), stat = fs.lstatSync(process.argv[1], { throwIfNoEntry: false });
+process.stdout.write(!stat || !stat.isFile() || stat.size === 0 || stat.size > 16777216 ? 'none'
+  : fs.readFileSync(process.argv[1], { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }).toString('base64'));
+`, asidePath(input)], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  if (!result || result.exitCode !== 0 || result.timedOut) return null;
+  try {
+    const bytes = Buffer.from(result.stdout, "base64"), state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
+    return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "suspended" && matches(state, prior) ? { state, sha256: sha(bytes) } : false;
+  } catch { return false; }
+}
+
+/** Fork: another server than the one that ran the conversation's last turn asks the sandbox how that turn's Runner ended. Since then a start that
+ * a person's Stop ended has put its own state there, and the asked one lies in its archive. Returns that archived state, or null. */
+export async function stateBeforeStoppedStart(input: StoppedStartLook): Promise<Record<string, unknown> | null> {
+  return await provedStoppedStart(input) && (await stateSetAside(input) || null)?.state || null;
+}
+
+const provedStoppedStart = async ({ live, prior, current }: StoppedStartLook) =>
+  live.runId !== prior.runId && live.lifecycle === "suspended" && await stoppedStartIdentity(current, prior, live) !== null;
+
+/** Fork: the same as a question, before the start chooses its conversation. Null: the sandbox gave no answer. */
+export async function conversationBehindStoppedStart(input: StoppedStartLook): Promise<boolean | null> {
+  if (!await provedStoppedStart(input)) return false;
+  const aside = await stateSetAside(input);
+  return aside && true;
+}
+
+/** Fork: a start puts the old Runner state aside, and only then its Runner writes a new one. A Stop between the two leaves the place empty.
+ * Put a copy of that state in the place; the one aside stays as it is, and the next start's own move settles two equal ones. The caller has
+ * proved that this start did nothing, and `prior` names the state. The copy is written whole under a name of its own and then linked, so that a
+ * file that lies in the place by now is never replaced: "taken". False: nothing whole of `prior` lies aside, or a Runner works on this folder,
+ * or the sandbox couldn't tell. Null: no answer. The copy may lie in the place then, and a second call says "taken". */
+export async function putBackStateSetAside(input: Omit<StoppedStartLook, "live" | "current">): Promise<"back" | "taken" | false | null> {
+  const aside = await stateSetAside(input);
+  if (!aside) return aside;
+  const result = await input.runner.execute({ command: "node", args: ["-e", `
+const fs = require('node:fs'), [aside, folder, sha256, name] = process.argv.slice(1), copy = folder + '/' + name;
+for (const id of fs.readdirSync('/proc').filter(entry => Number(entry))) {
+  let args = [];
+  try { args = fs.readFileSync('/proc/' + id + '/cmdline', 'utf8').split(String.fromCharCode(0)); }
+  catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error; }
+  if ((args[0] || '').split('/').pop() === 'paperclip-runnerd' && args.includes(folder)) process.exit(1);
+}
+const bytes = fs.readFileSync(aside, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+if (require('node:crypto').createHash('sha256').update(bytes).digest('hex') !== sha256) process.exit(1);
+let answer = 'back';
+try {
+  fs.writeFileSync(copy, bytes, { flag: 'wx', mode: 0o600, flush: true });
+  try { fs.linkSync(copy, folder + '/runner-state.json'); } catch (error) { if (error.code !== 'EEXIST') throw error; answer = 'taken'; }
+} finally { fs.rmSync(copy, { force: true }); }
+process.stdout.write(answer);
+`, asidePath(input), input.stateDirectory, aside.sha256, `runner-state.put-back-${randomUUID()}`], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  // The script itself ends with 0 or 1. Anything else ended it from outside.
+  if (!result || result.timedOut || result.exitCode !== 0 && result.exitCode !== 1) return null;
+  return result.exitCode === 0 && (result.stdout === "back" || result.stdout === "taken") ? result.stdout : false;
+}
+
 // Only after the stock script refuses two different regular copies. Use the same box and
 // filesystem. No state bytes in argv; check the source again after the decision. A link
 // that survived a lost reply is safe to finish only if it still names the same file.
@@ -184,7 +289,7 @@ export async function resolveRunnerAuthorityCollision(input: {
   if (!live || !archived || archived.state.lifecycle !== "suspended" || !matches(archived.state, prior) ||
       live.state.runId === prior.runId || !input.current) return null;
   const failed = live.state.lifecycle === "connecting" ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state);
+    : await failedAttachIdentity(input.current, prior, live.state) ?? await stoppedStartIdentity(input.current, prior, live.state);
   if (!failed) return null;
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);
