@@ -1,9 +1,13 @@
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
+import { redactCurrentUserText } from "../../log-redaction.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { redactNativeReplyText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   approvals,
+  companies,
   completionContracts,
   heartbeatRuns,
   heartbeatRunEvents,
@@ -16,9 +20,11 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
+import { acceptedFirstTurnCommentIdsSql, readAndCitedCommentSql } from "../queued-comment-delivery.js";
 import { nativeSha256 } from "./canonical.js";
+import { acknowledgedSteering } from "./native-steered-chat-replies.js";
 import { isConversation } from "../agent-conversations.js";
-import { completedPlanProposalIds, readCompletedAssistantMessageCandidate, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
+import { completedPlanProposalIds, findHeartbeatRunCompletionComment, holdsWholeLines, readCompletedAssistantMessageCandidate, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
 
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -194,7 +200,7 @@ export async function readNativeBoardResponseWaitSource(
   db: Db,
   binding: Binding,
   locked = false,
-): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string; sourceReplyText: string } | null> {
+): Promise<{ source: NativeBoardResponseWaitSource; summary: string; parts: string[] } | null> {
   const runQuery = db
     .select()
     .from(heartbeatRuns)
@@ -229,6 +235,54 @@ export async function readNativeBoardResponseWaitSource(
     !/^[a-f0-9-]{36}$/i.test(payload.commentId)
   )
     return null;
+  if (!(await isAnswerableTask(db, binding))) return null;
+  const commentQuery = db
+    .select()
+    .from(issueComments)
+    .where(
+      and(
+        eq(issueComments.id, payload.commentId),
+        eq(issueComments.authorUserId, wake.requestedByActorId),
+        unchangedPersonComment(binding),
+        sql`${issueComments.createdAt} <= (select started_at from heartbeat_runs where id = ${run.id})`,
+      ),
+    )
+    .limit(1);
+  const [comment] = await (locked
+    ? commentQuery.for("share", { noWait: true })
+    : commentQuery);
+  if (!comment?.body.trim()) return null;
+  if (await hasNewerCauseOrGate(db, binding, comment.id)) return null;
+  const reply = await readAcceptedReply(db, binding, run);
+  if (!reply) return null;
+  const { accepted } = reply;
+  return {
+    source: {
+      schema: "paperclip.native_board_response_wait.v1",
+      companyId: binding.companyId,
+      issueId: binding.issueId,
+      runId: binding.runId,
+      agentId: binding.agentId,
+      wakeupRequestId: wake.id,
+      sourceCommentId: comment.id,
+      sourceUserId: wake.requestedByActorId,
+      sourceSha256: nativeSha256({
+        id: comment.id,
+        userId: comment.authorUserId,
+        body: comment.body,
+      }),
+      resultId: accepted.result.id,
+      resultSha256: accepted.result.canonicalSha256,
+      contractId: accepted.contract.id,
+      contractSha256: accepted.contract.canonicalSha256,
+    },
+    summary: reply.summary,
+    parts: reply.parts,
+  };
+}
+
+/** The task still waits on this agent's answer: its own, at work, with no execution stage pending. */
+async function isAnswerableTask(db: Db, binding: Binding): Promise<boolean> {
   const [issue] = await db
     .select()
     .from(issues)
@@ -242,31 +296,26 @@ export async function readNativeBoardResponseWaitSource(
       ),
     )
     .limit(1);
-  if (!issue || record(issue.executionState).status === "pending") return null;
-  const commentQuery = db
-    .select()
-    .from(issueComments)
-    .where(
-      and(
-        eq(issueComments.id, payload.commentId),
-        eq(issueComments.companyId, binding.companyId),
-        eq(issueComments.issueId, binding.issueId),
-        eq(issueComments.authorType, "user"),
-        eq(issueComments.authorUserId, wake.requestedByActorId),
-        isNull(issueComments.authorAgentId),
-        isNull(issueComments.createdByRunId),
-        isNull(issueComments.deletedAt),
-        isNull(issueComments.sourceTrust),
-        // Compare in PostgreSQL, preserving timestamp precision across JS reads.
-        sql`${issueComments.updatedAt} = ${issueComments.createdAt}`,
-        sql`${issueComments.createdAt} <= (select started_at from heartbeat_runs where id = ${run.id})`,
-      ),
-    )
-    .limit(1);
-  const [comment] = await (locked
-    ? commentQuery.for("share", { noWait: true })
-    : commentQuery);
-  if (!comment?.body.trim()) return null;
+  return !!issue && record(issue.executionState).status !== "pending";
+}
+
+/** A live comment of this task that a person wrote and nobody has changed. */
+function unchangedPersonComment(binding: Binding) {
+  return and(
+    eq(issueComments.companyId, binding.companyId),
+    eq(issueComments.issueId, binding.issueId),
+    eq(issueComments.authorType, "user"),
+    isNull(issueComments.authorAgentId),
+    isNull(issueComments.createdByRunId),
+    isNull(issueComments.deletedAt),
+    isNull(issueComments.sourceTrust),
+    // Compare in PostgreSQL, preserving timestamp precision across JS reads.
+    sql`${issueComments.updatedAt} = ${issueComments.createdAt}`,
+  );
+}
+
+/** A newer message of a person, or a card or approval the task waits on, comes before this answer. */
+async function hasNewerCauseOrGate(db: Db, binding: Binding, commentId: string): Promise<boolean> {
   const [newer, interaction, approval] = await Promise.all([
     db
       .select({ id: issueComments.id })
@@ -278,7 +327,7 @@ export async function readNativeBoardResponseWaitSource(
           eq(issueComments.authorType, "user"),
           isNull(issueComments.createdByRunId),
           isNull(issueComments.deletedAt),
-          sql`(${issueComments.createdAt}, ${issueComments.id}) > (select created_at, id from issue_comments where id = ${comment.id})`,
+          sql`(${issueComments.createdAt}, ${issueComments.id}) > (select created_at, id from issue_comments where id = ${commentId})`,
         ),
       )
       .limit(1),
@@ -308,7 +357,12 @@ export async function readNativeBoardResponseWaitSource(
       )
       .limit(1),
   ]);
-  if (newer.length || interaction.length || approval.length) return null;
+  return Boolean(newer.length || interaction.length || approval.length);
+}
+
+/** The answer in the run's accepted result, when that result says it waits for a reply. */
+async function readAcceptedReply(db: Db, binding: Binding, run: typeof heartbeatRuns.$inferSelect) {
+  if (!run.completionContractId) return null;
   const [accepted] = await db
     .select({ result: nativeRunResults, contract: completionContracts })
     .from(nativeRunFinalizations)
@@ -364,58 +418,186 @@ export async function readNativeBoardResponseWaitSource(
   )
     return null;
   // Presentation only: completed prose never changes the receipt or its authority.
-  const rows = accepted.result.turnId ? await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
+  const final = accepted.result.turnId
+    ? await readFinalMessage(db, binding, run.nativeSessionId, accepted.result.turnId) : null;
+  const summary = result.summary.trim();
+  return { accepted, final, summary, parts: replyParts(final?.text, summary) };
+}
+
+async function readFinalMessage(db: Db, binding: Binding, sessionId: string | null, turnId: string | null) {
+  const rows = await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, binding.companyId),
       eq(heartbeatRunEvents.runId, binding.runId),
       eq(heartbeatRunEvents.agentId, binding.agentId),
       eq(heartbeatRunEvents.eventType, "item.completed"),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${binding.runId}`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${run.nativeSessionId}`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${accepted.result.turnId}`,
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${sessionId}`,
+      turnId ? sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}` : undefined,
       sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
       sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
-    )).orderBy(desc(heartbeatRunEvents.seq)).limit(200) : [];
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(200);
   const proposedItemIds = completedPlanProposalIds(await db.select({ payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, binding.companyId),
       eq(heartbeatRunEvents.runId, binding.runId),
       eq(heartbeatRunEvents.eventType, "plan.proposed"),
     )).limit(200));
-  const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
+  return selectHeartbeatRunFinalAgentMessage({
     candidates: rows.flatMap(row => {
       const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
       return candidate && !candidate.bounded ? [candidate] : [];
     }),
   });
-  // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
-  // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
-  const sourceReplyText = !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
-    ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`;
-  return {
-    source: {
-      schema: "paperclip.native_board_response_wait.v1",
-      companyId: binding.companyId,
-      issueId: binding.issueId,
-      runId: binding.runId,
-      agentId: binding.agentId,
-      wakeupRequestId: wake.id,
-      sourceCommentId: comment.id,
-      sourceUserId: wake.requestedByActorId,
-      sourceSha256: nativeSha256({
-        id: comment.id,
-        userId: comment.authorUserId,
-        body: comment.body,
-      }),
-      resultId: accepted.result.id,
-      resultSha256: accepted.result.canonicalSha256,
-      contractId: accepted.contract.id,
-      contractSha256: accepted.contract.canonicalSha256,
-    },
-    summary: result.summary.trim(),
-    replyText: redactNativeReplyText(sourceReplyText),
-    sourceReplyText,
-  };
+}
+
+/** Keep a question asked only in the summary separate from the final it accompanies. */
+function replyParts(final: string | undefined, summary: string) {
+  if (!final) return [summary];
+  if (flat(final).includes(flat(summary))) return [final];
+  if (holdsWholeLines(summary, final)) {
+    // Strip only the repeated block, preserving the original formatting of the rest.
+    const lines = summary.split(/\r?\n/);
+    const positions = lines.flatMap((line, i) => line.trim() ? [i] : []);
+    const block = final.split(/\r?\n/).filter(line => line.trim()).map(flat);
+    const start = positions.findIndex((_, at) => block.every((line, i) => line === flat(lines[positions[at + i]] ?? "")));
+    if (start >= 0) lines.splice(positions[start], positions[start + block.length - 1] - positions[start] + 1);
+    summary = lines.join("\n").trim();
+  }
+  return summary ? [final, summary] : [final];
+}
+
+/** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
+ * name censored as configured (issues.ts addComment). */
+async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
+  const linked = mayContainInventedHostLink(body)
+    ? relativizeInventedHostLinks(body, {
+      companyPrefix: await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId))
+        .then(rows => rows[0]?.issuePrefix ?? null),
+      ownOrigin: instancePublicOrigin(),
+    })
+    : body;
+  return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
+}
+
+/** Compare as written, after the same storage transforms. Never bind unmasked prose into SQL. */
+export async function unpostedBoardReply(db: Db, binding: Binding, parts: string[]) {
+  const comments = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+    eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+    eq(issueComments.createdByRunId, binding.runId), eq(issueComments.authorType, "agent"),
+    eq(issueComments.authorAgentId, binding.agentId), isNull(issueComments.deletedAt),
+  ));
+  if (!comments.length) return redactNativeReplyText(parts.join("\n\n"));
+  const missing: string[] = [];
+  for (const part of parts) {
+    const stored = await storedAgentCommentBody(db, binding.companyId, part);
+    if (!comments.some(comment => holdsWholeLines(comment.body, stored))) missing.push(part);
+  }
+  return missing.length ? redactNativeReplyText(missing.join("\n\n")) : null;
+}
+
+/** Acknowledgment reserves a steer. Its sourced user item shows when it entered this turn. */
+async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "resultJson" | "nativeSessionId" | "responsibleUserId">, turnId: string | null, finalSeq?: number, onlyId?: string) {
+  if (!run.responsibleUserId) return null;
+  const steers = acknowledgedSteering(run.resultJson)
+    .filter(ack => ack.turnId === turnId && finalSeq !== undefined && ack.seq < finalSeq);
+  const [message] = await db.select({ id: issueComments.id, body: issueComments.body,
+    eligible: sql<boolean>`${unchangedPersonComment(binding)} and ${issueComments.authorUserId} = ${run.responsibleUserId}
+      and btrim(${issueComments.body}) <> '/new' and ${issueComments.conversationSessionGeneration} is null` })
+    .from(issueComments).innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, binding.companyId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.agentId, binding.agentId),
+    )).where(and(
+      eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+      eq(issueComments.authorType, "user"), onlyId ? eq(issueComments.id, onlyId) : undefined,
+      sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
+        ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
+      or(
+        sql`(${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text`,
+        readAndCitedCommentSql(heartbeatRuns, finalSeq),
+        steers.length ? and(inArray(issueComments.id, steers.map(ack => ack.id)),
+          sql`exists (select 1 from ${heartbeatRunEvents} entered
+            where entered.company_id = ${binding.companyId} and entered.run_id = ${run.id}
+              and entered.agent_id = ${binding.agentId} and entered.source_event_id is not null
+              and entered.event_type = 'item.started' and entered.seq < ${finalSeq}
+              and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
+              and entered.payload #>> '{prpEvent,runId}' = ${run.id}
+              and entered.payload #>> '{prpEvent,normalizedSessionId}' = ${run.nativeSessionId}
+              and entered.payload #>> '{prpEvent,turnId}' = ${turnId}
+              and entered.payload #>> '{prpEvent,payload,kind}' = 'userMessage'
+              and entered.payload #>> '{prpEvent,itemId}' = ${turnId} || ':input:' || ${issueComments.id}::text)`) : undefined,
+      ),
+    )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
+  // Do not fall back to an older question if the latest received one changed or disappeared.
+  return message?.eligible && message.body.trim() ? message : null;
+}
+
+/** A previous delivery only counts if that run's own answer is still on the Board. */
+async function alreadyAnswered(db: Db, binding: Binding, commentId: string) {
+  const previous = await db.select({
+    id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId,
+    resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+      'queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+      'semanticToolReceipts', ${heartbeatRuns.resultJson}->'semanticToolReceipts')`,
+    turnId: nativeRunResults.turnId,
+    summary: sql<string | null>`case when ${heartbeatRuns.status} = 'succeeded'
+      then ${nativeRunResults.resultJson} #>> '{result,summary}' end`,
+    comment: { id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation },
+  }).from(heartbeatRuns)
+    .innerJoin(issueComments, and(eq(issueComments.createdByRunId, heartbeatRuns.id),
+      eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+      eq(issueComments.authorType, "agent"), eq(issueComments.authorAgentId, binding.agentId), isNull(issueComments.deletedAt),
+      sql`${issueComments.createdAt} > (select created_at from issue_comments where id = ${commentId})`))
+    .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId)))
+    .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.runId, heartbeatRuns.id), eq(nativeRunResults.companyId, binding.companyId),
+      eq(nativeRunResults.issueId, binding.issueId), eq(nativeRunResults.schemaStatus, "accepted")))
+    .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), ne(heartbeatRuns.id, binding.runId),
+      isNotNull(heartbeatRuns.finishedAt), or(
+        sql`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'->'commentIds' ? ${commentId}`,
+        sql`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' ? ${commentId}`,
+        sql`exists (select 1 from ${heartbeatRunEvents} history where history.run_id = ${heartbeatRuns.id}
+          and history.company_id = ${binding.companyId} and history.event_type = 'task_history.read'
+          and history.payload->'comments' ? ${commentId})`,
+      )));
+  // A run can have many progress comments. Resolve its final and delivery at most once.
+  const byRun = new Map<string, typeof previous>();
+  for (const row of previous) {
+    const group = byRun.get(row.id);
+    if (group) group.push(row);
+    else byRun.set(row.id, [row]);
+  }
+  for (const [prior, ...rest] of byRun.values()) {
+    const comments = [prior.comment, ...rest.map(row => row.comment)];
+    if (!findHeartbeatRunCompletionComment(comments, prior.resultJson)) continue;
+    const final = await readFinalMessage(db, { ...binding, runId: prior.id }, prior.nativeSessionId, prior.turnId);
+    const answer = final?.text ?? prior.summary;
+    if (!answer || !await receivedMessage(db, binding, prior, prior.turnId, final?.seq, commentId)) continue;
+    // Explicit posts use the original words. The server may have posted a masked copy.
+    for (const text of new Set([answer, redactNativeReplyText(answer)])) {
+      const stored = await storedAgentCommentBody(db, binding.companyId, text);
+      if (findHeartbeatRunCompletionComment(comments.filter(c => holdsWholeLines(c.body, stored)), prior.resultJson)) return true;
+    }
+  }
+  return false;
+}
+
+/** Presentation only: a delivered message grants no wait, continuation or recovery authority. */
+export async function readNativeCarriedMessageReply(db: Db, binding: Binding) {
+  const [run] = await db.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+    eq(heartbeatRuns.runtimeMode, "native"),
+  ));
+  if (!run || !(await isAnswerableTask(db, binding))) return null;
+  const reply = await readAcceptedReply(db, binding, run);
+  if (!reply) return null;
+  const comment = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
+  if (!comment || await hasNewerCauseOrGate(db, binding, comment.id) || await alreadyAnswered(db, binding, comment.id)) return null;
+  return { parts: reply.parts };
 }
 
 /** Recovery suppresses only this exact applied passive wait, never another run. */
