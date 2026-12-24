@@ -901,7 +901,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   db: Db;
   binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">;
   requireRunning?: boolean;
-  onEarlierFilesOmitted?: () => void;
+  onEarlierFiles?: (info: { omitted: boolean }) => void;
 }) {
   const [run] = await input.db
     .select({
@@ -1012,12 +1012,10 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   if (!isLowTrustQuarantined(run.issueSourceTrust)) {
     const files = await continuedMessageFiles(input.db, input.binding, run.contextSnapshot, run.sessionId, maxStagedAttachments + 1);
     const seen = new Set(selections.map(file => file.id));
-    for (const file of files) {
-      if (seen.has(file.id)) continue;
-      if (selections.length >= maxStagedAttachments) { input.onEarlierFilesOmitted?.(); break; }
-      selections.push(file);
-      seen.add(file.id);
-    }
+    const additional = files.filter(file => !seen.has(file.id));
+    const slots = maxStagedAttachments - selections.length;
+    if (additional.length) input.onEarlierFiles?.({ omitted: additional.length > slots });
+    selections.push(...additional.slice(0, slots));
   }
   return selections;
 }
@@ -1040,7 +1038,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
   readonly storage?: StorageService;
   readonly stageRemoteAttachment?: NativeRunnerAttachmentStager;
   readonly downloadRemoteAttachment?: NativeRunnerAttachmentDownload;
-  readonly onEarlierFilesOmitted?: () => void;
+  readonly onEarlierFiles?: (info: { omitted: boolean }) => void;
 }): Promise<NativeRunnerAttachmentStage> {
   const selections = await resolveNativeRunnerWakeAttachmentSelections(input);
   const workspaceRoot =

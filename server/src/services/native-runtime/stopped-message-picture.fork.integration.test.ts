@@ -179,6 +179,7 @@ describeEmbeddedPostgres("the picture of a message sent before Stop", () => {
         // Cleanup empties the old file in place. The old path still exists, but no longer supplies the picture.
         expect(await stagedFile(t, oldPath!)).toHaveLength(0);
         expect(paths).not.toContain(oldPath);
+        expect(text.includes("earlier path no longer holds the file")).toBe(true);
       } else if (scenario !== "other writer") expect(text.includes(april)).toBe(true);
       const earlierPicture = scenario !== "full" && scenario !== "other writer";
       expect(text.includes("ledger-april.png")).toBe(earlierPicture);
