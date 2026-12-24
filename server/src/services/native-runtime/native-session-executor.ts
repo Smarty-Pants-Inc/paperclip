@@ -130,6 +130,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
+import { noteSaveLost, unreadSave } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -11988,7 +11989,10 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
     backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
     onRestored: timings => logger.info({ runId: execution.binding.runId, provider: execution.provider.kind, ...timings },
-      "Native harness backup downloaded") });
+      "Native harness backup downloaded") }).catch(async (error: unknown) => {
+    if (!stop?.aborted && unreadSave(error) === "gone") await noteSaveLost(db, execution.binding);
+    throw error;
+  });
 }
 
 async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecutionInput,
