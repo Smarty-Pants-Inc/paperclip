@@ -281,7 +281,7 @@ import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
 import { ProjectTile } from "../components/ProjectTile";
 import { InlineEditor } from "../components/InlineEditor";
-import { TaskPinnedBody, type TaskBriefEditor } from "../components/task-detail/TaskPinnedBody";
+import { TaskTitleCard } from "../components/task-detail/TaskTitleCard";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
 import type {
   IssueChatComposerHandle,
@@ -770,17 +770,18 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; workingAgentId: string | null };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, workingAgentId: null };
 
 function summarizeLiveRuns(
-  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
+  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution" | "agentId">>,
 ): LiveRunSummary {
   if (!runs.length) return EMPTY_LIVE_RUN_SUMMARY;
   return {
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    workingAgentId: runs.find(run => !isWaitingToStart(run))?.agentId ?? null,
   };
 }
 
@@ -5225,19 +5226,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
   }, [issue?.id, openTaskSidePanel, isMobile]);
+  const readingKey = taskChatScrollEntry(location).key;
   const decisionAttachmentOpened = useRef<string | null>(null);
   useEffect(() => {
     if (!coordinatorWorkspaceEnabled || !issue?.id) return;
     const params = new URLSearchParams(location.hash.split("&").slice(1).join("&"));
     const attachmentId = params.get("attachment") ?? new URLSearchParams(location.search).get("attachmentId");
     if (!attachmentId) { decisionAttachmentOpened.current = null; return; }
-    const key = `${issue.id}:${location.key}:${attachmentId}`;
+    const key = `${issue.id}:${readingKey}:${attachmentId}`;
     if (decisionAttachmentOpened.current === key) return;
     const attachment = attachments?.find(item => item.id === attachmentId);
     if (!attachment) return;
     decisionAttachmentOpened.current = key;
     handleOpenTextAttachment(attachment.id, attachment.originalFilename ?? "Attachment");
-  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.search, location.key, attachments, handleOpenTextAttachment]);
+  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.search, readingKey, attachments, handleOpenTextAttachment]);
 
   // History links restore the exact point of decision while its artifact opens
   // in the side pane. Wait for the real thread to mount, without guessing a row.
@@ -5259,7 +5261,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     observer.observe(document.getElementById("main-content") ?? document.body, { subtree: true, childList: true });
     const timeout = window.setTimeout(() => observer.disconnect(), 10_000);
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
-  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
+  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, readingKey]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
   const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled && postPaintReady, issueId);
   const availability = useQuery({ queryKey: ["agent-chat-composer-availability", currentUserId, issue?.conversationAgentId] as const, enabled: !!issue?.conversationAgentId, staleTime: 0,
@@ -7602,7 +7604,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // task's company, not the organization that happened to be selected first.
   useEffect(() => {
     if (conversation || !loadedIssue) return;
-    const nextState = resolvedIssueDetailState ?? location.state;
+    // Fork: keeps location.state, so the title-and-text page stays open.
+    const nextState = resolvedIssueDetailState ? { ...location.state, ...resolvedIssueDetailState } : location.state;
     const taskCompany = loadedIssueCompany;
     const canonicalRef = loadedIssue.identifier ?? loadedIssue.id;
     const companyMismatch =
@@ -9246,24 +9249,194 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const headerLayoutClass = streamlinedTaskDetailEnabled ? "relative space-y-2" : "space-y-3";
-  const renderIssueSubject = (editor?: TaskBriefEditor) => (
+  const renderIssueSubject = () => (
     <InlineEditor
       value={issue.title}
       replayContent="work"
       onSave={(title) => updateIssue.mutateAsync({ title })}
       draftKey={`issue:${issue.id}:title`}
       readCurrentValue={() => readCurrentIssueText(issue, "title")}
-      {...editor}
       as="h2"
       className={streamlinedTaskDetailEnabled
         ? cn(
             "min-w-0 text-balance",
-            editor ? "wrap-anywhere" : taskChatShellEnabled && "max-md:line-clamp-2",
+            taskChatShellEnabled && "max-md:line-clamp-2",
             proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
             "leading-normal",
           )
-        : cn(taskChatShellEnabled ? "text-base font-semibold" : "text-xl font-bold", editor && "wrap-anywhere")}
+        : cn(taskChatShellEnabled ? "text-base font-semibold" : "text-xl font-bold")}
     />
+  );
+  const renderTitleActions = (compact: boolean) => (
+    <div
+      data-slot="task-title-actions"
+      className={cn(
+        "flex shrink-0 items-center gap-0.5",
+        streamlinedTaskDetailEnabled && (compact
+          ? cn("ml-auto", fileViewerEnabled && "md:ml-0")
+          : "absolute right-0 top-0 h-7"),
+        !streamlinedTaskDetailEnabled && isMobile && isFromInbox && "ml-auto md:ml-0",
+      )}
+    >
+      {/* Fork: the card leaves Properties to the top bar and the row under it. */}
+      {!compact && streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="md:hidden shrink-0"
+          onClick={() => setMobilePropsOpen(true)}
+          aria-label="Properties"
+          title="Properties"
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+        </Button>
+      ) : null}
+      <IssuePrivacyActions
+            issue={issue}
+            companyId={issue.companyId}
+            canManage={canManagePrivacy}
+            closeMenu={() => setMoreOpen(false)}
+            implicitPrincipals={privacyImplicitPrincipals}
+    >
+            {(privacyMenuItems) => (
+        <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className={cn("shrink-0", compact && "max-md:size-(--sz-44px)")}
+              aria-label="More task actions"
+              title="More task actions"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setMoreOpen(true);
+                }
+              }}
+            >
+              <MoreHorizontal className={proposedTaskHeader ? "h-3 w-3" : "h-4 w-4"} />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent className="w-52 p-1" align="end">
+            {taskChatShellEnabled && !historyExpanded ? (
+              <button
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                onClick={() => {
+                  expandHistory();
+                  setMoreOpen(false);
+                }}
+              >
+                <ActivityIcon className="h-3 w-3" />
+                Show task activity
+              </button>
+            ) : null}
+            {streamlinedTaskDetailEnabled ? (
+              <>
+                <button
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                  onClick={() => {
+                    openNewSubIssue();
+                    setMoreOpen(false);
+                  }}
+                >
+                  <Plus className="h-3 w-3" />
+                  Add subtask
+                </button>
+                <button
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                  onClick={() => {
+                    void copyIssueToClipboard();
+                    setMoreOpen(false);
+                  }}
+                >
+                  {copied ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  Copy as markdown
+                </button>
+                {canArchiveFromInbox ? (
+                  <button
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50 disabled:opacity-50"
+                    disabled={archivePending}
+                    onClick={() => {
+                      if (!archivePending && issue?.id)
+                        archiveFromInbox.mutate(issue.id);
+                      setMoreOpen(false);
+                    }}
+                  >
+                    <Archive className="h-3 w-3" />
+                    Archive from inbox
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+            {privacyMenuItems}
+            <TaskTreeControlMenuItems
+              scope={treeControlScope}
+              {...(pauseScopeChanged ? { scope: "subtree" as const } : {})}
+              canPause={
+                pauseScopeConfirmed &&
+                (canPauseLeafWork ||
+                  (canShowSubtreeControls &&
+                    !activePauseHold &&
+                    !isTerminalIssue))
+              }
+              canResume={canResumeLeafWork || canResumeSubtree}
+              canCancel={canShowSubtreeControls}
+              canRestore={canRestoreSubtree}
+              pending={executeTreeControl.isPending}
+              onPause={() => {
+                executeTreeControl.mutate({
+                  mode: "pause",
+                  scope: treeControlScope,
+                  ...(pauseScopeChanged ? { scope: "subtree" as const } : {}),
+                  pauseScopeIssueId: issue.id,
+                });
+                setMoreOpen(false);
+              }}
+              onResume={() => {
+                executeTreeControl.reset();
+                setTreeControlMode("resume");
+                setTreeControlWakeAgentsOnResume(
+                  isAgentOwnedNonTerminalIssue || canShowSubtreeControls,
+                );
+                setTreeControlOpen(true);
+                setMoreOpen(false);
+              }}
+              onCancel={() => {
+                executeTreeControl.reset();
+                setTreeControlMode("cancel");
+                setTreeControlOpen(true);
+                setMoreOpen(false);
+              }}
+              onRestore={() => {
+                executeTreeControl.reset();
+                setTreeControlMode("restore");
+                setTreeControlWakeAgentsOnResume(false);
+                setTreeControlOpen(true);
+                setMoreOpen(false);
+              }}
+            />
+            <button
+              className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
+              onClick={() => {
+                updateIssue.mutate(
+                  { hiddenAt: new Date().toISOString() },
+                  { onSuccess: () => navigate("/issues/all") },
+                );
+                setMoreOpen(false);
+              }}
+            >
+              <EyeOff className="h-3 w-3" />
+              Hide this task
+            </button>
+          </PopoverContent>
+        </Popover>
+            )}
+          </IssuePrivacyActions>
+    </div>
   );
   const renderIssueHeaderDetails = (compact: boolean) => (
     <>
@@ -9303,8 +9476,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         )}
       >
         {compact || proposedTaskHeader ? (
-          <div className={cn("flex shrink-0 items-center", compact ? "gap-1 [&>button]:size-6" : "gap-2")}>
-            {issueStatusControl}
+          <div className={cn("flex shrink-0 items-center", compact ? "gap-1" : "gap-2")}>
+            {compact ? null : issueStatusControl}
             <span data-slot="task-title-identifier" className="font-mono text-sm text-muted-foreground">
               {issue.identifier ?? issue.id.slice(0, 8)}
             </span>
@@ -9331,7 +9504,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             {issue.identifier ?? issue.id.slice(0, 8)}
           </span>
         ) : null}
-        {headerWaiting ? (
+        {compact ? null : headerWaiting ? (
           <span className="shrink-0" data-testid="issue-header-waiting">
             <AgentQueueWaitChip queue={headerAgentQueue} />
           </span>
@@ -9467,9 +9640,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </div>
         )}
 
-        {!streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) && (
+        {/* Fork: the card holds no Properties button, so the row that scrolls with the thread keeps one. */}
+        {(compact || !streamlinedTaskDetailEnabled) && !(isMobile && isFromInbox) && (
           <div className="ml-auto flex items-center gap-0.5 md:hidden shrink-0">
-            <Button
+            {streamlinedTaskDetailEnabled ? null : <Button
               variant="ghost"
               size="icon-xs"
               onClick={copyIssueToClipboard}
@@ -9480,11 +9654,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               ) : (
                 <Copy className="h-4 w-4" />
               )}
-            </Button>
+            </Button>}
             <Button
               variant="ghost"
               size="icon-xs"
               onClick={() => setMobilePropsOpen(true)}
+              aria-label="Properties"
               title="Properties"
             >
               <SlidersHorizontal className="h-4 w-4" />
@@ -9546,174 +9721,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             </TooltipProvider>
           ) : null}
         </div>
-        <div
-          data-slot="task-title-actions"
-          className={cn(
-            "flex shrink-0 items-center gap-0.5",
-            streamlinedTaskDetailEnabled && (compact
-              ? cn("ml-auto", fileViewerEnabled && "md:ml-0")
-              : "absolute right-0 top-0 h-7"),
-            !streamlinedTaskDetailEnabled && isMobile && isFromInbox && "ml-auto md:ml-0",
-          )}
-        >
-          {streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="md:hidden shrink-0"
-              onClick={() => setMobilePropsOpen(true)}
-              aria-label="Properties"
-              title="Properties"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-            </Button>
-          ) : null}
-          <IssuePrivacyActions
-                issue={issue}
-                companyId={issue.companyId}
-                canManage={canManagePrivacy}
-                closeMenu={() => setMoreOpen(false)}
-                implicitPrincipals={privacyImplicitPrincipals}
->
-                {(privacyMenuItems) => (
-            <Popover open={moreOpen} onOpenChange={setMoreOpen}>
-              <PopoverTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  className="shrink-0"
-                  aria-label="More task actions"
-                  title="More task actions"
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setMoreOpen(true);
-                    }
-                  }}
-                >
-                  <MoreHorizontal className={proposedTaskHeader ? "h-3 w-3" : "h-4 w-4"} />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-52 p-1" align="end">
-                {taskChatShellEnabled && !historyExpanded ? (
-                  <button
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
-                    onClick={() => {
-                      expandHistory();
-                      setMoreOpen(false);
-                    }}
-                  >
-                    <ActivityIcon className="h-3 w-3" />
-                    Show task activity
-                  </button>
-                ) : null}
-                {streamlinedTaskDetailEnabled ? (
-                  <>
-                    <button
-                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
-                      onClick={() => {
-                        openNewSubIssue();
-                        setMoreOpen(false);
-                      }}
-                    >
-                      <Plus className="h-3 w-3" />
-                      Add subtask
-                    </button>
-                    <button
-                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
-                      onClick={() => {
-                        void copyIssueToClipboard();
-                        setMoreOpen(false);
-                      }}
-                    >
-                      {copied ? (
-                        <Check className="h-3 w-3" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      Copy as markdown
-                    </button>
-                    {canArchiveFromInbox ? (
-                      <button
-                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50 disabled:opacity-50"
-                        disabled={archivePending}
-                        onClick={() => {
-                          if (!archivePending && issue?.id)
-                            archiveFromInbox.mutate(issue.id);
-                          setMoreOpen(false);
-                        }}
-                      >
-                        <Archive className="h-3 w-3" />
-                        Archive from inbox
-                      </button>
-                    ) : null}
-                  </>
-                ) : null}
-                {privacyMenuItems}
-                <TaskTreeControlMenuItems
-                  scope={treeControlScope}
-                  {...(pauseScopeChanged ? { scope: "subtree" as const } : {})}
-                  canPause={
-                    pauseScopeConfirmed &&
-                    (canPauseLeafWork ||
-                      (canShowSubtreeControls &&
-                        !activePauseHold &&
-                        !isTerminalIssue))
-                  }
-                  canResume={canResumeLeafWork || canResumeSubtree}
-                  canCancel={canShowSubtreeControls}
-                  canRestore={canRestoreSubtree}
-                  pending={executeTreeControl.isPending}
-                  onPause={() => {
-                    executeTreeControl.mutate({
-                      mode: "pause",
-                      scope: treeControlScope,
-                      ...(pauseScopeChanged ? { scope: "subtree" as const } : {}),
-                      pauseScopeIssueId: issue.id,
-                    });
-                    setMoreOpen(false);
-                  }}
-                  onResume={() => {
-                    executeTreeControl.reset();
-                    setTreeControlMode("resume");
-                    setTreeControlWakeAgentsOnResume(
-                      isAgentOwnedNonTerminalIssue || canShowSubtreeControls,
-                    );
-                    setTreeControlOpen(true);
-                    setMoreOpen(false);
-                  }}
-                  onCancel={() => {
-                    executeTreeControl.reset();
-                    setTreeControlMode("cancel");
-                    setTreeControlOpen(true);
-                    setMoreOpen(false);
-                  }}
-                  onRestore={() => {
-                    executeTreeControl.reset();
-                    setTreeControlMode("restore");
-                    setTreeControlWakeAgentsOnResume(false);
-                    setTreeControlOpen(true);
-                    setMoreOpen(false);
-                  }}
-                />
-                <button
-                  className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
-                  onClick={() => {
-                    updateIssue.mutate(
-                      { hiddenAt: new Date().toISOString() },
-                      { onSuccess: () => navigate("/issues/all") },
-                    );
-                    setMoreOpen(false);
-                  }}
-                >
-                  <EyeOff className="h-3 w-3" />
-                  Hide this task
-                </button>
-              </PopoverContent>
-            </Popover>
-                )}
-              </IssuePrivacyActions>
-        </div>
+        {compact ? null : renderTitleActions(false)}
       </div>
 
       {!compact && !streamlinedTaskDetailEnabled ? renderIssueSubject() : null}
@@ -9736,22 +9744,30 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </Suspense>
   ) : null;
 
-  const renderIssueBody = (editor?: TaskBriefEditor) => (
+  const textUploads = {
+    imageUploadHandler: async (file: File) => (await uploadAttachment.mutateAsync({ file, issueLevel: true })).contentPath,
+    onDropFile: async (file: File) => {
+      await uploadAttachment.mutateAsync({ file, issueLevel: true });
+    },
+  };
+  const textSchemaBlocks = (
+    <Suspense fallback={null}>
+      <LazyStandaloneSchemaBlockList markdown={issue.description} schemaBlocks={issue.schemaBlocks} />
+    </Suspense>
+  );
+
+  const renderIssueBody = () => (
     <>
       <InlineEditor
         value={issue.description ?? ""}
-        {...editor}
-        bodyEditor={Boolean(editor)}
-        onSave={(description, expectedDescription) => expectedDescription === undefined
-          ? updateIssue.mutateAsync({ description })
-          : updateIssueMutation.mutateAsync({ id: issue.id, data: { description }, expectedDescription })}
+        onSave={(description) => updateIssue.mutateAsync({ description })}
         draftKey={`issue:${issue.id}:description`}
         readCurrentValue={() => readCurrentIssueText(issue, "description")}
         as="p"
         className="text-sm leading-7 text-foreground"
         placeholder="Add a description..."
         multiline
-        foldable={!editor}
+        foldable
         replayContent="work"
         mentions={mentionOptions}
         externalReferences={
@@ -9759,17 +9775,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             ? externalObjectsState.markdownReferences
             : undefined
         }
-        imageUploadHandler={async (file) => {
-          const attachment = await uploadAttachment.mutateAsync({ file, issueLevel: true });
-          return attachment.contentPath;
-        }}
-        onDropFile={async (file) => {
-          await uploadAttachment.mutateAsync({ file, issueLevel: true });
-        }}
+        {...textUploads}
       />
-      <Suspense fallback={null}>
-        <LazyStandaloneSchemaBlockList markdown={issue.description} schemaBlocks={issue.schemaBlocks} />
-      </Suspense>
+      {textSchemaBlocks}
     </>
   );
 
@@ -9777,24 +9785,24 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Task metadata and actions stay mounted outside the brief disclosure.
   const showCompactBrief = taskChatShellEnabled && issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND;
   const issueHeaderBlock = issue.conversationAgentId ? null : showCompactBrief ? (
-    <div key={issue.id} data-testid="issue-detail-header" className={cn("flex flex-col gap-1", shellSectionClass)}>
-      {renderIssueHeaderDetails(true)}
-      <TaskPinnedBody
-        title={issue.title}
-        description={issue.description ?? ""}
-        phone={isMobile}
-        expandedClassName={headerLayoutClass}
+    <div key={issue.id} data-testid="issue-detail-header" className={shellSectionClass}>
+      <TaskTitleCard
+        issue={issue}
+        // Read only once we know so: the server refuses a viewer's write either way.
+        canEdit={boardAccess === undefined || canBoardManageRuntime(issue.companyId, boardAccess)}
+        save={(data) => updateIssueMutation.mutateAsync({ id: issue.id, data })}
+        read={(field) => readCurrentIssueText(issue, field)}
+        status={issueStatusControl}
+        actions={renderTitleActions(true)}
+        agent={(hasLiveRuns && agentMap.get(liveRunSummary.workingAgentId ?? activeRunSummary.workingAgentId ?? "")) || null}
+        queued={headerWaiting}
+        queue={headerAgentQueue}
+        mentions={mentionOptions}
+        externalReferences={externalObjectsState.isEnabled ? externalObjectsState.markdownReferences : undefined}
+        {...textUploads}
       >
-        {(subject, body, collapseControl) => ({
-          subject: (
-            <div data-slot="task-detail-title" className="flex min-w-0 items-start gap-2">
-              <div className="min-w-0 flex-1">{renderIssueSubject(subject)}</div>
-              {collapseControl}
-            </div>
-          ),
-          body: renderIssueBody(body),
-        })}
-      </TaskPinnedBody>
+        {textSchemaBlocks}
+      </TaskTitleCard>
     </div>
   ) : (
     <div data-testid="issue-detail-header" className={cn(headerLayoutClass, shellSectionClass)}>
@@ -9855,12 +9863,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const continuationHold = boardContinuationHold(issue);
   // The task's own title and description stay at the top of the chat-style
   // thread; an agent conversation has no task header to keep there.
+  // Fork: only the thin title card stays pinned; the rest of the task's header
+  // scrolls at the top of the conversation.
   const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
     <>
-      {ancestorsNav}
-      {createdFromNote}
+      {showCompactBrief ? null : ancestorsNav}
+      {showCompactBrief ? null : createdFromNote}
       {issueHeaderBlock}
-      {showCompactBrief ? monitorBanner : null}
     </>
   ) : null;
 
@@ -9894,10 +9903,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const taskChatThreadHeader = taskChatShellEnabled ? (
     <>
       {isMobile ? externallyConnectedBanner : null}
-      {taskChatPinnedHeader ? null : ancestorsNav}
-      {taskChatPinnedHeader ? null : createdFromNote}
-      {/* The non-streamlined subtask list stays in the thread, outside the pinned brief. */}
-      {showCompactBrief && taskChatPinnedHeader ? subTasksTree : null}
+      {taskChatPinnedHeader && !showCompactBrief ? null : ancestorsNav}
+      {taskChatPinnedHeader && !showCompactBrief ? null : createdFromNote}
+      {showCompactBrief && taskChatPinnedHeader ? (
+        <>
+          <div key={issue.id} className={cn("flex flex-col gap-1", shellSectionClass)}>{renderIssueHeaderDetails(true)}</div>
+          {monitorBanner}
+          {/* The non-streamlined subtask list stays in the thread, outside the pinned card. */}
+          {subTasksTree}
+        </>
+      ) : null}
       {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
         activeRecoveryAction?.cause === "stranded_assigned_issue" &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
