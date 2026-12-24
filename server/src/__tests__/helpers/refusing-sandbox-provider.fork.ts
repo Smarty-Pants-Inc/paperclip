@@ -755,7 +755,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       const box = boxes.get(id);
       if (!box || box.runners()) return undefined;
       await provider.beforeStopped?.(id);
-      box.halt();
+      await box.halt();
       running.delete(id);
       asleep.add(id);
       return { state: "stopped", providerLeaseId: id };
