@@ -7,7 +7,6 @@ import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbo
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { turnWasSent } from "./turn-was-sent.fork.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 
@@ -209,11 +208,11 @@ export async function savedConversationOpensElsewhere(db: Db, input: { companyId
       eq(nativeHarnessBackups.status, "current"), eq(heartbeatRuns.nativeSessionId, input.sessionId)));
   const own = current.filter(save => save.runId === input.writerRunId), saves = own.length ? own : current;
   if (saves.length !== 1) return false;
-  // Without one of its own, only starts that crashed before they sent a turn may lie between that save and now.
+  // Without one of its own, only starts that fell before they sent a turn may lie between that save and now, whatever they fell of.
   if (!own.length && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.nativeSessionId, input.sessionId), ne(heartbeatRuns.id, saves[0]!.runId), gt(heartbeatRuns.createdAt, saves[0]!.runCreatedAt),
     isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt),
-    or(sql`${heartbeatRuns.errorCode} is distinct from ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE}`, turnWasSent()))).limit(1)).length) return false;
+    or(eq(heartbeatRuns.status, "succeeded"), turnWasSent()))).limit(1)).length) return false;
   const leases = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
       sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${saves[0]!.manifest}`));

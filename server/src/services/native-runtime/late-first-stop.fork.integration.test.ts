@@ -23,7 +23,20 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox confirms its first
   beforeEach(async () => { if (!boxSupported) return; t = await refusingSandboxTask(fixture); resetBacklogContinuationPacingForTests(t.db); });
   afterEach(async () => { await t?.close(); });
 
-  boxIt.each(["this server", "another server"])("goes on in the same conversation: on %s", async which => {
+  /** The server's own work of one minute. */
+  async function minute(wakeup: typeof t.heartbeat.wakeup) {
+    await expect.poll(() => advanceStoredTime(t.db, 60_000).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, wakeup);
+    await t.heartbeat.promoteDueScheduledRetries(new Date());
+    await t.drain();
+  }
+
+  boxIt.each([["this server", false], ["another server", false], ["this server", true]] as const)("goes on in the same conversation: on %s, after a start that fell for another reason: %s", async (which, fellBefore) => {
     const wakeup = (which === "this server" ? t.heartbeat.wakeup : (await t.otherServer()).wakeup) as typeof t.heartbeat.wakeup;
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
@@ -31,43 +44,39 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox confirms its first
       { timeout: 60_000 }).toContain("current");
     expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
     t.provider.reopenRecordedFolder = true;
-    const [old] = [...t.boxes.keys()], started = async () => (await t.runs()).length > 2;
+    const crash = fellBefore ? 2 : 1, started = async () => (await t.runs()).length > crash + 1;
     const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
-    let refused = 0;
+    let refused = 0, uploads = 0;
     manager.call = async (plugin, method, params, ...rest) => {
-      if (method === "environmentStopLease" && (params?.providerLeaseId ?? params?.lease?.providerLeaseId) === old && !await started()) {
+      // Every stop from the crash on, until the next start is there.
+      if (method === "environmentStopLease" && (await t.runs()).length > crash && !await started()) {
         refused++;
         throw new JsonRpcCallError({ code: -32000, message: "Boat request failed: 502 Bad Gateway" });
       }
       return call(plugin, method, params, ...rest);
     };
     await t.holdNextResume();
-    await t.say(WORDS);
+    // The provider refuses one upload before the turn. The server starts again by itself, and that start crashes at the opening.
+    if (fellBefore) t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && ++uploads === 1;
+    await t.say(WORDS, { refreshTools: fellBefore });
+    if (fellBefore) for (const end = Date.now() + 100_000; Date.now() < end && (await t.opens()).length < 2;) { await t.drain(); await minute(t.heartbeat.wakeup); }
     await expect.poll(async () => (await t.opens()).length, { timeout: 60_000 }).toBeGreaterThan(1);
-    t.provider.refuse = ({ providerLeaseId, direction, to }) => providerLeaseId === old && direction === "out" && to.includes("/failover-backups/");
+    t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/");
     await t.drain();
-    expect((await t.runs())[1], "the start crashed").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    if (fellBefore) expect((await t.runs())[1], "it fell before its turn").toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
+    if (fellBefore) expect((await t.runs())[1]!.errorCode).not.toBe("native_provider_process_crashed");
+    expect((await t.runs())[crash], "the start crashed").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
     expect(await t.heard(WORDS)).toBe(0);
     expect(refused, "the stop was asked for, and not confirmed").toBeGreaterThan(0);
 
     const answered = async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0;
-    for (const end = Date.now() + 200_000; Date.now() < end && !await started();) {
-      await expect.poll(() => advanceStoredTime(t.db, 60_000).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
-      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-        .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
-      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
-      await settleUnrecoverableExecutions(t.db, new Date());
-      await deliverReconciledExecutions(t.db, wakeup);
-      await t.heartbeat.promoteDueScheduledRetries(new Date());
-      await t.drain();
-    }
+    for (const end = Date.now() + 200_000; Date.now() < end && !await started();) await minute(wakeup);
     await expect.poll(answered, { timeout: 30_000 }).toBe(true).catch(() => undefined);
     const runs = await t.runs(), seen = JSON.stringify([runs.map(run => [run.status, run.errorCode, run.error]), (await t.holds()).map(hold => [hold.cause, hold.status, hold.ownerType, hold.nextAction])]);
-    expect(runs, seen).toHaveLength(3);
-    expect(runs[2], seen).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+    expect(runs, seen).toHaveLength(crash + 2);
+    expect(runs.at(-1), seen).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before), "it knows the turn before").toEqual([0, 1]);
     expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
-    expect(t.boxes.size, "in another sandbox, and the old one is kept").toBe(2);
+    if (!fellBefore) expect(t.boxes.size, "in another sandbox, and the old one is kept").toBe(2);
   }, 280_000);
 });
