@@ -9,7 +9,7 @@ import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -18,6 +18,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { getStorageService } from "../../storage/index.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { LOST_SAVE, SAVED_CONVERSATION_LOST_REASON } from "./unread-saved-conversation.fork.js";
 
 type Call = (plugin: string, method: string, params: { args?: string[] }, ...rest: unknown[]) => Promise<unknown>;
 
@@ -28,9 +29,20 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
 
   // The start that finds the saved conversation gone from the store is not claimed either. Kept on that conversation, every later start of
   // the server would end the same way, one after the other without end. So it is with a save that is there and can't be opened, whatever is wrong with it.
+  // That is believed when a second look finds the same, and the storage gives out the saved conversation of another task meanwhile
+  // (unread-saved-conversation.fork.ts).
   boxIt.each(["is gone for good", "is not the one that was saved", "has a key that can't be opened"] as const)("a saved conversation that %s doesn't hold the task: it goes on in a new one", async how => {
-    const t = await refusingSandboxTask(fixture, { agentFiles: true });
+    const other = await refusingSandboxTask(fixture);
     try {
+      await other.say("Check January.");
+      await other.drain();
+      await expect.poll(async () => (await other.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, other.issueId))).map(row => row.status),
+        { timeout: 15_000 }).toContain("current");
+    } finally { await other.close(); }
+    const t = await refusingSandboxTask(fixture, { agentFiles: true }), { secondLookMs, atOnce } = LOST_SAVE;
+    try {
+      LOST_SAVE.secondLookMs = 0;
+      LOST_SAVE.atOnce = 10; // These cases lose one after the other.
       for (const words of ["Check March.", "Check April too."]) { await t.say(words); await t.drain(); }
       const second = (await t.runs())[1]!, [box] = t.boxes.keys(), lease = eq(environmentLeases.providerLeaseId, box!);
       expect(second.status, second.error ?? "second turn").toBe("succeeded");
@@ -60,6 +72,7 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       await expect.poll(async () => {
         await settleUnrecoverableExecutions(t.db, later);
         await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        await t.heartbeat.promoteDueScheduledRetries(later);
         await t.drain();
         const all = await t.runs();
         return all.at(-1)!.status === "succeeded" || all.length > 7;
@@ -68,8 +81,16 @@ describeEmbeddedPostgres("a start cut off at the check of the agent's files", ()
       expect(last.status, await seen()).toBe("succeeded");
       expect(last.nativeSessionId, await seen()).not.toBe(second.nativeSessionId);
       expect(await t.heard("And May?"), "the message is answered once").toBe(1);
-    } finally { await t.close(); }
-  }, 240_000);
+      expect((await t.opens()).filter(open => open.event === "start"), "one new conversation").toHaveLength(2);
+      const said = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => JSON.stringify([comment.body, comment.metadata]));
+      expect(said.filter(text => text.includes(SAVED_CONVERSATION_LOST_REASON)), "the person reads why, once").toHaveLength(1);
+      // It goes on there, and nothing of the old conversation starts again.
+      await t.say("And June?");
+      await t.drain();
+      expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: last.nativeSessionId });
+      expect((await t.opens()).filter(open => open.event === "start")).toHaveLength(2);
+    } finally { Object.assign(LOST_SAVE, { secondLookMs, atOnce }); await t.close(); }
+  }, 280_000);
 
   boxIt.each([
     ["a task keeps folder and conversation when the provider is back soon", false, 0, null],
