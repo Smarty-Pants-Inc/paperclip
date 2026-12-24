@@ -3,7 +3,7 @@
 import { and, desc, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
-import { personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
+import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
 import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "./native-terminal-hold.js";
 
 export const CRASH_START_OWED = CRASH_START_WAIT;
@@ -20,21 +20,21 @@ export function crashStartWaitShown(task: { status: string }, run: { status: str
 }
 
 /** Whether the server still owes this task that start. Whoever comes before it waits for it: a message would go on in a new conversation, and
- * a Retry would find the conversation's place still taken by the fallen run. False as soon as the start is recorded (for what already waits:
- * as soon as its run is written), somebody else has decided about the task, or the conversation cannot be kept: then a message and a Retry
- * go their own way, as before. */
-export async function crashStartOwed(db: Db, input: { companyId: string; issueId: string; agentId: string; waiting?: boolean }): Promise<boolean> {
+ * a Retry would find the conversation's place still taken by the fallen run. Also between the record of the start and its run: whoever took
+ * that place would carry the words of everybody who waits. False as soon as its run is written, somebody else has decided about the task, or
+ * the conversation cannot be kept: then a message and a Retry go their own way, as before. */
+export async function crashStartOwed(db: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<boolean> {
   const [held] = await db.select({ evidence: issueRecoveryActions.evidence, status: issues.status, statusVersion: issues.statusVersion,
     lastStatusDecisionId: issues.lastStatusDecisionId }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.assigneeAgentId, input.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), or(systemHeldProviderCrashCondition(),
-        // Recorded, but its run isn't written yet. What already waits goes on waiting for that run; a new message may take it over.
-        input.waiting ? and(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        // Recorded, but its run isn't written yet.
+        and(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.kind, "active_run_watchdog"),
           eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
           sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-          sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`) : undefined))).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)))).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
   const runId = held?.evidence.runId;
   if (!held || typeof runId !== "string" || !held.evidence.crashSession || !crashDecisionCurrent(held, held.evidence)) return false;
   const [latest] = await db.select({ id: heartbeatRuns.id, late: sql<boolean>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) <= now() - ${CRASH_START_LIMIT_MS} * interval '1 millisecond'`,
@@ -54,17 +54,16 @@ export async function crashStartStillToCome(db: Db, run: { id: string; companyId
   const [fallen] = await db.select({ agentId: heartbeatRuns.agentId,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text)` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
-  return !!fallen?.issueId && await crashStartOwed(db, { companyId: run.companyId, issueId: fallen.issueId, agentId: fallen.agentId, waiting: true });
+  return !!fallen?.issueId && await crashStartOwed(db, { companyId: run.companyId, issueId: fallen.issueId, agentId: fallen.agentId });
 }
 
-/** Whether a person stopped this task's fallen opening after `at`: what was saved before that Stop does not start by itself. */
-export async function crashStoppedAfter(db: Db, input: { companyId: string; issueId: string }, at: Date): Promise<boolean> {
+/** Whether this person stopped the task's fallen opening after `at`: what they had saved before that Stop does not start by itself. */
+export async function crashStoppedAfter(db: Db, input: { companyId: string; issueId: string; userId: string | null }, at: Date): Promise<boolean> {
   const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: personStopRecords }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.status !== "failed" || latest.errorCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return false;
-  const pressedAt = await stoppedAt(latest);
   // The last press counts, and one without a readable time (NaN) keeps every message.
-  return pressedAt !== null && !(at.getTime() > pressedAt);
+  return ownStopHolds(latest, input.userId, at);
 }

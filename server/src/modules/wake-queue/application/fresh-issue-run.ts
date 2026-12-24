@@ -1,5 +1,6 @@
 import { isUuidLike } from "@paperclipai/shared";
 import {
+  CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
@@ -185,7 +186,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // (the required receipt), else the requesting person, else the author of the first saved comment.
     const userOf = (wake: DeferredCommentCandidate | undefined) =>
       wake?.requestedByActorType === "user" ? readNonEmptyString(wake.requestedByActorId) : null;
-    const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput
+    // Fork: also while somebody waits for the start the server owes after a crash, or came back from it (services/native-runtime/crash-start-*.fork.ts).
+    const afterCrash = !input.leavesWaitingMessages && candidates.some(wake => wake.requestedByActorType === "user" &&
+      (parseObject(parseObject(wake.payload).executionWait).reason === CRASH_START_WAIT || parseObject(wake.payload).crashStartReturned != null));
+    const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput || afterCrash
       ? userOf(candidates.find(wake => wake.id === requiredReceiptId))
         ?? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
         ?? userOf(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) && wake.requestedByActorType === "user"))
@@ -194,7 +198,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
         !(input.leavesWaitingMessages && wake.requestedByActorType === "user") &&
-        (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
+        (!onlyAuthorId || afterCrash && wake.requestedByActorType !== "user" || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
       .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
@@ -202,6 +206,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // issue lock and before saving the new run's primary receipt.
     if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
     const adoptedWakeIds = adopted.map((wake) => wake.id);
+    // What waits for its own turn is no history of this one yet (execution-continuation.ts).
+    if (afterCrash) Object.assign(contextSnapshot, { leavesWaitingMessages: true });
 
     const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);
     const canOverlapMilestoneNotify = !promotedPrimary && !savedId && !durableReceipt && !needsLegacyCommentFilter;

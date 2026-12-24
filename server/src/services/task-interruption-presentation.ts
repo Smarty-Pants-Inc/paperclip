@@ -571,7 +571,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
   // Fork: a message or Retry waits for the start the server owes after a crash.
-  if (crashStartWaitShown(issue, run, [wait, retryWait], now)) return { ...base, state: "working", canRetry: false };
+  if (crashStartWaitShown(issue, run, [wait, retryWait], now)) return { ...base, state: "working", canRetry: false, observedRunStartOwed: true };
   const waiting = input.waitingContinuation;
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)

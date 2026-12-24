@@ -3,7 +3,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import { CRASH_START_WAIT, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 
-export const CRASH_START_OWED_TEXT = "Your message waits: the files of the last turn are being saved. It goes on in the same conversation. It can take up to 20 minutes.";
+export const CRASH_START_OWED_TEXT = "Your message is waiting until the last turn is saved. This can take up to 20 minutes. Your agent answers after that. You don't need to do anything.";
 
 /** The messages that start leaves saved until a turn takes them (heartbeat/queue.ts, `leavesWaitingMessages`). */
 export async function messagesLeftWaiting(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string }): Promise<Set<string>> {
@@ -23,5 +23,5 @@ export async function withCrashStartWait<Blocker extends { nextAction?: string |
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
     sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${CRASH_START_WAIT}`));
   if (!waiting.length) return blocker;
-  return { ...blocker, nextAction: waiting.every(wake => wake.reason === "task_retry") ? CRASH_START_OWED_TEXT.replace("Your message", "Your Retry") : CRASH_START_OWED_TEXT };
+  return { ...blocker, nextAction: waiting.every(wake => wake.reason === "task_retry") ? CRASH_START_OWED_TEXT.replace("Your message", "Your retry") : CRASH_START_OWED_TEXT };
 }

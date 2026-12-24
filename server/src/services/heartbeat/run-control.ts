@@ -72,7 +72,7 @@ import {
   isUserCommentContinuationReason,
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
-import { messageMayFollowSettledHold } from "../saved-receipt-authority.js";
+import { messageMayFollowSettledHold, ownStopOnMessage } from "../saved-receipt-authority.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1364,7 +1364,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         requestedByActorId = author?.id ?? null;
       }
-      if (legacyContinuation || stoppedNativeContinuation) {
+      // Fork: this message waited for a start that fell or that somebody else stopped (native-runtime/crash-start-returned.fork.ts).
+      const returned = await returnedMessageMayStart(db, run, issueId, wake);
+      // The first one opens the new conversation, and another person's goes on in it. The fallen start is named, so the page says that the
+      // conversation could not be continued, and not that somebody asked for a new one.
+      if (returned && run.status !== "cancelled") context = { ...context, forceFreshSession: true, previousRunId: run.id };
+      // Fork: a Stop holds back only the words of the person who pressed it.
+      const ownStop = (legacyContinuation || stoppedNativeContinuation) && !returned && commentId && requestedByActorId && isUserCommentContinuationReason(reason)
+        ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId) : null;
+      if (ownStop === "held") continue;
+      if ((legacyContinuation || stoppedNativeContinuation) && !returned && !ownStop) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
         const [comment] = await db.select().from(issueComments).where(and(
@@ -1376,7 +1385,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
-      } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
+      } else if (!stoppedNativeContinuation && !ownStop && !(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." }, waitNamed = false;
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
@@ -1392,7 +1401,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           && !(await getExecutionBlocker(db, run.companyId, issueId))
           && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
             eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
-        if (!admitted && !settledBefore && !(!waitNamed && await returnedMessageMayStart(db, run, issueId, wake.payload))) {
+        if (!admitted && !settledBefore && !(!waitNamed && returned)) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
           // R53: a person's message saved while recovery ran asks for the Retry that
           // clears a Git-state save rest once it reaches that wait, as a new message does.
