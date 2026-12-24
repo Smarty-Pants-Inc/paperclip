@@ -342,6 +342,38 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.heard(WORDS)).toBe(1);
   }, 180_000);
 
+  boxIt.each(["chat", "chat, the server's own start ended too", "task"] as const)(
+    "a new message brings along the one whose start ended before its turn: %s", async kind => {
+    const chat = kind !== "task", own = kind.includes("own"), more = "Check the next month too.", last = "And the year.";
+    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" })
+      .where(eq(issues.id, t.issueId));
+    const first = await firstTurn(chat);
+    await t.upgradePack();
+    let failures = 0;
+    t.provider.refusePack = phase => phase === "extract" && failures < 2 && ++failures > 0 && 1;
+    const say = (body: string) => t.say(body, chat ? { conversationSessionGeneration: 0 } : {});
+    await say(WORDS);
+    expect((await t.drain()).at(-1)!.error).toContain("runner_remote_provider_archive_extract_failed");
+    // The second start ends before its turn as well: that of a second message, or the server's own.
+    if (own) for (let n = 0; n < 6 && failures < 2; n++) await pass();
+    else { await say(more); await t.drain(); }
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed", "failed"]);
+    expect(await t.heard(WORDS)).toBe(0);
+    await say(last);
+    const answer = (await t.drain()).at(-1)!;
+    expect(answer.status, answer.error ?? "third start").toBe("succeeded");
+    // Later passes add nothing.
+    for (let n = 0; n < 3; n++) await pass();
+    expect(await t.runs()).toHaveLength(4);
+    const [, turn] = await t.turns(), words = own ? [WORDS, last] : [WORDS, more, last];
+    // Each once, in the order they were written.
+    expect(await Promise.all(words.map(t.heard))).toEqual(words.map(() => 1));
+    const places = words.map(text => turn!.text!.indexOf(text));
+    if (chat) expect(places).toEqual([...places].sort((a, b) => a - b));
+    expect(await t.answerCount()).toBe(2);
+    await expectSameConversation(first);
+  }, 180_000);
+
   boxIt.each(["upload in chat without input", "upload in chat and comment", "upload after earlier crash and comment",
     "upload with unverified folder and card", "upload and agent comment",
     "upload and Retry racing the save may begin anew", "sign-in and Retry racing the save may begin anew",
