@@ -1,10 +1,13 @@
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
+import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "./issue-dependency-wakeups.js";
+import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
+import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -85,13 +88,27 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/** Fork: an agent's own run that finishes the awaited task saves a wake with its decision, and the server tries that wake
+ * until it is settled. This run is the start it asked for. Kept, the wake would start another one beside it or after it. */
+async function settleAwaitedTaskWakes(tx: Db, input: { companyId: string; issueId: string; runId: string }, run: { agentId: string; createdAt: Date }) {
+  const now = new Date();
+  const settled = await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: input.runId, finishedAt: now, error: null, updatedAt: now })
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.requestedByActorType, "system"), eq(agentWakeupRequests.requestedByActorId, NATIVE_STATUS_COMMITTER_ACTOR_ID),
+      eq(agentWakeupRequests.reason, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON), inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+      isNull(agentWakeupRequests.runId), lte(agentWakeupRequests.requestedAt, run.createdAt),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).returning({ id: agentWakeupRequests.id });
+  if (settled.length) await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issueId });
+}
+
 export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
   companyId: string; issueId: string; runId: string; sourceRunId: string | null;
 }) {
   if (!input.sourceRunId) return;
-  const [continuation] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+  const [continuation] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   if (!continuation || !LIVE_CONTINUATION_STATUSES.includes(continuation.status)) return;
+  await settleAwaitedTaskWakes(tx, input, continuation);
   const waiting = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
     actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),

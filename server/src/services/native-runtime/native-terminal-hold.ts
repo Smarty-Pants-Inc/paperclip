@@ -184,6 +184,22 @@ export function systemHeldNativeTerminalHoldCondition() {
   )!;
 }
 
+/** Fork: a hold whose task only waits for another task has nothing to hand off. That can take longer than the bound.
+ * A wait for a cancelled task never ends by itself: a person must say what comes in its place. */
+export function nativeTerminalHoldHandOffCondition() {
+  return and(systemHeldNativeTerminalHoldCondition(),
+    sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait' or exists (
+      select 1 from issue_relations awaits inner join issues awaited on awaited.company_id = awaits.company_id and awaited.id = awaits.issue_id
+      where awaits.company_id = ${issueRecoveryActions.companyId} and awaits.related_issue_id = ${issueRecoveryActions.sourceIssueId}
+        and awaits.type = 'blocks' and awaited.status = 'cancelled'))`)!;
+}
+
+/** Fork: when the bound of a hold begins: with the hold, or, if its task waited for another task after that, with the end of that wait. */
+export function nativeTerminalHoldBoundFromSql() {
+  return sql`greatest(date_trunc('milliseconds', ${issueRecoveryActions.createdAt}),
+    to_timestamp((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,waitedUntil}')::bigint / 1000.0))`;
+}
+
 /** A committed cancellation can just release run resources. It gives the task no new direction. */
 export function runOnlyCancellationCondition(db: Db) {
   return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
@@ -203,7 +219,7 @@ export function runOnlyCancellationCondition(db: Db) {
 
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
-    .from(issueRecoveryActions).where(systemHeldNativeTerminalHoldCondition());
+  const [row] = await db.select({ at: sql<string | null>`min(${nativeTerminalHoldBoundFromSql()})` })
+    .from(issueRecoveryActions).where(nativeTerminalHoldHandOffCondition());
   return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
 }
