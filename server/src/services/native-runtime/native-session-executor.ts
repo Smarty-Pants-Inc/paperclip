@@ -523,13 +523,13 @@ import {
   execFileBuffered,
 } from "./off-loop-file-work.js";
 import {
-  SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
+  PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
   discoverCachedSshRunner,
-  installCachedSshProviderPack,
+  installCachedProviderPack,
   installCachedSshRunner,
-  isSshCachedProviderPackPath,
+  isCachedProviderPackPath,
   normalizeSha256Hex,
-  populateCachedSshProviderPack,
+  populateCachedProviderPack,
   populateCachedSshRunner,
 } from "./ssh-artifact-cache.js";
 import {
@@ -21667,9 +21667,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       ...(seal ? { seal } : {}) });
   const discoverPreinstalledProviderPack = async () => {
     if (!remoteTarget || !remoteCommandRunner) return [];
-    const expectedDigestHex = remoteTarget.transport === "ssh"
-      ? normalizeSha256Hex(expectedProviderPackManifest.digest)
-      : null;
+    const expectedDigestHex = normalizeSha256Hex(expectedProviderPackManifest.digest);
     // F161 run dcfdbfad: an unconfirmed Boat result of this read escaped raw
     // and failed the run as an unclassified, non-retried interruption.
     const result = await runRemoteProviderRead(() => remoteCommandRunner.execute({
@@ -21677,7 +21675,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       args: expectedDigestHex
         ? [
             "-c",
-            SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
+            PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
             "paperclip-ssh-provider-pack-discover",
             expectedDigestHex,
           ]
@@ -21693,7 +21691,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
     return result.stdout.split(/\r?\n/).map(parseRemoteExecutableCandidate)
       .filter((candidate): candidate is string => candidate !== null);
   };
-  let rejectedSshCachedPack = false;
+  let rejectedCachedPack = false;
   const packSource = await prepareVerifiedRemoteProviderPack({
     trace: input.trace,
     verifyStaged: () => measureNativeRunnerSpan(
@@ -21705,16 +21703,16 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       onRejected,
       candidates: preinstalledProviderPackRoots = await measureNativeRunnerSpan(input.trace, "provider_pack.discover", discoverPreinstalledProviderPack),
       verifyAndLink: async (preinstalledProviderPack) => {
-        const isSshCached = remoteTarget.transport === "ssh" && isSshCachedProviderPackPath(preinstalledProviderPack, expectedProviderPackManifest.digest);
+        const isCached = isCachedProviderPackPath(preinstalledProviderPack, expectedProviderPackManifest.digest);
         try {
           const preinstalledManifest = await measureNativeRunnerSpan(
             input.trace,
             "provider_pack.verify_preinstalled",
             () => verifyRemoteProviderPack(preinstalledProviderPack, true),
           );
-          if (isSshCached) {
+          if (isCached) {
             const installed = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () =>
-              installCachedSshProviderPack({
+              installCachedProviderPack({
                 runner: remoteCommandRunner,
                 cwd: remoteTarget.remoteCwd,
                 cachedPackDir: preinstalledProviderPack,
@@ -21722,13 +21720,15 @@ export async function prepareRemoteProviderPackOnTarget(input: {
               }),
             );
             if (!installed) {
-              throw providerPackIncompatible("link_failed", "cached SSH provider pack could not be installed");
+              throw providerPackIncompatible("link_failed", "cached provider pack could not be installed");
             }
             activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
             selectedProviderPackManifest = preinstalledManifest;
             await input.onLog?.(
               "stderr",
-              "[paperclip-runner] reusing cached provider pack from the SSH host\n",
+              remoteTarget.transport === "ssh"
+                ? "[paperclip-runner] reusing cached provider pack from the SSH host\n"
+                : "[paperclip-runner] reusing cached provider pack from the environment\n",
             );
             return;
           }
@@ -21763,7 +21763,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
             "[paperclip-runner] using manifest-matched preinstalled provider pack\n",
           );
         } catch (error) {
-          if (isSshCached) rejectedSshCachedPack = true;
+          if (isCached) rejectedCachedPack = true;
           throw error;
         }
       },
@@ -21824,13 +21824,13 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         },
         verifyUploaded: async () => { await verifyRemoteProviderPack(stagedRemoteProviderPackRoot); },
       });
-      if (remoteTarget.transport === "ssh") {
-        await populateCachedSshProviderPack({
+      if (remoteTarget.transport === "ssh" || rejectedCachedPack) {
+        await populateCachedProviderPack({
           runner: remoteCommandRunner,
           cwd: remoteTarget.remoteCwd,
           sourcePackDir: stagedRemoteProviderPackRoot,
           digest: expectedProviderPackManifest.digest,
-          replaceExisting: rejectedSshCachedPack,
+          replaceExisting: rejectedCachedPack,
         });
       }
       activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;

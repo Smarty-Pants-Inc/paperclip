@@ -74,11 +74,14 @@ const SSH_RUNNERD_CACHE_POPULATE_NODE_SCRIPT = [
   'for(const item of entries.slice(maxKeep)){if(item.name===digest)continue;if(Date.now()-item.mtimeMs<minAge)continue;try{fs.rmSync(item.full,{recursive:true,force:true});}catch{}}',
 ].join("");
 
-export const SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT = [
+export const PROVIDER_PACK_CACHE_DISCOVER_SCRIPT = [
   "digest=${1:-}",
   'case "${HOME:-}" in /*) case "$digest" in ""|*[!0-9a-f]*) ;; *) if test "${#digest}" -eq 64; then p1="$HOME/.local/share/paperclip-runner"; p2="$p1/cache"; p3="$p2/provider-pack"; entry="$p3/$digest"; if test ! -L "$p1" && test ! -L "$p2" && test ! -L "$p3" && test ! -L "$entry" && test -d "$entry" && test -f "$entry/provider-pack.json"; then touch "$entry" 2>/dev/null || true; printf \'%s\\n\' "$entry"; fi; fi ;; esac ;; esac',
   'for candidate in /opt/paperclip-runner/provider-pack "$HOME/.local/share/paperclip-runner/provider-pack"; do if [ -f "$candidate/provider-pack.json" ]; then printf \'%s\\n\' "$candidate"; fi; done',
 ].join("; ");
+
+/** Alias for the original SSH host cache helper. */
+export const SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT = PROVIDER_PACK_CACHE_DISCOVER_SCRIPT;
 
 const SSH_PROVIDER_PACK_CACHE_FINALIZE_NODE_SCRIPT = [
   'const fs=require("node:fs"),path=require("node:path");',
@@ -136,11 +139,14 @@ export const SSH_PROVIDER_PACK_CACHE_POPULATE_SCRIPT = [
   "trap - EXIT HUP INT TERM",
 ].join("; ");
 
-export function isSshCachedProviderPackPath(candidatePath: string, digest: string): boolean {
+export function isCachedProviderPackPath(candidatePath: string, digest: string): boolean {
   const digestHex = normalizeSha256Hex(digest);
   if (!digestHex) return false;
   return candidatePath.endsWith(`/.local/share/paperclip-runner/cache/provider-pack/${digestHex}`);
 }
+
+/** Alias for the original SSH host cache helper. */
+export const isSshCachedProviderPackPath = isCachedProviderPackPath;
 
 export async function discoverCachedSshRunner(input: {
   runner: CommandManagedRuntimeRunner;
@@ -212,7 +218,7 @@ export async function populateCachedSshRunner(input: {
   }
 }
 
-export async function installCachedSshProviderPack(input: {
+export async function installCachedProviderPack(input: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   cachedPackDir: string;
@@ -234,7 +240,10 @@ export async function installCachedSshProviderPack(input: {
   return result.exitCode === 0 && !result.timedOut;
 }
 
-export async function populateCachedSshProviderPack(input: {
+/** Alias for the original SSH host cache helper. */
+export const installCachedSshProviderPack = installCachedProviderPack;
+
+export async function populateCachedProviderPack(input: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   sourcePackDir: string;
@@ -266,3 +275,6 @@ export async function populateCachedSshProviderPack(input: {
     return;
   }
 }
+
+/** Alias for the original SSH host cache helper. */
+export const populateCachedSshProviderPack = populateCachedProviderPack;
