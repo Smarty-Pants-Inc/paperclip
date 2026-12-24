@@ -4,8 +4,10 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, plugins, projects, runIdentityContexts } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
+import { aiConnectionRouterService } from "../services/ai-connection-router.js";
+import { aiConnectionService } from "../services/ai-connections.js";
 import { environmentService } from "../services/environments.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -15,6 +17,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { settleStartupStop } from "../services/person-stop-before-turn.js";
 import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -711,7 +714,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
 
   const endings: Record<string, { options?: Parameters<typeof seed>[0]; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
     "a new session asked for": { wake: { forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
-    "the task assigned anew": { wake: { wakeReason: "issue_assigned" }, act: async () => {}, reason: "the task was assigned anew" },
+    "an assignment that asks for a new session": { wake: { wakeReason: "issue_assigned", forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
+    "an assignment after the model account changed": { options: { envKey: "OPENROUTER_API_KEY" }, wake: { wakeReason: "issue_assigned" }, act: t => t.rotate(), reason: "the agent's AI account changed" },
     "the sessions reset by a person": { act: async t => { await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }); }, reason: "no saved conversation was found for this task" },
     "the last run's content deleted": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"contentDeletedAt": "2026-01-01"}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
       reason: "the previous run's content was deleted" },
@@ -739,6 +743,102 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The agent is told the same, and only then.
     const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
     expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
+  }, 120_000);
+
+  async function runAssignment(t: Seeded, agentId: string, mutation: "create" | "update") {
+    const { heartbeat, issueId, owner } = t;
+    await heartbeat.wakeup(agentId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, mutation },
+      contextSnapshot: { issueId, source: `issue.${mutation}` },
+    });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+  }
+
+  it("a first assignment that fails before the turn opens just one conversation on Retry, without a continuity notice", async () => {
+    const t = await seed();
+    // Refuse the setup ledger write before native selection, as in the bootstrap retry suite.
+    await t.db.execute(sql`alter table heartbeat_runs add constraint refuse_preparation
+      check (status <> 'running' or not (usage_json ? 'ledgerScope'))`);
+    try {
+      await runAssignment(t, t.agentId, "create");
+    } finally {
+      await t.db.execute(sql`alter table heartbeat_runs drop constraint refuse_preparation`);
+    }
+    const runs = await t.runs();
+    expect(runs).toMatchObject([{ status: "failed", contextSnapshot: { wakeReason: "issue_assigned" },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }]);
+    expect(t.turns).toHaveLength(0);
+    expect(await t.pointer()).toBeUndefined();
+
+    await t.heartbeat.wakeup(t.agentId, {
+      source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: runs[0]!.id,
+      requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, taskId: t.issueId },
+      contextSnapshot: { actorId: t.owner, responsibleUserId: t.owner, triggeredBy: "board" },
+    });
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+
+    const attempts = await t.runs();
+    expect(attempts).toMatchObject([{ status: "failed" }, { status: "succeeded", nativeSessionId: expect.any(String) }]);
+    expect(t.turns).toMatchObject([{ runId: attempts[1]!.id, how: "opened" }]);
+    expect((await t.pointer()).sessionParamsJson?.sessionId).toBe(attempts[1]!.nativeSessionId);
+    const notices = await t.db.select().from(issueComments).where(and(
+      eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system")));
+    for (const notice of notices) {
+      expect(notice.metadata?.sections?.some(section => section.title === "Conversation")).not.toBe(true);
+      expect(notice.body).not.toMatch(/conversation|saved session/i);
+    }
+  }, 120_000);
+
+  it("a task returned after another agent worked on it resumes with the revised brief and intervening comments", async () => {
+    const t = await seed();
+    t.gate.accepts = true;
+    const tasks = issueService(t.db);
+    await runAssignment(t, t.agentId, "create");
+    const [first] = await t.runs();
+    expect(first).toMatchObject({ status: "succeeded", nativeSessionId: expect.any(String) });
+
+    const other = randomUUID();
+    await t.db.insert(agents).values({ id: other, companyId: t.companyId, name: "Reviewer", role: "engineer",
+      status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } });
+    await tasks.update(t.issueId, { assigneeAgentId: other, status: "todo" });
+    await runAssignment(t, other, "update");
+    const [middle] = await t.db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.issueId, t.issueId), eq(heartbeatRuns.agentId, other)));
+    expect(middle).toMatchObject({ status: "succeeded", nativeSessionId: expect.any(String) });
+    expect(middle!.nativeSessionId).not.toBe(first!.nativeSessionId);
+
+    const description = "Deploy the blue service to staging only.";
+    const comments = ["The build passed.", "Use the west region.", "Send the health check result."];
+    await tasks.update(t.issueId, { description });
+    for (const body of comments) {
+      await tasks.addComment(t.issueId, body, { userId: t.owner }, { authorType: "user" });
+    }
+    await tasks.update(t.issueId, { assigneeAgentId: t.agentId, status: "todo" });
+    await runAssignment(t, t.agentId, "update");
+
+    const [, back] = await t.runs();
+    expect(back).toMatchObject({ status: "succeeded", contextSnapshot: { wakeReason: "issue_assigned" } });
+    const turn = t.turns.find(item => item.runId === back!.id)!;
+    expect(turn.message).toContain(description);
+    for (const body of comments) expect(turn.message).toContain(body);
+    expect(back!.nativeSessionId).toBe(first!.nativeSessionId);
+    expect(turn.how).toBe("recovered");
+  }, 120_000);
+
+  it("a task given back to its agent goes on in the same conversation, and the agent reads what was written meanwhile", async () => {
+    const t = await seed();
+    const first = await t.run({ wakeReason: "issue_assigned" });
+    expectStarted(first, t.first);
+    const tasks = issueService(t.db);
+    await tasks.update(t.issueId, { assigneeAgentId: null, status: "todo" });
+    await tasks.addComment(t.issueId, "The blue half is done, take the rest.", { userId: t.owner }, { authorType: "user" });
+    await tasks.update(t.issueId, { assigneeAgentId: t.agentId });
+    const back = await t.run({ wakeReason: "issue_assigned", source: "issue.update" });
+    expectSameConversation(first, back, t.first);
+    expect(back.turn!.message).toContain("The blue half is done");
   }, 120_000);
 
   it("a chat keeps its conversation across a secret's new version, and /new begins another", async () => {
@@ -819,6 +919,215 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expectNewConversation(second, third, values[t.owner]!);
     expect(third.row.nativeSessionId).not.toBe(first.row.nativeSessionId);
   }, 180_000);
+
+  const accounts = [["an agent with its own key", false], ["a shared managed AI account", true]] as const;
+  /** One task whose agent works with its own key, or with the company's one account for everybody. */
+  const seedAccount = async (shared: boolean) => {
+    const t = await seed(shared ? { bindAgent: false, model: "paperclip/model-a" } : {});
+    t.gate.accepts = true;
+    if (!shared) return t;
+    const { connectionId, grantId } = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key",
+      ownership: "shared", name: "Company account", apiKey: "test-only", agentIds: [], allAgents: true,
+      routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "model-a" }] } }, "test-only");
+    await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } })
+      .where(and(eq(agents.companyId, t.companyId), eq(agents.id, t.agentId)));
+    return t;
+  };
+  /** The task leaves its agent and this person gives it back: the writes and the wake of PATCH /issues/:id, without waiting for the run. */
+  const handBack = async (t: Seeded, person: string, text: string | null) => {
+    const tasks = issueService(t.db);
+    await tasks.update(t.issueId, { assigneeAgentId: null, status: "todo" });
+    await tasks.update(t.issueId, { assigneeAgentId: t.agentId });
+    return () => wakeForHandBack(t, person, text);
+  };
+  const wakeForHandBack = async (t: Seeded, person: string, text: string | null) => {
+    const comment = text === null ? null : await issueService(t.db).addComment(t.issueId, text, { userId: person }, { clientRequestId: randomUUID(), authorType: "user" });
+    await t.heartbeat.wakeup(t.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "user", requestedByActorId: person,
+      payload: { issueId: t.issueId, mutation: "update", ...(comment ? { commentId: comment.id } : {}) },
+      contextSnapshot: { issueId: t.issueId, source: "issue.update", ...(comment ? { taskId: t.issueId, commentId: comment.id, wakeCommentId: comment.id } : {}) } });
+  };
+  const settle = async (t: Seeded) => { await t.heartbeat.resumeQueuedRuns(); await t.heartbeat.drainActiveRunExecutions(); };
+  /** The newest run of the task, and what its program got. */
+  const latest = async (t: Seeded): Promise<Ran> => {
+    const row = (await t.runs()).filter(run => run.issueId === t.issueId).at(-1)!;
+    return { row, session: (row.resultJson?.configFreshness as { session?: Ran["session"] } | undefined)?.session, turn: t.turns.find(turn => turn.runId === row.id) ?? null };
+  };
+  const giveBack = async (t: Seeded, person: string, text: string | null) => {
+    await (await handBack(t, person, text))();
+    await settle(t);
+    return latest(t);
+  };
+
+  it.each(accounts)("another person gives the task back with a comment: a new conversation, and the person reads why (%s)", async (_name, shared) => {
+    const t = await seedAccount(shared);
+    const value = shared ? null : t.first;
+    const other = await another(t);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, value);
+    const second = await giveBack(t, other, "What did the report say?");
+    expect(second.row).toMatchObject({ responsibleUserId: other, contextSnapshot: { wakeReason: "issue_assigned" } });
+    expectNewConversation(first, second, value);
+    expect(second.turn!.message).toContain("What did the report say?");
+    await expect.poll(() => plainReason(t, second.row.id), { timeout: 10_000 }).toBe("another person works on this task now");
+    // Neither does the first person's assignment open the other one's conversation. For the same person it goes on.
+    const third = await giveBack(t, t.owner, "Now back to me.");
+    expect(third.row.responsibleUserId).toBe(t.owner);
+    expectNewConversation(second, third, value);
+    expectSameConversation(third, await giveBack(t, t.owner, "One more thing."), value);
+  }, 180_000);
+
+  it("another person gives the task back without a comment: the run keeps acting for the first one, and the conversation goes on", async () => {
+    const t = await seedAccount(false);
+    const other = await another(t);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, t.first);
+    const second = await giveBack(t, other, null);
+    expect(second.row).toMatchObject({ responsibleUserId: t.owner, contextSnapshot: { wakeReason: "issue_assigned" } });
+    expectSameConversation(first, second, t.first);
+  }, 120_000);
+
+  it("an assignment for the same person begins a new conversation where another person had steered the last turn", async () => {
+    const t = await seedAccount(false);
+    const other = await another(t);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, t.first);
+    await t.db.insert(runIdentityContexts).values({ companyId: t.companyId, runId: first.row.id, revision: 100, responsibleUserId: other, cause: "steering", correlationId: "steer", status: "accepted" });
+    const second = await giveBack(t, t.owner, "Now back to me.");
+    expect(second.row.responsibleUserId).toBe(t.owner);
+    expectNewConversation(first, second, t.first);
+  }, 120_000);
+
+  it("an agent on another program than Pi keeps to the same rule", async () => {
+    const t = await seedAccount(false);
+    await t.saveSettings({ provider: "codex", model: "gpt-6.1-sol" });
+    const other = await another(t);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, t.first);
+    const second = await giveBack(t, t.owner, "One more thing.");
+    expect(second.row.nativeSessionId).toBe(first.row.nativeSessionId);
+    expect(second.turn?.how).toBe("recovered");
+    const third = await giveBack(t, other, "What did the report say?");
+    expectNewConversation(second, third, t.first);
+    await expect.poll(() => plainReason(t, third.row.id), { timeout: 10_000 }).toBe("another person works on this task now");
+  }, 180_000);
+
+  it.each([
+    ["an assignment begins a new conversation where the pool lacks its account", "assignment", false],
+    ["an assignment goes on where the pool has its account", "assignment", true],
+    ["a message still stops where the pool lacks its account", "message", false],
+  ] as const)("the agent moved to a pool of AI accounts: %s", async (_name, wake, held) => {
+    // The pool's plug-in proposes the first account it is offered.
+    const pluginWorkerManager = { isRunning: () => true, call: async (_plugin: string, _method: string, request: { candidates: { member: { id: string } }[] }) =>
+      ({ kind: "selected", memberId: request.candidates[0]!.member.id }) } as unknown as PluginWorkerManager;
+    const t = await seed({ bindAgent: false, pluginWorkerManager });
+    t.gate.accepts = true;
+    await instanceSettingsService(t.db).updateExperimental({ enableAiConnectionRouters: true });
+    const account = async (name: string) => ({ provider: "openai" as const, method: "api_key" as const, mode: "shared" as const,
+      ...await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared", name, apiKey: "test-only", agentIds: [], allAgents: true }, `test-only-${name}`) });
+    const [own, other] = [await account("First"), await account("Second")];
+    const profile = { provider: "codex" as const, model: "gpt-5.6-sol" };
+    const configure = (aiConnection: Record<string, unknown>) => agentService(t.db).update(t.agentId, { adapterConfig: { ...profile, lifecycleMode: "per_turn" }, runtimeConfig: { aiConnection } },
+      { recordRevision: { createdByUserId: t.owner, source: "patch" } });
+    await configure(own);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, null);
+    const pluginKey = `test.pool-${randomUUID()}`;
+    await t.db.insert(plugins).values({ id: randomUUID(), pluginKey, packageName: pluginKey, version: "0.1.0", status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "0.1.0",
+      displayName: "Pool", description: "Pool", author: "Tests", categories: ["connector"], capabilities: ["ai.connections.route"], aiConnectionRouter: { name: pluginKey, description: "Pool" }, entrypoints: { worker: "worker.js" } } });
+    const pool = await aiConnectionRouterService(t.db, pluginWorkerManager).save(pluginKey, { companyId: t.companyId, config: { name: pluginKey, enabled: true, mode: "round_robin", thresholdPercent: 90,
+      members: [other, ...(held ? [own] : [])].map(binding => ({ id: randomUUID(), binding, profile })) } }, t.owner);
+    await configure({ mode: "router", connectionId: pool.id });
+    const second = wake === "assignment" ? await giveBack(t, t.owner, "One more thing.") : (await t.message("One more thing.", t.owner))!;
+    if (wake === "message") expect(second.row).toMatchObject({ status: "failed", error: expect.stringContaining("Reset this task session") });
+    else if (held) expectSameConversation(first, second, null);
+    else expectNewConversation(first, second, null);
+  }, 120_000);
+
+  it.each(["their Retry", "the next try after a wait"])("another person's assignment fails before its turn: %s never opens the first person's conversation", async next => {
+    const t = await seedAccount(false);
+    const other = await another(t);
+    const first = (await t.message("Please look at the private report.", t.owner))!;
+    expectStarted(first, t.first);
+    await t.db.execute(sql`alter table heartbeat_runs add constraint refuse_preparation
+      check (status <> 'running' or not (usage_json ? 'ledgerScope')) not valid`);
+    const failed = await giveBack(t, other, "What did the report say?").finally(() =>
+      t.db.execute(sql`alter table heartbeat_runs drop constraint refuse_preparation`));
+    expect(failed.row).toMatchObject({ status: "failed", responsibleUserId: other, resultJson: { executionRecovery: { providerWorkStarted: false } } });
+    if (next === "their Retry") {
+      await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: failed.row.id,
+        requestedByActorType: "user", requestedByActorId: other, payload: { issueId: t.issueId, taskId: t.issueId },
+        contextSnapshot: { actorId: other, responsibleUserId: other, triggeredBy: "board" } });
+    } else {
+      const retry = await t.heartbeat.scheduleBoundedRetry(failed.row.id, { random: () => 0 });
+      expect(retry).toMatchObject({ outcome: "scheduled" });
+      await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
+    }
+    await settle(t);
+    const second = await latest(t);
+    expect(second.row.id).not.toBe(failed.row.id);
+    expect(second.row).toMatchObject({ responsibleUserId: other, retryOfRunId: failed.row.id });
+    expect(second.row.contextSnapshot?.wakeReason).not.toBe("issue_assigned");
+    expectNewConversation(first, second, t.first);
+  }, 120_000);
+
+  // The product gives both messages to one run, which acts for the person who gave the task back. That run has a conversation of its own.
+  it.each(accounts.flatMap(([name, shared]) => ["behind the live turn", "as the agent's next run"].map(where => [name, where, shared] as const)))(
+    "another person gives the task back while a message of the first one still waits: the first one's conversation stays closed to them (%s, %s)", async (_name, where, shared) => {
+      const t = await seedAccount(shared);
+      const value = shared ? null : t.first;
+      const other = await another(t);
+      const waiting = async () => {
+        const comment = await issueService(t.db).addComment(t.issueId, "And add the May figures.", { userId: t.owner }, { clientRequestId: randomUUID(), authorType: "user" });
+        await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: { issueId: t.issueId, commentId: comment.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: t.owner,
+          contextSnapshot: { issueId: t.issueId, taskId: t.issueId, commentId: comment.id, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      };
+      const first = (await t.message("Please look at the private report.", t.owner))!;
+      expectStarted(first, value);
+      if (where === "behind the live turn") {
+        let stopped: Promise<unknown> = Promise.resolve();
+        t.gate.duringTurn = async () => {
+          t.gate.duringTurn = undefined;
+          await waiting();
+          const live = (await t.runs()).at(-1)!;
+          stopped = t.heartbeat.cancelRun(live.id, "Cancelled before issue reassignment", { errorCode: "issue_reassigned", suppressImmediateRecovery: true, resultJson: { reassignmentStopConfirmed: true } });
+          await (await handBack(t, other, "What did the report say?"))();
+        };
+        await t.message("Read its last page too.", t.owner);
+        await stopped;
+      } else {
+        // The agent has one place, and another task holds it.
+        const [agent] = await t.db.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.id, t.agentId)));
+        await t.db.update(agents).set({ runtimeConfig: { ...agent!.runtimeConfig, heartbeat: { maxConcurrentRuns: 1 } } }).where(and(eq(agents.companyId, t.companyId), eq(agents.id, t.agentId)));
+        const busy = randomUUID();
+        await t.db.insert(issues).values({ id: busy, companyId: t.companyId, projectId: t.projectId, title: "Another task", status: "todo", priority: "medium",
+          assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
+        t.gate.duringTurn = async () => {
+          t.gate.duringTurn = undefined;
+          const wakeForOther = await handBack(t, other, "What did the report say?");
+          await waiting();
+          await wakeForOther();
+        };
+        await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: busy }, contextSnapshot: { issueId: busy, taskId: busy } });
+      }
+      await settle(t);
+      await settle(t);
+      const second = await latest(t);
+      expect((await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled")).toHaveLength(2);
+      expect(second.row).toMatchObject({ responsibleUserId: other, contextSnapshot: { wakeReason: "issue_assigned" } });
+      expectNewConversation(first, second, value);
+      expect(second.turn!.message).toContain("And add the May figures.");
+      expect(second.turn!.message).toContain("What did the report say?");
+      // The waiting message was answered there, once: no other run comes for it, and the first one's next message does not bring it again.
+      await settle(t);
+      expect(t.turns.filter(turn => turn.message.includes("And add the May figures.")).map(turn => turn.runId)).toEqual([second.row.id]);
+      const later = (await t.message("One more thing for me.", t.owner))!;
+      expect(later.row).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
+      expect(later.turn!.message).toContain("One more thing for me.");
+      expect(later.turn!.message).not.toContain("And add the May figures.");
+      expect((await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled")).toHaveLength(3);
+    }, 180_000);
 
   it.each<[string, (t: Seeded) => Promise<string | null>]>([
     ["taken out of the settings", async t => { await t.saveSettings({ env: {} }); return null; }],

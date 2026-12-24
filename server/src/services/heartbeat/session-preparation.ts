@@ -28,7 +28,7 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
-import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
@@ -62,6 +62,8 @@ export interface HeartbeatSessionPreparationInput {
     explicitResumeSessionParams: Record<string, unknown> | null;
     explicitResumeSessionDisplayId: string | null;
     sessionCodec: SessionCodec;
+    /** Fork: assignedToAnotherPerson of the keep rule. */
+    assignedToAnother?: boolean;
   };
   config: {
     runtimeConfig: Record<string, unknown>;
@@ -147,7 +149,7 @@ function switchBefore<Input extends SessionMetadataInput>(candidate: Input): Inp
 export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPreparationInput) {
   const { run, agent, getLatestAgentConfigRevision } = input;
   const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision } = input.task;
-  const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec } = input.session;
+  const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec, assignedToAnother = false } = input.session;
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
   // A run that resumes a session it named (a Resume of an earlier run) is judged on that exact source, never on the row's record.
   const explicitResume = explicitResumeSessionParams || explicitResumeSessionDisplayId
@@ -197,7 +199,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||
-    willForceFreshForToolRefresh ||
+    willForceFreshForToolRefresh || assignedToAnother ||
     shouldResetTaskSessionForWake(resetContext);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
@@ -542,8 +544,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     || (omissions.length > 0 && keptCandidate !== null && instructionsDigest(keptCandidate) !== instructionsDigest(sessionConfigMetadataInput));
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
   const resetForWake = shouldResetTaskSessionForWake(resetContext);
-  let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset || keepRule?.trustReset === true || keepRule?.providerReset === true;
+  let resetTaskSession = workspaceSelectionChanged || resetForWake || assignedToAnother || sessionConfigFreshness.reset || keepRule?.trustReset === true || keepRule?.providerReset === true;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
+  if (assignedToAnother) sessionResetReasons.push(PERSON_RESET_REASON);
   if (keepRule?.trustReset) sessionResetReasons.push(TRUST_RESET_REASON);
   if (keepRule?.providerReset) sessionResetReasons.push(PROVIDER_RESET_REASON);
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
@@ -563,8 +566,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     wake: { forceFresh: context.forceFreshSession === true,
       byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
-    modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null),
-  }) : null;
+    modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null), assignedToAnother,
+  }) : assignedToAnother ? PERSON_RESET_REASON : null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
