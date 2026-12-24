@@ -2789,13 +2789,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }).sort((a, b) => a.sentAt - b.sentAt || a.id.localeCompare(b.id));
     // The page can learn of the later reply first: its reads of the queue and of the runs come apart. That a message still waited is
     // known up to the run that the last look at the queue waits for. A reply since then doesn't put it behind the later message,
-    // unless the two were seen waiting in that order.
+    // unless the two were seen waiting in that order. Between two replies the look names no run: that it still lists the answered message says the same.
     const lookedBehind = runs.find(run => run.id === queuedMessageQueue?.targetRunId);
     for (const waiting of messages) if (waiting.turn && waiting.turn[0] > 0) {
       const seenNow = listedNow.has(waiting.id) || waitingInLogCommentIds.has(waiting.id);
       if (messages.some(({ id, sentAt, turn }) => turn?.[0] === 0 && sentAt > waiting.sentAt &&
         !(place.has(id) && place.has(waiting.id) && place.get(id)! < place.get(waiting.id)!) &&
-        (!seenNow || (lookedBehind && openedBy.get(id) !== lookedBehind.id && turn[1] > toMs(lookedBehind.createdAt))))) waiting.turn = null;
+        (!seenNow || listedNow.has(id) || (lookedBehind && openedBy.get(id) !== lookedBehind.id && turn[1] > toMs(lookedBehind.createdAt))))) waiting.turn = null;
     }
     const byTurn = messages.filter(message => message.turn).sort((a, b) => a.turn![0] - b.turn![0] || a.turn![1] - b.turn![1] || a.sentAt - b.sentAt);
     const inSendOrder = byTurn.every((message, index) => index === 0 || message.sentAt >= byTurn[index - 1]!.sentAt);

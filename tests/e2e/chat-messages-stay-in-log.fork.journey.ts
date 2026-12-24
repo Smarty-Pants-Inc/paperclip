@@ -206,8 +206,9 @@ test("answered messages stay in their place when an older look at the queue come
 });
 
 // The page reads the runs in several looks. The look that has the second message's reply can be faster than the one with the first's.
-// What it knows of the queue then is either newer (nobody waits) or as old as from before both replies.
-for (const queue of ["now", "from before the replies"]) test(`answered messages stay in their place when the page learns of the second reply before the first, with the queue as it is ${queue}`, async ({ page, request }) => {
+// What it knows of the queue then is either newer (nobody waits), as old as from before both replies, or from between the first two
+// replies: such a look lists both messages and names no run.
+for (const queue of ["now", "from before the replies", "between two replies"]) test(`answered messages stay in their place when the page learns of the second reply before the first, with the queue as it is ${queue}`, async ({ page, request }) => {
   const f = await setup(request);
   let arrive = () => {};
   try {
@@ -221,9 +222,11 @@ for (const queue of ["now", "from before the replies"]) test(`answered messages 
     const chat = await json(await request.get(f.chatPath));
     const first = (await json(await request.get(`/api/issues/${chat.id}/comments`))).find((comment: { body: string }) => comment.body === texts[0])?.id;
     expect(first).toBeTruthy();
-    let older: { entries?: Array<{ comment: { body: string } }> } = {};
+    let older: { entries?: Array<{ comment: { id: string; body: string } }> } = {};
     await expect.poll(async () => (older = await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries?.map((entry: { comment: { body: string } }) => entry.comment.body),
       { timeout: 60_000, intervals: [50] }).toEqual(texts);
+    if (queue === "between two replies") older = { ...older, entries: older.entries!.slice(0, 1), ...{ state: "queued", targetRunId: null,
+      waitingCommentIds: older.entries!.map(entry => entry.comment.id) } };
     // Every look that has the run of the first message in it lasts until the end. A run names the message it answers.
     let late = 0;
     const arrived = new Promise<void>(resolve => { arrive = resolve; });
