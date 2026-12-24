@@ -497,6 +497,19 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
     companyId: row.company_id, runId: null, issueId: row.issue_id, reason: USER_COMMENT_DROPPED_BY_STALE_RUN }));
 }
 
+/** Fork, SQL: the comment was written while its task was open for work, and nobody closed the task since. The task's
+ * first recorded change of status after the comment names the status it had until then. A change that the comment itself
+ * made (it reopened the task) counts as open, and one that closes the task with the comment as closed. */
+function commentWasForWorkSql(c: SQL) {
+  const changes = sql`activity_log moved where moved.company_id = ${c}.company_id and moved.entity_type = 'issue'
+      and moved.entity_id = ${c}.issue_id::text and moved.action = 'issue.updated' and moved.created_at >= ${c}.created_at`;
+  return sql`(coalesce((select case when moved.details->>'reopened' = 'true' then 'todo'
+        else coalesce(moved.details#>>'{_previous,status}', moved.details->>'previousStatus') end
+      from ${changes} and (moved.details#>>'{_previous,status}' is not null or moved.details->>'previousStatus' is not null)
+      order by moved.created_at limit 1), 'todo') in ('todo', 'in_progress', 'blocked')
+    and not exists (select 1 from ${changes} and coalesce(moved.details->>'toStatus', moved.details->>'status') in ('done', 'cancelled')))`;
+}
+
 /** Invariant 4, reconciler-owned rule: an undelivered user comment newer than
  * the task's last run gets a wake. A comment commits before its wake is
  * written, so a restart in between loses the wake (chaos s9401/t69). This
@@ -504,7 +517,9 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
  * or lock, newer than every run of the task, that no wake request carries.
  * The reconciliation worker saves it as a deferred receipt and promotes it.
  * Fork: also on a blocked task. A person's message moves a blocked task on, but
- * the end of the run they have just stopped can block it again behind it. */
+ * the end of the run they have just stopped can block it again behind it. Not a
+ * word on a task that was closed, in review or in the backlog: it wakes nobody on
+ * purpose, and the person can set the task to Blocked afterwards. */
 export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: number, processStartedAt: Date): Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const since = new Date(now.getTime() - INTENT_LOOKBACK_MS).toISOString();
   // Run lookups are taskRuns probes. `offset 0` also keeps the steer check's
@@ -521,7 +536,7 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
         and c.author_agent_id is null and c.created_by_run_id is null
         and c.created_at >= ${since}::timestamptz
         and i.assignee_agent_id is not null and i.conversation_agent_id is null
-        and (i.status in ('todo', 'in_progress', 'blocked')
+        and (i.status in ('todo', 'in_progress') or (i.status = 'blocked' and ${commentWasForWorkSql(sql`c`)})
           or (i.status = 'done' and ${taskClosedByAgentSql(sql`c.company_id`, sql`c.issue_id`)}))
         and i.execution_run_id is null
         and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id

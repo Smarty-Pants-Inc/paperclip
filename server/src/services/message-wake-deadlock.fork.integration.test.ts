@@ -1,5 +1,7 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case of a deadlock between two connections (doc/fork/do-not-copy.md, rule 3).
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -7,8 +9,10 @@ import {
   heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { issueRoutes } from "../routes/issues.js";
 import { cancellationResultJson } from "./run-cancellation.js";
 import { heartbeatService } from "./heartbeat.js";
 import { applyOwnershipReportBackstops } from "./native-runtime/native-finalization-reconciler.js";
@@ -241,6 +245,76 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
       await sweep(f);
       expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: runs, saved: waits });
     }
+  }, 60_000);
+
+  /** What a person does on the task's page, through the page's own routes. */
+  function page(f: Fixture) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: person, companyIds: [f.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    return {
+      change: (body: Record<string, unknown>) => request(app).patch(`/api/issues/${f.issueId}`).send(body).expect(200),
+      write: async (body: string) => (await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body }).expect(201)).body.id as string,
+    };
+  }
+  async function passes(f: Fixture, count: number) {
+    for (let pass = 1; pass <= count; pass++) {
+      const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), now: new Date(Date.now() + pass * 31_000) });
+      await applyOwnershipReportBackstops(db, report);
+      await sweep(f);
+      // The server's whole pass: the one above only looks at messages behind a hold that still stands.
+      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    }
+  }
+  /** A person's Blocked says what the task waits for. */
+  const blocked = { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the bank." } };
+  const comments = async (f: Fixture) => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
+    eq(issueComments.authorUserId, person)))).map(row => row.id);
+
+  it.each(["cancels the task, writes a closing word", "closes the task with a word", "writes on a task in review", "writes a word, closes the task"])(
+    "starts nothing when the person %s and then sets it to Blocked", async order => {
+    const f = await stoppedRun(), { change, write } = page(f);
+    if (order.startsWith("cancels")) { await change({ status: "cancelled" }); await write("We no longer need this."); }
+    if (order.startsWith("closes")) await change({ status: "done", comment: "Good enough, thank you." });
+    if (order === "writes on a task in review") {
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+      await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: person, body: "I will look at it." });
+    }
+    // Its wake is lost, and before the pass finds it the person has closed the task.
+    if (order.startsWith("writes a word")) { await comment(f); await change({ status: "done" }); }
+    await change(blocked);
+    const [commentId, ...more] = await comments(f);
+    expect(more).toEqual([]);
+    await passes(f, 3);
+    expect({ heard: await heard(f, commentId!), saved: await saved(f) }).toEqual({ heard: 0, saved: [] });
+  }, 60_000);
+
+  it.each(["set to Blocked by hand after it", "reopened by it"])("is still found when its wake got lost and the task was %s", async how => {
+    const f = await stoppedRun(), { change } = page(f);
+    let commentId: string;
+    if (how.startsWith("set")) { commentId = await comment(f); await change(blocked); }
+    else {
+      await change({ status: "done" });
+      // The page's one step: the task goes back to to do, and the message stands on it. The page has its answer before the wake
+      // is asked for, and the database refuses that wake.
+      await refuse(1_000, "", "23514");
+      await change({ status: "todo", comment: "One thing is still open." });
+      commentId = (await comments(f))[0]!;
+      await expect.poll(async () => (await outside.execute<{ over: boolean }>(sql`select is_called and not exists (select 1 from pg_stat_activity
+        where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle') as over from made_up_tries`))[0]!.over, { interval: 20, timeout: 20_000 }).toBe(true);
+      await refuse(0);
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    }
+    expect(await heard(f, commentId)).toBe(0);
+    await expect.poll(async () => { await passes(f, 1); return { heard: await heard(f, commentId), saved: await saved(f) }; }, { timeout: 30_000 }).toEqual({ heard: 1, saved: [] });
+    await passes(f, 2);
+    expect({ heard: await heard(f, commentId), saved: await saved(f) }).toEqual({ heard: 1, saved: [] });
   }, 60_000);
 
   it("is never heard twice when the wake was saved and only its answer got lost", async () => {
