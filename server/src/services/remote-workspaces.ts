@@ -44,9 +44,11 @@ import {
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
+  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, isUnresolvableDelta, loadWorkspaceSnapshotArchive,
+  newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
+import { DELTA_WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
@@ -783,7 +785,8 @@ export async function prepareRemoteWorkspace(input: {
         let retryable = false;
         const movedOffFullSandbox = step === "sandbox_restore" && isRemoteWorkspaceRestoreDiskFull(error)
           && await retireFullReusableSandbox(input.db, input.lease, input.runId);
-        const refused = error instanceof Error && / (?:reason|archive)=[a-z_]+/.test(error.message) && !movedOffFullSandbox
+        // So does a save that can't be put together from its two parts: it is refused by name, and never replaced by an empty folder.
+        const refused = error instanceof Error && (/ (?:reason|archive)=[a-z_]+/.test(error.message) || isUnresolvableDelta(error)) && !movedOffFullSandbox
           && !(step === "sandbox_restore" && /; remote_workspace_restore_failed: stage=restore_lock reason=restore_lock_busy$/.test(error.message));
         if (step !== "snapshot_lookup" && !refused) {
           const [latest] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
@@ -1247,7 +1250,14 @@ export async function saveRemoteWorkspace(input: {
     const [previous] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.companyId, workspace.companyId),
       eq(workspaceOperations.executionWorkspaceId, workspace.id), eq(workspaceOperations.heartbeatRunId, input.runId),
       eq(workspaceOperations.phase, "remote_workspace_snapshot"), sql`${workspaceOperations.metadata}->>'boundary' = ${boundary}`,
-      sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`)).limit(1).for("update");
+      sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`,
+      // Only a later build begins a save that names a base, and this build can't finish one. It leaves that row, its upload
+      // and its base as they are, and saves whole in a row of its own. A stopped writer still saves once for each boundary.
+      input.stoppedWriter ? undefined : sql`not exists (select 1 from execution_workspace_snapshots begun
+        where begun.company_id = ${workspaceOperations.companyId} and begun.execution_workspace_id = ${workspaceOperations.executionWorkspaceId}
+          and begun.source_operation_id = ${workspaceOperations.id} and begun.status in ('pending', 'uploaded') and begun.base_snapshot_id is not null)`,
+    )).orderBy(sql`case when ${workspaceOperations.metadata}->>'generation' ~ '^[0-9]+$'
+      then (${workspaceOperations.metadata}->>'generation')::numeric end desc nulls last`).limit(1).for("update");
     if (previous) {
       if (previous.issueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
       if (object(previous.metadata?.retiredSave).schema === RETIRED_SAVE_SCHEMA) throw new Error("remote_workspace_snapshot_retired");
@@ -1592,9 +1602,13 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     // Every limit counts the expanded files, so a workspace gets the same answer however its save is stored.
     const expandedBytes = await savedWorkspaceExpandedBytes(storage, saved, input.signal);
     if (expandedBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
-    // Decryption can hold ciphertext, plaintext, and its atomic publication at
-    // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * expandedBytes + limits.maxEntries * 16 * 1024;
+    // At most two copies of the pair during download (ciphertext and plaintext, or cache and
+    // private copies). Rebuild adds at most the pair's stored size, including rows and notes.
+    // Its atomic link costs no copy. The private parts are gone before extraction: only cache,
+    // rebuilt archive and expanded files can overlap. Keep the existing allowance for whole saves.
+    const pairBytes = saved.byteSize + (saved.base?.byteSize ?? 0);
+    const reservation = limits.maxEntries * 16 * 1024 + (saved.format === DELTA_WORKSPACE_ARCHIVE_FORMAT
+      ? 2 * pairBytes + Math.max(pairBytes, expandedBytes) : 3 * expandedBytes);
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }
@@ -1628,6 +1642,10 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       }
       if (error instanceof Error && ["remote_workspace_archive_entry_limit", "remote_workspace_archive_manifest_too_large"].includes(error.message)) {
         throw unprocessable("Saved workspace manifest exceeds Files extraction limits", { code: "too_large" });
+      }
+      // The restore leaves more of the disk free than the check above, so it can still refuse.
+      if (error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand") {
+        throw unprocessable("Insufficient temporary disk space for saved workspace Files", { code: "workspace_unavailable" });
       }
       throw error;
     }

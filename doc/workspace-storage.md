@@ -502,8 +502,8 @@ object alternates are normalized into standalone Git storage. The versioned
 exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
-There are two archive formats. `execution_workspace_snapshots.format` names the
-one a save has. In `paperclip.remote-workspace-archive.v1` every file is stored
+A whole save has one of two archive formats. `execution_workspace_snapshots.format`
+names the one a save has. In `paperclip.remote-workspace-archive.v1` every file is stored
 as it is. In `paperclip.remote-workspace-archive.v2` each ordinary file is
 compressed on its own. Git packs, loose objects, and files whose first MiB does
 not shrink stay as they are. A larger file that shrinks only at its start can
@@ -520,16 +520,101 @@ do not go back to a build without this reader: it refuses the save with
 `remote_workspace_archive_invalid_header`.
 
 Before writing anything, a restore expands each compressed file up to its
-listed size and checks its hash. It expands the files again as it writes them.
+listed size and checks its size and its hash. It expands the files again as it writes them.
 A compressed file that fails these checks gives
 `remote_workspace_archive_file_size_exceeded` or
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
 archive of an unknown format is `remote_workspace_archive_invalid_header`. The
-limits of Files and the time budget of a restore count the expanded size. On the
-server's own disk, restore checks free space once before expanding a compressed
-archive. If the listed file sizes would leave less than 256 MiB free, it refuses
-the restore (`remote_workspace_archive_no_room_to_expand`). It does not reserve
-space: other writers, directories and block rounding can use that margin.
+limits of Files and the time budget of a restore count the expanded size.
+
+Two limits bound what a compressed archive can put on the server's disk:
+
+- **At the upload.** The server stores no compressed archive whose expanded
+  size, the size the same save has in the first format, is above 32 GiB. It
+  refuses the save before anything is encrypted or sent
+  (`remote_workspace_snapshot_expanded_too_large`), and the workspace's last save
+  stays. The upload reads the total that the archive records; a restore checks
+  that total against the list. The first format has no such limit.
+- **At a restore.** On the server's own disk, restore checks free space once
+  before expanding a compressed archive. If the listed file sizes would leave
+  less than 5% of the disk's whole size free, or less than 256 MiB if that is
+  more, it refuses the restore (`remote_workspace_archive_no_room_to_expand`).
+  So a disk with less than that free restores no compressed save. Files then
+  still lists folders and opens files, which reads only parts of the archive, and
+  answers `changed_unavailable` for its list of changed files. The check does not
+  reserve space: other writers, directories and block rounding can use that
+  margin. A restore in a sandbox does not check.
+
+A save can also need another one, its base (`paperclip.remote-workspace-archive.v3`).
+**This build reads such a save and cannot make one.** No product code gives a save
+a base. The capture has the options `base` and `keepList` for it, which nothing in
+the product passes and no setting turns on. A build without this reader refuses such
+a save with `remote_workspace_archive_invalid_header`.
+
+Such a save has the full list of the folder, so the list's digest is the one that a
+whole save of the same folder has. A file that the base has with the same bytes at
+the same path is only marked, as long as it has not changed since the base. A file
+that was changed or removed once is carried again, also when it has the same bytes
+as in the base. Everything else is in the save itself. The base is a whole save (v1
+or v2) of the same workspace. `base_snapshot_id` names it while the save is pending,
+and never another one after that. Migration 0617 refuses a base from another
+workspace, a base that needs a base itself, and the deletion of a base that a save
+which isn't deleted still names.
+
+- **When it is read,** the server gets both, from the store or from its own checked
+  copies. It puts them together in private scratch as one full archive, checks every
+  file against the list, and hands that to the ordinary restore. Putting them together
+  may take at most 15 minutes, not counting the time to get them. Before it writes,
+  the server checks the free space once, with the same margin as a restore. That
+  reserves nothing. No Git runs on the server for this.
+- **Before the restored folder is put in place,** the sandbox counts the Git objects
+  of each repository again, unreachable ones included. The save recorded the number
+  and one digest of all names.
+- **When its files are recovered into another workspace,** the server checks each
+  file against the list, as for every save. It does not count the Git objects there,
+  so a repository among those files can lack one that nothing refers to.
+- **Files** reads one file from the save or the base, and only one that the chosen
+  save's own list names. If the base is lost, the save's own files can still be
+  opened. The Changed view needs the complete folder. It reports
+  `workspace_unavailable` if either part cannot be verified. Its scratch limit
+  counts the larger of rebuilding the archive and extracting it, not both at
+  once. The stored sizes include the notes, even for a very small folder.
+- **When it is received,** its row must name the base already, and no row of this
+  build does. So the server refuses such an archive from a sandbox that sends it by
+  itself, before it stores anything. A sandbox can only spoil its own save that way.
+  For a row that names its base, the server checks that each file is in the save,
+  whole, or is in the base's list and was still taken from the base by the save
+  before it.
+
+`remote_workspace_snapshot_base_invalid` says that the base is missing, damaged, or
+its key doesn't open. `remote_workspace_snapshot_delta_invalid` says that the save
+itself is missing, damaged or doesn't match. A start that ends with either name is
+not retried, and never starts the task in an empty folder. A storage outage and a
+full disk keep their own names.
+
+**This build does not finish a save of a later build.** After a step back, a run can
+have an unfinished save, pending or uploaded, whose row names a base. This build
+leaves that row and any upload of it as they are, and it keeps the base. The
+reconciler does not close the row. The cleanup never selects it for deletion, also
+when a newer save of the run has retired its operation. The run's next try saves the
+whole folder in a row of its own, with the next generation. If that gives exactly the
+current save again (the same list, archive hash and size), and the store still has
+that save's object at its recorded size, the current save stays, as for every run. A
+later try finds the newest row. What remains:
+
+- If the sandbox is gone too, this build cannot save that run. An upload that was
+  completed is still in the store.
+- Such rows, their uploads and their bases stay until a build that writes such saves
+  retires them. That is a few rows after a step back.
+- A server that stops in the middle of a multipart upload can leave parts in the
+  store. They are no readable copy. For such a row this build does not abort them, so
+  they stay until the bucket itself expires incomplete uploads.
+- A stopped SSH writer still saves once for each boundary, so its unfinished save
+  stays the reason to refuse another.
+
+If the later build had already let the base go, to start the same save over as a
+whole one, this build finishes that row with a whole archive. It never publishes it
+from an upload that needs the base.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
@@ -551,6 +636,14 @@ uses the normal restore under a long temporary path so extraction has no more
 room for file names than at a standard cold start. The scratch folder holds the
 decrypted archive and expanded files together. Cleanup removes it on exit from
 the check, but a crash can leave it behind.
+
+**A base that a save still names is not up for deletion** (v3). Cleanup asks this
+before it looks for a replacement: at the claim, before the deletion and in a dry
+run. Cleanup cannot verify a save that needs a base yet. It neither deletes a
+published one nor accepts it as a replacement, so that save stays in the store, and
+its base with it. An unfinished one stays too: cleanup never selects a pending or
+uploaded save that names a base for deletion. A build that writes such saves needs a
+cleanup that can end them.
 
 The restore runs without a row lock so a new save can publish while it runs.
 The locked checks must then find the same replacement and the same bytes. If
@@ -596,7 +689,8 @@ snapshot already claimed for deletion. Cleanup failures log a
 
 When retention finds a pinned version, it records the first reference that holds
 it in `metadata.retentionPin`: the current pointer, an importing parent, an
-operation, an unfinished child, a run, or a recovery action. The candidate query
+operation, an unfinished child, a save that needs it as its base, a run, or a
+recovery action. The candidate query
 leaves that version out while the recorded reference still holds, so execution
 notifications do not re-examine unchanged history. When the recorded reference
 releases, the next pass checks every reference again. It records the next
