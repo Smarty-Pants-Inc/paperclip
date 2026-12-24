@@ -2017,6 +2017,26 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // A completion describes the children still on the parent. A later
+  // snapshot can omit a moved child or repeat earlier ones. Keep the first
+  // report as supplied (including redactions), in wake order, once per id.
+  const parent = readNonEmptyString(existing.issueId);
+  if (parent && parent === incoming.issueId) {
+    for (const key of ["childIssueIds", "childIssueSummaries"] as const) {
+      const previous = existing[key];
+      const next = incoming[key];
+      if (!Array.isArray(previous) || !Array.isArray(next)) continue;
+      const seen = new Set<string>();
+      merged[key] = [...previous, ...next].filter((entry) => {
+        const id = readNonEmptyString(key === "childIssueIds" ? entry : parseObject(entry).id);
+        if (!id) return true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+    }
+    if (existing.childIssueSummaryTruncated === true) merged.childIssueSummaryTruncated = true;
+  }
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
