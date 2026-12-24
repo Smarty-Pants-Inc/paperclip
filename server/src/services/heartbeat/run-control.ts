@@ -1,3 +1,4 @@
+import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -59,6 +60,7 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  nativeExecutionHasStopped,
 } from "../acknowledged-native-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -73,6 +75,8 @@ import {
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { personStoppedAfterDirection, readAgentDirection } from "../agent-direction.fork.js";
+import { personStoppedStart } from "../native-runtime/stopped-start.fork.js";
+import { personStartupStopDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1152,7 +1156,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const previous = readLeaseReleaseDeferral(lease.metadata);
       const attempts = (previous?.attempts ?? 0) + 1;
       const deferral: LeaseReleaseDeferral = { reason, attempts,
-        retryAt: nextLeaseReleaseRetryAt(previous, attempts),
+        retryAt: retryWithinWarmCloseHold(nextLeaseReleaseRetryAt(previous, attempts), lease),
         failingSince: previous?.failingSince ?? new Date().toISOString(),
         triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: nextLeaseReleaseBootIds(previous),
         providerResourceDisposition: providerResourceDisposition ?? null };
@@ -1293,10 +1297,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const stoppedBeforeFirstTurn = startup?.beforeFirstTurn && !coordinator?.resultId;
     // Ordinary admission still enforces task holds, ownership and session
     // cleanup. Neither branch may promote while the old executor owns work.
-    const stoppedNativeExecution = currentRun && isAcknowledgedNativeStop(currentRun) &&
+    // Fork: a Stop that ended the provider's start has no session to be delivered to. It counts once the start has provably ended: its
+    // sandbox or its process was stopped. Until then the message stays held.
+    const stoppedStart = Boolean(currentRun && stoppedBeforeFirstTurn && personStoppedStart(run));
+    const stoppedNativeExecution = currentRun && (stoppedStart || isAcknowledgedNativeStop(currentRun)) &&
       !activeRunExecutions.has(run.id) && !coordinator?.leaseOwner &&
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
-      (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
+      (stoppedStart ? await nativeExecutionHasStopped(db, currentRun)
+        : stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
     if (stoppedNativeExecution) await observeStoppedWorkspaceRecovery(db, { companyId: run.companyId, issueId, runId: run.id });
     const stoppedNativeContinuation = stoppedNativeExecution && !(await getExecutionBlocker(db, run.companyId, issueId));
     // A confirmed Stop of a cancelled preparation left no provider work to reconcile.
@@ -1432,6 +1440,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       }
       if (ownerLive) break;
+      // Fork: the rule that admission has for the person's next message after their Stop of a start. Without its proof, or for somebody
+      // else's message, the conversation is not opened from what that start left behind.
+      if (stoppedStart && stoppedNativeContinuation && !(commentId && requestedByActorId
+        && await personStartupStopDidNoProviderWork(db, { companyId: run.companyId, runId: run.id, userId: requestedByActorId, commentId })))
+        context = { ...context, forceFreshSession: true };
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
