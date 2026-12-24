@@ -135,10 +135,13 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   // Which of them takes the message is chance otherwise. Each knows something else of the conversation: one ran its last turn, the other the stopped start.
   boxIt.each(["the server of the first turn", "the other server"] as const)("goes on in the same conversation when %s takes the message", async who => {
     await slowStart("another", "is whole");
-    await as(t.owner).stop();
+    expect((await as(t.owner).stop()).status).toBe(200);
+    // The other server takes no more of the shared work, and is through with the start that it ran: at the end of a run a server starts the next one
+    // itself. Both before the message is written, or on a busy machine it can still take it.
+    if (who === "the server of the first turn") { await second!.endSharing(); await working; }
     await as(t.owner).write("Only April, please.");
     expect(await t.heard("Only April, please.")).toBe(0);
-    if (who === "the other server") { const end = endWork; endWork = async () => {}; await end(); } else await second!.endSharing();
+    if (who === "the other server") { const end = endWork; endWork = async () => {}; await end(); }
     expect(await heardOnce("Only April, please.", "the same")).toBe(who);
   }, 400_000);
 
