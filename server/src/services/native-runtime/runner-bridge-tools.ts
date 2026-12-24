@@ -196,6 +196,18 @@ export async function settleRunnerBridgeRead(read: () => Promise<unknown>) {
   }
 }
 const workspaceLanes = new Map<string, Promise<void>>();
+const PROCESS_GROUP_EXIT_TIMEOUT_MS = 5000;
+// The outer bwrap process can exit before the namespace init reaps detached descendants.
+async function waitForProcessGroupExit(pid: number, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try { process.kill(-pid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") return;
+    }
+    if (Date.now() >= deadline) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
 export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
   // One local controller owns admitted tools. Serialize each canonical workspace
   // across calls and agents, including commands, so hash checks and writes form
@@ -259,6 +271,13 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
     const poll = setInterval(() => { if (checking) return; checking = true; void authorize().catch(() => stop("authority_revoked")).finally(() => { checking = false; }); }, 500);
     const clear = () => { clearTimeout(timeout); clearInterval(poll); };
     child.once("error", error => { clear(); reject(error); });
-    child.once("close", (exitCode, signal) => { clear(); if (child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch { /* owned group already exited */ } resolve({ exitCode, signal, output, truncated, stopped }); });
+    child.once("close", (exitCode, signal) => {
+      clear();
+      const pid = child.pid;
+      if (pid) try { process.kill(-pid, "SIGKILL"); } catch { /* owned group already exited */ }
+      const result = { exitCode, signal, output, truncated, stopped };
+      if (!pid) { resolve(result); return; }
+      void waitForProcessGroupExit(pid, PROCESS_GROUP_EXIT_TIMEOUT_MS).then(() => resolve(result));
+    });
   });
 }
