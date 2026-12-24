@@ -114,6 +114,7 @@ import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, spli
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
+import { overruledAgentDirectionWake } from "../../../services/agent-direction.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -622,6 +623,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
+      // Fork: a person stopped the task after an agent had given this direction. It starts nothing by itself.
+      if (await overruledAgentDirectionWake(tx, { companyId, issueId, agentId, payload })) return "person_stopped_since";
       if (task && !activePauseHold) {
         const session = await savedInputSessionDecision(tx, task, agentId, payload, "release", wakeId);
         if (session === "wait") return "saved_session_unverified";
