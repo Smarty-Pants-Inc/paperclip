@@ -53,13 +53,20 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
       .map(lease => (lease.metadata?.nativeHarnessBackup as { normalizedSessionId?: string } | undefined)?.normalizedSessionId);
     const launchesOf = (run: { runnerInstanceId: string | null }) => t.launches.filter(id => id === run.runnerInstanceId).length;
     /** The first turn ends well on the other server, which keeps its conversation warm. */
-    async function firstTurn(saved = true) {
-      // A warm conversation is saved right after its turn. That save can be refused, and then only the sandbox has the turn.
-      if (!saved) t.provider.refuse = ({ direction, from }) => direction === "out" && from.includes("/sessions/");
+    async function firstTurn(saved: boolean | (() => Promise<unknown>) = true) {
+      // A warm conversation is saved right after its turn. That save can be slow: here its copy is held until this says so.
+      let held = 0;
+      if (typeof saved === "function") t.provider.refuse = async ({ direction, from }) => {
+        if (direction === "out" && from.includes("/sessions/") && ++held) await saved();
+        return false;
+      };
+      // Or it can be refused, and then only the sandbox has the turn.
+      else if (!saved) t.provider.refuse = ({ direction, from }) => direction === "out" && from.includes("/sessions/");
       await t.say("Check March.", {}, other.wakeup);
       const [first] = await t.runs();
       expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-      if (saved) await expect.poll(async () => (await saves(first!.id)).length, { timeout: 60_000 }).toBe(1);
+      if (typeof saved === "function") await expect.poll(() => held, { timeout: 60_000 }).toBeGreaterThan(0);
+      else if (saved) await expect.poll(async () => (await saves(first!.id)).length, { timeout: 60_000 }).toBe(1);
       else {
         await expect.poll(() => t.transfers.some(transfer => transfer.refused), { timeout: 60_000 }).toBe(true);
         expect(await saves(first!.id)).toEqual([]);
@@ -75,9 +82,11 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
       await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
     }
 
-    boxIt.each([["was saved", "before"], ["is saved while the new turn is at work", "meanwhile"], ["is saved when the new turn is over", "afterwards"]] as const)(
-    "is left to it: no second Runner is started, the old session is closed, and its last turn %s", async (_when, save) => {
-      const first = await firstTurn(save === "before");
+    boxIt.each([["was saved", "before"], ["is saved while the new turn is at work", "meanwhile"], ["is saved when the new turn is over", "afterwards"],
+      ["is saved when the new turn is over, also when its first save was still on the way as the close began", "afterwards", "slow"]] as const)(
+    "is left to it: no second Runner is started, the old session is closed, and its last turn %s", async (_when, save, slow?) => {
+      const newTurnSaved = async () => { const [, next] = await t.runs(); return next?.status === "succeeded" ? (await saves(next.id)).length : 0; };
+      const first = await firstTurn(slow ? () => expect.poll(newTurnSaved, { timeout: 120_000 }).toBe(1) : save === "before");
       expect(launchesOf(first)).toBe(1);
       const decided = async () => launchesOf(first) > 1 || await closed(first.id);
       const folder = createHash("sha256").update(first.nativeSessionId!).digest("hex");
@@ -132,6 +141,11 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
       const third = (await t.drain()).at(-1)!;
       expect([third.status, third.nativeSessionId], third.error ?? "next message").toEqual(["succeeded", second!.nativeSessionId]);
       expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0, 1]);
+      // No clean-up of either server takes the old turn's save away again.
+      await other.sweep();
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(await saves(first.id)).toHaveLength(1);
+      expect((await savedFiles(first.id)).some(text => text.includes(oldTalk!))).toBe(true);
     }, 300_000);
 
     boxIt("doesn't change what happens without it: a warm Runner that ends by itself is started again, and the next message goes on", async () => {

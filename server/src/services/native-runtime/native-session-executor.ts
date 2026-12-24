@@ -2857,9 +2857,17 @@ async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boole
     const inspection = await inspectSandboxSessionRunner({ runner: sandboxRunner.runner,
       stateDirectory: remoteRunnerStateDirectory(sandboxRunner.remoteCwd, entry.normalizedSessionId) });
     if (!inspection?.procfs || inspection.unreadableProcesses !== 0 || inspection.processes.some(process => process.carriesRunnerId)) return false;
-    const [current] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
-      eq(nativeHarnessBackups.companyId, entry.companyId), eq(nativeHarnessBackups.runId, runId), eq(nativeHarnessBackups.status, "current"))).limit(1);
-    const saved = Boolean(current) || await entry.checkpointWarm?.(runId, () => entry.runId === runId && entry.ownerToken === ownerToken) === true;
+    const isSaved = async () => (await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+      eq(nativeHarnessBackups.companyId, entry.companyId), eq(nativeHarnessBackups.runId, runId), eq(nativeHarnessBackups.status, "current"))).limit(1)).length > 0;
+    const current = await isSaved();
+    // A copy that was set aside for this close is published by nobody any more: the close has failed. While it is reserved, a new
+    // save would be set aside for it as well, count as done, and be removed when the close ends.
+    const staged = entry.handoverCapture?.staging?.root;
+    delete entry.handoverCapture;
+    if (staged) await removeNativeHarnessBackup(staged).catch(() => undefined);
+    // Where the store keeps the saves, only one that stands there counts.
+    const saved = current || await entry.checkpointWarm?.(runId, () => entry.runId === runId && entry.ownerToken === ownerToken) === true
+      && (!durableNativeHarnessStorage() || await isSaved());
     logger.info({ runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null,
       lastTurn: current ? "saved_before" : saved ? "saved_now" : "not_saved" }, "a newer start has the sandbox of this warm native session; closed the session");
     entry.leftSandbox = true;
