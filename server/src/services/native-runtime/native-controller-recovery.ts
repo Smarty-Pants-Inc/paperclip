@@ -1,3 +1,4 @@
+import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
@@ -494,7 +495,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "stalled_stop" | "model_refusal" }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "stalled_stop" | "model_refusal" | "stopped_turn" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -543,7 +544,13 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   // Fork: the failed attachment owns the suspension, not a result. The lease,
   // allocation and Runner's own settled identity must still match below.
   const modelRefusal = owner?.failureCode === "native_provider_model_rejected" && Boolean(await suspendedModelRefusal(db, input));
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || stalledStop || modelRefusal;
+  // Fork: a turn that ended with an accepted answer and its own save, whose files were saved only later. It binds only this read.
+  const filesLate = owner?.failureCode === "native_workspace_sync_out_retry_exhausted"
+    && await onlyItsFilesCameLate(db, { ...input, providerLeaseId: target.sandboxLeaseAcquisition.providerLeaseId ?? null });
+  // Fork: a stopped turn that ended by itself, with its own save after that end. It binds only this read too.
+  const stoppedTurn = !stoppedFollower && !stalledStop && owner?.failureCode === "native_retry_cancelled"
+    && await stoppedTurnEndedAndSaved(db, { ...input, providerLeaseId: target.sandboxLeaseAcquisition.providerLeaseId ?? null });
+  const stoppedWithoutResult = filesLate || startFailureStopped || stoppedFollower || refusedTurnFollower || stalledStop || modelRefusal || stoppedTurn;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -564,7 +571,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   }
   return { remoteCwd: recordedCwd,
     admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
-      : refusedTurnFollower ? "refused_turn_follower" : stalledStop ? "stalled_stop" : modelRefusal ? "model_refusal" : "committed_result" };
+      : refusedTurnFollower ? "refused_turn_follower" : stalledStop ? "stalled_stop" : modelRefusal ? "model_refusal" : stoppedTurn ? "stopped_turn" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards

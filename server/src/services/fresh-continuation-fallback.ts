@@ -1,5 +1,6 @@
 import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { cameAfter } from "./native-runtime/native-run-order.fork.js";
@@ -496,7 +497,8 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
       .where(and(eq(agentWakeupRequests.companyId, input.companyId), inArray(agentWakeupRequests.id, others.map(m => m.wakeId)),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
   }
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
+  const wakeContext = object(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+  const context = { ...wakeContext, ...(input.sessionKept ? {} : freshAfterUnfinishedRun(wakeContext)), // Fork: nobody asked for it.
     previousRunId: input.sourceRunId,
     ...(input.refusedBackup ? { refusedBackupSourceRunId: input.sourceRunId } : {}),
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
