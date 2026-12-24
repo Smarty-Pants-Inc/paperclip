@@ -117,11 +117,28 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
   return wake!.id;
 }
 
+/**
+ * Fork: the messages, of these, that a person's Stop gave back to their input box. Such a message is the person's to send
+ * again: no path moves it toward a run. Read it under the row lock of the run that gives the message up, which is the
+ * lock a Stop's hand-back takes to record it.
+ */
+export async function returnedByPersonStop(tx: Pick<Db, "execute">, companyId: string, commentIds: readonly string[]): Promise<Set<string>> {
+  if (!commentIds.length) return new Set();
+  const rows = await tx.execute<{ id: string }>(sql`select distinct returned.id from issue_comments message
+    join heartbeat_runs stopped on stopped.company_id = message.company_id and stopped.native_issue_id = message.issue_id
+    cross join lateral jsonb_array_elements_text(coalesce(stopped.result_json #> '{personStop,returned}', '[]'::jsonb)) as returned(id)
+    where message.company_id = ${companyId} and message.id in (${sql.join(commentIds.map(id => sql`${id}::uuid`), sql`, `)})
+      and stopped.result_json ? 'personStop' and returned.id = message.id::text`);
+  return new Set(rows.map(row => row.id));
+}
+
 /** Give a steered message back to its own (ACK-cancelled) wake; null when that wake or the message is gone. */
 export async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown> }) {
   const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
   if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;
+  // Fork: the caller holds the run's row, which a Stop's hand-back writes too.
+  if ((await returnedByPersonStop(tx, input.companyId, [input.commentId])).size) return null;
   // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
   // wake's saved ids are stale (a Discard of the last one left empties it and keeps them), so it takes only the message this release owes. Either way the ids are rebuilt from the messages
   // that still exist: a deleted message is never put back, and the rest are in creation order.

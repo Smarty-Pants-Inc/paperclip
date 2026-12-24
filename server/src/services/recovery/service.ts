@@ -50,6 +50,7 @@ import {
 } from "../claude-code-version-failure.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
+import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -265,6 +266,7 @@ import {
 } from "./disposition-repair.js";
 import {
   createActiveRunWatchdog,
+  stalledTurnLimits,
   WatchdogDecisionApplicationError,
   type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
@@ -3038,6 +3040,8 @@ export function recoveryService(
     suspicionThresholdMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
     criticalThresholdMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
     continueRearmMs: ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
+    // Fork: how long a turn may make no progress before the watchdog stops it (stalled-turn.fork.ts).
+    stalledTurnLimits: stalledTurnLimits(process.env),
   });
 
   async function buildRunOutputSilence(
@@ -5943,7 +5947,8 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
-      if (activeRecoveryAction?.ownerType === "board") {
+      // Fork: nor may it race the person who decides on a task in Plan mode whose agent was reminded once and still saved no plan.
+      if (activeRecoveryAction?.ownerType === "board" || waitsForPersonsPlanChoice(issue, activeRecoveryAction, latestRun?.id)) {
         result.skipped += 1;
         continue;
       }

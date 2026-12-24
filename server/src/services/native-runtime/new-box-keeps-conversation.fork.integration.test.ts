@@ -2,13 +2,15 @@
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, environments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, environments, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
 
@@ -123,18 +125,81 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     await expectSameConversation(first);
   }, 280_000);
 
+  // Every save was refused until the idle time was over. The box was stopped then, and its server let the session go: only its disk has
+  // the turn. Or the next message comes before that, while the server still holds the session.
+  boxIt.each([["goes on from the last saved turn", true, false], ["goes on from the last saved turn while its session is still held", true, true],
+    ["answers in a new conversation", false, false]])(
+    "never destroys a box that no longer fits with the only copy of the newest turn in it, and %s", async (_how, saved, held) => {
+    const refuse = (transfer: { direction: string; to: string }) => transfer.direction === "out" && transfer.to.includes("/failover-backups/");
+    if (!saved) t.provider.refuse = refuse;
+    await t.say("Check March.");
+    const first = (await t.drain())[0]!;
+    expect(first.status, first.error ?? "first turn").toBe("succeeded");
+    if (saved) {
+      await expect.poll(async () => (await saves()).map(row => row.status), { timeout: 15_000 }).toContain("current");
+      t.provider.refuse = refuse;
+      await t.say("Check May.");
+      expect((await t.drain()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    }
+    const [box] = t.boxes.keys(), idle = t.boxes.get(box!)!;
+    expect(idle.runners(), "its Runner waits for the next message").toBe(1);
+    if (!held) {
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, box!));
+      await expect.poll(async () => {
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        return t.running.has(box!);
+      }, { timeout: 60_000, interval: 1_000 }).toBe(false);
+      await expect.poll(async () => {
+        const left = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+        return left.closed + left.busy + left.failed;
+      }, { timeout: 60_000, interval: 1_000 }).toBe(0);
+    }
+    expect(await saves(), "the newest turn is in no save").toEqual(saved ? [{ runId: first.id, status: "current" }] : []);
+    await changeEnvironment();
+    await t.say(WORDS);
+    await t.drain();
+    expect(t.boxes.has(box!), "the box with the only copy is there").toBe(true);
+    await untilAnswered(60_000);
+    const runs = await t.runs(), last = runs.at(-1)!;
+    const seen = runs.map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
+    expect.soft(last.status, seen).toBe("succeeded");
+    expect.soft(await t.heard(WORDS), seen).toBe(1);
+    expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(saved);
+    expect.soft((await t.turns()).at(-1)!.before, "turns the model already knew").toBe(saved ? 1 : 0);
+    // The person has read an answer that the agent does not know any more, and is told so, once. The agent is told as well.
+    const answers = await t.db.select().from(issueComments).where(eq(issueComments.createdByRunId, runs[saved ? 1 : 0]!.id));
+    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+      .filter(row => row.authorType === "system" && (row.presentation as { kind?: unknown } | null)?.kind === "system_notice").map(row => row.body);
+    expect.soft(told).toEqual([saved
+      ? `Your agent goes on without its answer from ${answers[0]!.createdAt.toISOString()}: it couldn’t be saved.`
+      : expect.stringContaining("Your saved conversation couldn't be opened, so this answer comes in a new conversation.")]);
+    if (saved) expect.soft((await t.model()).at(-1)!.text).toContain("You don't remember your last turn in this conversation");
+    // It is stopped and keeps its disk, however often the cleanup comes by.
+    for (let i = 0; i < 3; i++) {
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb,
+        '{reusableSandboxKeptAfterReplacement,recordedAt}', to_jsonb(${new Date(Date.now() - 6 * 60_000).toISOString()}::text), false)` })
+        .where(eq(environmentLeases.providerLeaseId, box!));
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+    expect({ runs: t.running.has(box!), there: t.boxes.has(box!) }).toEqual({ runs: false, there: true });
+  }, 280_000);
+
   boxIt("keeps the conversation when the run before was stopped on another server after its result was in", async () => {
     const other = await t.otherServer(), first = await firstTurn(other.wakeup);
     let stopping: Promise<unknown> | undefined;
     t.provider.refuse = async () => {
       const second = (await t.runs())[1];
       const [row] = second ? await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id)) : [];
-      if (row?.resultId) await (stopping ??= t.heartbeat.cancelRun(second!.id, "Cancelled by a user"));
+      if (row?.resultId) await (stopping ??= t.heartbeat.cancelRun(second!.id, "Cancelled by a user").catch((error: { details?: { code?: string } }) => {
+        // Servers that share their work write such a Stop down for the server that has the run, and say so.
+        if (!crossProcessWorkEnabled() || error.details?.code !== "native_stop_pending") throw error;
+      }));
       return false;
     };
     await t.say("Check May.", {}, other.wakeup);
     expect(stopping, "stopped with its result in").toBeDefined();
-    expect((await t.runs())[1]!.status).toBe("cancelled");
+    // There the turn has ended before its server hears of the Stop, and its result stands.
+    expect((await t.runs())[1]!.status).toBe(crossProcessWorkEnabled() ? "succeeded" : "cancelled");
     t.provider.refuse = () => false;
     await expectSameConversation(first);
   }, 280_000);
