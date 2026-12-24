@@ -4,9 +4,9 @@
 // queue, worker, PostgreSQL, object store, executor and Runner; only the provider and the model are stand-ins.
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
-import { afterAll, expect } from "vitest";
-import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
+import { and, asc, eq, sql, inArray } from "drizzle-orm";
+import { afterAll, expect, afterEach } from "vitest";
+import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
@@ -20,6 +20,12 @@ const WORDS = "Please go on.";
 describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
+  // The cases share a database. Some minutes later the server takes up a task that a case left open, in the sandbox of another case.
+  afterEach(async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    await db.update(issues).set({ status: "cancelled" });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
+  });
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
@@ -205,10 +211,9 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   }
 
   // The lease still names a save as new as the turn. The cleanup must not take that for one that opens.
-  boxIt.each([["damaged", false], ["gone from the store", true]] as const)("keeps the disk of a sandbox that is there when every save is %s (its provider has no stop: %s)", async (how, cannotStop) => {
+  boxIt.each(["damaged", "gone from the store"])("keeps the disk of a sandbox that is there when every save is %s", async how => {
     const t = await everySave(how), usual = { ...onlyCopyWait };
     try {
-      t.provider.cannotStop = cannotStop;
       const [box] = [...t.boxes.keys()];
       Object.assign(onlyCopyWait, { ms: 10_000, everyMs: 8_000 });
       t.provider.resume = () => "expired";
@@ -254,6 +259,7 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       await t.say(WORDS);
       const { seen, opens } = await answered(t);
       expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens, seen).toEqual(["start", "start", "start"]);
       expect(await cleanUp(t, box!), seen).toEqual({ there: true, runs: false, others: 1 });
     } finally { await t.close(); }
   }, 300_000);

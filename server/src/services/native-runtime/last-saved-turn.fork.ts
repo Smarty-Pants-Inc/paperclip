@@ -27,6 +27,8 @@ import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
+import { earlierSaveIsDecided } from "./earlier-save.fork.js";
+import { notUnreadStart } from "./unread-saved-conversation.fork.js";
 import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped } from "./ended-turn-unsaved.fork.js";
 import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
@@ -61,7 +63,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
     .leftJoin(nativeHarnessBackups, and(eq(nativeHarnessBackups.runId, heartbeatRuns.id), eq(nativeHarnessBackups.companyId, heartbeatRuns.companyId),
       eq(nativeHarnessBackups.issueId, session.issueId), eq(nativeHarnessBackups.status, "current")))
     .where(and(eq(heartbeatRuns.companyId, session.companyId), eq(heartbeatRuns.agentId, session.agentId),
-      eq(heartbeatRuns.nativeIssueId, session.issueId), eq(heartbeatRuns.nativeSessionId, session.sessionId)))
+      eq(heartbeatRuns.nativeIssueId, session.issueId), eq(heartbeatRuns.nativeSessionId, session.sessionId), notUnreadStart()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   const earlier = runs.filter(run => run.id !== session.currentRunId), newest = earlier.find(run => run.id === session.newestRunId);
   if (!newest) return null;
@@ -216,7 +218,7 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
     turnBegan: sql<string | null>`(select extract(epoch from turn.created_at) * 1000 from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id
       and turn.run_id = heartbeat_runs.id and turn.event_type = 'turn.started' order by turn.seq desc limit 1)` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
-      eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId)))
+      eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId), notUnreadStart()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   // A start that failed without a turn can stand between.
   const cut = earlier.find(run => run.turn !== null);
@@ -230,8 +232,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const no = kept && (tries.length || ended) ? "given_up" as const : null;
   // A save that was refused stays refused. Another failure gets one more try. Then the message is answered in a new conversation.
   // The Runner's own files refused on their way into the sandbox say nothing about the save, and a new conversation needs them as well.
-  if (tries.filter(run => !failedAtRunnerStageUpload(run)).length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
+  // Nor does a start that could not read the save: it waits for the file storage, and judges by itself when the save is lost.
+  if (tries.filter(run => !run.unread && !failedAtRunnerStageUpload(run)).length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
     || !await actsForTheSamePerson(db, input, cut.actedFor)) return no;
+  // The start before found the last save lost and chose an earlier one. That one is bound when this start chooses the run it follows.
+  if (tries.length && await earlierSaveIsDecided(db, { companyId, agentId, issueId, sessionId, currentRunId: runId })) return "again";
   // Behind the turn there can be a start that a Stop ended. What that one left isn't opened unless it is known to have done nothing.
   if ((saved || ended) && !tries.length && !await nothingUnknownBehind(db, input, earlier.slice(0, earlier.indexOf(cut)))) return no;
   if (cut.turn !== "turn.started" && !ended) return !kept && (tries.length || saved) ? "again" : null;
@@ -259,7 +264,7 @@ const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_
 
 /** The runs that already went back behind this turn. */
 async function triesBehind(db: Db, input: { companyId: string; agentId: string; issueId: string; turnRunId: string }) {
-  return db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, actedFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+  return db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, actedFor: heartbeatRuns.responsibleUserId, unread: sql<boolean>`not ${notUnreadStart()}` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(boundRunIssueIdSql(), input.issueId),
     sql`${heartbeatRuns.runnerProfileJson}#>'{${sql.raw(LAST_SAVED_TURN_KEY)},missingRunIds}' @> ${JSON.stringify([input.turnRunId])}::jsonb`));
 }
@@ -322,14 +327,15 @@ export async function goOnFromCrashedTurn(db: Db, input: Session & { runId: stri
 }
 
 /** Writes the decision into the run that goes on. It is said once the conversation has opened (missing-turns-handoff.fork.ts). */
-async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; /** The newest turn that is lost. */ lostRunId: string },
+export async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; /** The newest turn that is lost. */ lostRunId: string },
   turns: Omit<LastSavedTurnPin, "schema" | "lostRunId">, from: "store" | "server"): Promise<boolean> {
   const { companyId, agentId, runId } = input, pin: LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1", lostRunId: input.lostRunId, ...turns };
   const [bound] = await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ [LAST_SAVED_TURN_KEY]: pin })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
-    message: pin.ended ? "The last turn was ended before it was finished, and it is in no save. The conversation goes on from the last saved turn." : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
+    message: pin.sandbox === "save_lost" ? "The last save of the conversation is missing or damaged. The conversation goes on from an earlier save."
+      : pin.ended ? "The last turn was ended before it was finished, and it is in no save. The conversation goes on from the last saved turn." : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
       : "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });
   return true;
