@@ -82,15 +82,15 @@ export function wakeWithHomeNotice(context: Record<string, unknown>, session: st
 }
 
 export function homeLeftOutAgentNotice(paths: HomeLeftOut, here: boolean, until: string | null): string {
-  const list = paths.map(({ path, again }) => `- \`~/${path}\` (${again ? "can be fetched again" : "only copy"})`).join("\n");
-  return `## Your home directory\n\nIt is larger than what can be saved with this conversation. ${here
+  const list = paths.map(({ path, again, shut }) => `- \`~/${path}\` (${shut ? "your user can't read it, " : ""}${again ? "can be fetched again" : "only copy"})`).join("\n");
+  return `## Your home directory\n\n${paths.some(({ shut }) => !shut) ? "It is larger than what can be saved with this conversation." : "Not all of it can be saved with this conversation."} ${here
     ? "These are only in this sandbox. Put what you need later into the files of your task or a repository:"
     : `You are in a new sandbox, and these did not come along. ${until ? `The old sandbox should still be there, stopped, until ${until}:` : "The old sandbox is gone:"}`}\n\n${list}`;
 }
 
 /** "Should": this is said while the old sandbox is still being stopped, and its provider can have a shorter time of its own. */
 export function homeLeftOutPersonNotice(count: number, until: string | null): string {
-  return `The agent continues in a new sandbox. Its home directory was too large to be saved as a whole, so ${count === 1 ? "one part of it" : `${count} parts of it`} did not come along. ${
+  return `The agent continues in a new sandbox. ${count === 1 ? "One part" : `${count} parts`} of its home directory could not be saved and did not come along. ${
     until ? `The old sandbox should still be there until ${until}.` : "The old sandbox is gone."} Ask the agent what is missing. Your conversation and the task's files are complete.`;
 }
 
@@ -106,7 +106,9 @@ export async function homeLeftOutTurnNotice(db: Db, turn: { companyId: string; i
       sql`${environmentLeases.metadata} ? ${HOME_LEFT_OUT_KEY}`, sql`${field("session")} = ${session}`)).orderBy(desc(field("savedAt"))).limit(1);
   if (!row) return null;
   const mark = row.metadata![HOME_LEFT_OUT_KEY] as Mark, here = row.providerLeaseId === turn.providerLeaseId, only = mark.paths.filter(({ again }) => !again).length;
-  const until = row.held && mark.until ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).format(new Date(mark.until)) : null;
+  // The provider can remove a stopped sandbox after 14 days. Count from the save for both notices, not from our longer cleanup deadline.
+  const until = row.held && mark.until ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" })
+    .format(Date.parse(mark.savedAt) + 14 * 86_400_000) : null;
   if (!here && only) await tellPerson(db, { companyId, issueId, clientRequestId: `home-left-out:${row.providerLeaseId}:${session}` }, homeLeftOutPersonNotice(only, until))
     .catch(error => { logger.warn({ ...boundedErrorFields(error), issueId }, "could not say in the task what of the agent's home did not come along; the next turn tries again"); });
   // A turn that didn't succeed may never have reached the agent.

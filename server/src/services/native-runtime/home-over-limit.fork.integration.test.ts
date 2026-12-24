@@ -30,6 +30,7 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
     t.provider.uploadsReplaceFolder = true;
+    t.provider.reopenRecordedFolder = true;
   });
   afterEach(async () => { Object.assign(nativeHomeLimit, real); await t?.close(); }, 180_000);
 
@@ -161,7 +162,7 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     expect(await heard("Please go on.")).toContain("- `~/reports/Jane Doe.pdf` (only copy)");
     await turn("And one more.");
     expect(await heard("And one more.")).not.toContain(HOME);
-    expect(await told(), "one line, without a name").toEqual([expect.stringMatching(/so one part of it did not come along. The old sandbox should still be there until \w+ \d+\. Ask the agent/)]);
+    expect(await told(), "one line, without a name").toEqual([expect.stringMatching(/One part of its home directory could not be saved and did not come along. The old sandbox should still be there until \w+ \d+\. Ask the agent/)]);
 
     await settleOrphans();
     expect([existsSync(join(home, "reports/Jane Doe.pdf")), existsSync(join(home, "web/node_modules/one/index.js"))]).toEqual([true, true]);
@@ -210,8 +211,15 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     const ask = (issueId: string, session: string) => homeLeftOutTurnNotice(t.db, { companyId: t.companyId, issueId, session, providerLeaseId: "a new sandbox" });
     expect(await ask(other.issueId, other.session)).toBeNull();
     expect(await told(other.issueId)).toEqual([]);
-    expect(await ask(t.issueId, mine.nativeSessionId!)).toContain("- `~/reports/private forecast.pdf` (only copy)");
+    const notice = await ask(t.issueId, mine.nativeSessionId!);
+    expect(notice).toContain("- `~/reports/private forecast.pdf` (only copy)");
     expect(await told()).toHaveLength(1);
+    const { savedAt, until } = _mark as { savedAt: string; until: string };
+    const day = new Date(savedAt);
+    day.setUTCDate(day.getUTCDate() + 14);
+    const shown = `until ${day.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" })}`;
+    expect([notice, ...(await told()), Date.parse(until) - Date.parse(savedAt)])
+      .toEqual([expect.stringContaining(shown), expect.stringContaining(shown), 30 * 86_400_000]);
     expect(t.boxes.has(box)).toBe(true);
   }, 280_000);
 

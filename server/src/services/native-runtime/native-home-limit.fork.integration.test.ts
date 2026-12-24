@@ -1,14 +1,14 @@
 // Fork: what of an agent's home stays out of a save that its archive would refuse. The sandbox's own find and awk list real files, and
 // the real archive says what it takes.
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
-import { measureHome, nativeHomeLimit } from "./native-home-limit.fork.js";
+import { homeExcludeEntries, measureHome, nativeHomeLimit } from "./native-home-limit.fork.js";
 
 const run = promisify(execFile), roots: string[] = [], real = { ...nativeHomeLimit }, home = "pi-sessions/one/pi-home";
 afterEach(async () => { Object.assign(nativeHomeLimit, real); await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -73,6 +73,41 @@ it("is packed as before when it can't be listed in time or holds a name that no 
   expect(await measure(root)).toEqual(only("data/a"));
   nativeHomeLimit.listSeconds = 0.000001;
   expect(await measure(root)).toBeUndefined();
+});
+
+// Seen on a real conversation: one file that only root could read, and no later turn was saved.
+it.skipIf(process.getuid?.() === 0)("leaves out what its user can't read, by itself, and never one of the session's own files", async () => {
+  const root = await save({ ".config/tool/a.json": 3, ".config/tool/b.json": 3, "work/shut/a": 3, "work/b": 3, ".cache/x/shut": 3 }), at = (path: string) => join(root, "runner", home, path);
+  await symlink("nowhere", at("work/link"));
+  for (const path of [".config/tool/a.json", "work/shut", ".cache/x/shut"]) await chmod(at(path), 0);
+  const pack = async (leftOut: Awaited<ReturnType<typeof measure>>) => (await run("tar", [...homeExcludeEntries(home, leftOut).map(path => `--exclude=./${path}`), "-cf", join(root, "a.tar"), "-C", join(root, "runner"), "."])
+    .then(() => run("tar", ["-tf", join(root, "a.tar")]))).stdout;
+  try {
+    const leftOut = await measure(root);
+    expect(leftOut).toEqual([{ path: ".cache/x/shut", again: true, shut: true }, { path: ".config/tool/a.json", again: false, shut: true }, { path: "work/shut", again: false, shut: true }]);
+    await expect(pack(undefined)).rejects.toThrow(/Permission denied/);
+    const packed = await pack(leftOut);
+    for (const path of [".config/tool/b.json", "work/b", "work/link", "agent/settings.json"]) expect(packed).toContain(`./${home}/${path}\n`);
+    // Beside a folder that is too large, and one of them inside such a folder.
+    Object.assign(nativeHomeLimit, { maxBytes: 1000 });
+    await truncate(at("work/b"), 2000);
+    expect(await measure(root)).toEqual([{ path: ".cache/x/shut", again: true, shut: true }, { path: ".config/tool/a.json", again: false, shut: true }, { path: "work/b", again: false }, { path: "work/shut", again: false, shut: true }]);
+    await chmod(at("agent/settings.json"), 0);
+    await expect(pack(await measure(root))).rejects.toThrow(/agent\/settings.json: Cannot open: Permission denied/);
+  } finally { await chmod(at("work/shut"), 0o700); }
+});
+
+it.skipIf(process.getuid?.() === 0).each(["agent/settings.json", ".pi/a", ".local/state/tool/sessions/talk.jsonl", ".local/state", ".local"])(
+  "never leaves out %s, where a program keeps its sessions: that save fails", async path => {
+  const root = await save({ ".pi/a": 3, ".local/state/tool/sessions/talk.jsonl": 3, "work/a": 3 }), at = join(root, "runner", home, path);
+  await chmod(at, 0);
+  try {
+    expect(await measure(root)).toBeUndefined();
+    await expect(run("tar", ["-cf", join(root, "a.tar"), "-C", join(root, "runner"), "."])).rejects.toThrow(/Permission denied/);
+    // Beside another one that may stay out, it is not named and not left out either.
+    await chmod(join(root, "runner", home, "work/a"), 0);
+    expect(await measure(root)).toEqual([{ path: "work/a", again: false, shut: true }]);
+  } finally { await chmod(at, 0o700); }
 });
 
 // Seen on a real conversation of 0.6 MB: two checkouts with their packages, 262,044 files and 11.6 GB.
