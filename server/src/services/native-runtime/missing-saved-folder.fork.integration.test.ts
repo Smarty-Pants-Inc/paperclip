@@ -102,8 +102,9 @@ exec $own "$@"
   /** From here on the task's server shares its work with others: a run starts a moment after it was asked for. */
   async function beside(shared: boolean) {
     if (!shared) return;
-    await t.close(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    await t.close(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false"); // Only shareWork, below, makes this process such a server.
     t = await refusingSandboxTask(fixture);
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
     alone = await shareWork(t.db, fixture.current.temporary.connectionString, t.heartbeat);
     const { drain } = t;
