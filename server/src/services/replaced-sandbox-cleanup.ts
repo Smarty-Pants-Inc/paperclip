@@ -136,38 +136,44 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
       and turn.run_id = held.run_id and turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])
       order by turn.seq desc limit 1) last_turn
     where date_trunc('milliseconds', last_turn.created_at) > ${new Date(savedAt).toISOString()}::timestamptz limit 1`);
-  return Boolean(later) || await replacedConversationUnsaved(db, lease);
+  return Boolean(later) || await earlierConversationUnsaved(db, lease);
 }
 
 /**
- * Whether the last lines of a conversation can lie in this sandbox alone, because the session opened another one there
- * since. The save of the later one says nothing about them. The Runner's own receipt (`session.started`; a resume writes
- * none) shows each replacement. The one before it counts as saved only by a verified save of that session from this
- * sandbox, made after its last turn here and before it was replaced. Every lease of the sandbox still has its save's
- * stamp. Without such a save the answer is yes.
+ * Whether an earlier conversation can have its last lines in this sandbox alone. A new one can be opened there in the
+ * same session (the Runner's receipt `session.started`; a resume writes none) or in another one, for whatever reason,
+ * and more than once. The save of the newest says nothing about those before it. Each of them counts as saved only by a
+ * verified save of its own session from this sandbox, made after its last turn here and before its session opened the
+ * next one. Every lease of the sandbox still has its save's stamp. Without such a save the answer is yes.
+ *
+ * A run can have 10,000 events. Its last turn is read from the end by the index on (run, seq). Receipts are looked for
+ * only in runs that name another conversation than the run of the session before or after them, or none.
  */
-export async function replacedConversationUnsaved(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<boolean> {
+export async function earlierConversationUnsaved(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<boolean> {
   const here = and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider!),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId!));
-  const replaced = await db.execute<{ session: string; last_turn_ms: string; replaced_ms: string }>(sql`with held as (
-      select distinct ${heartbeatRuns.id} as run_id, ${heartbeatRuns.nativeSessionId}::text as session from ${environmentLeases}
-      join ${heartbeatRuns} on ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId} and ${heartbeatRuns.companyId} = ${environmentLeases.companyId}
-      where ${here} and ${heartbeatRuns.nativeSessionId} is not null),
-    started as (select held.session, event.created_at, lag(event.created_at) over (partition by held.session order by event.created_at, event.seq) as earlier
-      from held join ${heartbeatRunEvents} event on event.company_id = ${lease.companyId}::uuid and event.run_id = held.run_id
-      where event.event_type = 'session.started' and event.source_event_id is not null)
-    select started.session, floor(extract(epoch from max(turn.created_at)) * 1000)::text as last_turn_ms,
-      floor(extract(epoch from started.created_at) * 1000)::text as replaced_ms
-    from started join held on held.session = started.session
-      join ${heartbeatRunEvents} turn on turn.company_id = ${lease.companyId}::uuid and turn.run_id = held.run_id
-        and turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])
-        and turn.created_at < started.created_at and turn.created_at > coalesce(started.earlier, '-infinity')
-    group by started.session, started.created_at`);
-  if (!replaced.length) return false;
+  const conversations = await db.execute<{ session: string; last_turn: string; replaced: string | null; newest: boolean }>(sql`with held as (
+      select run_id, session, talk is null or talk is distinct from lag(talk) over runs or talk is distinct from lead(talk) over runs as changes from (
+        select distinct ${heartbeatRuns.id} as run_id, ${heartbeatRuns.nativeSessionId}::text as session, ${heartbeatRuns.sessionIdAfter} as talk,
+          ${heartbeatRuns.startedAt} as started_at from ${environmentLeases}
+        join ${heartbeatRuns} on ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId} and ${heartbeatRuns.companyId} = ${environmentLeases.companyId}
+        where ${here} and ${heartbeatRuns.nativeSessionId} is not null) run window runs as (partition by session order by started_at, run_id)),
+    opened as (select held.run_id, held.session, receipt.seq, receipt.created_at from held cross join lateral (
+      select event.seq, event.created_at from ${heartbeatRunEvents} event where event.run_id = held.run_id
+        and event.event_type = 'session.started' and event.source_event_id is not null order by event.seq limit 100) receipt where held.changes),
+    ended as (select held.session, turn.created_at, (select min(opened.created_at) from opened
+        where opened.session = held.session and opened.created_at > turn.created_at) as replaced
+      from held cross join lateral (select 9223372036854775807 as before union all select seq from opened where opened.run_id = held.run_id) part
+      cross join lateral (select event.created_at from ${heartbeatRunEvents} event where event.run_id = held.run_id and event.seq < part.before
+        and event.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[]) order by event.seq desc limit 1) turn)
+    select session, floor(extract(epoch from max(created_at)) * 1000)::text as last_turn, floor(extract(epoch from replaced) * 1000)::text as replaced,
+      max(created_at) = max(max(created_at)) over () as newest from ended group by session, replaced`);
+  const earlier = conversations.filter(({ newest }) => !newest);
+  if (!earlier.length) return false;
   const saves = (await db.select({ stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` }).from(environmentLeases).where(here))
     .map(({ stamp }) => readNativeHarnessBackupStamp(stamp, lease.providerLeaseId!));
-  return replaced.some(({ session, last_turn_ms, replaced_ms }) => !saves.some(save => save?.normalizedSessionId === session
-    && Date.parse(save.completedAt) >= Number(last_turn_ms) && Date.parse(save.completedAt) <= Number(replaced_ms)));
+  return earlier.some(({ session, last_turn, replaced }) => !saves.some(save => save?.normalizedSessionId === session
+    && Date.parse(save.completedAt) >= Number(last_turn) && Date.parse(save.completedAt) <= (replaced === null ? Infinity : Number(replaced))));
 }
 
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */

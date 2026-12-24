@@ -329,7 +329,7 @@ export {
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
-import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedConversationUnsaved, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -4913,8 +4913,9 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
   if (!(Number.isFinite(completedAt) && completedAt >= startedAt.getTime())) return true;
-  // Fork: that save holds the last conversation. A destroy also takes what one before it left in the sandbox.
-  return options.earlierRuns === true && await replacedConversationUnsaved(db, lease);
+  // Fork: that save holds the newest conversation. A destroy also takes what those before it left in the sandbox.
+  // A replaced sandbox is asked the same by replacedSandboxUnsaved.
+  return options.earlierRuns === true && !reusableSandboxRetired({ metadata: lease.metadata ?? {} }) && await earlierConversationUnsaved(db, lease);
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
