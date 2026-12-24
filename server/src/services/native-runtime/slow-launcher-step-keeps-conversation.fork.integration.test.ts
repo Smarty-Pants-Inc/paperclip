@@ -3,10 +3,14 @@
 // sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { expect } from "vitest";
 import { nativeRunFinalizations, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
@@ -41,6 +45,70 @@ describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
     }) as never;
     return late;
   }
+
+  /** The server's periodic work, on a clock that moves on, until the last run has answered. */
+  async function periodicWork(t: Task, wakeup: typeof t.heartbeat.wakeup, elsewhere = false) {
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (const minute of [1, 2, 5, 12, 18, 32, 65]) {
+      const now = new Date(Date.now() + minute * 60_000);
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+        .where(sql`${nativeRunFinalizations.runId} in (select id from heartbeat_runs where agent_id = ${t.agentId}) and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, async run => { if (!elsewhere) await t.heartbeat.resumeRemoteStopComments(run); }, true) ?? []);
+      await settleUnrecoverableExecutions(t.db, now);
+      await deliverReconciledExecutions(t.db, wakeup);
+      if (!elsewhere) { await t.heartbeat.promoteDueScheduledRetries(now); await t.drain(); }
+      if ((await t.runs()).at(-1)!.status === "succeeded") break;
+    }
+  }
+
+  /** The board's own Stop route, as the signed-in person. */
+  function stop(t: Task, runId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
+      next();
+    });
+    app.use("/api", agentRoutes(t.db));
+    app.use(errorHandler);
+    return request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).then(response => response);
+  }
+
+  boxIt.each([["hangs for 40 seconds", 40_000], ["answers after 20 seconds", 20_000]] as const)(
+    "says yes to a person's Stop while the step %s, and answers the next message in the same conversation", async (_how, answerAfter) => {
+    const t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
+    try {
+      await connectGitHub(t);
+      const [first] = await t.wake();
+      expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" } as never);
+      const late = answerLate(t, 1, answerAfter);
+      await t.say("Check April too.");
+      const draining = t.drain();
+      await expect.poll(() => late.steps, { timeout: 60_000 }).toBe(1);
+      const began = Date.now(), run = (await t.runs()).at(-1)!;
+      await new Promise(resolve => setTimeout(resolve, 1_500));
+      const answer = await stop(t, run.id);
+      expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+      const stopped = (await t.runs()).find(row => row.id === run.id)!;
+      expect(stopped.status).toBe("cancelled");
+      // The step has what is left of its 15 seconds, and the start needs a moment to end.
+      expect(stopped.finishedAt!.getTime() - began, "ms from the step's beginning to the end of the run").toBeLessThan(18_000);
+      await draining;
+      await t.say("Only April, please.");
+      await t.drain();
+      if ((await t.runs()).at(-1)!.status !== "succeeded") await periodicWork(t, t.heartbeat.wakeup);
+      const runs = await t.runs(), turns = await t.turns(), told = JSON.stringify(runs.map(row => [row.status, row.errorCode, row.contextSnapshot?.wakeReason]));
+      expect(runs.at(-1)!.status, told).toBe("succeeded");
+      expect(new Set(turns.map(turn => turn.thread)).size, told).toBe(1);
+      expect(turns.at(-1)!.before, "the model knows the turn before").toBe(1);
+      expect([await t.heard("Only April, please."), turns.length], told).toEqual([1, 2]);
+    } finally { await t.close(); }
+  }, 400_000);
 
   boxIt("needs no second start when the sandbox answers after 20 seconds", async () => {
     const t = await refusingSandboxTask(fixture);
@@ -82,21 +150,7 @@ describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
       expect(failure).toMatchObject({ beforeFirstTurn: true, providerEventsExist: false });
       if (how.startsWith("the person")) await t.say("And May.");
 
-      // The server's periodic work, on a clock that moves on, until the message is answered.
-      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
-      for (const minute of [1, 2, 5, 12, 18, 32, 65]) {
-        const now = new Date(Date.now() + minute * 60_000);
-        await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-          .where(sql`${nativeRunFinalizations.runId} in (select id from heartbeat_runs where agent_id = ${t.agentId}) and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
-        await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-        await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
-        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
-        await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, async run => { if (!other) await t.heartbeat.resumeRemoteStopComments(run); }, true) ?? []);
-        await settleUnrecoverableExecutions(t.db, now);
-        await deliverReconciledExecutions(t.db, wakeup);
-        if (!other) { await t.heartbeat.promoteDueScheduledRetries(now); await t.drain(); }
-        if ((await t.runs()).at(-1)!.status === "succeeded") break;
-      }
+      await periodicWork(t, wakeup, other !== null);
       const runs = await t.runs(), last = runs.at(-1)!, turns = await t.turns(), told = JSON.stringify(runs.map(run => [run.status, run.errorCode, run.contextSnapshot?.wakeReason]));
       expect(late.steps).toBe(times);
       expect(last.status, told).toBe("succeeded");
