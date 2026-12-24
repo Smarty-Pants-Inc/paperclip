@@ -73,7 +73,7 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id, cut = false;
+let thread = lines()[0]?.id, cut = false, tools = [];
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (cut && frame.method === "item/tool/call") {
@@ -95,6 +95,7 @@ createInterface({ input: child.stdout }).on("line", line => {
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  if (method === "thread/start" || method === "thread/resume") tools = (params.dynamicTools ?? []).map(tool => tool.name);
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -116,7 +117,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
-    log({ event: "turn", thread, text, before });
+    log({ event: "turn", thread, text, before, tools });
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
@@ -251,7 +252,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; awaitReview?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -272,6 +273,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
+  const cleanup: Array<{ method: "environmentStopLease" | "environmentDestroyLease"; providerLeaseId: string }> = [];
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
@@ -342,7 +344,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       });
     } finally { clearTimeout(timer); }
   }
-  /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
+  /** By default the model completes the task. It can also leave the decision to the board. */
   async function writeResult() {
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId))
       .orderBy(desc(completionContracts.revision)).limit(1);
@@ -350,10 +352,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
     // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
     const next = join(shared, `result-${randomUUID()}.json`);
-    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: options.awaitReview ? "needs_review" : "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+      evidence: [], verification: [], artifacts: [], attentionRequests: options.awaitReview
+        ? [{ kind: "review", ownerClass: "human", summary: "Please review the monthly totals." }] : [] }));
     await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
@@ -379,6 +382,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
     if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentStopLease" || method === "environmentDestroyLease") cleanup.push({ method, providerLeaseId: id });
     if (method === "environmentStopLease" || method === "environmentDestroyLease" && provider.destroyOnlyStops) {
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
@@ -455,13 +459,17 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
+    const send = (message: object) => new Promise<void>((resolve, reject) => {
+      asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+      child.send({ ask, ...message });
+    });
     return {
       child,
+      /** A board message returns when accepted, before the answer. Drain once the run has finished. */
+      comment: (body: string) => send({ comment: { owner, companyId, issueId, body } }),
+      drain: () => send({ drain: true }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
-      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
-        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
-        child.send({ ask, wake });
-      }),
+      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => send({ wake }),
     };
   }
 
@@ -488,8 +496,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; tools?: string[] }) : [];
+  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, cleanup, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);

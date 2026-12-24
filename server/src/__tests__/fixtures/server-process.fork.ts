@@ -34,13 +34,20 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+type Comment = { owner: string; companyId: string; issueId: string; body: string };
+process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> } | { ask: number; comment: Comment } | { ask: number; drain: true }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
+    if ("drain" in message) return heartbeat.drainActiveRunExecutions();
+    if ("comment" in message) {
+      const { sandboxBoard } = await import("../helpers/sandbox-board.fork.js");
+      await sandboxBoard(db, pluginWorkerManager, message.comment).comment(message.comment.body);
+      return;
+    }
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();

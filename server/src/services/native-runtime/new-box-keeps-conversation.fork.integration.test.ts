@@ -152,7 +152,7 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       manifest: { sourceProviderLeaseId: sourceProviderLeaseId!, runnerInstanceId: runnerInstanceId!, normalizedSessionId: normalizedSessionId! } });
     const row = (values: Record<string, unknown>) => t.db.update(environmentLeases).set(values).where(eq(environmentLeases.id, lease!.id));
     expect.soft(await allowed(), "the box as it was given up").toBe(true);
-    for (const failureReason of ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done"]) {
+    for (const failureReason of ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled"]) {
       await row({ failureReason });
       expect.soft(await allowed(), failureReason).toBe(true);
     }
