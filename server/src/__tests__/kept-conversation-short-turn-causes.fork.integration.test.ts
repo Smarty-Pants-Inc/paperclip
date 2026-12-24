@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { agents, heartbeatRunEvents, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { settingsChangeFixture, support, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -198,27 +198,38 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(second.turn!.message).toContain("Now the red ones.");
   }, 120_000);
 
-  it("a stalled dependency names itself and the choices", async () => {
+  // stall-told-once.fork.integration.test.ts has the long turn's text for both. A short turn without it would have the agent ask a person again
+  // who already has the card.
+  it.each(["the person has its card", "nobody has a card"] as const)("a stalled dependency names itself and the choices: %s", async form => {
     const { t, first } = await started();
-    const blocker = randomUUID();
-    await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, identifier: "BOX-7", title: "Repair the scale", status: "blocked", priority: "medium",
+    const blocker = randomUUID(), before = (await t.runs()).length, card = form === "the person has its card", tag = card ? "BOX-71" : "BOX-72";
+    await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, identifier: tag, title: "Repair the scale", status: "blocked", priority: "medium",
       responsibleUserId: t.owner });
     await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: blocker, relatedIssueId: t.issueId, type: "blocks" });
-    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: blocker, kind: "run_recovery", status: "resolved",
-      outcome: "blocked", ownerType: "board", cause: "native_session_retry_exhausted", fingerprint: "stall", nextAction: "Press Retry on the scale's task",
-      resolvedAt: new Date() });
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: blocker, kind: "run_recovery",
+      ...(card ? { status: "resolved", outcome: "blocked", ownerType: "board", resolvedAt: new Date() } : { status: "escalated", ownerType: "system" }),
+      cause: "native_session_retry_exhausted", fingerprint: "stall", nextAction: "Press Retry on the scale's task" });
+    if (!card) {
+      // Another agent works on what the stopped task waits for, so no person has to act on it.
+      const worker = randomUUID(), part = randomUUID();
+      await t.db.insert(agents).values({ id: worker, companyId: t.companyId, name: "Builder", status: "running", role: "engineer", adapterType: "process", adapterConfig: { command: "true" } });
+      await t.db.insert(issues).values({ id: part, companyId: t.companyId, title: "Order the part", status: "in_progress", assigneeAgentId: worker });
+      await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: worker, issueId: part, status: "running", startedAt: new Date(), contextSnapshot: { issueId: part } });
+      await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: part, relatedIssueId: blocker, type: "blocks" });
+    }
     await t.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, t.issueId));
-    const before = (await t.runs()).length;
     expect(await wakeWaitersOfStalledIssues(t.db, (id, options) => t.heartbeat.wakeup(id, options), { companyId: t.companyId })).toMatchObject({ woken: 1 });
     const second = await next(t, before);
     expectSameConversation(first, second);
     await expectShort(t, second);
     expect(short(second)!.wake).toEqual({ reason: "issue_blocker_stalled" });
     const told = String(short(second)!.stalledDependency);
-    expect(told).toContain("Your blocker BOX-7 Repair the scale (blocked) cannot continue on its own");
-    expect(told).toContain("Press Retry on the scale's task");
-    expect(short(second)!.unresolvedBlockers).toEqual(["BOX-7 Repair the scale (blocked)"]);
-    for (const choice of ["- Reassign:", "- Escalate:", "- Block this issue"]) expect(told).toContain(choice);
+    expect(told).toContain(`Your blocker ${tag} Repair the scale (blocked) cannot continue on its own`);
+    expect(short(second)!.unresolvedBlockers).toEqual([`${tag} Repair the scale (blocked)`]);
+    for (const choice of ["- Reassign:", "- Block this issue"]) expect(told).toContain(choice);
+    expect(told.includes("The user already has a card for it, so do not ask them again.")).toBe(card);
+    expect(told.includes("- Escalate:")).toBe(!card);
+    expect(told.includes("Press Retry on the scale's task")).toBe(!card);
   }, 120_000);
 
   it("a run that goes on after the tool-call limit gets its instruction in a short turn", async () => {

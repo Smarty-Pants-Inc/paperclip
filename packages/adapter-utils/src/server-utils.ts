@@ -724,6 +724,8 @@ type PaperclipWakeBlockerStall = {
     ownerType: string | null;
     nextAction: string | null;
   };
+  userCard: string | null; // Fork
+  over: boolean; // Fork
 };
 
 type PaperclipWakeBlockerSummary = {
@@ -1418,6 +1420,8 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       ownerType: text(action.ownerType),
       nextAction: text(action.nextAction),
     },
+    userCard: text(stall.userCard), // Fork
+    over: stall.over === true, // Fork
   };
 }
 
@@ -1431,6 +1435,25 @@ export function isPaperclipAssignmentRefusal({ recoveryAction }: PaperclipWakeBl
 export function paperclipStalledDependencyLines(stall: PaperclipWakeBlockerStall): string[] {
   const label = stall.stalledIssueIdentifier ?? stall.stalledIssueId ?? "unknown";
   const action = stall.recoveryAction;
+  // Fork: it ended while this wake waited. Neither the old instruction nor a card stands any more.
+  if (stall.over) {
+    return [`Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label} had stopped, and that is over: nobody has to act on it. Read its present state, then go on with this issue.`];
+  }
+  // Fork: the server found a card for this stop in the user's list. Asking them again in a comment tells them of one stop twice.
+  if (stall.userCard) {
+    return [
+      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits for a user's decision. The user already has a card for it, so do not ask them again.`,
+      `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
+      `- the user's card says: ${stall.userCard}`,
+      "",
+      "Choose one, then stop:",
+      `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+      `- Block this issue with ${label} as its blocker, if nothing else can move until the user acts. Do not name the user as its owner: that makes a second card.`,
+      `- Go on with work on this issue that does not need ${label}.`,
+      `Do not escalate this stop to the user in a comment or a question. Write to them only what the card does not say and what would change their decision, or to answer something they asked you here.`,
+      `Do not redo ${label}'s work yourself while it is assigned.`,
+    ];
+  }
   return [
     `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
     `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
@@ -2413,6 +2436,10 @@ export function renderPaperclipWakePrompt(
   return joinPromptSections([
     // Fork: server-rendered once, when a kept conversation's settings changed.
     asString(parseObject(value).settingsChangeNotice, "").trim(),
+    // Fork: server-rendered while the agent hasn't read yet that its saved folder was missing.
+    asString(parseObject(value).savedFolderNotice, "").trim(),
+    // Fork: server-rendered once, after a refused turn: the calls it had finished.
+    asString(parseObject(value).finishedCalls, "").trim(),
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.

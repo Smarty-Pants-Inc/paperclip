@@ -99,6 +99,7 @@ import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
+import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -181,7 +182,7 @@ import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer, maySetReservedRuns } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -5085,6 +5086,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       rollbackConfig.runtimeConfig,
       existing.runtimeConfig,
     );
+    assertMaySetReservedRuns(req, rollbackConfig.runtimeConfig, existing.runtimeConfig); // Fork
     const rollbackAdapterType = assertKnownAdapterType(
       typeof rollbackConfig.adapterType === "string"
         ? rollbackConfig.adapterType
@@ -5133,6 +5135,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const updated = await svc.rollbackConfigRevision(id, revisionId, {
       agentId: actor.agentId,
       userId: actor.actorType === "user" ? actor.actorId : null,
+      maySetReservedRuns: maySetReservedRuns(req), // Fork
     });
     if (!updated) {
       res.status(404).json({ error: "Revision not found" });
@@ -5285,6 +5288,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ...hireInput
     } = req.body;
 
+    let draftRuntimeConfig: unknown;
     if (setupAgentId) {
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("User identity required for agent setup");
@@ -5317,6 +5321,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(200).json({ agent: redactAgentRowForResponse(setupAgent), approval, idempotent: true });
         return;
       }
+      draftRuntimeConfig = setupAgent.runtimeConfig;
       if (hireInput.adapterConfig && agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig)
         === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig)) {
         hireInput.adapterConfig = restoreRedactedAgentEnv(hireInput.adapterConfig, setupAgent.adapterConfig);
@@ -5325,6 +5330,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
+    // Fork: a draft keeps its number when the request leaves it out (modules/agent-lifecycle/adapters/records.ts).
+    if (asRecord(hireInput.runtimeConfig?.heartbeat)?.reservedRuns !== undefined) assertMaySetReservedRuns(req, hireInput.runtimeConfig, draftRuntimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
@@ -5521,7 +5528,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           lastHeartbeatAt: null,
         },
         {
-          ...(setupAgentId ? { setupAgentId } : {}),
+          ...(setupAgentId ? { setupAgentId, maySetReservedRuns: maySetReservedRuns(req) } : {}),
           createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
           createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
           interactionTexts: [JSON.stringify(req.body)],
@@ -5732,6 +5739,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await assertCloudTrialInferenceEligible(db, companyId);
     }
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
+    assertMaySetReservedRuns(req, createInput.runtimeConfig); // Fork
     assertNoAgentAdapterConfigMutation(req, requestedCreateConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
@@ -6588,6 +6596,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         existing.runtimeConfig,
       );
       requestedRuntimeConfig = req.actor.source === "mcp_oauth" ? { ...existing.runtimeConfig, ...runtimeConfig } : runtimeConfig;
+      assertMaySetReservedRuns(req, requestedRuntimeConfig, existing.runtimeConfig); // Fork: what will be saved, not only what was sent.
       const wasCloudTrial = (existing.runtimeConfig as Record<string, unknown> | null)?.cloudTrialInference === true;
       if (requestedRuntimeConfig.cloudTrialInference === true && !wasCloudTrial) {
         await assertCloudTrialInferenceEligible(db, existing.companyId);
@@ -6804,6 +6813,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const actor = getActorInfo(req);
     const updateOptions = {
       responsibleUserId: responsibleUserForAiRequest(req),
+      maySetReservedRuns: maySetReservedRuns(req), // Fork
       expectedConfigurationRevision,
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
@@ -8366,7 +8376,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!requestId && !["running", "queued"].includes(existing.status)) {
       // A visible scheduled retry is still withdrawable. The locked startup reread below
       // separately fences retirement renewal if the failed run still owns the task claim.
-      if (existing.status === "failed") await withdrawRetry(existing);
+      // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
+      if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
+        const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
+        const withdrawn = await withdrawRetry(existing);
+        // The same Stop pressed again: the first one is written and told already.
+        if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
+        // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
+        if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
+      }
       const settled = await settleStartupStop();
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
@@ -8388,13 +8406,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
           sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
       const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
+        // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.
+        const afterResult = settlement === "accepted_result"
+          ? sql` || case when ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}' = ${pressedAt} then '{"afterResult":true}'::jsonb else '{}'::jsonb end` : sql``;
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
-          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
+          // Fork: not for update. An event append that holds the run row can need a key share of the task row.
+          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("no key update");
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
-          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')`
+          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')${afterResult})`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
@@ -8520,6 +8542,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a user", {
         expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } }));
       if (retry) await logStopActivity(retry);
+      return retry;
     }
     async function cancelStoppedRun() { if (!existing) return;
     // Re-read under the same ownership locks if setup/runtime selection changed
@@ -9008,22 +9031,41 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
 
   router.get("/heartbeat-runs/:runId/events", async (req, res) => {
-    const runId = readHeartbeatRunId(req);
-    const run = await getAccessibleResource(req, res, heartbeat.getRunReadAccess(runId), "Heartbeat run not found");
-    if (!run) return;
-    if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
-    if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
-    res.json(await readAndRedactHeartbeatRunEvents({
-      db,
-      heartbeat,
-      runRedactions,
-      getCurrentUserRedactionOptions,
-      runId,
-      run,
-      view: req.query.view,
-      afterSeq: req.query.afterSeq,
-      limit: req.query.limit,
-    }));
+    // Fork: a page gives a read up after 15 s and asks again. A server that works each of them to its end, once it is that
+    // late, works for nobody any more. So this read ends, wherever it is, when its reader has left.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancelRead = () => controller.abort();
+    res.once("close", cancelRead);
+    if (res.destroyed) cancelRead();
+    try {
+      signal.throwIfAborted();
+      const runId = readHeartbeatRunId(req);
+      const run = await getAccessibleResource(req, res, heartbeat.getRunReadAccess(runId), "Heartbeat run not found");
+      if (!run) return;
+      signal.throwIfAborted();
+      if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
+      signal.throwIfAborted();
+      if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
+      const events = await readAndRedactHeartbeatRunEvents({
+        db,
+        heartbeat,
+        runRedactions,
+        getCurrentUserRedactionOptions,
+        runId,
+        run,
+        view: req.query.view,
+        afterSeq: req.query.afterSeq,
+        limit: req.query.limit,
+        signal,
+      });
+      signal.throwIfAborted();
+      res.json(events);
+    } catch (error) {
+      if (!signal.aborted || error !== signal.reason) throw error;
+    } finally {
+      res.off("close", cancelRead);
+    }
   });
 
   router.get("/heartbeat-runs/:runId/log", async (req, res) => {

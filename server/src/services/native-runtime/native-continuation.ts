@@ -138,7 +138,7 @@ export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
-  issue: { title: string; description: string | null };
+  issue: { title: string; description: string | null; notice?: string | null };
   /** The brief the session last received; null when unknown (its last run submitted none), so the turn carries it. */
   previousIssue: { title: string; description: string | null } | null;
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
@@ -218,7 +218,7 @@ export function buildNativeContinuationPrompt(input: {
     task_watchdog: wake.taskWatchdog, liveness_continuation: wake.livenessContinuation && !continues, tree_hold: wake.activeTreeHold,
     skill_test: wake.skillTest, execution_stage: wake.executionStage, agent_message: wake.agentMessage,
     document_feedback: wake.documentReviewContext || wake.annotationDeltas.length > 0,
-    // A refused assignment is no stall, and a stall that is over leaves nothing to say in short.
+    // A refused assignment is no stall, and a stall's wake without its text has nothing to say in short.
     stall: wake.blockerStall ? isPaperclipAssignmentRefusal(wake.blockerStall) : wake.reason === "issue_blocker_stalled",
   }).flatMap(([name, applies]) => applies ? [name] : []);
   if (fullFramingOnly.length > 0) return long(fullFramingOnly.join(","));
@@ -237,11 +237,18 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
   // full framing would give the session its whole history, messages it has already answered among them.
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
+  // Fork: the task's saved files were missing, so its folder is a new one. Said until a turn with it has succeeded.
+  const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
+  const finishedCalls = asString(rawWake.finishedCalls, "").trim();
   const events = {
     ...(agentInstructionsUpdate ? { agentInstructionsUpdate } : {}),
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
+    ...(savedFolderNotice ? { savedFolderNotice } : {}),
+    // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
+    ...(finishedCalls ? { finishedCalls } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
+    ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
     ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
       : held === null ? { tasksHeldByOtherRuns: { state: "cleared" } } : {}),

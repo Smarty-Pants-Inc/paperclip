@@ -43,13 +43,34 @@ export function settingsChangeFixture() {
   /** One provider program per open or recover; a turn on a held session runs in the program that is still up. */
   function provider(db: ReturnType<typeof createDb>, envKey: string) {
     const turns: Turn[] = [], programs: Program[] = [];
-    const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
+    const gate: { duringTurn?: () => Promise<void>; /** Null: the turn ends well without a word. */ says?: string | null; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
       /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
       accepts?: boolean;
       /** A program that opens the saved session says so, as the real Runner does: only then does the server know which form of the turn it got. */
       namesResume?: boolean;
+      /** While the program is being prepared: the run is the native executor's, and no turn is reserved yet. */
+      whileOpening?: () => Promise<void>;
+      /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
+      stopsAtToolLimit?: boolean;
       /** The saved session was selected, and the program cannot open it. */
-      losesSession?: boolean } = { closes: 0 };
+      losesSession?: boolean;
+      /** The provider's own words when it refuses this turn's text before any output, typed as the Pi driver types it. */
+      refuses?: (launch: Execution) => string | { words: string; category?: string; answeredBy?: string } | null;
+      /** The driver is one from before OpenAI's flag had a type: it passes a refusal on as any other error of the provider. */
+      olderDriver?: boolean;
+      /** The model that really answers this launch, as the provider names it with its token counts. */
+      answers?: (launch: Execution) => string | null;
+      /** The model makes a call again although its message names it as finished. */
+      callsAgain?: boolean;
+      /** A refusal comes without token counts. */
+      refusesUncounted?: boolean;
+      /** What the provider says before it refuses. */
+      speaksFirst?: string;
+      /** How many tokens the conversation has after a turn, as the provider counts it. */
+      context?: number | null;
+      /** The calls each turn makes before it ends. This provider starts from its last save, before the refused turn: it knows
+       * only from the turn's own message that a call has finished, and makes every other one. */
+      calls?: string[]; made: string[] } = { closes: 0, made: [] };
     let execution!: Execution;
     const factory: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = (current, context) => {
       execution = current;
@@ -63,6 +84,7 @@ export function settingsChangeFixture() {
         let turn = Promise.withResolvers<string>();
         let turnId = "";
         let fresh = opened === "opened", resumed = opened === "recovered";
+        let refusal: string | null = null, asked = "";
         return {
           identity: () => identity,
           capabilities: async () => capabilities,
@@ -74,6 +96,7 @@ export function settingsChangeFixture() {
             turns.push({ runId: identity.runId, how, program, value: message.value, message: input.message.text });
             how = "held";
             turnId = randomUUID();
+            asked = input.message.text;
             turn.resolve(turnId);
             return { turnId };
           },
@@ -89,12 +112,53 @@ export function settingsChangeFixture() {
             fresh = resumed = false;
             yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
-            yield event(3, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
+            let seq = 3;
+            if (gate.stopsAtToolLimit) yield event(seq++, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", noticeId: "codex-warning", severity: "warning",
+              category: "pi_tool_call_limit_reached", scope: "turn", recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." });
+            for (const name of gate.calls ?? []) {
+              if (asked.includes(name) && !gate.callsAgain) continue;
+              gate.made.push(name);
+              const call = { schema: "paperclip.tool.execution.v1", executionId: randomUUID(), transport: "dynamic", operation: "unknown", name,
+                output: null, outputBytes: 0, outputTruncated: false, outputDigest: null };
+              yield event(seq++, "tool.execution.started", { ...call, status: "running" });
+              yield event(seq++, "tool.execution.completed", { ...call, status: "completed" });
+            }
+            const refused = gate.refuses?.(current) ?? null, answering = gate.answers?.(current);
+            if (answering && !(refused !== null && gate.refusesUncounted)) yield event(seq++, "usage.reported", { provider: "pi_rpc", model: answering,
+              runDeltaAvailable: true, runDelta: { requests: 1, inputTokens: 10, outputTokens: 0 } });
+            refusal = typeof refused === "string" ? refused : refused?.words ?? null;
+            if (refusal !== null) {
+              turn = Promise.withResolvers<string>();
+              if (gate.speaksFirst) yield event(seq++, "item.completed", { kind: "agentMessage", channel: "progress", text: gate.speaksFirst });
+              yield event(seq, "turn.failed", { status: "failed", error: gate.olderDriver ? { code: "pi_provider_error", message: refusal, providerFailure: {
+                schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "unknown", message: refusal, retryability: "unknown" } }
+                : { code: "provider_policy_refusal", message: refusal, providerFailure: {
+                schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", message: refusal,
+                providerCode: "provider_policy_refusal", retryability: "requires_action" },
+                ...(refused && typeof refused === "object" ? { ...(refused.category ? { refusalCategory: refused.category } : {}), ...(refused.answeredBy ? { responseModel: refused.answeredBy } : {}) } : {}) } });
+              return;
+            }
+            if (gate.context) yield event(seq++, "item.completed", { kind: "usage", usage: { runDeltaComplete: true, runDelta: { requests: 1, outputTokens: 5 },
+              context: { usedTokens: gate.context, windowTokens: 400_000 } } });
+            if (gate.says !== null) yield event(seq, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
             turn = Promise.withResolvers<string>();
-            yield event(4, "turn.completed", { status: "completed" });
+            yield event(seq + 1, "turn.completed", { status: "completed" });
           },
           result: async () => {
             const contract = execution.completionContract.contract;
+            if (refusal !== null) return { turnId, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, runTerminalState: "failed", turnTerminalState: "failed",
+              reportedWorkDisposition: "needs_review" }, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "needs_review",
+              summary: "The turn failed.", evidence: [], verification: [], attentionRequests: [], completionClaim: { contractRevision: contract.revision,
+                objectiveSatisfied: false, criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "unknown" as const, evidenceRefs: [] })),
+                remainingWork: [{ description: "The task", blocksCompletion: true }] } } };
+            if (gate.stopsAtToolLimit) {
+              gate.stopsAtToolLimit = false;
+              return { terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "blocked" }, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+                reportedWorkDisposition: "blocked", summary: "Reached the tool-call limit; the notes are half written.", evidence: [], verification: [], attentionRequests: [],
+                blocker: { owner: { kind: "system", name: "Paperclip" }, scope: "task_wide", reasonCode: "run_tool_call_limit_reached", unblockAction: "Continue this task in a new run." },
+                completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false, criteria: contract.criteria.map(item => ({ criterionId: item.id,
+                  status: "not_satisfied" as const, evidenceRefs: [] })), remainingWork: [{ description: "Finish the notes", blocksCompletion: true }] } } };
+            }
             return { terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
               completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
                 criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
@@ -121,7 +185,7 @@ export function settingsChangeFixture() {
         };
       };
       return {
-        descriptor: async () => ({ kind: "mock", name: "secret-version-keeps-session", version: "1", capabilities,
+        descriptor: async () => (await gate.whileOpening?.(), { kind: "mock", name: "secret-version-keeps-session", version: "1", capabilities,
           runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }),
         openSession: async input => start(input.identity, "opened"),
         recoverSession: async snapshot => gate.losesSession ? { recovered: false, reason: "resume_failed" }
@@ -257,7 +321,13 @@ export function settingsChangeFixture() {
       const disconnect = () => access.archiveConnection(connection.id, companyId);
       return { connection, guide, addTool, dropTool, changeSchema, disconnect };
     };
-    return { db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, message, runs, rotate,
+    /** Another server on the same database, with the same provider. */
+    const startServer = () => {
+      const server = heartbeatService(db, { nativeSessionBackendFactory: fake.factory });
+      cleanups.push(() => server.drainActiveRunExecutions());
+      return server;
+    };
+    return { startServer, db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, message, runs, rotate,
       bindings, pointer, editInstructions, connectApp, heartbeat, owner, envKey, turns: fake.turns, programs: fake.programs, gate: fake.gate };
   }
   /** The connected apps' actions this run's program is offered, by the driver's own listing, with each one's schema. */

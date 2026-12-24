@@ -79,6 +79,8 @@ export interface BuildNativeExecutionInput {
     description: string | null;
     workMode: string;
     conversationAgentId?: string | null;
+    /** The task notice (task-notice.ts) for a short turn; the task prompt already carries it. */
+    notice?: string | null;
   };
   taskPrompt: string;
   resumeAcceptedTurn?: boolean;
