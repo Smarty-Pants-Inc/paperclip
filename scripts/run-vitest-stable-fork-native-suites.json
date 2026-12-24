@@ -2,6 +2,7 @@
   "server/src/__tests__/agy-launch-record.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
+  "server/src/services/native-runtime/github-review-superseded-hold.fork.integration.test.ts",
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.fork.integration.test.ts",
   "server/src/services/native-runtime/native-runner-lost.fork.integration.test.ts",
   "server/src/services/native-runtime/native-first-stop-fence.fork.integration.test.ts",
