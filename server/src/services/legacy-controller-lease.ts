@@ -390,8 +390,11 @@ export function watchLegacyControllerLease(
     deadline = setTimeout(deadlinePassed, delayMs);
     deadline.unref();
   };
-  const initialRemainingMs = (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now();
-  armDeadline(Math.max(0, initialRemainingMs));
+  // The claim wrote the end of the lease with the database's clock, which can
+  // differ from this server's by any amount. So the two are never compared: the
+  // renewal below asks the database whether the lease is still held, and the
+  // deadline counts elapsed time on this server alone.
+  armDeadline(LEGACY_CONTROLLER_LEASE_MS);
   const assertOwned = async (stage?: "dispatching") => {
     if (stopped) return;
     controller.signal.throwIfAborted();
@@ -456,11 +459,10 @@ export function watchLegacyControllerLease(
   const timer = setInterval(tick, LEGACY_CONTROLLER_RENEW_MS);
   timer.unref();
   // The watch can start well after the claim that wrote the lease (a slow
-  // batch of claims, a loaded database). A lease older than one renewal
-  // interval is renewed now rather than on the next tick. The renewal is the
-  // same conditional statement as every other one: it only extends a lease
-  // this boot still holds on a running row, so a lease that lapsed and was
-  // revoked, reaped or taken over is still lost.
-  if (initialRemainingMs < LEGACY_CONTROLLER_LEASE_MS - LEGACY_CONTROLLER_RENEW_MS) tick();
+  // batch of claims, a loaded database), so renew now rather than on the next
+  // tick. The renewal is the same conditional statement as every other one: it
+  // only extends a lease this boot still holds on a running row, so a lease
+  // that lapsed and was revoked, reaped or taken over is still lost.
+  tick();
   return { assertOwned, stop() { stopped = true; clearInterval(timer); clearTimeout(deadline); } };
 }

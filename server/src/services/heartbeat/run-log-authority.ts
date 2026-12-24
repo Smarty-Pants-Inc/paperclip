@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
@@ -14,7 +14,9 @@ export function createRunLogWriterAuthority(
         id: heartbeatRuns.id,
         runtimeMode: heartbeatRuns.runtimeMode,
         controllerBootId: heartbeatRuns.controllerBootId,
-        leaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
+        // The end of this lease is written with the database's clock, so the
+        // database compares it. This server's clock can differ.
+        leaseHeld: sql<boolean | null>`${heartbeatRuns.controllerLeaseExpiresAt} > clock_timestamp()`,
         logStore: heartbeatRuns.logStore,
         logRef: heartbeatRuns.logRef,
       })
@@ -29,11 +31,7 @@ export function createRunLogWriterAuthority(
       );
     if (!run) throw new Error("run_log_writer_authority_lost");
     if (run.runtimeMode !== "native") {
-      if (
-        run.controllerBootId !== legacyControllerBootId ||
-        !run.leaseExpiresAt ||
-        run.leaseExpiresAt <= new Date()
-      )
+      if (run.controllerBootId !== legacyControllerBootId || !run.leaseHeld)
         throw new Error("run_log_writer_authority_lost");
       return;
     }
