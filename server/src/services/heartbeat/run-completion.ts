@@ -2315,7 +2315,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
           // Fork: a start that couldn't read its saved conversation has already settled its coordinator (unread-saved-conversation.fork.ts).
           && (nativeTerminalFailureCode === null || isUnreadSave(err))
-          ? await scheduleBoundedRetryForRun(livenessRun, agent, isUnreadSave(err) ? await savedConversationRetry(livenessRun) : STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
+          ? await scheduleBoundedRetryForRun(livenessRun, agent, isUnreadSave(err) ? await savedConversationRetry(livenessRun, err) : STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
             return null;
           })
