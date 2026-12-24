@@ -6,6 +6,8 @@ import {
   RemoteRunnerRecoveryError,
   type RemoteRunnerRecoveryDiagnostic,
 } from "./remote-runner-recovery-diagnostics.js";
+import { boatCommandUnconfirmedEvidence } from "./remote-provider-pack.js";
+import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
 
 /** Fork: the mark of `markOwnSandboxStop` on a refused command. */
 const sandboxStopConfirmed = (error: unknown) => (error as { sandboxStopConfirmed?: unknown } | null)?.sandboxStopConfirmed === true;
@@ -20,6 +22,17 @@ export function isPluginRpcTimeout(error: unknown): boolean {
     current = current.cause;
   }
   return false;
+}
+
+const PASSING_PROVIDER_FAILURES = new Set(["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited", "provider_unavailable"]);
+/** Fork: a look at a Runner's process had no answer, and the next one may have: no result, a time limit, a dropped connection, a
+ * provider that is busy or still restores the sandbox. All else is an answer: the sandbox is gone, stopped or not ours any more, the
+ * provider refuses our key, or the fault is our own. */
+export function remoteRunnerLookMayPass(error: unknown): boolean {
+  if (error instanceof RemoteRunnerRecoveryError || isPluginRpcTimeout(error)) return true;
+  if (!(error instanceof Error) || !["Error", "JsonRpcCallError"].includes(error.name) || /\bbox archived\b/i.test(error.message)) return false;
+  return boatCommandUnconfirmedEvidence(error) !== null || /\bsandbox_restoring\b/.test(error.message)
+    || PASSING_PROVIDER_FAILURES.has(sandboxProviderFailureLabel(error).label);
 }
 
 export interface RemoteRunnerPluginStall {

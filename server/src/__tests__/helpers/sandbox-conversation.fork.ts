@@ -20,6 +20,7 @@ import { instanceSettingsService } from "../../services/instance-settings.js";
 import { boxCommandServer, runBoxCommand } from "./box-commands.fork.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
+import { getsThrough, lostSight, ownBoot, wordByWord } from "./lost-sight.fork.js";
 import { channel, type Controller } from "./sandbox-conversation.fork.test-worker.js";
 
 const sha = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -37,7 +38,7 @@ function boxArguments(files?: string): string[] {
     else if (entry.isDirectory() && entry.name !== "proc") args.push("--dev-bind-try", source, source);
   }
   if (files) args.push("--dir", HOME, "--bind", files, HOME);
-  return [...args, "--proc", "/proc", "--remount-ro", "/"];
+  return [...args, "--proc", "/proc", ...ownBoot(files), "--remount-ro", "/"];
 }
 export const boxSupported = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary())
   && spawnSync("bwrap", [...boxArguments(), "true"]).status === 0;
@@ -59,6 +60,7 @@ const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { basename, dirname, join } = require("node:path");
 const { createInterface } = require("node:readline");
+${wordByWord(shared)}
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify({ ...entry, at: Date.now() }) + "\\n");
 // As Pi keeps it: one folder for each session, named as the session's own folder in the box.
@@ -194,6 +196,7 @@ createServer(outer => {
   });
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
+    if (!getsThrough(pid, outer)) return;
     const inner = createConnection(socket);
     for (const end of [outer, inner]) {
       sockets.add(end);
@@ -260,6 +263,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   // The pack check on a box whose files are still coming back: how much reading is left, and the time each try was given.
   let coldPack = 0, silentFrom = Infinity, packRoot = "";
   const packChecks: number[] = [];
+  const sight = lostSight(boxes, shared, HOME);
   /** As the provider answers: a command that outlasts its time is never confirmed, and what it read stays read. */
   const readColdPack = async ({ args, timeoutMs = 30_000 }: { args?: string[]; timeoutMs?: number }) => {
     if (!args?.[1]?.includes("paperclip-pack-check=")) return;
@@ -326,6 +330,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const provider = async (method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
+    const unusual = await sight.answer(method, params);
+    if (unusual !== undefined) return unusual;
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
       boxes.set(providerLeaseId, await startBox(join(root, `b-${providerLeaseId.slice(0, 8)}`), tls));
@@ -402,7 +408,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
-      } } as Controller & { kill(): Promise<void> };
+      }, shareWork: () => ask("shareWork"), round: () => ask("round") } as Controller & { kill(): Promise<void> };
   }
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
@@ -455,6 +461,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     /** The next model process never answers the opening of the saved conversation. */
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
+    /** The server loses sight of the Runner. */
+    sight,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),
     /** Each turn as the model got it: the words, and the text files in the task's folder. */
