@@ -1012,18 +1012,23 @@ for (const background of [false, true]) test(`Send now sends nothing when a hold
   expect(await drawnOrder(page, [A, B, C])).toEqual([A, B, C]);
 });
 
-for (const { overlap, saving, remove } of [
+const editOverlaps = [
   { overlap: "Delete during Save", saving: true, remove: A },
   { overlap: "Save during Delete", saving: false, remove: A },
   { overlap: "Save during Delete of the edited message", saving: false, remove: C },
-]) test(`${overlap}: only the first change is sent @once`, async ({ page, request }, info) => {
+];
+for (const { overlap, saving, remove, reopen, reloadRefusal } of [
+  ...editOverlaps.map(race => ({ ...race, reopen: false, reloadRefusal: false })),
+  ...editOverlaps.map(race => ({ ...race, reopen: true, reloadRefusal: false })),
+  { overlap: "Reload immediately after a refused Save", saving: false, remove: A, reopen: true, reloadRefusal: true },
+]) test(`${overlap}: only the first change is sent${reopen ? " with a reopened edit" : " @once"}`, async ({ page, request }, info) => {
   const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
   if (await bubble(page, C).getByRole("button", { name: "Message actions" }).count()) {
     await chooseInMenu(page, C, "Edit message");
   } else {
     // Same check on the page before the menu.
     await bubble(page, C).hover();
-    await bubble(page, C).getByRole("button", { name: "Edit message" }).click();
+    await bubble(page, C).getByTestId(/^task-chat-queued-edit-/).click();
   }
   const save = page.getByRole("button", { name: "Save queued message" });
   await expect(save).toBeVisible();
@@ -1032,6 +1037,13 @@ for (const { overlap, saving, remove } of [
   await page.keyboard.insertText(" And the names.");
   const edited = `${C} And the names.`;
   await expect(composer(page)).toContainText(edited);
+
+  const reopenEdit = async () => {
+    await page.reload();
+    await expect(save).toBeVisible({ timeout: 30_000 });
+    await expect(composer(page)).toHaveText(edited);
+  };
+  if (reopen) await reopenEdit();
 
   const first = saving ? "PATCH" : "DELETE";
   const asked: string[] = [];
@@ -1052,26 +1064,42 @@ for (const { overlap, saving, remove } of [
     } else {
       await save.click();
       await expect.soft(page.getByText(stillWaiting)).toBeVisible();
+      // Reload before releasing Delete or doing anything else with the refused edit.
+      if (reloadRefusal) {
+        expect(asked).toEqual(["DELETE"]);
+        await reopenEdit();
+      }
       await expect.soft(composer(page)).toContainText(edited);
     }
-    console.log(`EDIT ${JSON.stringify({ overlap, asked, draft: saving ? undefined : await composer(page).innerText() })}`);
+    console.log(`EDIT ${JSON.stringify({ overlap, reopen, asked, draft: saving ? undefined : await composer(page).innerText() })}`);
     await shot(page, info, "overlap");
     expect(asked).toEqual([first]);
   } finally {
     release();
   }
+  // Navigating away can cancel the held request. Only the recovered text matters here.
+  if (reloadRefusal) return;
   if (!saving) {
     await expect(bubble(page, remove)).toHaveCount(0);
     await expect(composer(page)).toContainText(edited);
     if (remove === C) {
       expect((await queued(request, id)).entries.map(entry => entry.comment.body)).toEqual([A, B]);
       await shot(page, info, "kept-draft");
+      expect(asked).toEqual(["DELETE"]);
       return;
     }
     await save.click();
   }
   await expect(bubble(page, C)).toContainText(edited);
   expect((await queued(request, id)).entries.map(entry => entry.comment.body)).toEqual(saving ? [A, B, edited] : [B, edited]);
+  expect(asked).toEqual(saving ? ["PATCH"] : ["DELETE", "PATCH"]);
+  if (reopen && !saving) {
+    await page.reload();
+    await expect(bubble(page, C)).toContainText(edited, { timeout: 30_000 });
+    await expect(composer(page)).toHaveText("");
+    await expect(save).toHaveCount(0);
+    await shot(page, info, "saved-and-reloaded");
+  }
 });
 
 test("a queue read that began before a Move does not put the old order back @once", async ({ page, request }, info) => {
