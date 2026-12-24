@@ -190,6 +190,8 @@ export interface AdapterInvocationMeta {
   prompt?: string;
   promptMetrics?: Record<string, number>;
   context?: Record<string, unknown>;
+  /** Set by the server, never by an adapter: this prompt holds the saved answers the run took over. */
+  carriesHeldAnswers?: boolean;
 }
 
 export interface AdapterRuntimeMcpServer {

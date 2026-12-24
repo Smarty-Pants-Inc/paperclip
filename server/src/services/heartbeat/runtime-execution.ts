@@ -1195,7 +1195,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runtimeMcp,
               runtimeTools,
               onLog,
-              onMeta: onAdapterMeta,
+              // Judge the whole prompt here: the stored event cuts and masks it.
+              onMeta: answers && onAdapterMeta
+                ? meta => onAdapterMeta({ ...meta, carriesHeldAnswers: meta.prompt?.includes(answers.trim()) === true })
+                : onAdapterMeta,
               onEvent: onAdapterEvent,
               onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,

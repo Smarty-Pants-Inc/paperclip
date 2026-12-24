@@ -30,8 +30,9 @@ import { isUniqueViolation } from "../db-errors.js";
 import { isConversation } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, logActivityAfterCommit, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
+import { retryDeadlockVictim } from "./transient-lock-contention.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
@@ -701,26 +702,25 @@ async function pausedBeforeProviderStartup(
 // hand-off always requires a new click. The projection stays held throughout.
 async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "status" | "resultJson" | "contextSnapshot"> &
     Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "usageJson" | "errorCode">>) {
-  // Legacy adapters have no PRP turn id. Require both their actual prompt
-  // record and metered input. Hand-off, process launch and success alone are
-  // not evidence. Adapters omitting either fact leave the answer visible.
-  // Some programs never report their use. The run's own reply, written after
-  // the hand-off by a turn that succeeded, then shows that the model read it.
+  // Legacy adapters have no PRP turn id. Require both the hand-over of the whole
+  // sealed text (marked before the stored prompt is cut) and that the program
+  // worked on it. Hand-off, process launch and success alone are not evidence and
+  // leave the answer visible. Some programs never report their use. The reply of a
+  // turn that succeeded, returned with its result or already written after the
+  // hand-off, then shows that the model read it.
   const receipt = record(run.contextSnapshot?.firstTurnQueuedInput);
   if (run.runtimeMode === "legacy" && receipt.runId === run.id && Array.isArray(receipt.answers) &&
-      (Number(run.usageJson?.inputTokens) > 0 || (run.status === "succeeded" && (await tx.select({ id: issueComments.id })
+      (Number(run.usageJson?.inputTokens) > 0 || (run.status === "succeeded" && (compactLine(run.resultJson?.summary) || (await tx.select({ id: issueComments.id })
         .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.createdByRunId, run.id),
           sql`${issueComments.issueId}::text = ${run.contextSnapshot?.issueId}`, sql`${issueComments.authorAgentId} is not null`,
           isNull(issueComments.deletedAt), sql`btrim(${issueComments.body}) <> ''`,
           sql`${issueComments.presentation}->>'kind' is distinct from 'system_notice'`,
-          sql`${issueComments.createdAt} >= ${receipt.claimedAt}::timestamptz`)).limit(1)).length > 0))) {
-    const invocations = await tx.select({ id: heartbeatRunEvents.id, prompt: sql<string>`${heartbeatRunEvents.payload}->>'prompt'` })
-      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-        eq(heartbeatRunEvents.eventType, "adapter.invoke")));
-    for (const answer of receipt.answers as SealedAnswer[]) {
-      const accepted = invocations.find(item => item.prompt?.includes(answer.text));
-      if (accepted) await settle(tx, { companyId: run.companyId, runId: run.id }, `adapter:${accepted.id}`, answer.interactionId, answer.generation);
-    }
+          sql`${issueComments.createdAt} >= ${receipt.claimedAt}::timestamptz`)).limit(1)).length > 0)))) {
+    const [handed] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      eq(heartbeatRunEvents.eventType, "adapter.invoke"), sql`${heartbeatRunEvents.payload}->'carriesHeldAnswers' = 'true'::jsonb`)).limit(1);
+    if (handed) for (const answer of receipt.answers as SealedAnswer[])
+      await settle(tx, { companyId: run.companyId, runId: run.id }, `adapter:${handed.id}`, answer.interactionId, answer.generation);
   }
   const treePause = typeof record(run.resultJson?.treeHoldTurnStop).holdId === "string";
   if (treePause) {
@@ -980,6 +980,21 @@ async function submittedOpening(tx: Store, event: Evidence, turnId: string) {
   } catch { return null; }
 }
 
+/** A controller records the submission just after it sends the turn. When it stops in between and the next one takes over
+ * the living Runner, the accepted turn arrives with no submission in the run at all. It is then the sealed first turn:
+ * the seal is taken only right before that send. A further start in between could have sent another turn, so with one the
+ * outcome stays uncertain and the answer waits. */
+async function submissionLostWithController(tx: Store, event: Evidence, claimedAt: unknown) {
+  if (typeof claimedAt !== "string") return false;
+  const [seen] = await tx.select({
+    submissions: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} = 'turn.submitted')::int`,
+    starts: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} = 'native.process_start_requested'
+      and ${heartbeatRunEvents.createdAt} > ${claimedAt}::timestamptz)::int`,
+  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, event.companyId), eq(heartbeatRunEvents.runId, event.runId),
+    inArray(heartbeatRunEvents.eventType, ["turn.submitted", "native.process_start_requested"])));
+  return seen?.submissions === 0 && seen.starts === 1;
+}
+
 /** A steer ACK only means queued. Use the Runner's FIFO read evidence for
  * this exact turn, including providers reporting a read before the ACK. */
 async function settleSteers(tx: Store, run: { companyId: string; runId: string }, turnId: string) {
@@ -1035,8 +1050,14 @@ async function accept(tx: Store, event: Evidence) {
       preparedPrompt: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,task,prompt}'`,
       preparedContinuation: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,continuationPrompt}'`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, event.companyId), eq(heartbeatRuns.id, event.runId)));
+    const receipt = record(run?.input);
+    const sealed = receipt.runId === event.runId && Array.isArray(receipt.answers) ? receipt.answers as SealedAnswer[] : [];
     const opening = await submittedOpening(tx, event, turnId);
-    if (!opening) return;
+    if (!opening) {
+      if (sealed.length && await submissionLostWithController(tx, event, receipt.claimedAt))
+        for (const answer of sealed) await settle(tx, event, turnId, answer.interactionId, answer.generation);
+      return;
+    }
     // An unrelated run's accepted opening (fresh bootstrap or resume) may already carry an unheld answer.
     // Settle it on that accepted evidence so a later Stop does not re-hold it and the next Send does not replay it.
     const witness = opening.branch ? record(record(run?.openingResponses)[opening.branch]) : {};
@@ -1068,19 +1089,35 @@ async function accept(tx: Store, event: Evidence) {
         }
       }
     }
-    const receipt = record(run?.input);
-    if (receipt.runId !== event.runId || !Array.isArray(receipt.answers)) return;
-    for (const answer of receipt.answers as SealedAnswer[]) {
+    for (const answer of sealed) {
       if (answer.text && opening.prompt.includes(answer.text)) await settle(tx, event, turnId, answer.interactionId, answer.generation);
     }
   } else if (event.eventType === "runtime_request.resolved") {
     const request = compactLine(body.requestId) ?? compactLine(record(body.request).requestId);
-    if (!request) return;
-    const [row] = await tx.select({ id: delivery.interactionId, generation: delivery.attemptCount }).from(delivery)
-      .innerJoin(issueThreadInteractions, cardScope).where(and(eq(delivery.companyId, event.companyId), eq(delivery.targetRunId, event.runId),
-        eq(delivery.status, "reserved"), isNull(delivery.heldAt),
-        eq(issueThreadInteractions.idempotencyKey, `paperclip-runner-question:${event.runId}:${request}`)));
-    if (row) await settle(tx, event, turnId, row.id, row.generation);
+    // A question closed without an answer (cancel, decline) gave the program nothing. Some Runner receipts name no action.
+    if (!request || (body.action != null && body.action !== "submit")) return;
+    // The program has this answer now, whatever our own note says yet: still being sent, noted as sent, held by a Stop, or
+    // waiting in its own wake. One conditional update waits for the other writer and reads its result, so no order loses
+    // this fact. An answer already given to another run is that run's.
+    const now = new Date();
+    const [row] = await tx.update(delivery).set({ status: "delivered", deliveryMode: "steered", targetRunId: event.runId,
+      targetTurnId: turnId, authorizingReceiptId: null, acknowledgedAt: now, attemptCount: nextGeneration, updatedAt: now })
+      .where(and(eq(delivery.companyId, event.companyId), eq(delivery.sourceRunId, event.runId),
+        or(inArray(delivery.status, ["pending", "delivering", "held"]),
+          and(eq(delivery.status, "reserved"), eq(delivery.targetRunId, event.runId)),
+          and(eq(delivery.status, "fallback_queued"), isNull(delivery.targetRunId))),
+        sql`exists (select 1 from ${issueThreadInteractions} where ${cardScope}
+          and ${issueThreadInteractions.idempotencyKey} = ${`paperclip-runner-question:${event.runId}:${request}`})`)).returning();
+    if (!row) return;
+    await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: event.runId, finishedAt: now, updatedAt: now })
+      .where(and(projection(row), isNull(agentWakeupRequests.runId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])));
+    // The live run took the answer, so what the card's own turn held on it comes back once (recordTerminal finds this row settled).
+    await settleHeldOnAnswer(tx as unknown as Db, { companyId: event.companyId, cardId: row.interactionId, runId: event.runId, wakeKey: null, now });
+    // The page reads from this record that the answer went into the running reply.
+    await logActivityAfterCommit(tx as unknown as Db, { companyId: row.companyId, actorType: "system", actorId: "question-response-delivery",
+      runId: event.runId, action: "issue.question_response_delivered", entityType: "issue", entityId: row.issueId,
+      details: { deliveryId: row.id, interactionId: row.interactionId, sourceRunId: row.sourceRunId, targetRunId: event.runId, targetTurnId: turnId,
+        correlationId: row.correlationId, payloadSha256: row.payloadSha256, deliveryStatus: row.status, deliveryMode: row.deliveryMode } });
   } else await settleSteers(tx, event, turnId);
 }
 
@@ -1268,7 +1305,9 @@ export function questionResponseDeliveryService(
     const at = now();
     const noticePublications: ActivityPublication[] = [];
     const tellsNotSent = input.status === "failed" && input.errorCode != null && PROVIDER_INPUT_NOT_SENT_CODES.includes(input.errorCode);
-    const updated = await db.transaction(async (tx) => {
+    // The receipt of the same answer holds the run and waits for this row, while this can wait for the run: replay as its victim.
+    const updated = await retryDeadlockVictim(() => db.transaction(async (tx) => {
+      noticePublications.length = 0;
       // The notice writes a comment, which locks the issue: take it FIRST, before the delivery row's run references,
       // the order a Stop takes them (issue, then run), so the two never wait on each other.
       if (tellsNotSent) await tx.select({ id: issues.id }).from(issues)
@@ -1321,18 +1360,6 @@ export function questionResponseDeliveryService(
           wakeKey: input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced")
             ? `question-response:${input.interaction.id}` : null });
       }
-      // A local request.resolve may commit its event before queueCommand
-      // returns. Check the same evidence under the delivery fence on that side
-      // of the race too, without ever treating queue success as acceptance.
-      if (row.status === "reserved" && row.targetRunId && input.interaction.idempotencyKey) {
-        const [resolved] = await tx.select().from(heartbeatRunEvents).where(and(
-          eq(heartbeatRunEvents.companyId, row.companyId), eq(heartbeatRunEvents.runId, row.targetRunId),
-          eq(heartbeatRunEvents.eventType, "runtime_request.resolved"), sql`${heartbeatRunEvents.sourceEventId} is not null`,
-          sql`'paperclip-runner-question:' || ${row.targetRunId}::text || ':' || coalesce(
-            ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,requestId}', ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,request,requestId}')
-            = ${input.interaction.idempotencyKey}`)).limit(1);
-        if (resolved) await accept(tx, resolved);
-      }
       await logActivity(tx as unknown as Db, {
         companyId: input.interaction.companyId,
         actorType: "system",
@@ -1371,7 +1398,7 @@ export function questionResponseDeliveryService(
           issueId: input.interaction.issueId, interactionId: input.interaction.id, reason: input.errorCode ?? undefined }, noticePublications);
       }
       return row;
-    });
+    }));
     for (const publication of noticePublications) publishActivity(publication);
 
     const persisted =

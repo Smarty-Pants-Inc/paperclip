@@ -665,6 +665,9 @@ class HarnessNativeSession implements NativeSession {
           event.eventType === "turn.failed" ||
           event.eventType === "runtime_request.cancelled" ||
           event.eventType === "runtime_request.expired" ||
+          // The provider took this answer before the Stop reached it. Dropping the
+          // receipt makes the answer look unread, and it is given a second time.
+          (event.eventType === "runtime_request.resolved" && event.payload.action === "submit") ||
           (event.eventType === "run.terminal" && ["failed", "cancelled"].includes(String(event.payload.runTerminalState))) ||
           (event.eventType === "item.completed" &&
             event.payload.kind === "interrupt_acknowledgement");

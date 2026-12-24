@@ -1062,7 +1062,8 @@ describe("Stop-held question answers", () => {
         expectedStatus: "running", reservationId: reservation.id, now: new Date(), dispatch: async (_started, answers) => {
           prompt = `# Question\n\n${answers ?? ""}`;
           await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: run.id, eventType: "adapter.invoke",
-            stream: "system", level: "info", message: "adapter invocation", payload: { adapterType: "kimi_local", prompt } });
+            stream: "system", level: "info", message: "adapter invocation",
+            payload: { adapterType: "kimi_local", prompt, carriesHeldAnswers: Boolean(answers && prompt.includes(answers.trim())) } });
         } });
       if (gate.dispatched) await gate.resultPromise;
       expect(gate.dispatched).toBe(true);
