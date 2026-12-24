@@ -24,6 +24,17 @@ const pieces = (events: PrpEvent[]) => events.flatMap(event => event.eventType =
   : event.eventType === "tool.execution.progressed" ? numbers(event.payload.output) : []);
 const upTo = (count: number) => Array.from({ length: count }, (_, index) => index);
 
+/** The limit counts from the last thing that moved: a debug Runner on a full machine takes its time over so much. */
+async function waitWhileItMoves(description: string, look: () => Promise<{ done: boolean; at: string }>, pauseMs = 25, stillMs = 60_000): Promise<void> {
+  for (let at: string | null = null, moved = Date.now(); ;) {
+    const seen = await look();
+    if (seen.done) return;
+    if (seen.at !== at) { at = seen.at; moved = Date.now(); }
+    else if (Date.now() - moved > stillMs) throw new Error(`Waited for ${description}, and nothing moved for ${stillMs / 1_000} seconds`);
+    await new Promise<void>(resolve => setTimeout(resolve, pauseMs));
+  }
+}
+
 describeEmbeddedPostgres("a second server takes a run over in the middle of a turn", () => {
   const environment = nativeRestartFixture();
 
@@ -120,7 +131,10 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
       await writeFile(join(gates, "part-0"), "");
       const first = await serve();
       await Promise.race([first.outcome.then(({ error }) => { throw error ?? new Error("the first server's run has ended"); }),
-        waitForCondition("the transcript to be in the middle of the first part", async () => (await rows()).filter(event => event.eventType === "item.delta").length > 150, 30_000)]);
+        waitWhileItMoves("the transcript to be in the middle of the first part", async () => {
+          const written = (await rows()).filter(event => event.eventType === "item.delta").length;
+          return { done: written > 150, at: `${written}` };
+        })]);
       expect(first.core().store.state.commands.some(command => command.type === "run.attach")).toBe(kept);
       const { runnerPid, runnerProcessGroupId } = first.bundle().evidence(), { startedAt } = first.bundle().transport.processInfo!();
       pid = runnerPid;
@@ -128,8 +142,11 @@ describeEmbeddedPostgres("a second server takes a run over in the middle of a tu
       await first.bundle().detachControllerForRestart();
       const acknowledged = pieces(first.core().store.state.committedEvents.map(event => event.envelope.payload as PrpEvent));
       await writeFile(join(gates, "part-1"), "");
-      await waitForCondition("the Runner to keep what its provider wrote", async () =>
-        JSON.stringify((JSON.parse(await readFile(join(stateDirectory, "runner", "runner-state.json"), "utf8")) as { outbox: unknown[] }).outbox.slice(-2)).includes("<2699>"), 90_000);
+      await waitWhileItMoves("the Runner to keep what its provider wrote", async () => {
+        const { outbox } = JSON.parse(await readFile(join(stateDirectory, "runner", "runner-state.json"), "utf8")) as { outbox: unknown[] };
+        const newest = JSON.stringify(outbox.slice(-2));
+        return { done: newest.includes("<2699>"), at: `${outbox.length} ${newest}` };
+      }, 250); // Reading so much without a pause would take the processor from the Runner.
       await rm(join(stateDirectory, "control-plane"), { recursive: true, force: true });
       await restoreNativeRunnerCheckpoint(db, binding, stateDirectory, native.normalizedSessionId);
       // The transcript can be ahead of the Runner's receipt: the streamed events it holds after any point are named, and no others.
