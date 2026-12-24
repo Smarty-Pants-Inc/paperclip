@@ -677,11 +677,11 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(notes(fourth.turn.messages)).toEqual([[long.id, SHORTENED_BEFORE_LATER]]);
   }, 300_000);
 
-  // Alone it fits in a short turn, but only just: not beside its correction.
-  realProcessIt("carries a paste whole that fills a short turn, after it was cut beside its correction", async () => {
+  // Alone it fits in a short turn, but only just: not beside its correction. The largest one leaves room for a few words.
+  realProcessIt.each([250_000, 253_900, 255_000])("carries a paste of %i characters whole that fills a short turn, after it was cut beside its correction", async size => {
     const t = await task();
     await t.send("Please check April.");
-    const paste = await t.say(`START OF PASTE ${"p".repeat(250_000)} END OF PASTE`);
+    const paste = await t.say(`START OF PASTE ${"p".repeat(size)} END OF PASTE`);
     const second = await t.send(`Correction to my paste: ${"c".repeat(10_000)}`);
     expect(second.turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ?? false])).toEqual([[paste.id, true], [second.comment.id, false]]);
     expect(second.turn.text).toContain("1 earlier message is shortened here; it follows whole.");

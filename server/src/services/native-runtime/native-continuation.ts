@@ -17,8 +17,9 @@ type DeltaMessage = NonNullable<ExecutionContinuationEnvelope["resumeDelta"]>["m
 
 // Fork: the size of a turn's events as the runner command carries them. It adds up over the parts of the events.
 const commandBytes = (events: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(events)), "utf8");
-/** Room for what a short turn always holds beside one long message. */
-const SHORT_TURN_RESERVE_BYTES = 2_000;
+/** What the shortest turn holds beside one long message: its frame with a word from the person (about 440 bytes), and the sentence
+ * that the long one was shown shortened before (about 155). A message that leaves this room follows whole. */
+const SHORT_TURN_RESERVE_BYTES = 600;
 /** Room for more: a message that leaves less comes whole in a turn that brings nothing else of size. */
 const SHORT_TURN_COMPANY_BYTES = 16_000;
 /** Fork: whether a short turn can carry this message whole. */
