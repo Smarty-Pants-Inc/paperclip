@@ -374,6 +374,7 @@ export {
   agentRuntimeSettingsPatchSchema,
   type AgentRuntimeSettingsPatch,
   agentRuntimeConfigSchema,
+  isReservedRunsValue,
   agentInstructionsBundleModeSchema,
   updateAgentInstructionsBundleSchema,
   upsertAgentInstructionsFileSchema,
