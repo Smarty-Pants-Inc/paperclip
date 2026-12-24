@@ -14,6 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { isDamagedSave } from "./native-runtime/native-harness-object.js";
 import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, verifyDurableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { saveIsReadByStart } from "./native-runtime/unread-saved-conversation.fork.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
@@ -208,6 +209,8 @@ export async function reusableSandboxReplacementPlan(input: {
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
+  // Fork: the start reads the save itself, and waits for it. Until then this sandbox can hold the only copy.
+  if (backup === "unread") return "keep";
   if (backup === "unsaved_owner") {
     // Fork: a spent export is not a warm close still paying. The result
     // exists but this box could not return it. Never send the next turn
@@ -265,7 +268,9 @@ export function warmSaveDeadline(lease: EnvironmentLease) {
 export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease, ownerId?: string | null) {
   const verified = lease.providerLeaseId && await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
     stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })
-    .catch(error => { if (isDamagedSave(error)) return false; throw error; }); // Fork: a damaged save is none.
+    // Fork: a damaged save is none. Any other failed look says nothing against it.
+    .catch((error: unknown) => { if (isDamagedSave(error)) return false; if (!ownerId && saveIsReadByStart(error)) return "unread" as const; throw error; });
+  if (verified === "unread") return verified;
   if (ownerId) {
     const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
       issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
