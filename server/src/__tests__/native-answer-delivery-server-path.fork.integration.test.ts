@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -13,7 +14,7 @@ import { nativeBinaries, startServer, until, type Json, type Server } from "./he
 // that speaks Codex's protocol, asks the question that the test gives it, keeps its turn open, and logs each answer that it
 // gets. For ACPX it is Anthropic's HTTP API, and the real Claude agent asks its question and reads the answer.
 // The secret value is made up at run time. It is a company secret in the agent's environment, and one question has it as its id.
-const target = path.resolve(import.meta.dirname, "../../../packages/paperclip-runner/runner/target");
+const runner = path.resolve(import.meta.dirname, "../../../packages/paperclip-runner"), target = path.join(runner, "runner/target");
 const fakeCodex = ["release", "debug"].map(build => path.join(target, build, "fake-codex-app-server")).find(file => existsSync(file));
 
 /** A process that finds the file ASK takes it and asks its questions. Without that file it is the plain fixture. */
@@ -97,7 +98,12 @@ describe.skipIf(!nativeBinaries)("a person's answer on its way to the model that
     if (ids.length > 0) writeFileSync(path.join(dir, "ASK"), JSON.stringify({ task: id, questions: ids.map(question => ({ id: question, header: "Part", question: "What is it?", options: null })) }));
     await api("assign", "PATCH", `/issues/${id}`, { assigneeAgentId: agentId });
     const card = await until("the question card", async () =>
-      (await api<Json[]>("read cards", "GET", `/issues/${id}/interactions`)).find(entry => entry.kind === "ask_user_questions"));
+      (await api<Json[]>("read cards", "GET", `/issues/${id}/interactions`)).find(entry => entry.kind === "ask_user_questions"))
+      .catch(async (error: Error) => {
+        const [last] = await api<Json[]>("read runs", "GET", `/issues/${id}/runs`);
+        const run = last && await api<Json>("read run", "GET", `/heartbeat-runs/${last.runId}`);
+        throw new Error(`${error.message}; its last run: ${run ? `${run.status}, ${run.errorCode}, ${run.error}` : "none"}`);
+      });
     return { id: id as string, card };
   }
   const answer = ({ id, card }: { id: string; card: Json }, text: string) => server.api("answer", "POST", `/issues/${id}/interactions/${card.id}/respond`,
@@ -113,6 +119,8 @@ describe.skipIf(!nativeBinaries)("a person's answer on its way to the model that
     (await notices(id)).length > 0 && (await runs(id)).every(status => status === "cancelled"));
 
   beforeAll(async () => {
+    // The Claude agent runs in the Runner's sidecar. The CI lane with the Runner's programs does not build that.
+    execFileSync(process.execPath, ["scripts/build-verified-provider-entrypoints.mjs"], { cwd: runner, stdio: "pipe", timeout: 300_000 });
     dir = mkdtempSync(path.join(os.tmpdir(), "answer-model-"));
     const command = path.join(dir, "codex");
     writeFileSync(command, model(dir));
