@@ -459,6 +459,7 @@ import {
   savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { lookingForRunnerState, stateNotRead } from "./runner-state-gone.fork.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
@@ -15742,10 +15743,13 @@ async function executePaperclipNativeSessionAttempt(
     }
   }
   if (input.useRunnerd) {
-    await timeController("warm_restore", () => restoreWarmRunnerdController(
+    const acquired = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
+      ? input.runnerExecutionTarget.sandboxLeaseAcquisition as { diskRestoring?: unknown } | null | undefined : null;
+    await timeController("warm_restore", () => lookingForRunnerState({ db: input.db, run: input.execution.binding, diskRestoring: acquired?.diskRestoring === true,
+      signal: nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal }, () => restoreWarmRunnerdController(
       replayPortablePreparation
         ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
-        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
+        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded })));
   }
   // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
   const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
@@ -22401,7 +22405,7 @@ export async function readRemoteRunnerState(input: {
     const error = new Error(
       `runner_remote_state_unavailable: exit=${result.exitCode} timedOut=${result.timedOut}${result.stderr.trim() ? ` ${redactSensitiveText(result.stderr).trim().slice(-512)}` : ""}`,
     );
-    throw input.recoveryDeadline === undefined ? error : attachRemoteRunnerRecoveryDiagnostic(error,
+    throw input.recoveryDeadline === undefined ? stateNotRead(error, { runner: input.runner, statePath }) : attachRemoteRunnerRecoveryDiagnostic(error,
       { stage: "runner_state", reason: result.timedOut ? "probe_timeout" : "state_read_failed" });
   }
   try {

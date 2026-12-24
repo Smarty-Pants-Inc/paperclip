@@ -113,6 +113,7 @@
   "server/src/services/native-runtime/stop-while-preparing-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/comment-breaks-off-turn.fork.integration.test.ts",
   "server/src/services/native-runtime/message-after-lost-files.fork.integration.test.ts",
+  "server/src/services/native-runtime/runner-folder-gone.fork.integration.test.ts",
   "server/src/services/native-runtime/chat-report-reopened.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-kept-by-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/native-blocked-task-card-wait.fork.integration.test.ts",
