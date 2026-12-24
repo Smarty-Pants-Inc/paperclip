@@ -62,7 +62,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -70,13 +70,21 @@ const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transc
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
-const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
-  "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+// The next provider process holds its turn open until it is interrupted: the file holds the fake's further options. It ends as Pi's does,
+// as completed with a short last reply. A turn that was cut off with its process is over: only the transcript lives on.
+const holdFile = shared + "/hold-turn-of-next-provider", holds = existsSync(holdFile) ? JSON.parse(readFileSync(holdFile, "utf8")) : null;
+if (holds) renameSync(holdFile, shared + "/holds-turn");
+const saved = existsSync(home + "/provider.json") ? JSON.parse(readFileSync(home + "/provider.json", "utf8")) : null;
+if (saved?.activeTurnId) writeFileSync(home + "/provider.json", JSON.stringify({ ...saved, activeTurnId: null }));
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json", "--durable-turn-ids",
+  ...(holds ? ["--hold-turn", ...holds] : ["--terminal-result-file", shared + "/result.json"])], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+  if (holds && frame.method === "item/completed" && frame.params.item.type === "agentMessage") frame.params.item.phase = "final_answer";
+  if (holds && frame.method === "turn/completed") frame.params.turn.status = "completed";
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
@@ -492,6 +500,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The next provider process holds its turn open until the turn is interrupted. */
+    holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
