@@ -16,7 +16,7 @@ import { firstPiCrashSession } from "../services/native-runtime/native-terminal-
 import { materializeNativeResumeRefusedContinuation } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { recoveryService } from "../services/recovery/service.js";
-import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
+import { continueHeldExecutions, ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -42,6 +42,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { NativePredecessorRetirementUnprovenError } from "../services/native-runtime/predecessor-retirement.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
@@ -53,14 +54,20 @@ type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
 describe("the Pi driver's per-run tool-call cap continues the task on the same session (fork)", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
-  const companyId = randomUUID(), agentId = randomUUID(), agentName = "Shipping worker";
+  const sharedCompany = { id: randomUUID(), issuePrefix: "TCC" };
+  const companyId = sharedCompany.id, agentId = randomUUID(), agentName = "Shipping worker";
   const userId = randomUUID(), reviewer = "Release reviewer", otherAgent = "Workspace maintainer";
+
+  async function seedCompany(company: typeof sharedCompany) {
+    await db.insert(companies).values({ ...company, name: "Tool-call cap", defaultDecisionOwnerUserId: userId });
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  }
+
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("native-tool-call-limit-");
     db = createDb(temporary.connectionString);
     await db.insert(authUsers).values({ id: userId, name: reviewer, email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companies).values({ id: companyId, name: "Tool-call cap", issuePrefix: "TCC", defaultDecisionOwnerUserId: userId });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await seedCompany(sharedCompany);
     await db.insert(agents).values({ id: randomUUID(), companyId, name: otherAgent, status: "active", adapterType: "process" });
     await db.insert(agents).values({ id: agentId, companyId, name: agentName, status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model: "test-model" } });
@@ -101,7 +108,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     /** The blocked report also asks a person for a review (an actionable attention request). */
     reviewRequest?: boolean;
     /** The run failed before reporting (a provider failure), with no cap notice of its own. */
-    failed?: boolean; }, workerId = agentId) {
+    failed?: boolean; }, workerId = agentId, companyId: string = sharedCompany.id) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
@@ -257,6 +264,53 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }
   }, 120_000);
 
+  it("starts no continuation after a person's Stop on a run that also reached the cap", async () => {
+    for (const report of [{ plainReply: true }, { blocker: capBlocker }]) {
+      const { decision, retries, issue } = await capRun({ ...report, beforeFinalize: async (_issueId, runId) => {
+        // The Stop route's mark on a live turn (heartbeat/run-control.ts).
+        await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      } });
+      expect.soft(retries).toEqual([]);
+      expect.soft(decision).toMatchObject({ reasonCode: "response_wake_waiting_for_input", toStatus: "in_progress" });
+      expect.soft(issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+    }
+  }, 120_000);
+
+  it("saves no Stop wait for a task that another run took before the commit", async () => {
+    const successor = randomUUID(), key = `stop_owner_${randomUUID().replaceAll("-", "")}`;
+    const { decision, issue, retries } = await capRun({ plainReply: true, claimPolicy: true, beforeFinalize: async (_task, runId) => {
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+        || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    }, aroundFinalize: async (task, commit) => {
+      // Hold the finalizer between its reading of the task and its commit. A successor claims the task there,
+      // which does not change the task's status version.
+      await db.execute(sql.raw(`create function ${key}() returns trigger language plpgsql as $$begin
+        perform pg_advisory_xact_lock(hashtextextended('${key}', 0)); return NEW; end $$`));
+      try {
+        await db.execute(sql.raw(`create trigger ${key} after update of phase on native_run_finalizations for each row
+          when (NEW.issue_id = '${task}' and NEW.phase = 'arbitrating') execute function ${key}()`));
+        let finishing: Promise<void> | undefined;
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+          finishing = commit();
+          await expect.poll(async () => (await tx.execute(sql`select pending.pid from pg_locks pending join pg_locks holder
+            using (locktype, database, classid, objid, objsubid) where holder.pid = pg_backend_pid() and holder.granted
+            and not pending.granted and pending.locktype = 'advisory'`)).length, { timeout: 10_000 }).toBe(1);
+          await tx.insert(heartbeatRuns).values({ id: successor, companyId, agentId, status: "running", contextSnapshot: { issueId: task } });
+          await tx.update(issues).set({ executionRunId: successor }).where(eq(issues.id, task));
+        });
+        await finishing;
+      } finally {
+        await db.execute(sql.raw(`drop trigger if exists ${key} on native_run_finalizations`));
+        await db.execute(sql.raw(`drop function if exists ${key}()`));
+      }
+    } });
+    expect(decision.reasonCode).toBe("completion_run_superseded");
+    expect(issue).toMatchObject({ status: "in_progress", executionRunId: successor });
+    expect(retries).toEqual([]);
+  }, 120_000);
+
   it("still binds a blocker that only a person can resolve, and lets a finished task finish", async () => {
     const person = await capRun({ blocker: personBlocker });
     expect(person.decision.reasonCode).not.toBe(CAP);
@@ -328,13 +382,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(context?.executionRetryAccounting).toMatchObject({ toolCallLimitContinuations: 2 });
   }, 120_000);
 
-  it.each(["chat", "late chat", "child", "late child"])("a capped plain reply yields to the queued %s", async kind => {
+  it.each(["chat", "late chat", "child", "late child", "late chat after a person's Stop", "late child after a person's Stop"])("a capped plain reply yields to the queued %s", async kind => {
     const id = randomUUID();
-    const chat = kind.endsWith("chat");
+    const chat = kind.includes("chat");
     const late = kind.startsWith("late");
     const trigger = `late_input_${id.replaceAll("-", "")}`;
     try {
       const { decision, retries, issue } = await capRun({ plainReply: true, claimPolicy: true, beforeFinalize: async (issueId, runId) => {
+        if (kind.endsWith("Stop")) await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
         const context = chat ? { chatConversationId: randomUUID(), wakeReason: "issue_commented" }
           : { nativeChildCompletionDecisionId: randomUUID(), completedChildIssueId: randomUUID(),
             childIssueSummaries: [{ summary: "The child has finished." }], wakeReason: "issue_children_completed" };
@@ -360,7 +416,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect.soft(retries).toEqual([]);
       expect(issue).toMatchObject({ status: "in_progress", executionRunId: null });
       expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0])
-        .toMatchObject({ status: kind === "late child" ? "queued" : "deferred_issue_execution", runId: null });
+        .toMatchObject({ status: late && !chat ? "queued" : "deferred_issue_execution", runId: null });
     } finally {
       if (late) {
         await db.execute(sql.raw(`drop trigger if exists ${trigger} on native_run_finalizations`));
@@ -390,7 +446,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   // Use the same release drain as heartbeat completion, not a hand-cleared execution lock.
-  async function release(runId: string, suppressImmediateRecovery = true) {
+  async function release(runId: string, { companyId = sharedCompany.id, suppressImmediateRecovery = true } = {}) {
     const prep = createHeartbeatRunPreparation(db);
     const state = createHeartbeatRunState(db);
     const unexpected = async (): Promise<never> => { throw new Error("Unexpected escalation on release"); };
@@ -453,7 +509,10 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ status: "coalesced", runId: retries[0]!.id }]);
   });
 
-  async function pendingCap(label: string, orphaned = false, projectLater = false, completedPrerequisite?: string) {
+  async function pendingCap(label: string, options: {
+    companyId?: string; orphaned?: boolean; projectLater?: boolean; completedPrerequisite?: string;
+  } = {}) {
+    const { companyId = sharedCompany.id, orphaned = false, projectLater = false, completedPrerequisite } = options;
     const worker = randomUUID();
     await db.insert(agents).values({ id: worker, companyId, name: `Worker ${label}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" },
@@ -466,7 +525,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             completedAt: new Date(Date.now() - 12_000_000) });
           await db.insert(issueRelations).values({ companyId, issueId: completedPrerequisite, relatedIssueId: task, type: "blocks" });
         }
-      } }, worker);
+      } }, worker, companyId);
     const cap = retries[0]!;
     const routes = capWakeRoutes(db, companyId, worker, userId);
     const adapter = createPostgresRunDispatchAdapter(db);
@@ -869,7 +928,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           .where(eq(heartbeatRuns.id, cap.id));
         await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, cap.id));
         const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-        if (sink === "release") await release(cap.id, false);
+        if (sink === "release") await release(cap.id, { suppressImmediateRecovery: false });
         if (sink === "quota monitor") {
           const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
           await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: issue!,
@@ -1032,7 +1091,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   it.each(["already done", "completed again"])("dependency backstop respects the original native self-block: %s", async order => {
     const prerequisite = randomUUID(), later = order === "completed again";
-    const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(order, false, later, prerequisite);
+    const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(order, { projectLater: later, completedPrerequisite: prerequisite });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     if (later) {
       // Reopened and completed after the decision, while its run was still settling.
@@ -1167,7 +1226,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   it("leaves the incoming peer wake with the running source before terminal projection", async () => {
-    const task = await pendingCap("projection", false, true);
+    const task = await pendingCap("projection", { projectLater: true });
     const { issueId, runId, cap, routes, runs, processWorker } = task;
     const id = await routes.agentComment(issueId, true);
     if (cap) expect.soft((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
@@ -1271,7 +1330,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   it.each(["live", "orphan", "orphan swept"])("restores the board action at once instead of waiting on %s cleanup", async order => {
-    const { issueId, runId, cap, due, routes, runs, processWorker } = await pendingCap(order, order !== "live", order === "live");
+    const { issueId, runId, cap, due, routes, runs, processWorker } = await pendingCap(order, { orphaned: order !== "live", projectLater: order === "live" });
     if (order === "orphan swept") await routes.heartbeat.sweepStaleIssueLocks({ companyId, issueId });
     expect.soft(await due()).toMatchObject({ outcome: "gate_suppressed" });
     expect.soft((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
@@ -1432,4 +1491,137 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(JSON.stringify(issue.unblockDescriptor)).toContain("The task needed more than 4 runs at the per-run tool-call limit.");
     expect(retries).toHaveLength(0);
   }, 120_000);
+
+  // The server's own start of a run, up to the hand-off to the Runner: there the previous run's Runner on the
+  // reused box cannot be retired. The next attempt of an ordinary run then takes a fresh box by itself.
+  it.each(["an ordinary retry", "quiet", "person Retry", "blocked while it waits", "blocked as its session opens",
+    "approval as its session opens", "blocked during the start", "second start fails too", "second start fails too, then blocked",
+    "second start fails too, then approval"])(
+    "gives a cap continuation that only its old box stopped the same second try: %s", async order => {
+      // The automatic run brake counts failed starts across all workers in a company.
+      const companyId = randomUUID();
+      await seedCompany({ id: companyId, issuePrefix: `BOX${companyId.replaceAll("-", "").toUpperCase()}` });
+      const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`, { companyId });
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
+      await release(runId, { companyId });
+      const box = { companyId, issueId, provider: "sandbox", leasePolicy: "reuse_by_environment", providerLeaseId: `box-${worker}` };
+      await db.insert(environmentLeases).values({ ...box, heartbeatRunId: runId, status: "retained", cleanupStatus: "success" });
+      if (order === "an ordinary retry") await db.update(heartbeatRuns).set({ scheduledRetryReason: "transient_failure",
+        contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "transient_failure_retry" } }).where(eq(heartbeatRuns.id, cap.id));
+      const block = () => issueService(db).updateForCompany(issueId, companyId,
+        { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+      const linkApproval = async () => {
+        const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+          requestedByAgentId: worker, payload: { title: "Proceed?" } }).returning();
+        await issueApprovalService(db).link(issueId, approval!.id, { userId });
+      };
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      let previous: string = runId;
+      const starting = heartbeatService(db, { beforeRunAttempt: async id => {
+        await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
+        if (order === "blocked during the start") await block();
+      }, nativeSessionBackendFactory: () => {
+        throw new NativePredecessorRetirementUnprovenError(previous, box.providerLeaseId, new Error("the transfer was refused"));
+      } });
+      await starting.resumeQueuedRunsForAgent(companyId, worker);
+      await starting.drainActiveRunExecutions();
+      const later = async () => (await runs()).filter(row => ![runId, cap.id].includes(row.id));
+      const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      const cards = async () => (await attentionService(db).list(companyId, { userId, view: "all" })).items
+        .filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issueId);
+      if (order === "blocked during the start") {
+        expect(await later()).toEqual([]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+        return;
+      }
+      expect((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "failed",
+        resultJson: { failureCause: "native_predecessor_retirement_unproven", predecessorRetirementFallback: { providerWorkStarted: false } } });
+      expect.soft(await cards()).toEqual([]);
+      expect.soft(await task()).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+      const [second] = await later();
+      expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation", retryOfRunId: cap.id });
+      if (order === "an ordinary retry") return;
+      // The second try spends no new continuation and forgets none.
+      expect(second!.contextSnapshot).toMatchObject({ livenessContinuationReason: CAP, executionRetryAccounting: { toolCallLimitContinuations: 1 } });
+      // The box's provider has settled the failed start's hold on it; this fixture has no provider.
+      await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
+        eq(environmentLeases.heartbeatRunId, cap.id), eq(environmentLeases.provider, "sandbox")));
+      if (order.startsWith("second start fails too")) {
+        previous = cap.id;
+        await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+        await starting.resumeQueuedRunsForAgent(companyId, worker);
+        await starting.drainActiveRunExecutions();
+        await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
+          eq(environmentLeases.heartbeatRunId, second!.id), eq(environmentLeases.provider, "sandbox")));
+        await processWorker();
+        // Recovery decides while the agent's only place is taken. The task changes before that place is free again.
+        const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, responsibleUserId: userId,
+          status: "running", startedAt: new Date(), contextSnapshot: {} }).returning();
+        const recover = async (now: Date) => {
+          await reconcileSafeNativeReplacements(db, now);
+          await settleUnrecoverableExecutions(db, now);
+          await continueHeldExecutions(db, now);
+          await deliverReconciledExecutions(db, routes.heartbeat.wakeup);
+        };
+        await recover(new Date());
+        if (order.endsWith("then blocked")) await block();
+        if (order.endsWith("then approval")) await linkApproval();
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, other!.id));
+        await recover(new Date(Date.now() + 600_000));
+        await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+        await routes.heartbeat.drainActiveRunExecutions();
+        expect.soft((await later()).map(row => [row.id, row.status])).toEqual([[second!.id, "failed"]]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+          action: order.endsWith("then blocked") ? "Wait for the release owner." : externalBlocker.unblockAction } });
+        return;
+      }
+      if (!order.endsWith("as its session opens")) await processWorker();
+      if (order === "blocked while it waits") await block();
+      const request = order === "person Retry" ? await routes.boardRetry(issueId, second!.id, randomUUID()) : null;
+      await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+      const ended = async () => (await later()).find(row => row.id === second!.id);
+      if (order.endsWith("as its session opens")) {
+        // The task changes while the box is ready and the session opens, before the turn is reserved.
+        const turns: string[] = [];
+        const opening = heartbeatService(db, { nativeSessionBackendFactory: ({ binding, session: { normalizedSessionId } }) => {
+          const identity = { ...binding, sessionId: normalizedSessionId! };
+          const capabilities = { steering: false, goals: false, threadLineage: false } as never;
+          return { descriptor: async () => ({ kind: "runner", name: "opening", version: "1", capabilities,
+              runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }) as never,
+            openSession: async () => {
+              if (order.startsWith("blocked")) await block();
+              else await linkApproval();
+              return { identity: () => identity, capabilities: async () => capabilities,
+                events: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+                startTurn: async () => { turns.push(binding.runId); return { turnId: "turn-1" }; }, steer: async () => {}, interrupt: async () => {},
+                snapshot: async () => ({ identity, sessionId: identity.sessionId, backendKind: "mock" }), result: async () => null,
+                cancel: () => ({ settled: Promise.resolve() }), close: async () => {} } as never;
+            } };
+        } });
+        await opening.resumeQueuedRunsForAgent(companyId, worker);
+        await opening.drainActiveRunExecutions();
+        expect(turns).toEqual([]);
+        expect(await ended()).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+          action: order.startsWith("blocked") ? "Wait for the release owner." : externalBlocker.unblockAction } });
+        return;
+      }
+      await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+      await routes.heartbeat.drainActiveRunExecutions();
+      if (order === "blocked while it waits") {
+        expect(await later()).toMatchObject([{ id: second!.id, status: "cancelled", startedAt: null }]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+        return;
+      }
+      // Exactly one run starts. A person's Retry gets its own run, and the waiting second try stands down for it.
+      if (request) {
+        expect(await ended()).toMatchObject({ status: "cancelled", startedAt: null });
+        expect((await wakes()).find(row => row.id === request)?.runId).not.toBe(second!.id);
+      }
+      const started = (await later()).filter(row => row.startedAt).sort((x, y) => x.startedAt!.getTime() - y.startedAt!.getTime());
+      expect(started[0]).toMatchObject({ status: "succeeded", ...(request ? {} : { id: second!.id }) });
+      if (request) expect(started[0]!.contextSnapshot).toMatchObject({ taskRetryRequestId: request });
+      // The bare process leaves the task open, so its ordinary follow-ups come only after that run has ended.
+      expect(started.slice(1).every(row => row.startedAt! >= started[0]!.finishedAt!)).toBe(true);
+    }, 120_000);
 });

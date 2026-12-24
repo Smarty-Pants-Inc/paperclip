@@ -15,16 +15,16 @@ function createSql() {
 
 /** One ended run of this chat, written as the server writes it, `secondsAgo` before now. */
 async function endedRun(sql: ReturnType<typeof createSql>, input: { companyId: string; agentId: string; issueId: string; secondsAgo: number;
-  status: "failed" | "cancelled"; errorCode: string; error: string; started: boolean }) {
+  status: "failed" | "cancelled"; errorCode: string; error: string; started: boolean; ranFor?: number; result?: Record<string, unknown> }) {
   const id = randomUUID();
   const ended = new Date(Date.now() - input.secondsAgo * 1_000);
-  const began = new Date(ended.getTime() - (input.started ? 280_000 : 100));
+  const began = new Date(ended.getTime() - (input.ranFor ?? (input.started ? 280_000 : 100)));
   await sql`
     insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, trigger_detail, status,
-      started_at, finished_at, error, error_code, runtime_mode, context_snapshot, created_at, updated_at)
+      started_at, finished_at, error, error_code, result_json, runtime_mode, context_snapshot, created_at, updated_at)
     values (${id}::uuid, ${input.companyId}::uuid, ${input.agentId}::uuid, 'issue', ${input.issueId}::uuid, 'automation', 'system',
       ${input.status}, ${input.started ? began.toISOString() : null}::timestamptz, ${ended.toISOString()}::timestamptz,
-      ${input.error}, ${input.errorCode}, 'legacy',
+      ${input.error}, ${input.errorCode}, ${input.result ? sql.json(input.result) : null}, 'legacy',
       ${sql.json({ issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented" })},
       ${began.toISOString()}::timestamptz, ${ended.toISOString()}::timestamptz)`;
   return id;
@@ -53,8 +53,9 @@ test("a stopped chat that nothing holds asks for a message, not for Retry, and a
   const sql = createSql();
   try {
     const run = { companyId: f.company.id, agentId: f.agent.id, issueId: chat.id };
-    await endedRun(sql, { ...run, secondsAgo: 2, status: "failed", errorCode: "adapter_failed", error: "Native session failed", started: true });
-    const named = await endedRun(sql, { ...run, secondsAgo: 1, status: "cancelled", errorCode: "issue_not_in_progress", started: false,
+    await endedRun(sql, { ...run, secondsAgo: 1, status: "failed", errorCode: "adapter_failed", error: "Native session failed", started: true });
+    // The newest run is the one the server names, also where the first reply took less than a second.
+    const named = await endedRun(sql, { ...run, secondsAgo: 0, status: "cancelled", errorCode: "issue_not_in_progress", started: false,
       error: "Cancelled because resolved-interaction continuation issue is no longer in_progress (current status: blocked) before the queued run could start" });
     await sql`update issues set status = 'blocked', updated_at = now() where id = ${chat.id}::uuid`;
 
@@ -89,6 +90,30 @@ test("a chat whose last reply failed still offers Retry", async ({ page, request
     }, { timeout: 60_000 }).toBe("failed");
     await expect(page.getByTestId("task-execution-retry").first()).toBeEnabled({ timeout: 30_000 });
   } finally {
+    await f.restore();
+  }
+});
+
+// The provider refused the reply for the moment. Another message would meet the same limit, so the line names the limit and Retry.
+test("a chat stopped by the provider's limit names the limit and does not ask for another message", async ({ page, request }) => {
+  const { f, chat } = await chatWithOneReply(page, request);
+  const sql = createSql();
+  try {
+    const message = "Too many requests at once. Wait a moment, then try again.";
+    await endedRun(sql, { companyId: f.company.id, agentId: f.agent.id, issueId: chat.id, secondsAgo: 0, status: "failed", errorCode: "adapter_failed",
+      error: message, started: true, ranFor: 100, result: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "openai", phase: "turn",
+        category: "rate_limit", message, httpStatus: 429, retryability: "transient" } } });
+    await sql`update issues set status = 'blocked', updated_at = now() where id = ${chat.id}::uuid`;
+    const detail = await json(await request.get(`/api/issues/${chat.id}`));
+    expect(detail.interruption, "the server names the provider's limit, and Retry is allowed").toMatchObject({ state: "failed", canRetry: true, providerFailure: { category: "rate_limit" } });
+    expect(detail.executionBlocker ?? null, "nothing holds the chat").toBeNull();
+
+    await page.reload();
+    await expect(page.getByText(message).first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("task-execution-retry").first()).toBeEnabled();
+    await expect(page.getByText(/send a message to continue/i)).toHaveCount(0);
+  } finally {
+    await sql.end();
     await f.restore();
   }
 });

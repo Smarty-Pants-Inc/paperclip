@@ -98,10 +98,16 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await expect(card(titles[2]!)).not.toHaveAttribute("data-attention-ended", "true");
   // It is the last live one: the line above the cards has nothing left to count, and still no card moves.
   await expect(page.locator("[data-needs-you-summary]")).toHaveText("1 problem");
-  // Its card has just come in: measure it once it stands still.
+  // Its card has just come in: measure it once it has slid to its place.
   const top = async () => Math.round((await card(titles[2]!).boundingBox())!.y);
-  let last = await top();
-  await expect.poll(async () => { const before = last; last = await top(); return last === before; }, { intervals: [300] }).toBe(true);
+  await expect.poll(() => card(titles[2]!).evaluate(node => {
+    for (let at: Element | null = node; at; at = at.parentElement) {
+      const { transform, opacity } = getComputedStyle(at);
+      if (opacity !== "1" || transform !== "none" && !new DOMMatrix(transform).isIdentity) return false;
+    }
+    return true;
+  }), "the card stands still").toBe(true);
+  const last = await top();
   await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "todo" } }));
   await expect(card(titles[2]!)).toHaveAttribute("data-attention-ended", "true", { timeout: 45_000 });
   await expect(page.locator("[data-needs-you-summary]")).toHaveCount(0);
