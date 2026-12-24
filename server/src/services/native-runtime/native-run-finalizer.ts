@@ -6,7 +6,7 @@ import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import { isWorkspaceGitObjectMissing, isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -369,6 +369,11 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
     return "Saving the workspace stopped because a Git operation is still in progress in the workspace. "
       + "The agent's result is kept; finish or abort the Git operation before saving the workspace. "
       + `Last cause: ${failureCause}`;
+  }
+  if (saveRestCause === "git_object_missing") {
+    return "Saving the workspace stopped because a Git object is missing from a repository in the workspace. "
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; restore the missing object "
+      + `from a trusted copy of the repository, then follow the run's recovery action. Refused: ${failureCause}`;
   }
   if (saveRestCause === "unsupported_git_setting") {
     return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
@@ -959,6 +964,8 @@ export async function recordNativeFinalizationFailure(input: {
             ? "Restore the exact sandbox containing the unexported workspace changes, or resolve the task manually from durable evidence."
             : isWorkspaceGitOperationInProgress(readWorkspaceFailureCause(input.failureCause))
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
+            : isWorkspaceGitObjectMissing(readWorkspaceFailureCause(input.failureCause))
+              ? "Restore the missing Git object from a trusted copy of the repository, then retry saving the workspace; do not submit another provider turn."
             : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
               ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
               // No page offers a separate export-retry control (paperclipai/paperclip#15824): name the task's own recovery path.
