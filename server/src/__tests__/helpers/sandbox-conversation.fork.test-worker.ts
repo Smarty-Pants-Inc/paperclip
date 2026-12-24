@@ -11,10 +11,16 @@ import type { PluginWorkerManager } from "../../services/plugin-worker-manager.j
 type Run = { id: string; status: string; errorCode: string | null };
 export type Controller = {
   wake(): Promise<Run>;
+  /** The task is done, and what the board's route then does with its sandboxes. */
+  finish(): Promise<void>;
   /** The task's owner says it, or this other person. */
   say(words: string, by?: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** From now on this server shares its work with others through the database. */
+  shareWork(): Promise<void>;
+  /** One round of what every server does again and again. */
+  round(): Promise<void>;
   /** The person's Stop of the run at work. */
   stop(): Promise<Run>;
   /** The idle close of the task's environment. */
@@ -76,6 +82,12 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
     return { id, status, errorCode };
   };
   return {
+    async finish() {
+      await db.update(issues).set({ status: "done", completedAt: new Date() }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      const { environmentRuntimeService } = await import("../../services/environment-runtime.js");
+      await environmentRuntimeService(db, { pluginWorkerManager }).destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_terminal_done" });
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    },
     async wake() {
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
         contextSnapshot: { issueId, taskId: issueId } });
@@ -104,6 +116,12 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const run = await heartbeat.cancelRun(id, "Cancelled by a user", { cancellationRequestId: randomUUID(), cancellationRequestedByUserId: owner,
         resultJson: { cancelledByActorType: "user", cancelledByUserId: owner } });
       return { id, status: run!.status, errorCode: run!.errorCode };
+    },
+    shareWork: async () => { await (await import("./cross-process-server.fork.js")).crossProcessServer(db, process.env.DATABASE_URL!, heartbeat); },
+    async round() {
+      await heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 });
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await heartbeat.resumeQueuedRuns();
     },
     reset: async () => { await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }); },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
