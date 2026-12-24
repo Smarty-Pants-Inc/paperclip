@@ -38,7 +38,8 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
+import { gitStateSaveRest, readStopProofRecovery, readSystemRecovery, STOP_PROOF_WAIT_CODE } from "./system-recovery-state.js";
+import { lastSaveNoticeOwed } from "./last-save-notice.fork.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -796,10 +797,12 @@ export const FAILED_WRITER_SAVE_PENDING = "failed_writer_save_pending" as const;
  * that before their save. It writes nothing itself: with no save recorded it tells the durable preservation work
  * and waits, and past this fallback's bound a save still not recorded goes to a person, with the files held. A
  * recorded save is waited for until its capture settles (complete, or exhausted by its own window), whatever this
- * fallback's bound. `null`: nothing of the run's files is pending here, or they are another owner's.
+ * fallback's bound. That is its first round: when the stop stayed unproven through it, the capture begins again at
+ * once (`rearmExhaustedStopProof`), and waiting for that too would outlast the hold's own bound. `null`: nothing of
+ * the run's files is pending here, or they are another owner's.
  */
 async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.$inferSelect; now: Date; recheck: Date; step: number; waitBounded: boolean;
-  progressAt: number; savedWorkSignature: string }): Promise<FreshContinuationResult | null> {
+  progressAt: number; savedWorkSignature: string; captureRepeats: boolean }): Promise<FreshContinuationResult | null> {
   const { run, now, recheck, progressAt, savedWorkSignature } = input;
   const waiting = (reason: string, retryAt: Date): FreshContinuationResult => ({ kind: "exact_recovery_pending", reason,
     progressAt, savedWorkSignature, retryAt: new Date(Math.max(now.getTime() + 1_000, Math.min(retryAt.getTime(), now.getTime() + input.step))) });
@@ -812,7 +815,8 @@ async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.
     return input.waitBounded ? { kind: "person_owned", reason: FAILED_WRITER_SAVE_PENDING } : waiting(FAILED_WRITER_SAVE_PENDING, recheck);
   }
   const capture = await pendingFailedWriterCapture(tx, run);
-  return capture ? waiting("saved_work_recovery_running", new Date(Math.max(recheck.getTime(), capture.nextAttemptAt ?? 0))) : null;
+  if (!capture || input.captureRepeats && input.waitBounded) return null;
+  return waiting("saved_work_recovery_running", new Date(Math.max(recheck.getTime(), capture.nextAttemptAt ?? 0)));
 }
 
 /**
@@ -1142,7 +1146,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Exact recovery that is still under way keeps its chance, for a bounded
   // number of checks; each owner below also bounds itself.
   const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
-  const filesWait = await failedWriterFilesWait(tx, { run, now, recheck, step, waitBounded, progressAt, savedWorkSignature });
+  const captureRepeats = holds.some(hold => readStopProofRecovery(hold.evidence) !== null);
+  const filesWait = await failedWriterFilesWait(tx, { run, now, recheck, step, waitBounded, progressAt, savedWorkSignature,
+    captureRepeats });
   if (filesWait) return filesWait;
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
@@ -1470,6 +1476,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
   }
+  // Fork: the stop of a run that had begun a turn stayed unproven, so nobody saved what it changed since the last save, and no later
+  // round will. The start that has the restored folder tells the person.
+  const filesLeft = fenced?.snapshotId && (captureRepeats || savedWork.some(recovery => recovery!.failure?.code === STOP_PROOF_WAIT_CODE))
+    && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) !== "provider_not_started"
+    ? lastSaveNoticeOwed({ sourceRunId: run.id, workspaceId: fenced.workspaceId, failure: savedWork.find(recovery => recovery!.failure)?.failure
+      ?? { code: STOP_PROOF_WAIT_CODE, retryClass: "recheck_evidence", evidenceFingerprint: "" } }) : {};
   const ownerHold = crash ?? owned.find(hold => issue.status === "blocked" && holdOwnsBlockedStatus(hold, issue, run)) ?? owned.at(-1);
 
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
@@ -1524,7 +1536,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
-          ...(primary ? { freshContinuation, continuationDelivery }
+          ...(primary ? { freshContinuation, continuationDelivery, ...filesLeft }
             : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
     }
