@@ -27,6 +27,14 @@ import type { RunProcessResult } from "./server-utils.js";
 
 const DEFAULT_BRIDGE_TOKEN_BYTES = 24;
 const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
+// Default cap for the idle poll backoff. Each idle poll is a provider API exec
+// (listJsonFiles), so polling every 100 ms forever burns the provider's
+// per-address request budget while a run is idle. With no expected request, an
+// idle worker doubles its wait from the poll interval up to this cap, which
+// keeps pickup latency bounded while making an idle bridge poll about 30 times
+// a minute instead of 600. PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS still overrides
+// this (clamped 25-5000 ms in execution-target.ts).
+const DEFAULT_BRIDGE_IDLE_MAX_MS = 2_000;
 // How long one `expectRequest()` hold keeps the short poll. Each poll is a
 // sandbox listing, so a caller whose check hangs must not keep the short poll
 // for its whole timeout.
@@ -968,8 +976,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
   client: SandboxCallbackBridgeQueueClient;
   queueDir: string;
   pollIntervalMs?: number | null;
-  // Opt-in idle backoff. Without a queue notification, a long idle sleep
-  // cannot retain the base-interval pickup bound, so the default stays off.
+  // Idle backoff cap. Defaults to DEFAULT_BRIDGE_IDLE_MAX_MS (2 s), so an idle
+  // worker backs off by default; a configured value still wins (clamped to
+  // pollIntervalMs..5000 ms).
   idleMaxMs?: number | null;
   // Per-iteration timeout for one poll-loop client call (the `listJsonFiles`
   // poll and one `processRequestFile`). On timeout the loop `catch` runs
@@ -1015,7 +1024,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
 }): Promise<SandboxCallbackBridgeWorkerHandle> {
   const pollIntervalMs = normalizeTimeoutMs(input.pollIntervalMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS);
   const idleMaxMs = Math.max(pollIntervalMs, Math.min(5000,
-    normalizeTimeoutMs(input.idleMaxMs, pollIntervalMs)));
+    normalizeTimeoutMs(input.idleMaxMs, DEFAULT_BRIDGE_IDLE_MAX_MS)));
   const iterationTimeoutMs = normalizeTimeoutMs(input.iterationTimeoutMs, DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS);
   const watchdogTimeoutMs = normalizeTimeoutMs(input.watchdogTimeoutMs, DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS);
   const abortedHandlerGraceMs = normalizeTimeoutMs(
