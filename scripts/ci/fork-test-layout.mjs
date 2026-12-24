@@ -4,8 +4,10 @@
 // with an integration or e2e test (real database, real git, the real route), not a new unit test.
 // Rule: prove a change end to end or black box; no new unit tests. It judges only files the pull
 // request ADDS; files already on the line, moves and edits are not judged.
+// Two more rules hold for an added integration test: it mocks none of our own modules, and if it needs the Runner's
+// program it stands on the list of the lane that builds it. Both only report until STRICT_FROM, and refuse from then on.
 //
-// node scripts/ci/fork-test-layout.mjs --base <sha> --head <sha> [--upstream-ref <ref>] [--report-only]
+// node scripts/ci/fork-test-layout.mjs --base <sha> --head <sha> [--upstream-ref <ref>] [--report-only] [--now <time>]
 // Prints one line per added test file. Exit 1 when a file is refused, unless --report-only.
 import { execFileSync } from "node:child_process";
 import { posix } from "node:path";
@@ -23,6 +25,8 @@ if (!base || !head) {
 }
 const upstreamRef = opt("--upstream-ref");
 const reportOnly = args.includes("--report-only");
+const STRICT_FROM = "2026-12-29T00:00:00Z";
+const strict = (opt("--now") ? Date.parse(opt("--now")) : Date.now()) >= Date.parse(STRICT_FROM);
 
 const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 const gitOk = (...a) => {
@@ -63,6 +67,28 @@ export function classify(path, ref = head) {
   return "unit-shaped";
 }
 
+const show = (path) => {
+  try {
+    return execFileSync("git", ["show", `${head}:${path}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return "";
+  }
+};
+// A relative path or one of our packages: vi.mock("../x.js"), vi.doMock(import("@paperclipai/db")).
+const MOCKS_OWN_MODULE = /\bvi\s*\.\s*(?:do)?[mM]ock\(\s*(?:import\(\s*)?["'`]((?:\.{1,2}\/|@paperclipai\/)[^"'`]+)/g;
+// These helpers skip a test, without a word, where the Runner's program isn't built.
+const SKIPS_WITHOUT_RUNNER = /\b(?:realProcessIt|boxSupported|binariesAvailable)\b/;
+const RUNNER_LISTS = ["scripts/run-vitest-stable-fork-native-suites.json", "scripts/run-vitest-stable.mjs"];
+/** What keeps an added integration test from proving what its name says; empty when nothing does. */
+function weakness(path) {
+  if (!JS_TEST_FILE.test(path)) return "";
+  const text = show(path);
+  const mocked = [...new Set([...text.matchAll(MOCKS_OWN_MODULE)].map((match) => match[1]))];
+  if (mocked.length) return `mocks-own-module ${mocked.join(" ")}`;
+  if (SKIPS_WITHOUT_RUNNER.test(text) && !RUNNER_LISTS.some((list) => show(list).includes(`"${path}"`))) return "needs-runner-but-unlisted";
+  return "";
+}
+
 const mergeBase = git("merge-base", base, head).trim();
 // -M: a moved test file is a rename, not a new file.
 const added = git("diff", "--diff-filter=A", "-M", "--name-only", "-z", mergeBase, head)
@@ -78,11 +104,17 @@ function addedFromUpstream(path) {
 }
 
 let refused = 0;
+let weak = 0;
 const lines = [];
 for (const path of added) {
   const kind = classify(path);
+  const why = kind === "integration" ? weakness(path) : "";
   let verdict;
-  if (kind !== "unit-shaped") verdict = `PASS ${kind}`;
+  if (why && !addedFromUpstream(path)) {
+    verdict = `${strict ? "REFUSE" : "REPORT"} ${why}`;
+    weak += 1;
+    if (strict) refused += 1;
+  } else if (kind !== "unit-shaped") verdict = `PASS ${kind}`;
   else if (addedFromUpstream(path)) verdict = "PASS upstream";
   else {
     verdict = "REFUSE unit-shaped";
@@ -131,11 +163,18 @@ for (const delta of perCommit.values()) newCases += Math.max(0, delta);
 for (const [path, count] of perFile) if (count !== 0) lines.push(`CASES ${count > 0 ? "+" : ""}${count}\t${path}`);
 
 for (const line of lines) console.log(line);
-console.log(`RESULT added_test_files=${added.length} refused=${refused} new_cases_in_existing_unit_files=${newCases}${reportOnly ? " (report-only)" : ""}`);
-if (refused > 0) {
+console.log(`RESULT added_test_files=${added.length} refused=${refused} weak_integration_tests=${weak} new_cases_in_existing_unit_files=${newCases}${reportOnly ? " (report-only)" : ""}`);
+if (refused > (strict ? weak : 0)) {
   console.log(
     "A refused file is a new unit-shaped test. Prove the change end to end (tests/e2e/) or with a black-box " +
       "*.integration.test.* file instead (real database, real git, the real route). A fix's RED is shown the same way.",
+  );
+}
+if (weak > 0) {
+  console.log(
+    `mocks-own-module: an integration test runs our real modules; put a stand-in only at an outside edge (HTTP, a process, a provider). ` +
+      `needs-runner-but-unlisted: without its line in ${RUNNER_LISTS[0]} this test is skipped in every run, and nobody sees it. ` +
+      `${strict ? "Both are refused." : `Only reported until ${STRICT_FROM}, refused from then on.`}`,
   );
 }
 process.exit(refused > 0 && !reportOnly ? 1 : 0);
