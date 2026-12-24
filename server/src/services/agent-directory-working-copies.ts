@@ -6,6 +6,7 @@ import { and, eq, exists, inArray, isNull, ne, sql, type SQL } from "drizzle-orm
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
+import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
 import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, type DirectoryMergeLockOperation } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorageWarning, inspectAgentDirectory } from "./agent-file-store.js";
@@ -610,6 +611,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!stopped && finalRefusal && failedChanged && refusedHash && row.receipt?.warm === true && row.location !== "local"
       && target?.kind === "remote" && target.transport === "sandbox") {
       const reverted = await revertRefused(row, target, rejection!, refusedHash).catch(error => {
+        throwIfRepositoryUnavailable(error);
         logger.warn({ err: error, runId: row.runId }, "Agent files could not be put back after a refused save; collecting after provider stop");
         return null;
       });
