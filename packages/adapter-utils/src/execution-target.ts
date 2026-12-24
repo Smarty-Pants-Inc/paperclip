@@ -382,6 +382,11 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
    */
   pause?(): void;
   resume?(options?: { refuseQueued?: boolean }): Promise<void>;
+  /**
+   * Fork: takes back every answer that the server in the sandbox may still give again (`x-paperclip-bridge-reuse-ms`),
+   * by one command. Rejects when that could not be done. Absent where no answer is kept.
+   */
+  forgetHeldAnswers?(): Promise<void>;
   /** Fork: the sandbox is another controller's now. Ends the bridge on this side only, without a command in the sandbox. */
   abandon?(): Promise<void>;
   /**
@@ -2426,7 +2431,7 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
   // server reads that header to map the 504 to a terminal 409. If the forward
   // drops the header, the server keeps the retryable 504 and a caller that
   // retries 5xx can repeat a mutation that already committed.
-  for (const key of ["content-type", "etag", "last-modified", "x-paperclip-bridge-outcome"]) {
+  for (const key of ["content-type", "etag", "last-modified", "x-paperclip-bridge-outcome", "x-paperclip-bridge-reuse-ms"]) {
     const value = response.headers.get(key);
     if (value && value.trim().length > 0) out[key] = value.trim();
   }
@@ -5514,8 +5519,9 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   let abandoned = false, paused = false;
   let server: Awaited<ReturnType<typeof startSandboxCallbackBridgeServer>> | null = null;
   let worker: Awaited<ReturnType<typeof startSandboxCallbackBridgeWorker>> | null = null;
+  let client: ReturnType<typeof createCommandManagedSandboxCallbackBridgeQueueClient>;
   try {
-    const client = createCommandManagedSandboxCallbackBridgeQueueClient({
+    client = createCommandManagedSandboxCallbackBridgeQueueClient({
       runner: {
         ...runner,
         execute: (command) => abandoned
@@ -5591,6 +5597,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     expectRequest: () => worker?.expectRequest?.() ?? (() => undefined),
     pause: () => { paused = true; worker?.pause?.(); },
     resume: async (options) => { paused = false; await worker?.resume?.(options); },
+    forgetHeldAnswers: () => client.writeWord!(path.posix.join(queueDir, "held-epoch"), randomUUID()),
     abandon: async () => {
       abandoned = true;
       await Promise.allSettled([worker?.stop({ drain: false }), bridgeAsset.cleanup()]);
