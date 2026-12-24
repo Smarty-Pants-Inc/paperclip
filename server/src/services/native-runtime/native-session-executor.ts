@@ -138,6 +138,7 @@ import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFT
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
+import { keepOwnerOfRefusedSave } from "./refused-save-box.fork.js";
 import {
   inspectSandboxSessionRunner, reapIdlePredecessor, retireSandboxRunnerPortHolders, sandboxSessionRunnerExited, type SandboxSessionRunnerInspection,
   sandboxRunnersEndedByNewBoot, type CheckedIdleRunner,
@@ -2792,7 +2793,8 @@ async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: 
   }
   if ((runnerIdMissing || closeStaysFailed) && suspendedRunnerHasExited(entry, inspection)) return true;
   try {
-    if (db && (await warmSandboxTerminated(db, entry) || await warmRunnerPortTakenBySuccessor(db, entry))) return true;
+    if (db && await warmSandboxTerminated(db, entry)) return !await keepOwnerOfRefusedSave(db, entry);
+    if (db && await warmRunnerPortTakenBySuccessor(db, entry)) return true;
   } catch (proofError) {
     logger.warn({ err: proofError, runId: entry.runId }, "could not read the warm session's sandbox lease");
     return false;
