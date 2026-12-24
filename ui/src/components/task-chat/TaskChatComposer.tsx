@@ -92,6 +92,7 @@ import type { RunnerGoalCapability } from "@paperclipai/shared";
 import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { useRetryDrawn } from "@/hooks/useVerifiedTaskRetry";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
+import { useMessageBoxSettings } from "@/hooks/useMessageBoxSettings";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
@@ -469,7 +470,10 @@ export function TaskChatComposer({
   const [pendingModeOverride, setPendingMode] = useState<IssueWorkMode | null>(null);
   const modeChoiceGeneration = useRef(0);
   const sentModeChoice = useRef<{ attemptId: string; generation: number } | null>(null);
-  const pendingMode = creation ? workMode : pendingModeOverride ?? workMode;
+  const { planModeHidden } = useMessageBoxSettings();
+  const chosenMode = creation ? workMode : pendingModeOverride ?? workMode;
+  // Fork: where the server hides Plan mode, an old draft or task that still has it sends in Auto mode.
+  const pendingMode = planModeHidden && chosenMode === "planning" ? "standard" : chosenMode;
   const [pendingAssignee, setPendingAssignee] = useState<string | null>(null);
   const coordinator = useCoordinatorPresentation();
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
@@ -822,7 +826,7 @@ export function TaskChatComposer({
   const runnerGoalVerified = runnerGoalCapability?.verified;
   const runnerGoalReason = runnerGoalCapability?.reason;
   const hasCreation = Boolean(creation);
-  const hasWorkModeChange = Boolean(onWorkModeChange);
+  const offersPlanMode = Boolean(onWorkModeChange) && !planModeHidden;
   const hasQueuedEdit = Boolean(queuedEdit);
   const editorActionCommands = useMemo<ActionCommandOption[]>(() => {
     if (conversationMode) {
@@ -845,7 +849,7 @@ export function TaskChatComposer({
       aliases: ["plan", "planning"],
     };
     if (hasCreation) {
-      return hasWorkModeChange ? [planCommandOption] : [];
+      return offersPlanMode ? [planCommandOption] : [];
     }
     const goalCommandOption: ActionCommandOption = {
       id: "action:goal",
@@ -863,7 +867,7 @@ export function TaskChatComposer({
         "Session goals are unsupported by this agent.",
     };
     // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-    return hasWorkModeChange && !hasQueuedEdit
+    return offersPlanMode && !hasQueuedEdit
       ? [planCommandOption, goalCommandOption]
       : [goalCommandOption];
   }, [
@@ -873,7 +877,7 @@ export function TaskChatComposer({
     hasCreation,
     hasQueuedEdit,
     hasRunnerGoalCapability,
-    hasWorkModeChange,
+    offersPlanMode,
     runnerGoalReason,
     runnerGoalVerified,
   ]);
@@ -1177,7 +1181,7 @@ export function TaskChatComposer({
         return;
       }
       // Only a composer that offers Plan mode reads /plan; elsewhere it stays text.
-      const plan = onWorkModeChange
+      const plan = offersPlanMode
         ? planSubmission(bodyRef.current, Boolean(creation.canSubmitWithoutBody && creation.images?.length))
         : ({ kind: "none" } as const);
       if (plan.kind === "switch_mode" && !submittingRef.current) {
@@ -1213,7 +1217,7 @@ export function TaskChatComposer({
     const submittedRunSettings = localRunSettingsRef.current;
     const submittedModeGeneration = modeChoiceGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
-    const planCommand = queuedEdit || conversationMode || !onWorkModeChange
+    const planCommand = queuedEdit || conversationMode || !offersPlanMode
       ? ({ kind: "none" } as const)
       : planSubmission(submittedBody, attachedRefs.length > 0);
     if (planCommand.kind === "switch_mode") {
@@ -1928,7 +1932,7 @@ export function TaskChatComposer({
         if (isModeShortcut) {
           e.preventDefault();
           e.stopPropagation();
-          changeMode(nextWorkMode(pendingMode));
+          changeMode(nextWorkMode(pendingMode, planModeHidden));
         }
       }}
         onPasteCapture={handlePasteCapture}

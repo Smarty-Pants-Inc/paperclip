@@ -243,6 +243,9 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
+      // Fork: absent => offered. An explicit false stays: it wins over the operator's default.
+      ...(parsed.data.planModeHidden === undefined ? {} : { planModeHidden: parsed.data.planModeHidden }),
+      ...(parsed.data.skillCommandsHidden === undefined ? {} : { skillCommandsHidden: parsed.data.skillCommandsHidden }),
     };
   }
   return {
