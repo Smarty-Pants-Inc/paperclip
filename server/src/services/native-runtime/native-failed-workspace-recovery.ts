@@ -233,9 +233,13 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (retainFiles && !alreadyRetained) await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source,
       // An exhausted copy-back really did not put the files back. Any other stopped run only has them retained.
-      // A failed run's files are saved by the system, so its hold is the system's from the start. A Stop's hold
-      // stays the board's: the board's repair proof (native-reconstruction-intervening-executions.ts) needs it.
-      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved, ownedBySystem: !exhaustedAcceptedCopyback && run.status === "failed" });
+      // A failed run's files are saved by the system, so its hold is the system's from the start. The heartbeat's
+      // failure path records that save before it writes the failed status, so a preterminal save of a still-running
+      // non-cancelled run is the same failed run's save. A Stop's hold stays the board's: the board's repair proof
+      // (native-reconstruction-intervening-executions.ts) needs it.
+      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved,
+        ownedBySystem: !exhaustedAcceptedCopyback && !options.requireCancelledStop
+          && (run.status === "failed" || (options.allowPreterminal && run.status === "running")) });
     if (!retained || retainFiles && !hasRequiredWorkspaceRecovery(retained.resultJson)) return;
     if (options.allowPreterminal && coordinator.phase === "observed") {
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
