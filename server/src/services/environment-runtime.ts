@@ -16,6 +16,7 @@ import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { crashedOpeningOnAnotherServer } from "./native-runtime/fallen-opening-writer.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import {
   REUSABLE_SANDBOX_IDLE_RESUME_BUDGET_MS,
@@ -2493,11 +2494,16 @@ function createSandboxEnvironmentDriver(
           }) : null;
           const unretiredOwnerPlan = await planForOwner();
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
+          // Fork: the run before crashed on another server while it opened the conversation. Its Runner's state is in this sandbox and
+          // its files are on that server only. This start takes a new sandbox, under the same rule; without one it resumes as before.
+          const openedElsewherePlan = !replacingUnretiredOwner && await crashedOpeningOnAnotherServer(db, input, reusableLease.heartbeatRunId)
+            ? await reusableSandboxReplacementPlan({ db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
+              executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause: null }) : null;
           let idleStartWaitSpent = false;
           let confirmedAbsent = false;
-          if (replacingUnretiredOwner) {
+          if (replacingUnretiredOwner || openedElsewherePlan) {
             replacementReason = "resume_failed";
-            replacementPlan = unretiredOwnerPlan;
+            replacementPlan = unretiredOwnerPlan ?? openedElsewherePlan;
           } else try {
             // One run spends a bounded budget resuming, retries included; the
             // provider's own start deadline (five minutes on Daytona) is not it.
