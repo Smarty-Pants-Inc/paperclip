@@ -36,6 +36,7 @@ import {
   anySave,
   lastTurnsOpen,
   waitForOnlyCopy,
+  answerNeverGivenOut,
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
@@ -2572,7 +2573,7 @@ function createSandboxEnvironmentDriver(
         const replacedLease = reusableLease ?? awaitingLease ?? outgrownLease;
 
         let providerLease: PluginEnvironmentLease | null = null;
-        let replacingUnretiredOwner = false;
+        let replacingUnretiredOwner = false, leavesUnsavedAnswer = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
@@ -2611,7 +2612,11 @@ function createSandboxEnvironmentDriver(
           // A run that could not retire its predecessor's Runner on this
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
-          const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          let unretiredOwner: { predecessorRunId: string | null } | null = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          // Fork: the same without a word from its Runner: that session can be long gone when the next message comes.
+          const unsavedRunId = input.adapterType === "paperclip_runner" ? await answerNeverGivenOut(db, reusableLease) : null;
+          const stuckRunId = unretiredOwner ? null : unsavedRunId;
+          if (stuckRunId) unretiredOwner = { predecessorRunId: stuckRunId };
           const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
             providerConfirmedAbsent,
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
@@ -2620,7 +2625,9 @@ function createSandboxEnvironmentDriver(
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
           }) : null;
           const unretiredOwnerPlan = await planForOwner();
+          if (stuckRunId && !unretiredOwnerPlan) unretiredOwner = null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
+          leavesUnsavedAnswer = replacingUnretiredOwner && unsavedRunId !== null;
           const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
           let confirmedAbsent = false;
@@ -2738,9 +2745,10 @@ function createSandboxEnvironmentDriver(
               // Fork: a failed resume cannot waive the outstanding writer's save.
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
-            replacementPlan = await planFor(idleStartWaitSpent);
+            replacementPlan = await planFor(false);
             // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then given up with its disk.
-            if (!replacementPlan && canWait()) {
+            // A wake that timed out can have started it all the same, so it owes a stop like any other that is given up.
+            if (!replacementPlan && (idleStartWaitSpent || canWait())) {
               replacementPlan = await planFor(true);
               noSaveForReplacement = replacementPlan !== null;
               if (noSaveForReplacement) replacementPlan = "retire";
@@ -2797,6 +2805,10 @@ function createSandboxEnvironmentDriver(
               heartbeatRunId: input.heartbeatRunId!, onlyCopy: mayHoldOnlyCopy, destroyUnconfirmed })) throw conflict("Reusable sandbox lease ownership changed during replacement.");
             retiredFirst = true;
           };
+          if (stuckRunId && replacingUnretiredOwner) {
+            mayHoldOnlyCopy = true;
+            await giveUp();
+          }
           if (noSaveForReplacement && !providerLease) {
             savedConversationLost = await noSaveOpens();
             mayHoldOnlyCopy = !await seenDestroyed();
@@ -2976,6 +2988,8 @@ function createSandboxEnvironmentDriver(
                   outcome: "replacement",
                   reason: replacementReason ?? "resume_failed",
                   ...(replacingUnretiredOwner ? { cause: NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } : {}),
+                  // Fork: the task says so (heartbeat.ts).
+                  ...(leavesUnsavedAnswer ? { lastAnswerUnsaved: true } : {}),
                 }
               : {
                   outcome: "created",
@@ -6280,6 +6294,20 @@ export function environmentRuntimeService(
       // Ordinary resume and destructive cleanup keep their existing fences.
       return await driver.resumeRunLease({ environment: environment as Environment, lease: lease as EnvironmentLease,
         requestedCwd: remoteCwd });
+    },
+
+    /**
+     * Fork: opens a stopped sandbox only to read the conversation of a turn that broke off (broken-off-turn-work.fork.ts). Like the
+     * rescue of files it may open one that is held for its files, and only under the claim it has on this very lease.
+     */
+    async resumeBrokenOffTurnLease(input: { lease: EnvironmentLease; environment: Environment; attemptId: string; remoteCwd: string }):
+      Promise<PluginEnvironmentLease | EnvironmentLease | null> {
+      const [held] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.lease.companyId)));
+      if (!held || held.status !== "pending_cleanup" || held.metadata?.pendingCleanupInFlight !== true || held.metadata?.pendingCleanupAttemptId !== input.attemptId
+        || held.providerLeaseId !== input.lease.providerLeaseId || held.environmentId !== input.environment.id || !readStopOnlyCleanup(held)) throw new Error("broken_off_turn_claim_lost");
+      const driver = requireDriverKey(getLeaseDriverKey(held as EnvironmentLease, input.environment));
+      if (!driver.resumeRunLease) throw new Error("broken_off_turn_sandbox_not_openable");
+      return await driver.resumeRunLease({ environment: input.environment, lease: held as EnvironmentLease, requestedCwd: input.remoteCwd });
     },
 
     async destroyRunLease(input: EnvironmentDriverLeaseInput): Promise<EnvironmentLease | null> {

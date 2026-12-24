@@ -49,6 +49,7 @@ import { registerNativePendingEffectWork } from "./native-runtime/native-pending
 import { registerUnsafeWorkspaceExportWork } from "./native-runtime/native-workspace-export-recovery.js";
 import { registerAutomaticCompletionReviewWork } from "./native-runtime/automatic-completion-reviews.js";
 import { registerObsoletePolicyReviewWork } from "./native-runtime/obsolete-policy-reviews.js";
+import { registerBrokenOffTurnWork } from "./native-runtime/broken-off-turn-work.fork.js";
 import { registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
@@ -3906,6 +3907,8 @@ export function heartbeatService(
           preparedSession = await prepareSession();
         }
       }
+      // Fork: this start left a sandbox that never gave out its last answered turn. When the conversation begins anew, the task says why.
+      if (parseObject(acquired?.metadata?.sandboxLeaseAcquisition).lastAnswerUnsaved === true && !run.nativeSessionId) context.unsavedOwnerHandoffRunId = run.id;
       // Fork: the sandbox is destroyed and no save of its conversation opens (environment-runtime.ts). The task says so.
       if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && !context.requireSameSession) {
         delete context.preTurnRetrySession;
@@ -6037,12 +6040,16 @@ export function heartbeatService(
       registerObsoletePolicyReviewWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
     registerCancelledWorkspacePreservationWork: (
       coordinator: Parameters<typeof registerCancelledWorkspacePreservationWork>[1], canRun: () => boolean,
-    ) => registerCancelledWorkspacePreservationWork(db, coordinator,
-      () => canRun() && readTaskDrain(new Date()) === null,
-      async () => {
+    ) => {
+      const may = () => canRun() && readTaskDrain(new Date()) === null, canRecover = async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
-      }),
+      };
+      const files = registerCancelledWorkspacePreservationWork(db, coordinator, may, canRecover);
+      // Fork: and the conversation of a turn that broke off, out of its stopped sandbox.
+      const turns = registerBrokenOffTurnWork(db, coordinator, environmentRuntime, may, canRecover);
+      return { ...files, ready: Promise.all([files.ready, turns.ready]).then(() => undefined) };
+    },
     registerStoppedInstructionCollectionWork: (
       coordinator: Parameters<typeof instructionCopies.registerStoppedCollectionWork>[0], canRun: () => boolean,
     ) => instructionCopies.registerStoppedCollectionWork(coordinator,

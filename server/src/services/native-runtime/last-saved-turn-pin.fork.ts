@@ -38,8 +38,12 @@ export function mergeFreshSession(merged: Record<string, unknown>, ...wakes: Rec
 export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string): Promise<string | null> {
   const pin = await readLastSavedTurnPin(db, runId);
   if (!pin) return null;
-  if (pin.sandbox === "restarted") return "Your last turn was cut off when the sandbox stopped, and you don't remember it. What was said in it is in the messages of this turn; "
-    + "its files are in your folder and may be half done. Look at them before you go on.";
+  if (pin.sandbox === "restarted") {
+    const before = !pin.answers ? "" : pin.answers === 1 ? " You don't remember the answer before it either."
+      : ` You don't remember the ${pin.answers} answers before it either.`;
+    return `Your last turn was cut off when the sandbox stopped, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
+      + "The files of the turn that was cut off are in your folder and may be half done, and it may already have acted elsewhere: comments, pull requests, messages. Check both before you do any of it again.";
+  }
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
     : `${one ? "it was" : "they were"} not saved, and the sandbox with ${one ? "it" : "them"} can't be reached right now`;
@@ -53,7 +57,8 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, runId: string)
  * answer, it is named by its time. The page shows that in the reader's own zone (ui: notice-time.fork.ts).
  */
 export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
-  if (sandbox === "restarted") return "The computer stopped in the middle of this answer. It goes on from your last saved turn.";
+  if (sandbox === "restarted") return "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there"
+    + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. The files are still in place, but some may be half done.`;
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
 }

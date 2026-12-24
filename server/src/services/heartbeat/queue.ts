@@ -354,6 +354,12 @@ const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredSc
   parkedAgentTasksQuery(db, holdScopeParameters(shape)).prepare(`heartbeat_parked_agent_tasks_${shape}`),
 );
 
+/** Fork: what a message's wait says once it was refused while the run before it was ending: its files, its sandbox or its session. */
+const WAITS_FOR_ITS_END = ["workspace_repair_required", "controller_settling", "execution_settling", "remote_cleanup", "local_cleanup",
+  "cleanup_pending", "process_running"];
+/** Fork: so long after the last sign of the saving, a stopped run's sandbox and session may still be put away. It takes seconds. */
+const PUT_AWAY_MS = 5 * 60_000;
+
 /** Fork: a person's message that waited behind a run that fell, and whose wait names no hold: it was saved while that run worked.
  * The end of that run's hold releases it like one that names the hold, as long as the task has had no newer run. Not after a
  * Stop, and not after a fresh continuation, which releases what waits itself. A run's context can be many megabytes: newer runs are looked
@@ -398,7 +404,9 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       // Fork: a hold that turned out to hold nothing also releases a message that waited for the stopped run's proof or its box.
       // No other pass would: those look at messages behind a hold that still stands.
       sql`(coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') = 'execution_recovery' or (${issueRecoveryActions.outcome} = 'false_positive'
-        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup')))`,
+        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup'))
+        or (${agentWakeupRequests.payload}->'executionWait'->>'reason' in (${sql.join(WAITS_FOR_ITS_END.map(reason => sql`${reason}`), sql`, `)})
+          and ${issueRecoveryActions.evidence}->>'savedPersonWakeNoticeCommentId' is null))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(...wakeDispatchOrder).limit(50);
@@ -1106,6 +1114,13 @@ function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string
   if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
   if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
   return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
+}
+
+/** Fork: whether the end of a stopped run may still free its task by itself. While its files are being saved, and then until its
+ * sandbox and its session are put away: another server may be doing that, and here only a refusal is seen. */
+function stoppedRunStillEnds(hold: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
+  const activeAt = hold.evidence.systemRecoveryActiveAt;
+  return holdRecoveryInFlight(hold, now) || now < Math.max(hold.createdAt.getTime(), typeof activeAt === "number" ? activeAt : 0) + PUT_AWAY_MS;
 }
 
 /** A saved receipt a recovery hold refused keeps its Pause marks (deferred-execution-wait.ts).
@@ -3677,15 +3692,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueId = action.sourceIssueId;
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
+      // Fork: a message that was written after a Stop and refused once waits in silence while the stopped run is ending. When nothing
+      // of that goes on any more, it is tried once again here, and its person is told. Any other message with such a wait is left alone.
+      const waitReason = readNonEmptyString(parseObject(hinted.payload?.executionWait).reason) ?? "execution_recovery";
+      const inSilence = WAITS_FOR_ITS_END.includes(waitReason) && !(action.outcome === "false_positive"
+        && ["execution_settling", "remote_cleanup"].includes(waitReason));
+      if (inSilence && (stoppedRunStillEnds(action) || Date.now() < hinted.requestedAt.getTime() + PUT_AWAY_MS)) continue;
       // Fork: the result behind the hold can have closed the task meanwhile. Ordinary admission starts nothing on a finished
       // task; the stranded-queue drain below knows when a person's message reopens it.
       const [task] = await db.select({ status: issues.status }).from(issues)
         .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
       if (task?.status === "done") continue;
-      resolvedPersonQueues.add(key);
       const pick = await resolvedHoldPersonPick(hinted, action);
+      if (inSilence && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
+      resolvedPersonQueues.add(key);
       if (!pick) continue;
-      const { wake, predatesStop } = pick;
+      const { wake, predatesStop, followsStop } = pick;
       try {
         if (!predatesStop) await enqueueWakeup(wake.agentId, {
           source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
@@ -3709,11 +3731,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
           // A message a Pause saved is sent once its hold clears. While this hold's saved-work
           // recovery may still clear it, the person is not told to press Retry until it settles.
-          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
-          const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          // Fork: the files can have been saved since the message was refused above. It has not been tried on them yet: the next pass does that.
+          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && (holdRecoveryInFlight(current) || holdRecoveryInFlight(action))) return;
+          // Fork: nor is one who wrote after a Stop, while the stopped run may still be ending.
+          if (followsStop && (stoppedRunStillEnds(current) || holdRecoveryInFlight(action))) return;
+          const [pending] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
-          if (!pending) return;
+          // Fork: refused for something else by now, such as a question that is open, it has other words of its own.
+          if (!pending || inSilence && !WAITS_FOR_ITS_END.includes(String(parseObject(pending.payload?.executionWait).reason))) return;
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
@@ -3966,11 +3992,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const stop = source && recordedUserStop(source), own = source ? personStopPressedAt(source, wake.requestedByActorId) : null;
     const stoppedAt = stop && (own !== null && Number.isFinite(own) ? new Date(own)
       : stop.initiator.id && stop.initiator.id !== wake.requestedByActorId ? null : userStopBoundaryAt(source));
-    if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false };
+    if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false, followsStop: Boolean(stop) };
     // A Retry can be newer than the source Stop. This is only a hint;
     // admission verifies the same evidence again under the task lock.
     const retry = await returnedPersonRetry(db, issueId, wake);
-    return { wake, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt };
+    return { wake, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt, followsStop: false };
   }
 
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,

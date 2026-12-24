@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
@@ -7,6 +7,8 @@ import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { hasDurableNativeHarnessStorage } from "./native-runtime/native-harness-backup-storage.js";
+import { brokenOffWithoutRecordSql } from "./native-runtime/broken-off-turn.fork.js";
 import { replacedSandboxUnsaved } from "./replaced-sandbox-cleanup.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -138,6 +140,18 @@ function localAlwaysHeldSql() {
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
 
+/** Fork: the sandbox still has the only copy of a turn that broke off. It stays until that is recorded, or can't be any more.
+ * Every run that worked in it is asked, not only the last one: another conversation can have gone on there since.
+ * Without an object store there is no record, so nothing waits for one. */
+function brokenOffTurnInSandboxSql() {
+  // Asked for each query: some of these conditions are built once, when their file is loaded, and the settings may not be read by then.
+  const inSandbox: SQLWrapper = { getSQL: () => hasDurableNativeHarnessStorage()
+    ? sql`exists (select 1 from environment_leases had join heartbeat_runs broken on broken.id = had.heartbeat_run_id and broken.company_id = had.company_id
+      where had.company_id = ${environmentLeases.companyId} and had.provider = ${environmentLeases.provider} and had.provider_lease_id = ${environmentLeases.providerLeaseId}
+      and ${brokenOffWithoutRecordSql("broken")})` : sql`false` };
+  return sql`${inSandbox}`;
+}
+
 function alwaysHeldSql() {
   return sql`(${localAlwaysHeldSql()}
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
@@ -175,6 +189,7 @@ function alwaysHeldSql() {
           -- A start that a person's Stop ended left no turn: the runs before it are asked when the sandbox is destroyed.
           and coalesce(run.result_json->>'providerStartEndedByStop', '') <> 'true'
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
+    or ${brokenOffTurnInSandboxSql()}
     or exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup')))`;
@@ -308,6 +323,8 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
+  const [broken] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), brokenOffTurnInSandboxSql()));
+  if (broken) return "broken_off_turn_not_recorded";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
   if (shutdown?.state === "pending") return "legacy_shutdown_fence";
   const [other] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(

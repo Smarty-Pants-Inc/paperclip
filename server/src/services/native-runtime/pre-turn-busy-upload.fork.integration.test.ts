@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
@@ -28,11 +28,11 @@ import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { ensureFreshContinuation, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
+import { ensureFreshContinuation, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
-/** Each case its own words: a late run of the case before can write into this case's list. */
-let WORDS = "Check April too.";
+/** What the person writes. Each case has words of its own: a late run of an earlier case must not count as this one's. */
+let WORDS = "";
 /** How long the provider's edge holds a transfer before it answers that the provider's own server cannot be reached. */
 const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -53,7 +53,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   objectStorage(fixture);
   // In three parts: the files with ".part-2" and ".part-3" in their names play the other two thirds of these cases.
   const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
-  beforeEach(async () => { WORDS = `Check April too, ${randomUUID()}.`; if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    WORDS = `Check April too, ledger ${t.issueId.slice(0, 8)}.`;
+    // The cases share a company, a server process and its model. Work that an earlier case left waiting must not start in this one:
+    // it would run on this case's sandboxes and write its turns into this case's list. Its tasks are closed too (a chat can't be): the
+    // server takes up only so many held tasks a minute, and theirs would use this case's places.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    await t.db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(and(eq(issues.companyId, t.companyId), ne(issues.id, t.issueId), isNull(issues.conversationAgentId)));
+    resetBacklogContinuationPacingForTests(t.db);
+  });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
@@ -565,6 +575,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         return call.call(manager, plugin, method, ...args);
       };
     }
+    // The run that answers after the failed one. A later run can follow it, so it isn't always the last.
+    const answering = async () => { const runs = await t.runs(); return runs.slice(runs.findIndex(run => run.id === failed.id) + 1).find(run => run.status === "succeeded"); };
     // Let the file worker run on each side of the interruption's hand-off.
     for (const minute of readFailed ? [60, 65, 70, 75, 80, 85, 90] : [2, 5, 12, 18, 32]) {
       // A rescued folder may return on the same computer. Reads work again after the second start.
@@ -590,10 +602,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       await t.heartbeat.reconcileStrandedAssignedIssues();
       await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
       await t.heartbeat.promoteDueScheduledRetries(now);
-      const runs = await t.drain();
-      if (runs.at(-1)?.status === "succeeded") break;
+      await t.drain();
+      if (await answering()) break;
     }
-    const completed = (await t.runs()).at(-1)!;
+    const completed = await answering() ?? (await t.runs()).at(-1)!;
     if (copied) expect(await t.db.select({ phase: workspaceOperations.phase, status: workspaceOperations.status }).from(workspaceOperations)
       .where(eq(workspaceOperations.heartbeatRunId, failed.id))).toContainEqual({ phase: "workspace_recovery_quarantine", status: "succeeded" });
     if (file) {
@@ -772,6 +784,15 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await t.say(WORDS, { refreshTools: true });
     const refused = (await t.drain())[2]!;
     expect(refused).toMatchObject({ status: "failed", resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    if (failure === "expired") {
+      // The next run waits for the end of the hold, so the release is tried again then, not at its next longer step.
+      const nearlyOver = new Date(Date.now() - WARM_CLOSE_HOLD_MS + 25_000).toISOString();
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(jsonb_set(${environmentLeases.metadata},
+        '{warmCloseOwed,since}', to_jsonb(${nearlyOver}::text)), '{releaseDeferral,retryAt}', to_jsonb(now()::text))` }).where(eq(environmentLeases.heartbeatRunId, refused.id));
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      const [held] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, refused.id));
+      expect(held).toMatchObject({ status: "active", metadata: { releaseDeferral: { retryAt: new Date(Date.parse(nearlyOver) + WARM_CLOSE_HOLD_MS).toISOString() } } });
+    }
     // Even after the bounded warm hold, the stopped disk is the only copy.
     const since = new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString();
     const [marked] = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
@@ -915,7 +936,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 120_000);
 
-  boxIt.each([false, true])("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s", async delayed => {
+  boxIt.each([[false, "at once"], [true, "at once"], [false, "when its session is long gone"], [true, "when its session is long gone"]] as const)("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s, the next message comes %s", async (delayed, when) => {
     const first = await firstTurn();
     const [box] = t.boxes.keys();
     t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
@@ -927,6 +948,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
     const extra = `Once more, please, ${randomUUID()}.`;
+    // The idle close of its old session fails twice, and this server lets it go.
+    if (when !== "at once") await expect.poll(async () => {
+      const left = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+      return left.closed + left.busy + left.failed;
+    }, { timeout: 30_000, interval: 1_000 }).toBe(0);
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
@@ -942,6 +968,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const later = (await t.turns()).slice(2);
     expect(later.filter(turn => !turn.text!.includes(WORDS) && !turn.text!.includes(extra))).toEqual([]);
     expect(await t.answerCount()).toBe(2 + later.length);
+    // The person reads once that the turn before is not in the new conversation.
+    const notices = await t.db.select({ body: issueComments.body }).from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+      and ${issueComments.presentation}->>'kind' = 'system_notice'`);
+    expect(notices.map(n => n.body)).toEqual([expect.stringContaining("last turn couldn't be saved")]);
+    // It costs nothing more and keeps its disk, with the only copy of that turn.
+    for (let i = 0; i < 3; i++) {
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb, '{reusableSandboxKeptAfterReplacement,recordedAt}',
+        to_jsonb(${new Date(Date.now() - 6 * 60_000).toISOString()}::text), false)` }).where(eq(environmentLeases.providerLeaseId, box!));
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+    expect({ runs: t.running.has(box!), there: t.boxes.has(box!) }).toEqual({ runs: false, there: true });
   }, 200_000);
 
   boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {

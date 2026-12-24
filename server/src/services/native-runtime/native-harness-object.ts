@@ -18,6 +18,8 @@ export type NativeHarnessObjectReference = NativeHarnessObjectBinding & {
   schema: typeof SCHEMA; objectKey: string; sha256: string; byteSize: number;
   material: Record<string, unknown>; manifestSha256: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
+  /** Fork: whose broken-off turn this is a record of (broken-off-turn.fork.ts). */
+  brokenOff?: Record<string, unknown>;
 };
 /** The unwrapped per-object key record. `key` is secret: never log, return or retain it. */
 export type NativeHarnessObjectKeyRecord = {
