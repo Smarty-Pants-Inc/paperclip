@@ -17,7 +17,7 @@ import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
-import { writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
+import { crashedOpeningOnAnotherServer, writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { findNativeSessionRunBefore } from "./native-session-resume.js";
 
@@ -162,24 +162,36 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(events.slice(events.indexOf("looked")), "one answer, and the new box only after it").toEqual(["looked", "yes", "new box"]);
   }, 280_000);
 
+  boxIt.each(["this server", "another server"])("goes on in the same conversation when that stop was confirmed before: on %s", async which => {
+    const wakeup = await server(which), { first, old } = await fallen(async () => "yes");
+    await minutes(answered, wakeup);
+    await expectSameConversation(first);
+    // The old sandbox still holds the state of the crashed start's Runner. Only the server that led that start can go on from it.
+    if (which === "this server") expect([...t.boxes.keys()], "in the same sandbox").toEqual([old]);
+    else expect([...t.boxes.keys()].at(-1), "in a new sandbox").not.toBe(old);
+  }, 280_000);
+
   boxIt("goes back only over starts in which no turn began, and only for the start that its own hold delivered", async () => {
     const { first } = await fallen(async () => await started() ? "yes" : "no");
     await minutes(answered, t.heartbeat.wakeup);
     const [, fell, next] = await t.runs(), session = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, normalizedSessionId: first.nativeSessionId! };
     // As it stood when the third start began.
     await t.db.update(agentTaskSessions).set({ lastRunId: fell!.id }).where(eq(agentTaskSessions.companyId, t.companyId));
-    const seen = async (change: (db: typeof t.db) => Promise<unknown>, currentRunId = next!.id) => {
-      let id: string | null | undefined;
+    const asked = async <Answer>(change: (db: typeof t.db) => Promise<unknown>, question: (db: typeof t.db) => Promise<Answer>) => {
+      let answer: Answer | undefined;
       await t.db.transaction(async tx => {
         const db = tx as unknown as typeof t.db;
         await change(db);
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fell!.id));
-        id = (await writerBeforeFallenOpening(db, { ...session, currentRunId }, run as unknown as Parameters<typeof writerBeforeFallenOpening>[2], skipped =>
-          findNativeSessionRunBefore(db, { ...session, currentRunId, beforeCreatedAt: next!.createdAt, includeProgressBarrier: true }, skipped)))?.id ?? null;
+        answer = await question(db);
         tx.rollback();
       }).catch(error => { if (!(error instanceof TransactionRollbackError)) throw error; });
-      return id;
+      return answer;
     };
+    const seen = (change: (db: typeof t.db) => Promise<unknown>, currentRunId = next!.id) => asked(change, async db => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fell!.id));
+      return (await writerBeforeFallenOpening(db, { ...session, currentRunId }, run as unknown as Parameters<typeof writerBeforeFallenOpening>[2], skipped =>
+        findNativeSessionRunBefore(db, { ...session, currentRunId, beforeCreatedAt: next!.createdAt, includeProgressBarrier: true }, skipped)))?.id ?? null;
+    });
     const run = (values: object) => (db: typeof t.db) => db.update(heartbeatRuns).set(values).where(eq(heartbeatRuns.id, fell!.id));
     const finalization = (values: object) => (db: typeof t.db) => db.update(nativeRunFinalizations).set(values).where(eq(nativeRunFinalizations.runId, fell!.id));
     expect(await seen(async () => undefined), "the run that saved the conversation").toBe(first.id);
@@ -202,6 +214,16 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       "a server still ends it": finalization({ leaseOwner: "another server" }),
       "its end is tried again": finalization({ phase: "retryable_failure" }),
     } satisfies Record<string, (db: typeof t.db) => Promise<unknown>>)) expect(await seen(change), what).toBeNull();
+
+    // A new sandbox is only for a start that comes after such a crash on another server.
+    const elsewhere = (change: (db: typeof t.db) => Promise<unknown>, start = next!.id, last = fell!.id) => asked(change, db =>
+      crashedOpeningOnAnotherServer(db, { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, heartbeatRunId: start }, last));
+    const otherServer = finalization({ controllerBootId: "another server" });
+    expect(await elsewhere(async () => undefined), "it crashed on this server").toBe(false);
+    expect(await elsewhere(otherServer), "it crashed on another server").toBe(true);
+    expect(await elsewhere(otherServer, first.id), "a start that no hold delivered").toBe(false);
+    expect(await elsewhere(otherServer, next!.id, first.id), "somebody else was in the sandbox last").toBe(false);
+    expect(await elsewhere(async db => { await otherServer(db); await run({ resultJson: { ...fell!.resultJson, firstTurnDispatchCommitted: true } })(db); }), "a turn was sent").toBe(false);
   }, 280_000);
 
   boxIt("looks only at the box of its own task, and only for a stop", async () => {
