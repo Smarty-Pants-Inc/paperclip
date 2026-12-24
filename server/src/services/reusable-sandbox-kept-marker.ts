@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { environmentLeases } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 
@@ -22,8 +22,8 @@ export function reusableSandboxRetired(lease: Pick<EnvironmentLease, "metadata">
     && (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { disposition?: unknown }).disposition === "retire";
 }
 
-export function reusableSandboxRetiredSql() {
-  return sql`coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire', false)`;
+export function reusableSandboxRetiredSql(metadata: SQL = sql`${environmentLeases.metadata}`) {
+  return sql`coalesce(${metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire', false)`;
 }
 
 export function reusableSandboxNotKeptAfterReplacementSql() {
