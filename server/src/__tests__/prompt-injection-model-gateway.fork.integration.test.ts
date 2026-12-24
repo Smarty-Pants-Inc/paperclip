@@ -12,7 +12,8 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { agents, authUsers, budgetEvaluationWork, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb,
-  principalPermissionGrants, promptInjectionInvocations, toolCallEvents, toolConnections, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+  heartbeatRuns, issues, principalPermissionGrants, promptInjectionInvocations, toolCallEvents, toolConnections, toolPolicies,
+  toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
@@ -51,6 +52,7 @@ let missViolation = false;
 let beforeAnswer: (() => Promise<void>) | null = null;
 let beforeReadReply: (() => Promise<void>) | null = null;
 let answerAfter: Promise<void> | null = null;
+let edition: { content: Array<{ type: "text"; text: string }>; structuredContent?: unknown; isError?: boolean } | undefined;
 const received: Array<{ url: string; key: string | undefined; body: Record<string, unknown> }> = [];
 
 const MCP_ERROR = "The requested edition is out of print.";
@@ -104,7 +106,7 @@ async function serveText(req: IncomingMessage, res: ServerResponse) {
     : method === "resources/read" ? { contents: [{ uri: params.uri, mimeType: "text/plain", text: RESOURCE_TEXT }] }
     : method === "tools/list" ? { tools: [{ name: "read_text", description: "Returns the text.", annotations: { readOnlyHint: true },
       inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }] }
-      : method === "tools/call" ? { content: [{ type: "text", text: params.arguments.text }] } : {};
+      : method === "tools/call" ? edition ?? { content: [{ type: "text", text: params.arguments.text }] } : {};
   res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }
 
@@ -340,6 +342,22 @@ async function setBudget(companyId: string, unpricedUsagePolicy: "block" | "allo
   await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc",
     amount, reservationCents: "1", notifyEnabled: false, unpricedUsagePolicy });
 }
+
+async function readEdition(lines: string[], structuredContent?: unknown) {
+  const { call } = await reader();
+  edition = { content: lines.map(text => ({ type: "text", text })), structuredContent };
+  try {
+    const { result } = await call("Current edition");
+    expect(received).toHaveLength(1);
+    return result;
+  } finally { edition = undefined; }
+}
+
+/** What the model was asked to read, in the last request. */
+const shown = (): string => JSON.parse(((received.at(-1)!.body.messages as Array<{ role: string; content: unknown }>)
+  .find(({ role }) => role === "user")!.content) as string).untrustedToolResult;
+const times = (text: string, words: string) => text.split(words).length - 1;
+const LISTING = { items: [{ filename: "a.ts", patch: "+const one = 1;\n+// a second line" }], page: 1 };
 
 // The patterns withhold this security example. The model lets it through.
 const FALSE_ALARM = promptInjectionCorpus.find(sample => sample.name === "security test string")!.content;
@@ -670,6 +688,7 @@ describe("prompt injection checks through a model gateway", () => {
   }, 30_000);
 
   it("lets the patterns decide after five seconds in line, but never ends an admission that has started", async () => {
+    const other = await reader();
     const { companyId, read } = await reader();
     await setBudget(companyId, "allow", 100);
     const inLine = budgetLine();
@@ -680,18 +699,22 @@ describe("prompt injection checks through a model gateway", () => {
         // The first one's admission has started: it waits in the database for all this time.
         reads = [read(FALSE_ALARM)];
         await waitForReservationQueue(turn, companyId, 1);
+        const started = performance.now();
         reads.push(read(FALSE_ALARM));
         await inLine(2);
-        await delay(2_500); // test-budget:allow-sleep: the third one joins later, so only the second one reaches its five seconds
+        expect(await inTime(reads[1]!)).toBe("withheld");
+        // A timer may fire a moment early, but not before its whole time in line.
+        expect(performance.now() - started).toBeGreaterThan(4_900);
+        // The third one comes behind the place that the second one has left. It still waits for the first:
+        // by the time that another company's whole check is done, no second one asks for the turn.
         reads.push(read(FALSE_ALARM));
         await inLine(3);
-        expect(await inTime(reads[1]!)).toBe("withheld");
-        // The third one still waits for the first.
-        await delay(100);
+        expect(await inTime(other.read(FALSE_ALARM))).toBe("read");
         await waitForReservationQueue(turn, companyId, 1);
       });
       expect(await Promise.all(reads)).toEqual(["read", "withheld", "read"]);
-      expect(await traces(companyId)).toEqual({ requests: 2, invocations: 2, holds: ["released", "released"], charges: [0, 0] });
+      // One of the three requests is the other company's.
+      expect(await traces(companyId)).toEqual({ requests: 3, invocations: 2, holds: ["released", "released"], charges: [0, 0] });
       const decided = await db.select({ metadata: toolCallEvents.metadata }).from(toolCallEvents).where(eq(toolCallEvents.companyId, companyId));
       expect(decided.filter(row => (row.metadata?.promptInjection as { fallbackReason?: string } | undefined)?.fallbackReason === "timeout")).toHaveLength(1);
       // It didn't count as a silent gateway.
@@ -1182,6 +1205,99 @@ describe("prompt injection checks through a model gateway", () => {
     expect(await read(FALSE_ALARM)).toBe("withheld");
     expect(received).toHaveLength(4);
     expect(await invocations(companyId)).toHaveLength(4);
+  });
+
+  it.each([
+    ["structured", JSON.stringify(LISTING), LISTING, "a second line"],
+    ["plain", "One plain sentence.", { result: "One plain sentence." }, "One plain sentence"],
+  ] as const)("shortens exact copies in %s results only for the model", async (kind, text, copy, words) => {
+    const returned = await readEdition([text], copy);
+    expect(times(shown(), words)).toBe(1);
+    expect(JSON.parse(shown())).toMatchObject(kind === "plain" ? { content: text } : { data: { structuredContent: copy } });
+    expect(times(JSON.stringify(returned), words)).toBe(3);
+  });
+
+  it("shows the model a built-in tool's result as the value, not also as the text that repeats it", async () => {
+    const { companyId, agentId } = await reader();
+    const description = `A "quoted" word.\nA second line.\n`.repeat(200);
+    const [issue] = await db.insert(issues).values({ companyId, title: "Read me", description, status: "in_progress", assigneeAgentId: agentId }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "assignment", status: "running",
+      contextSnapshot: { issueId: issue!.id } }).returning();
+    await db.insert(toolPolicies).values({ companyId, name: "Allow the read", policyType: "allow", priority: 1,
+      selectors: { toolName: "paperclip-self:get_issue_context" } });
+    const tools = createToolGatewayService(db);
+    const session = await tools.createSession({ companyId, agentId, runId: run!.id });
+    const { result } = await tools.executeTool({ sessionToken: session.token, tool: "paperclip-self:get_issue_context", parameters: {} });
+    expect(result).toMatchObject({ content: expect.stringContaining("second line"), data: { issue: { description } } });
+    expect(received).toHaveLength(1);
+    expect(JSON.parse(shown()).data).toEqual((result as { data: unknown }).data);
+    expect(times(shown(), "second line")).toBe(200);
+    // Inside the text, each quote and line break would be escaped one more time.
+    expect(shown().length).toBeLessThan(JSON.stringify((result as { content: string }).content).length);
+  });
+
+  it.each([
+    ["a changed word", '{"note":"all good"}', { note: "only this copy says it" }],
+    ["a second key beside the text", "All good.", { result: "All good.", more: "only this copy says it" }],
+    ["a repeated key", '{"note":"only this copy says it","note":"all good"}', { note: "all good" }],
+    ["a Unicode escape", '{"note":"\\u006fnly this copy says it"}', { note: "only this copy says it" }],
+    ["an integer beyond exact precision", '{"copies":9007199254740993}', { copies: 9007199254740992 }],
+    ["an overflowing number and null", '{"copies":1e400}', { copies: null }],
+    ["exponent notation", '{"copies":1e3}', { copies: 1000 }],
+    ["escaped slashes", '{"shelf":"orchard\\/green\\/pears"}', { shelf: "orchard/green/pears" }],
+  ] as const)("keeps both the text and the distinct value for %s", async (_case, text, copy) => {
+    const returned = await readEdition([text], copy);
+    const both = { content: text, data: { structuredContent: copy } };
+    expect(returned).toMatchObject(both);
+    expect(JSON.parse(shown())).toMatchObject(both);
+  });
+
+  it("leaves out only the repeated block when the text is indented JSON", async () => {
+    const text = JSON.stringify(LISTING, null, 2);
+    const returned = await readEdition([text], LISTING);
+    expect(JSON.parse(shown())).toMatchObject({ content: text, data: { structuredContent: LISTING } });
+    expect(times(shown(), "a second line")).toBe(2);
+    expect(times(JSON.stringify(returned), "a second line")).toBe(3);
+  });
+
+  it.each(["on", "off"])("returns a deep and wide value beside a short text, with the checks %s", async (checks) => {
+    const { app, url, binding, call } = await reader();
+    if (checks === "off") await request(app).put(url).send({ ...binding, enabled: false, model: MODEL }).expect(200);
+    // Two spaces for each level on each line would make this 363 KB value longer than any string can be.
+    let value: unknown = Array(180_000).fill(1);
+    for (let level = 1; level < 1500; level += 1) value = [value];
+    edition = { content: [{ type: "text", text: "{\n" }], structuredContent: { value } };
+    try {
+      expect(await call("Current edition")).toMatchObject({ decision: "allowed", result: { content: "{\n" } });
+    } finally { edition = undefined; }
+  });
+
+  it("keeps the blocks when the gateway replaced their text with its own", async () => {
+    const { companyId, call } = await reader();
+    await db.update(toolConnections).set({ config: sql`${toolConnections.config} || '{"sourceTemplateKey":"google-docs"}'::jsonb` })
+      .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.name, "Texts")));
+    edition = { content: [{ type: "text", text: "The caller does not have permission. Only this copy says it." }], isError: true };
+    try { await call("Current edition"); } finally { edition = undefined; }
+    expect(received).toHaveLength(1);
+    expect(times(shown(), "Google rejected this call")).toBe(1);
+    expect(times(shown(), "Only this copy says it")).toBe(1);
+  });
+
+  it("compares escaped UTF-8 bytes and keeps the full result on a tie", async () => {
+    // In the request each embedded quote costs eight bytes. The first block ties
+    // the 22-byte note; the second has the same character count but costs one byte more.
+    const tied = await readEdition(['"apples"']);
+    expect(JSON.parse(shown())).toEqual(tied);
+    await readEdition(['"pêches"']);
+    expect(times(shown(), "pêches")).toBe(1);
+  });
+
+  it("keeps the full result when replacing many short blocks would lose a fitting check", async () => {
+    const lines = Array<string>(4000).fill("a");
+    const returned = await readEdition(lines);
+    expect(returned.content).toBe(lines.join("\n"));
+    expect(returned.data.content).toHaveLength(lines.length);
+    expect(JSON.parse(shown())).toEqual(returned);
   });
 
   it("counts a proxy's 503 as no answer, and does not pause for a 429 that names no time", async () => {
