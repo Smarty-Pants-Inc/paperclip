@@ -7736,7 +7736,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               heldInputAuthorId = taskRetryActorId;
             }
           }
-          let liveRestartIds: string[] = [];
+          let liveRestartIds: string[] = [], liveAgentIds: string[] = [];
           let heldRunId: string | null = null;
           let interruptedFollowupCommentId: string | undefined;
           if (restartCommentIds.length && taskRetryActorId) {
@@ -7748,13 +7748,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             liveRestartIds = live.map(row => row.id);
           } else if (!personRetryQuestionSource && wakeCommentId && reason === "issue_commented" && !durableRequest &&
               !opts.queuedCommentInterruptId && !recovery.conversationResetCommentId &&
-              opts.requestedByActorType === "user" && opts.requestedByActorId) {
-            const { interruptedCommentsForFollowup } = await import("./restart-interrupted-turn.js");
-            const interrupted = await interruptedCommentsForFollowup(tx, {
-              companyId: issue.companyId, issueId: issue.id, agentId, userId: opts.requestedByActorId,
-            });
+              (opts.requestedByActorType === "user" || opts.requestedByActorType === "agent") && opts.requestedByActorId) {
+            const { agentWroteInRun, interruptedCommentsForFollowup } = await import("./restart-interrupted-turn.js");
+            // Fork: also a message that an agent wrote in a run, be it the earlier one or the new one.
+            const byAgent = opts.requestedByActorType === "agent";
+            const userId = !byAgent ? opts.requestedByActorId
+              : await agentWroteInRun(tx, issue.companyId, issue.id, wakeCommentId) ? issue.conversationUserId : null;
+            const interrupted = userId ? await interruptedCommentsForFollowup(tx, {
+              companyId: issue.companyId, issueId: issue.id, agentId, userId, byAgent,
+            }) : null;
             if (interrupted) {
               liveRestartIds = interrupted.ids;
+              liveAgentIds = interrupted.agentIds ?? [];
               heldRunId = interrupted.heldRunId;
               interruptedFollowupCommentId = wakeCommentId;
             }
@@ -7762,7 +7767,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (liveRestartIds.length) {
             if (isConversation(issue)) {
               const { unansweredHandedInputs } = await import("../conversation-owed-input.js");
-              const owed = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds);
+              const owed = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds.filter(id => !liveAgentIds.includes(id)));
+              if (liveAgentIds.length) {
+                const delivered = await deliveredQueuedCommentIds(tx, { companyId: issue.companyId, issueId: issue.id, agentId, commentIds: liveAgentIds });
+                owed.push(...liveAgentIds.filter(id => !delivered.has(id)));
+              }
               // The answer check returns chronological order. For a follow-up it
               // decides membership only: the user may have reordered the queue.
               if (interruptedFollowupCommentId) {
