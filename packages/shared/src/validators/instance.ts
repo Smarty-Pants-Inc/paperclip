@@ -31,6 +31,7 @@ const modelAfterRefusalEntrySchema = z.object({
   review: z.literal(true).optional(),
   contextWindow: z.number().int().min(1_000).max(10_000_000).optional(),
   perDay: z.number().int().min(1).max(1_000).optional(),
+  sameModelFirst: z.literal(true).optional(),
 }).strict().refine(entry => entry.connectionId === undefined || entry.contextWindow !== undefined, "Name the contextWindow of the model on another connection");
 
 const modelAfterRefusalModelsSchema = z.array(modelAfterRefusalEntrySchema).max(50);

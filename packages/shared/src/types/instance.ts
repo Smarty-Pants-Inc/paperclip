@@ -70,6 +70,8 @@ export interface ModelAfterRefusalEntry {
   contextWindow?: number;
   /** How many changes this entry may make in 24 hours, in the whole company. After them a refused task is held. Absent = no limit. */
   perDay?: number;
+  /** An OpenAI model's first flag after some work is put to the same model once more. The entry acts at the second flag. Absent = at the first. */
+  sameModelFirst?: true;
 }
 
 export interface InstanceExperimentalSettings {
