@@ -115,7 +115,8 @@ describeEmbeddedPostgres("a run that is taken up while the server's sandbox add-
       await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
       await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
       await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutes * 60_000));
-      await deliverReconciledExecutions(t.db, (async (agentId: string, wake: never) => { await third.wakeup(agentId, wake); return null; }) as never);
+      // The case before left a run fallen on this database. Its task is not this one's, and it says the same words to the model.
+      await deliverReconciledExecutions(t.db, (async (agentId: string, wake: never) => { if (agentId === t.agentId) await third.wakeup(agentId, wake); return null; }) as never);
     }
     const [fallen, next, ...more] = await t.runs();
     expect([fallen!.status, next?.status, more.length], next?.error ?? "the next run").toEqual(["failed", "succeeded", 0]);
