@@ -85,7 +85,7 @@ import { piPackDriver, readColdPiLaunch, readPiDriverCommandCapability } from ".
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
-import { toPackProvider } from "./provider-pack-compatibility.js";
+import { canonicalProviderPackJson, toPackProvider } from "./provider-pack-compatibility.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 export { renewNativeSessionExecutionLease } from "./native-execution-lease.js";
@@ -499,6 +499,7 @@ import { resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
 import {
   createNativeRunTrace,
   isNativeRunRootHistoricalSpan,
+  nativeRunFailureCheck,
   nativeRunPreparationStarts,
   recordNativeProviderPerformanceSpans,
   recordNativeRunnerStartupStep,
@@ -3016,6 +3017,96 @@ async function measureNativeRunnerSpan<T>(
         typeof options === "string" ? { parentName: options } : options,
       )
     : fn();
+}
+
+function providerPackManifestShape(
+  manifest: Pick<ProviderPackIdentity, "payload"> | undefined,
+): { manifestBytes?: number; fileCount?: number } {
+  if (!manifest) return {};
+  const fullManifest = manifest && typeof manifest === "object" && "schema" in manifest && "digest" in manifest
+    ? manifest
+    : manifest.payload;
+  const text = canonicalProviderPackJson(fullManifest);
+  const payload = manifest.payload && typeof manifest.payload === "object"
+    ? manifest.payload as Record<string, unknown>
+    : {};
+  const artifacts = payload.artifacts && typeof payload.artifacts === "object"
+    ? payload.artifacts as Record<string, unknown>
+    : {};
+  const providers = payload.providers && typeof payload.providers === "object"
+    ? payload.providers as Record<string, unknown>
+    : {};
+  const candidates = payload.candidateProviders && typeof payload.candidateProviders === "object"
+    ? payload.candidateProviders as Record<string, unknown>
+    : {};
+  const fileCount = Object.keys(artifacts).length + Object.keys(providers).length + Object.keys(candidates).length;
+  return { manifestBytes: Buffer.byteLength(text, "utf8"), fileCount };
+}
+
+/**
+ * A provider pack check as a fixed code. The raw check can come from the
+ * sandbox's own output and can carry manifest keys or artifact names after a
+ * colon, so only its leading code is kept, and only from this closed list.
+ */
+const PROVIDER_PACK_CHECK_CODES = new Set([
+  "acpx_profile", "artifact", "artifact_digest", "candidate_digest", "dist_digest",
+  "installed_manifest_invalid", "link_failed", "manifest_invalid", "manifest_mismatch",
+  "manifest_unreadable", "node_version", "opencode_pin_missing", "opencode_proxy",
+  "opencode_verifier_failed", "opencode_verifier_unavailable", "opencode_version",
+  "pack_verifier_failed", "pack_verifier_unavailable", "package_version", "target",
+  "verifier_timeout", "verify_failed",
+]);
+
+export function closedProviderPackCheck(raw: string | undefined): string {
+  const code = (raw ?? "").split(":", 1)[0] ?? "";
+  return PROVIDER_PACK_CHECK_CODES.has(code) ? code : "unrecognized_check";
+}
+
+/**
+ * The `runner.start` outcome comes from the launch receipt: a launch that
+ * resolved without an identity did not start, whether or not it was dispatched.
+ */
+export function runnerStartOutcome(
+  identity: unknown,
+  launchDispatched: boolean,
+): { outcome: "ok" | "failed"; check?: "launch_unconfirmed" | "cancelled_before_dispatch" } {
+  if (identity) return { outcome: "ok" };
+  return { outcome: "failed", check: launchDispatched ? "launch_unconfirmed" : "cancelled_before_dispatch" };
+}
+
+async function measureProviderPackVerify<T>(
+  trace: NativeRunTrace | undefined,
+  manifest: Pick<ProviderPackIdentity, "payload"> | undefined,
+  fn: () => Promise<T>,
+  extraAttributes: Record<string, string | number | boolean> = {},
+): Promise<T> {
+  if (!trace) return fn();
+  const scope = trace.start("provider_pack.verify", {
+    attributes: { ...providerPackManifestShape(manifest), timedOut: false, ...extraAttributes },
+  });
+  let outcome: "ok" | "failed" = "ok";
+  let check: string | undefined;
+  let timedOut = false;
+  try {
+    return await trace.run(scope, fn);
+  } catch (error) {
+    outcome = "failed";
+    timedOut = error instanceof Error && /\btimedOut=true\b/.test(error.message);
+    const reported = nativeRunFailureCheck(error);
+    check = reported
+      ? closedProviderPackCheck(reported)
+      : error instanceof Error && /timedOut=true|timed out/i.test(error.message) ? "verifier_timeout" : undefined;
+    throw error;
+  } finally {
+    await trace.end(scope, {
+      outcome,
+      attributes: {
+        timedOut,
+        ...(check ? { check } : {}),
+        ...(outcome === "failed" && !check ? { check: "verify_failed" } : {}),
+      },
+    });
+  }
 }
 
 /**
@@ -15763,15 +15854,34 @@ async function executePaperclipNativeSessionAttempt(
   // background so the provider start does not wait for one insert per span.
   activeControllerTrace = trace;
   await timeController("span_persistence", async () => {
-    for (const span of preparationSpans) {
+    const preparationSpanNames = new Set(preparationSpans.map((span) => span.name));
+    const orderedPreparationSpans: NativeRunHistoricalSpan[] = [];
+    const appendedSpans = new Set<NativeRunHistoricalSpan>();
+    const appendPreparationSpan = (span: NativeRunHistoricalSpan): void => {
+      if (appendedSpans.has(span)) return;
+      appendedSpans.add(span);
+      if (span.parentName && preparationSpanNames.has(span.parentName)) {
+        for (const parent of preparationSpans) {
+          if (parent.name === span.parentName && !appendedSpans.has(parent)) {
+            appendPreparationSpan(parent);
+          }
+        }
+      }
+      orderedPreparationSpans.push(span);
+    };
+    for (const span of preparationSpans) appendPreparationSpan(span);
+    for (const span of orderedPreparationSpans) {
       const rootMilestone = isNativeRunRootHistoricalSpan(span.name);
+      const explicitParent = span.parentName && preparationSpanNames.has(span.parentName)
+        ? span.parentName
+        : undefined;
       await trace.record({
         ...span,
         parentName: rootMilestone
           ? "task.provider_session"
           : environmentSpans.includes(span)
             ? "environment.startup"
-            : "task.prepare",
+            : explicitParent ?? "task.prepare",
       }, { deferRunLog: true });
     }
     if (environmentScope) {
@@ -21696,9 +21806,9 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   let rejectedSshCachedPack = false;
   const packSource = await prepareVerifiedRemoteProviderPack({
     trace: input.trace,
-    verifyStaged: () => measureNativeRunnerSpan(
+    verifyStaged: () => measureProviderPackVerify(
       input.trace,
-      "provider_pack.verify",
+      expectedProviderPackManifest,
       async () => { selectedProviderPackManifest = await verifyRemoteProviderPack(stagedRemoteProviderPackRoot, true); },
     ),
     usePreinstalled: async (onRejected) => useVerifiedPreinstalledRemoteProviderPack({
@@ -23694,7 +23804,26 @@ export function createRemoteRunnerProcessLauncher(input: {
       };
       // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
       // such dispatch through the child's post-check identity receipt, not only the first preparation.
-      const identity = fence ? await fence(launch) : attachFence ? await attachedLaunch(attachFence) : await launch();
+      // Launch runs after the preparation span has ended, so it stays under the startup parent, and its
+      // outcome comes from the identity receipt: a launch that resolved without one did not start.
+      const runLaunch = async <T>(start: () => Promise<T>): Promise<T> => {
+        const trace = input.trace;
+        if (!trace) return start();
+        const scope = trace.start("runner.start", { parentName: "runner.session.startup", attributes: { target: "remote" } });
+        let ended: { outcome: "ok" | "failed"; check?: string } = { outcome: "failed", check: "launch_failed" };
+        try {
+          const result = await trace.run(scope, start);
+          ended = runnerStartOutcome(result, launchDispatched);
+          return result;
+        } finally {
+          await trace.end(scope, { outcome: ended.outcome, attributes: ended.check ? { check: ended.check } : {} });
+        }
+      };
+      const identity = fence
+        ? await fence((cut) => runLaunch(() => launch(cut)))
+        : attachFence
+          ? await runLaunch(() => attachedLaunch(attachFence))
+          : await runLaunch(launch);
       if (!identity) {
         if (!launchDispatched) return cancelledBeforeDispatch();
         const cleanupStartedAtMs = Date.now();

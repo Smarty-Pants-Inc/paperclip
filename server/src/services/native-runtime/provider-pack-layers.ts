@@ -214,7 +214,11 @@ export async function stageProviderPackLayers(input: {
 }): Promise<boolean> {
   const { archive, runner } = input;
   if (!runner.syncIn) throw Error("runner_remote_provider_archive_transport_unavailable");
-  const measure = <T>(name: string, fn: () => Promise<T>) => input.trace ? input.trace.measure(name, fn) : fn();
+  const measure = <T>(
+    name: string,
+    fn: () => Promise<T>,
+    options?: { parentName?: string; attributes?: Record<string, string | number | boolean> },
+  ) => input.trace ? input.trace.measure(name, fn, options) : fn();
   const supplement = input.supplementAssetsOnly === true;
   const stageDir = supplement ? `${input.targetPath}.assets-${randomUUID()}` : input.targetPath;
   const { spec, selectedEntries, required } = buildProviderPackLayersSpec(
@@ -281,10 +285,11 @@ export async function stageProviderPackLayers(input: {
     })(), createWriteStream(bundlePath, { flags: "wx", mode: 0o600 })));
     const sha256 = hash.digest("hex");
     const byteSize = (await stat(bundlePath)).size;
-    await measure("provider_pack.archive.transfer", () => runner.syncIn!([{
+    await measure("provider_pack.transfer", () => runner.syncIn!([{
       operationId: `runner-provider-layers-${randomUUID()}`,
       files: [{ kind: "file", sourcePath: bundlePath, targetPath: remoteArchive, mode: 0o600 }],
-    }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) }));
+    }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) }),
+    { attributes: { bytes: byteSize } });
     const installCommands = supplement
       ? [
           `test ! -L ${quote(input.targetPath)}; test -d ${quote(input.targetPath)};`,

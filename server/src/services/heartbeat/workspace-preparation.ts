@@ -284,6 +284,31 @@ async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorksp
   }));
 }
 
+export async function withWorkspacePreparationSpan<T>(
+  nativeRunnerPreparationSpans: NativeRunHistoricalSpan[],
+  name: string,
+  fn: () => Promise<T>,
+  attributes?: Record<string, string | number | boolean>,
+): Promise<T> {
+  const startedAtMs = Date.now();
+  let outcome: "ok" | "failed" = "ok";
+  try {
+    return await fn();
+  } catch (error) {
+    outcome = "failed";
+    throw error;
+  } finally {
+    nativeRunnerPreparationSpans.push({
+      name,
+      parentName: "heartbeat.prepare_after_environment",
+      startedAtMs,
+      endedAtMs: Date.now(),
+      outcome,
+      ...(attributes ? { attributes: { ...attributes } } : {}),
+    });
+  }
+}
+
 async function prepareHeartbeatWorkspaceLocked(
   db: Db,
   input: HeartbeatWorkspacePreparationInput,
@@ -294,6 +319,11 @@ async function prepareHeartbeatWorkspaceLocked(
   const providerApiPlacement = resolveProviderApiPlacement(input);
   const fresh = input.task.freshWorkspace?.mode === "fresh_isolated_workspace";
   const timeWorkspace = createHeartbeatPreparationTiming(run.id);
+  const runPreparationSpan = <T>(
+    name: string,
+    fn: () => Promise<T>,
+    attributes?: Record<string, string | number | boolean>,
+  ) => withWorkspacePreparationSpan(nativeRunnerPreparationSpans, name, fn, attributes);
   const {
     issueRef: rawIssueRef,
     issueId,
@@ -2206,7 +2236,10 @@ async function prepareHeartbeatWorkspaceLocked(
     // after the host-side provisioning boundary above. Bind that final ID to
     // the issue before dispatch so warm turns reuse the exact same workspace
     // and lease scope instead of silently creating a per-run replacement.
-    await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
+    await runPreparationSpan(
+      "workspace.bind_execution_workspace",
+      () => bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace),
+    );
     const workspaceRealization = realizationResult.workspaceRealization;
     const executionTarget = realizationResult.executionTarget;
     assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
@@ -2254,22 +2287,28 @@ async function prepareHeartbeatWorkspaceLocked(
     }
     if (remoteAuthority && persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles) {
       const recorded = persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles;
-      // Retired copies were removed from the workspace; they are kept only as records.
-      const recoveredFiles = (Array.isArray(recorded) ? recorded : []).filter(value => parseObject(value).retired !== true).map(value => {
-        const file = parseObject(value);
-        if (typeof file.operationId !== "string" || typeof file.sourceRunId !== "string"
-          || file.path !== `.paperclip-recovered/${file.operationId}` || !/^[a-f0-9-]{36}$/.test(file.operationId)) {
-          throw new Error("remote_workspace_recovered_files_invalid");
+      const recoveredFileEntries = (Array.isArray(recorded) ? recorded : [])
+        .map(value => parseObject(value))
+        .filter(file => file.retired !== true);
+      // Only the count: the records carry no file sizes, and the provenance text is not the files.
+      const recoveredSpanAttributes = { fileCount: recoveredFileEntries.length };
+      await runPreparationSpan("workspace.recovered_files", async () => {
+        // Retired copies were removed from the workspace; they are kept only as records.
+        const recoveredFiles = recoveredFileEntries.map(file => {
+          if (typeof file.operationId !== "string" || typeof file.sourceRunId !== "string"
+            || file.path !== `.paperclip-recovered/${file.operationId}` || !/^[a-f0-9-]{36}$/.test(file.operationId)) {
+            throw new Error("remote_workspace_recovered_files_invalid");
+          }
+          return { operationId: file.operationId, sourceRunId: file.sourceRunId, path: file.path as string };
+        });
+        context.recoveredWorkspaceFiles = recoveredFiles;
+        const continuation = context.executionContinuation as import("@paperclipai/shared").ExecutionContinuationEnvelope | null;
+        if (continuation) {
+          continuation.recoveredFiles = recoveredFiles;
+          const wake = context.paperclipWake as Record<string, unknown> | undefined;
+          if (wake) wake.executionContinuation = continuation;
         }
-        return { operationId: file.operationId, sourceRunId: file.sourceRunId, path: file.path as string };
-      });
-      context.recoveredWorkspaceFiles = recoveredFiles;
-      const continuation = context.executionContinuation as import("@paperclipai/shared").ExecutionContinuationEnvelope | null;
-      if (continuation) {
-        continuation.recoveredFiles = recoveredFiles;
-        const wake = context.paperclipWake as Record<string, unknown> | undefined;
-        if (wake) wake.executionContinuation = continuation;
-      }
+      }, recoveredSpanAttributes);
     }
     if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && issueId && (persistedNativeExecutionInput || nativeRecoveryExecutionWorkspaceId)
         && !(executionTarget?.kind === "remote" && (executionTarget.transport === "ssh"

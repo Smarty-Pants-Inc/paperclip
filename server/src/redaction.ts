@@ -376,6 +376,7 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "provider_pack.verify",
   "provider_pack.verify_preinstalled",
   "provider_pack.verify_uploaded",
+  "provider_pack.transfer",
   "provider_pack.link_preinstalled",
   "provider_pack.clear_stale",
   "provider_pack.upload",
@@ -392,6 +393,7 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "runner.session.bootstrap",
   "runner.session.resume",
   "runner.session.startup",
+  "runner.start",
   "runner.transport.attach",
   "runner.transport.command_ack",
   "runner.transport.connect",
@@ -404,6 +406,8 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "task.run.measured",
   "task.provider_session.measured",
   "task.settle",
+  "workspace.bind_execution_workspace",
+  "workspace.recovered_files",
 ]);
 const CLI_SECRET_FLAG_RE = new RegExp(
   String.raw`^-{1,2}${SECRET_FIELD_NAME_PATTERN}$`,

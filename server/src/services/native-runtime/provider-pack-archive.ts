@@ -62,17 +62,22 @@ export async function stageProviderPackArchive(input: {
     provider: input.provider,
     manifest: input.manifest,
   }).map(quote).join(" ");
-  const measure = <T>(name: string, fn: () => Promise<T>) => input.trace ? input.trace.measure(name, fn) : fn();
+  const measure = <T>(
+    name: string,
+    fn: () => Promise<T>,
+    options?: { parentName?: string; attributes?: Record<string, string | number | boolean> },
+  ) => input.trace ? input.trace.measure(name, fn, options) : fn();
   const capability = await measure("provider_pack.archive.probe", () => input.runner.execute({
     command: "sh", args: ["-c", providerPackExtractionProbe],
     bypassSession: true, timeoutMs: 10_000,
   }));
   if (capability.exitCode !== 0 || capability.timedOut) return false;
   try {
-    await measure("provider_pack.archive.transfer", () => input.runner.syncIn!([{
+    await measure("provider_pack.transfer", () => input.runner.syncIn!([{
       operationId: `runner-provider-archive-${randomUUID()}`,
       files: [{ kind: "file", sourcePath: archive.sourcePath, targetPath: archivePath, mode: 0o600 }],
-    }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(archive.bytes) }));
+    }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(archive.bytes) }),
+    { attributes: { bytes: archive.bytes } });
     const installCommands = supplement
       ? [
           `test ! -L ${quote(input.targetPath)}; test -d ${quote(input.targetPath)};`,
