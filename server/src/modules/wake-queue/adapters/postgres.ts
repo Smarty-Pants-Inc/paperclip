@@ -20,7 +20,7 @@ import { hasRunAfterStalledRun, heldAfterSecondStall, stalledTurnContinuationSou
 import { returnedByPersonStop } from "../../../services/steered-wake-release.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision, applyReleasingRetry } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision, applyReleasingRetry, closedByAwaitedResult } from "../../../services/saved-receipt-authority.js";
 import { savedStopMessageMayStart } from "../../../services/saved-stop-message.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -473,6 +473,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
             decision = await heldPersonDecision(tx, task, row);
             if (!decision) return null;
+            // Fork: then the drain's ordinary rule for a finished task decides: a person's message reopens it.
+            if (await closedByAwaitedResult(tx, task, row, decision)) decision = null;
           }
           if (decision) {
             await applyReleasingRetry(tx, decision, run, issueId, row.agentId);
