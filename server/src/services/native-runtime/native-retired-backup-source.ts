@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -7,6 +7,7 @@ import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbo
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
+import { turnWasSent } from "./turn-was-sent.fork.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 
 /** Durable run events that prove a provider session did work in a run. */
@@ -195,14 +196,23 @@ async function priorRestoreClaimStillHolds(
 }
 
 /**
- * Fork: whether the conversation as this run saved it can be opened in another sandbox, as the records stand now: it is still
- * the session's current save, and the sandbox it was made in allows the restore. Changes nothing. False when in doubt.
+ * Fork: whether the conversation can be opened in another sandbox as its last saved run left it, as the records stand now: that is
+ * still the session's current save, and the sandbox it was made in allows the restore. Changes nothing. False when in doubt.
+ * `writerRunId` can be a start that crashed while it opened the conversation. It has no save of its own, and the one before it holds
+ * everything. After a turn that was sent and cut it does not, also when nothing of that turn's work was ever recorded here.
  */
 export async function savedConversationOpensElsewhere(db: Db, input: { companyId: string; issueId: string; writerRunId: string; sessionId: string }): Promise<boolean> {
-  const saves = await db.select({ scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(
-    eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, input.issueId),
-    eq(nativeHarnessBackups.runId, input.writerRunId), eq(nativeHarnessBackups.status, "current")));
+  const current = await db.select({ runId: nativeHarnessBackups.runId, scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256, runCreatedAt: heartbeatRuns.createdAt })
+    .from(nativeHarnessBackups).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, nativeHarnessBackups.companyId), eq(heartbeatRuns.id, nativeHarnessBackups.runId)))
+    .where(and(eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, input.issueId),
+      eq(nativeHarnessBackups.status, "current"), eq(heartbeatRuns.nativeSessionId, input.sessionId)));
+  const own = current.filter(save => save.runId === input.writerRunId), saves = own.length ? own : current;
   if (saves.length !== 1) return false;
+  // Without one of its own, only starts that fell before they sent a turn may lie between that save and now, whatever they fell of.
+  if (!own.length && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.nativeSessionId, input.sessionId), ne(heartbeatRuns.id, saves[0]!.runId), gt(heartbeatRuns.createdAt, saves[0]!.runCreatedAt),
+    isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt),
+    or(eq(heartbeatRuns.status, "succeeded"), turnWasSent()))).limit(1)).length) return false;
   const leases = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, stamp: sql<unknown>`${environmentLeases.metadata}->'nativeHarnessBackup'` })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
       sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${saves[0]!.manifest}`));

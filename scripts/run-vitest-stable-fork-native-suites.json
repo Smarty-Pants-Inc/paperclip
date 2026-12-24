@@ -89,6 +89,8 @@
   "server/src/services/native-runtime/kept-folder-name.fork.integration.test.ts",
   "server/src/services/native-runtime/given-up-folder-keeps-its-name.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-keeps-task-folder.fork.integration.test.ts",
+  "server/src/services/native-runtime/late-first-stop.fork.integration.test.ts",
+  "server/src/services/native-runtime/save-begins-again.fork.integration.test.ts",
   "server/src/services/native-runtime/refused-conversation-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/native-claim-writes.fork.integration.test.ts"
 ]
