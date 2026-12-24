@@ -655,6 +655,8 @@ export interface IssueBlockerStalledWakeContext {
     ownerType: string;
     nextAction: string;
   };
+  // Fork: set when this wake is the one-shot notice that a blocker was cancelled.
+  cancelledBlocker?: { cancelledAt: string | null };
   /** Fork: what the user's card for this stall says; null when no card is up. Only a wake carries it. */
   userCard?: string | null;
   /** Fork: the stop ended while the wake waited to be delivered. */
