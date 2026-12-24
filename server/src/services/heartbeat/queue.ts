@@ -3,6 +3,9 @@ import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
+import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
+import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
+import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { refusedStartKeepsSession } from "../native-runtime/native-turn-start-refusal.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -237,6 +240,8 @@ import {
   isDependencyResolvedWakePayload,
   isOwedDependencyWake,
   dependencyResolvedWakePayloadSql,
+  buildIssueBlockersResolvedWakeStateKey,
+  REFUSED_TEXT_STANDS_REASON,
 } from "../issue-dependency-wakeups.js";
 import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
@@ -5870,7 +5875,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 (await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryTakenOver(
                   tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId })
                 || await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryStopped(tx as unknown as Db,
-                  { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId, idempotencyKey: opts.idempotencyKey ?? null }))) {
+                  { companyId: agent.companyId, issueId, agentId, intentId: statusRetryIntentId, idempotencyKey: opts.idempotencyKey ?? null })
+                || await (await import("../native-runtime/native-status-retry-supersession.js")).nativeStatusRetryRetired(tx as unknown as Db,
+                  { companyId: agent.companyId, intentId: statusRetryIntentId }))) {
               await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason,
                 payload, status: "cancelled", error: "native_status_retry_superseded", requestedByActorType: "system",
                 requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
@@ -5993,6 +6000,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
               [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
               await policyRefusalBlocksAgentComment(tx, issue)) {
+            return { kind: "skipped" as const };
+          }
+
+          // Fork: nor does the end of a blocker, or the server's own repair of a review that nobody has. The task is held again,
+          // because nothing else would show it.
+          const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;
+          if ((reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reviewPathLost) && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
+              (reviewPathLost ? ["in_review"] : ["blocked", "todo"]).includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
+            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue, reviewPathLost ? "This task is in review and nobody has the review" : undefined);
+            // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
+            // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
+            const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];
+            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: REFUSED_TEXT_STANDS_REASON, payload,
+              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+              idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
+              requestedAt: new Date(), finishedAt: new Date() });
             return { kind: "skipped" as const };
           }
 
@@ -7875,6 +7898,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             authorizedRetryRunId,
             reconciledActionId: reconciledRecoveryActionId,
             contextSnapshot: runContext,
+            // Fork: a report that waited with a refused turn has nobody else to deliver it: whoever starts the task again starts the turn it waits for.
+            takesChildReports: async () => ["user", "agent"].includes(String(opts.requestedByActorType))
+              && await lastTurnRefused(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId }) !== null,
             async authorizeAdoption(adopted) {
               // A Retry can take comments without naming any. Ordinary task
               // wakes can also take more than the one that triggered them.
@@ -8742,7 +8768,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         // A later child report cannot inherit a summary-free removal run.
-        if (scopeKey && !removal) {
+        // Fork: nor does any later wake join one that was skipped: nothing was delivered that it could stand in.
+        if (scopeKey && !removal && (wakeRun || delivered?.status !== "skipped")) {
           deliveredByIssueScope.set(scopeKey, {
             runId: finalRunId,
             status: wakeRun ? "coalesced" : (delivered?.status ?? "queued"),
