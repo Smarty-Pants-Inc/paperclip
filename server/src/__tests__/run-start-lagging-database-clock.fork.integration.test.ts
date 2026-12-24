@@ -10,9 +10,11 @@ import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 
 // The real server, started as its own process, on a real database whose clock is 90 seconds behind the server's.
-// The claim of a run writes the end of its 60 second lease with the database's clock.
+// The claim of a run writes the end of its 60 second lease with the database's clock. Two places read it before the
+// agent's program starts: the lease's own watch, and the writer check of a run log in object storage.
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -20,6 +22,7 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let home: string;
+  const objectStorage = createMaintenanceS3Boundary();
   let child: ChildProcess | undefined;
   let exited = false;
   let origin = "";
@@ -38,6 +41,7 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
 
     home = await mkdtemp(join(tmpdir(), "lagging-clock-"));
     await writeFile(join(home, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
+    await new Promise<void>(resolve => objectStorage.server.listen(0, "127.0.0.1", resolve));
     const reservation = createNetServer();
     await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
     const port = (reservation.address() as AddressInfo).port;
@@ -60,6 +64,9 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
         PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, NODE_ENV: "test",
         PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "lagging-clock",
         DATABASE_URL: database.connectionString, PAPERCLIP_API_URL: origin,
+        PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_STORAGE_S3_BUCKET: "maintenance-test", PAPERCLIP_STORAGE_S3_REGION: "us-east-1",
+        PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${(objectStorage.server.address() as AddressInfo).port}`,
+        PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true", AWS_ACCESS_KEY_ID: "made-up", AWS_SECRET_ACCESS_KEY: "made-up",
         PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: `${randomUUID()}${randomUUID()}`,
         PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(),
         PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
@@ -87,6 +94,7 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
       child.kill("SIGTERM");
       await new Promise<void>(resolve => child!.once("exit", () => resolve()));
     }
+    await new Promise<void>(resolve => { objectStorage.server.close(() => resolve()); objectStorage.server.closeAllConnections(); });
     await db?.$client.end({ timeout: 1 });
     await database?.cleanup();
     if (home) await rm(home, { recursive: true, force: true });
@@ -100,7 +108,7 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
     return reply;
   }
 
-  it("starts an agent's run and lets it finish", async () => {
+  it("starts an agent's run, opens its log in object storage and lets it finish", async () => {
     const [clock] = await db.execute<{ behind: number }>(sql`select extract(epoch from (${new Date().toISOString()}::timestamptz - clock_timestamp()))::float8 as behind`);
     expect(clock!.behind).toBeGreaterThan(80);
 
@@ -110,11 +118,11 @@ describe.skipIf(!support.supported)("a server whose database clock is 90 seconds
     await api("POST", `/companies/${company.id}/issues`, { title: "A task", status: "todo", assigneeAgentId: agent.id });
 
     const firstRun = async () => {
-      const runs = await api("GET", `/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`) as { createdAt: string; status: string; errorCode: string | null }[];
+      const runs = await api("GET", `/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`) as { createdAt: string; status: string; errorCode: string | null; logStore: string | null }[];
       const first = runs.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
-      return first && { status: first.status, errorCode: first.errorCode };
+      return first && { status: first.status, errorCode: first.errorCode, logStore: first.logStore };
     };
     await expect.poll(async () => (await firstRun())?.status, { timeout: 90_000, interval: 250 }).toMatch(/^(succeeded|failed|cancelled|timed_out)$/);
-    expect(await firstRun()).toEqual({ status: "succeeded", errorCode: null });
+    expect(await firstRun()).toEqual({ status: "succeeded", errorCode: null, logStore: "s3_segments" });
   }, 120_000);
 });
