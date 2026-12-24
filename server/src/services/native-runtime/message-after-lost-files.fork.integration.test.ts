@@ -10,6 +10,9 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { prepareUnconfirmedSourceSandboxStop } from "../sandbox-stop-and-retain.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { registerOwnershipReconciliationWork } from "./native-finalization-reconciler.js";
@@ -26,6 +29,7 @@ describeEmbeddedPostgres("a message taken back while the stopped run's files are
   afterEach(async () => {
     signal("SIGCONT");
     frozen = [];
+    resetProcessRunAdmissionForTests();
     await stopServer();
     await t?.close();
   });
@@ -41,20 +45,25 @@ describeEmbeddedPostgres("a message taken back while the stopped run's files are
     signal("SIGSTOP");
   }
 
-  /** The server's own background work on a task's runs, as index.ts registers it. Nobody presses anything. */
+  /** The server's own background work on a task's runs, as index.ts registers it. Nobody presses anything. It comes to the stopped run's files
+   * first, and starts runs again only when their save holds the task: that order is what takes the message back. */
   async function startServer() {
     const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
     const run = () => true, { heartbeat } = t;
-    const passes = [registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
+    stopServer = async () => { stopServer = async () => {}; await work.stop(); };
+    const passes = [registerWorkspaceRecoveryWork(t.db, work, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }), heartbeat.resumeRemoteStopComments, run),
+      registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
       sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } }),
-      registerWorkspaceRecoveryWork(t.db, work, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }), heartbeat.resumeRemoteStopComments, run),
       registerOwnershipReconciliationWork(t.db as never, work, run), heartbeat.registerResidualRecoveryWork(work, run),
       heartbeat.registerIssueStateRecoveryWork(work, run), heartbeat.registerDeferredReceiptWork(work, run), heartbeat.registerRunDispatchWork(work, run),
       heartbeat.registerScheduledRetryCancellationWork(work, run), heartbeat.registerNativeWorkspaceFinalizationWork(work, run),
       heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeResultCommitWork(work, run),
       heartbeat.registerUnsafeWorkspaceExportWork(work, run), heartbeat.registerCancelledWorkspacePreservationWork(work, run)];
     await Promise.all(passes.map(pass => pass.ready));
-    stopServer = async () => { stopServer = async () => {}; await work.stop(); };
+    await expect.poll(async () => Boolean(await getExecutionBlocker(t.db, t.companyId, t.issueId)), { timeout: 60_000, message: "the save holds the task" })
+      .toBe(true).catch(async error => { throw new Error(`${error.message}\n${await report()}`); });
+    resetProcessRunAdmissionForTests();
+    await heartbeat.resumeQueuedRuns();
   }
 
   const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
@@ -78,20 +87,31 @@ describeEmbeddedPostgres("a message taken back while the stopped run's files are
     const stopped = (await t.runs()).at(-1)!;
     await t.heartbeat.cancelRun(stopped.id, "A newer change replaced this run");
     expect((await t.runs()).at(-1)).toMatchObject({ id: stopped.id, status: "cancelled" });
+    // Its execution ends too. Until then his next message would wait and never get the run that is taken back below.
+    await t.heartbeat.drainActiveRunExecutions();
 
     // The box is stopped and that is confirmed: his message is admitted at once.
     const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, stopped.id));
     await prepareUnconfirmedSourceSandboxStop(t.db, lease!);
-    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await expect.poll(async () => {
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      return hasRemoteTerminationReceipt((await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, lease!.id)))[0]!);
+    }, { timeout: 60_000, message: "the box is given back, with the receipt of its stop" }).toBe(true);
+    // The server that takes it in is just being replaced, so its run waits for the next one.
+    closeProcessRunAdmission();
     await t.say(words);
     const admitted = (await t.runs()).at(-1)!;
+    expect(admitted.status, await report()).toBe("queued");
     expect(admitted.contextSnapshot?.explicitUserContinuation, await report()).toMatchObject({ previousRunId: stopped.id });
     if (lost) for (const [id, box] of [...t.boxes]) { t.boxes.delete(id); await box.stop(); }
 
-    // Only now does the server come to the stopped run's files.
+    // Only now does the server come to the stopped run's files. It can't fetch them before the message is taken back.
+    let takenBack = false;
+    t.provider.refuse = () => !takenBack;
     await startServer();
     await expect.poll(async () => (await t.runs()).find(run => run.id === admitted.id)!.errorCode, { timeout: 180_000, message: "it is taken back for the files" })
       .toBe("execution_reconciliation_required");
+    takenBack = true;
     if (lost) await expect.poll(async () => (await holds()).some(hold => (hold.evidence as any).executionReconciliation), { timeout: 60_000,
       message: "the server gives the files up" }).toBe(true);
 
