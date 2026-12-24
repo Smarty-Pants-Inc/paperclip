@@ -1682,35 +1682,24 @@ A binding must specify exactly one of `secretProposalId`, `secretId`, or `source
 
 ##### Bindings applied at once (company policy)
 
-Each company has an agent secret binding policy, `automatic` unless a company admin set it to `approval`. Under `automatic`, a binding of an active company secret, named by `secretId` or by your own binding's `sourceConfigPath`, onto yourself or onto one of your reports, needs no person; you do not need to hold the secret yourself. The target gets the version you use yourself: the one your binding named by `sourceConfigPath` selects, or else the one all your bindings of that secret select (a pinned version stays pinned). If you hold none, or yours select different versions, it gets the latest version. Read the response's `status`:
+Each company has an agent secret binding policy, `automatic` unless a company admin set it to `approval`. Under `automatic`, an admin's sort of an active company secret as `fine_for_agents` applies to every agent allowed to propose a binding, for itself or its reports. The sort stays with the secret even when a member who is not an admin rotates its value. You can name it by `secretId` or your own binding's `sourceConfigPath`; you need not hold it yourself. The server checks the company, reporting line, trust of the agent, task and project, and the responsible person's active non-viewer membership again when it applies a waiting binding.
+The target gets the version you use yourself: the one your binding named by `sourceConfigPath` selects, or else the one all your bindings of that secret select (a pinned version stays pinned). If you hold none, or yours select different versions, it gets the latest version. Read the response's `status`:
 
-- `pending` with `waitsFor: "target_conversations"`: the target holds open conversations or has a run that has not finished (your own current run counts when you bind onto yourself), and applying now would start them over. The binding applies by itself once they end; do not raise it again. `waitingNote` says so in plain words. Until then, a run that needs the value can fetch it at run time from where it is kept (for example 1Password), inside the script that uses it. If they have not ended by `expiresAt` (14 days after you raised it), it expires like any pending request instead of applying; raise it again then.
+- `pending` with `waitsFor: "target_conversations"`: the target holds open conversations or has a run that has not finished (your own current run counts when you bind onto yourself), and applying now would start them over. A timer session without a task also counts and can keep the request waiting for all 14 days. The binding applies by itself once the target is free if it still qualifies; do not raise it again. `waitingNote` says so in plain words. Wait for approval or application before relying on this binding. If they have not ended by `expiresAt` (14 days after you raised it), it expires like any pending request instead of applying; raise it again then.
 - `approved` with `resolvedByPolicy: "automatic"`: the binding is in place. An `access.*` alias can be fetched now; an `env.*` variable reaches the target's environment from its next run. Confirm with `GET /api/agents/me/secrets` (for a report, that agent confirms on its own run).
-- `pending` with no `waitsFor`: a person decides. This happens under `approval`, for a target that is a person's own main agent, for a secret a company admin marked as holding a client's or another party's data, for a secret that existed before the policy was installed and that no company admin has sorted yet, for a secret that a connection or grant uses as its own credential, for a binding that waits on a `secretProposalId`, and for a person's own user secret. Do not raise the same binding again; wait for the decision.
+- `pending` with no `waitsFor`: a person decides. This happens under `approval`, for a target that is a person's own main agent, for a secret a company admin marked as holding a client's or another party's data, for any secret a company admin has not yet sorted (including a new or imported secret), for a secret a connection, grant, app registration or service uses as its own credential, for a binding that waits on a `secretProposalId`, and for a person's own user secret. Do not raise the same binding again; wait for the decision.
+- `expired` when the originating task ends or the deadline passes; `rejected` with a reason if the request loses authority. Neither creates a binding.
 - An error (`409` when the path already holds another value, `403` outside your reporting line, `404` for an unknown secret): nothing was saved and nothing waits. Fix the cause before trying again.
 
 A proposal of a new secret value (`kind: "secret"`) always waits for a person. You cannot read or change the policy: only a company admin can.
 
 ##### Re-bind an existing secret under a new path (no secret ID)
 
-Use `sourceConfigPath` when the secret is already bound to the proposing agent. The server resolves that agent's own `env.*` or `access.*` binding, so the request never needs a secret ID or `secretRef`:
+To bind an existing `env.*` or `access.*` entry under a new alias, send this body to `POST /api/agents/me/secret-proposals`. Omit `targetAgentId` to bind it to yourself. The source must be your own binding; an unknown path or another agent's path returns `404`. Do not include a secret ID or `secretRef`.
 
-```bash
-PAPERCLIP_API_BASE="${PAPERCLIP_API_URL%/}"
-PAPERCLIP_API_BASE="${PAPERCLIP_API_BASE%/api}"
-jq -n \
-  --arg sourceConfigPath "access.openai_api_key" \
-  --arg configPath "access.evals_openai_api_key" \
-  --arg justification "Use the existing OpenAI credential under the eval-specific alias" \
-  '{kind:"binding", sourceConfigPath:$sourceConfigPath, configPath:$configPath, justification:$justification}' |
-curl -s -X POST \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  --data-binary @- \
-  "$PAPERCLIP_API_BASE/api/agents/me/secret-proposals"
+```json
+{"kind":"binding","sourceConfigPath":"access.openai_api_key","configPath":"access.evals_openai_api_key","justification":"Use the existing credential under the eval-specific alias"}
 ```
-
-`sourceConfigPath` must name an existing binding on the proposing agent; another agent's path and an unknown path both return `404`. Omit `targetAgentId` to bind the alias back to yourself. Supplying more than one source selector (`sourceConfigPath`, `secretId`, or `secretProposalId`) is rejected.
 
 When a binding waits for a person (`status: "pending"`) and the request comes from a run with a checked-out origin issue, Paperclip creates a human-only **Confirm secret binding** card in that issue automatically. Do not create a separate interaction. The card shows the source secret's label (never its value or fingerprint), target agent, new `configPath`, justification, and expiry. A human can select **Create binding** or reject it with a reason.
 

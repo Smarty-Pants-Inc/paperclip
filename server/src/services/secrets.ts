@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { types as utilTypes } from "node:util";
 import { cacheInvalidationBus, installDrizzleTableSettlementHooks, publishCacheInvalidation } from "./cache-invalidation-bus.js";
+import { secretReferenceColumns } from "./secret-reference-columns.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import {
   getUserSecretDefinitionCoverageSummary,
@@ -1866,31 +1867,32 @@ function createSecretService(db: Db | DbTransaction) {
    * uses as its own credential, whatever the path: those in a tool
    * connection's or a connection grant's credential secret references, in a
    * tool connection's credential references (header, environment or URL), or
-   * bound onto a tool connection. Archived connections and revoked grants
-   * count too. It reads only the references, never a secret's name or key.
+   * bound onto a tool connection. App registrations and other service
+   * credentials count too, even on archived connections and revoked grants.
+   * Read only references, never a secret's name, key or value.
    */
   async function findConnectionCredentialSecretIds(
     companyId: string,
     secretIds: string[],
     source: Pick<Db | DbTransaction, "select"> = db,
   ): Promise<Set<string>> {
-    const ids = [...new Set(secretIds)];
-    const found = await findConnectionCredentialRefSecretIds(companyId, ids, source);
-    if (ids.length === 0) return found;
-    const connectionRefs = await source.select({ refs: toolConnections.credentialRefs }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId),
-        connectionCredentialRefsMatch(toolConnections.credentialRefs, ids)));
-    for (const row of connectionRefs) {
-      for (const ref of row.refs) if (ids.includes(ref.secretId)) found.add(ref.secretId);
-    }
-    const bound = await source.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings)
-      .where(and(
-        eq(companySecretBindings.companyId, companyId),
-        eq(companySecretBindings.targetType, "tool_connection"),
-        inArray(companySecretBindings.secretId, ids),
-      ));
-    for (const row of bound) found.add(row.secretId);
-    return found;
+    if (secretIds.length === 0) return new Set();
+    const holders = secretReferenceColumns.map(({ column, kind }) => {
+      if (kind === "metadata") return undefined;
+      const matches = kind === "refs"
+        ? sql`exists (select 1 from jsonb_array_elements(${column}) ref where lower(ref->>'secretId') = ${companySecrets.id}::text)`
+        : kind === "map"
+          ? sql`exists (select 1 from jsonb_each_text(${column}) ref where lower(ref.value) = ${companySecrets.id}::text)`
+          : kind === "connection_binding"
+            ? and(eq(companySecretBindings.targetType, "tool_connection"), eq(column, companySecrets.id))
+            : eq(column, companySecrets.id);
+      return sql`exists (select 1 from ${column.table}
+        where ${column.table}."company_id" = ${companySecrets.companyId} and ${matches})`;
+    });
+    const rows = await source.select({ id: companySecrets.id }).from(companySecrets).where(and(
+      eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIds), or(...holders),
+    ));
+    return new Set(rows.map((row) => row.id));
   }
 
   async function lockCompanySecretsForBindings(

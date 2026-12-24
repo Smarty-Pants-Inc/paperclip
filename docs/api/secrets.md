@@ -108,6 +108,11 @@ a company admin changed it, for every company, current and new.
 Under `automatic`, the policy may apply a binding request by itself when all of
 these hold:
 
+- the company is active and the run may propose secrets under the current
+  agent, task and project policies. The person the run acts for must still
+  be an active member, not a viewer;
+- the proposer, target and any managers between them are active and have
+  standard trust;
 - it names an active company-scope secret, by `secretId` or by the proposing
   agent's own binding (`sourceConfigPath`); the proposing agent need not hold
   the secret itself (a `secretProposalId` and a person's own user secret still
@@ -118,9 +123,10 @@ these hold:
 - a company admin has sorted the secret as fine for agents (below): every
   company-scope secret starts unsorted, one made later too, unless the admin
   who makes it sorts it in the same request;
-- no connection or grant uses the secret as its own credential (in its
-  credential references, or as a binding onto the connection), whatever the
-  path: holding a connection is no right to its raw key.
+- no connection, grant, app registration or other service uses the secret
+  as its own credential. This includes Slack app and manager credentials,
+  webhooks, managed profiles, bots, network and observability integrations.
+  Access to a connection does not grant access to its raw key.
 
 The target gets the version the proposer itself uses: that of the binding the
 request named by `sourceConfigPath`, or else the one version all of the
@@ -144,11 +150,17 @@ applying would start each of them over, so the binding stays
 applies it by itself once the target has none left: it checks again when a run
 of the target ends, and every ten minutes while it waits. The response's
 `waitingNote` says this in plain words; the target sees the same proposal on its
-own `GET /api/agents/me/secret-proposals`. If the policy no longer allows it
-by then (for example the company turned to `approval`, the secret was marked as
+own `GET /api/agents/me/secret-proposals`. A session with no task, such as
+a timer session, also counts. If it stays open, the request waits the full
+14 days and expires without applying.
+
+The server checks authority again in the transaction that applies the
+binding. If the proposer loses permission, the server rejects the request
+with a reason. Completing or cancelling the originating task expires the
+pending request, with or without a card. If only the policy changes (for example the company turned to `approval`, the secret was marked as
 holding another party's data, or the secret became a connection's credential),
 it gets a person's card, and the card keeps the hold (`approvalWaitsFor:
-"target_conversations"`): a person's approval is refused with `409`
+"target_conversations"`): approval from the board or a plug-in is refused with `409`
 (`secret_binding_target_busy`), and writes nothing, until the target's kept
 conversations and unfinished runs have ended, so none of them starts over. A
 card that never waited keeps today's behaviour. If the write fails, it is
@@ -210,6 +222,13 @@ sorts a secret differently from the marks it sends is refused (`422`). A sorted
 secret can be marked or unmarked later like any other. The revision covers
 the list, so a sort from a stale view is refused with `409`. The decision is
 made from these stored rows only, never from a secret's name or key.
+
+A sort applies to the whole company, not to a particular agent. Under
+`automatic`, sorting a secret as `fine_for_agents` makes it eligible for
+**every** agent allowed to propose a binding, for itself or its reports,
+subject to the other checks above. The sort belongs to the secret, not its
+version. Rotating the value keeps the sort, even when a member who is not
+an admin rotates it. Deleting and creating a new secret starts a new sort.
 
 Each change is logged as `company.agent_secret_binding_policy_updated` with no
 details: the company activity that every member and agent reads, and its live

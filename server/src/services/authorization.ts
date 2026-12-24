@@ -11,6 +11,7 @@ import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-s
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -1053,10 +1054,9 @@ const authorizationLoadRunPolicyStatement = preparedStatement((db: Authorization
 const authorizationLoadRunIssueIdStatement = preparedStatement((db: AuthorizationDb) =>
   db
     .select({
-      issueId: heartbeatRuns.issueId,
+      issueId: boundRunIssueIdSql(),
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
-      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
     })
     .from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, sql.placeholder("runId")))
@@ -2261,22 +2261,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       ? authorizationLoadRunIssueIdStatement(db).execute({ runId })
       : db
         .select({
-          issueId: heartbeatRuns.issueId,
+          issueId: boundRunIssueIdSql(),
           companyId: heartbeatRuns.companyId,
           agentId: heartbeatRuns.agentId,
-          contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId')`,
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, runId))
     ).then((rows) => rows[0] ?? null);
     if (!row || row.companyId !== companyId || row.agentId !== agentId) return null;
-    const context = isPlainRecord(row.contextSnapshot) ? row.contextSnapshot : null;
-    const issueId = row.issueId ?? (typeof context?.issueId === "string"
-      ? context.issueId.trim()
-      : typeof context?.taskId === "string"
-        ? context.taskId.trim()
-        : "");
-    return issueId || null;
+    return row.issueId;
   }
 
   async function isDirectParentReportTarget(input: {
@@ -2337,8 +2330,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     actor: AuthorizationActor;
     companyId: string;
     resource: AuthorizationResource;
+    action: AuthorizationAction;
   }): Promise<TrustPresetResolution> {
-    const runIssueId = input.resource.type === "connection_management"
+    const runIssueId = input.resource.type === "connection_management" || input.action === "secrets:propose"
       ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
       : null;
     const { issue, project } = await loadResourceContext(runIssueId
@@ -3405,6 +3399,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "agent:wake" ||
             input.action === "runtime:manage" ||
             input.action === "secrets:read" ||
+            input.action === "secrets:propose" ||
             input.action === "decision_queue:manage" ||
             input.action === "decision_triage:manage";
           if (membership && (!requiresNonViewer || membership.membershipRole !== "viewer")) {
@@ -3475,6 +3470,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
+    if (input.action === "secrets:propose" && !isAgentStatusInvokable(actorAgent.status)) {
+      return deny({ action: input.action, reason: "deny_missing_membership", explanation: "The proposing agent is not active." });
+    }
+
     // Waking a different agent used to be self-only, including for unattended workers.
     if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId !== actorAgentId
         && !await agentPeerAccess(db, input.actor, companyId, "contact")) {
@@ -3516,6 +3515,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
     const trustResolution = await resolveActorTrust({
       actorAgent,
+      action: input.action,
       actor: input.actor,
       companyId,
       resource: input.resource,
@@ -4036,7 +4036,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     const companyId = companyIdForResource(input.resource);
-    const snapshot = isConnectionManagementAction(input.action)
+    const snapshot = isConnectionManagementAction(input.action) || input.action === "secrets:propose"
       ? await loadResponsibleUserSnapshot(companyId, responsibleUserId)
       : await getResponsibleUserSnapshot({ actor: input.actor, companyId, userId: responsibleUserId });
     const denyCode: AuthorizationDecision["code"] =
@@ -4118,7 +4118,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }, "responsible-user authorization intersection denied");
 
     // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
-    const alwaysEnforced = input.action === "agent_instructions:update" || isConnectionManagementAction(input.action)
+    const alwaysEnforced = input.action === "agent_instructions:update" || input.action === "secrets:propose"
+      || isConnectionManagementAction(input.action)
       || userDecision.reason === "deny_primary_agent_owner";
     return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }

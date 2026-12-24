@@ -3263,6 +3263,13 @@ export function issueThreadInteractionService(
         lockedCurrent,
         args.actor,
       );
+      // Board and plug-in answers share this transaction. A hold belongs
+      // to the proposal, not to the client rendering its button.
+      const proposalId = linkedSecretProposalId(lockedCurrent);
+      if (proposalId) {
+        const { createSecretProposalsService } = await import("./secret-proposals.js");
+        await createSecretProposalsService(tx as unknown as Db).assertCardHoldReleased(issueContext.companyId, proposalId);
+      }
 
       const lockedTarget = (hydrateInteraction(lockedCurrent) as RequestConfirmationLikeInteraction).payload.target;
       await assertRequestConfirmationTargetIsCurrent(tx, {
@@ -7485,6 +7492,10 @@ export function issueThreadInteractionService(
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
           ),
         );
+      // A waiting binding has no interaction yet. Expire it too, including
+      // when there are no cards on this task.
+      const { createSecretProposalsService } = await import("./secret-proposals.js");
+      await createSecretProposalsService(db).expireWaitingBindingsForIssue(issue.companyId, issue.id);
       if (rows.length === 0) return [];
 
       const now = new Date();

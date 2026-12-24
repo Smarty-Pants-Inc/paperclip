@@ -5,15 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, getTableName, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agentConfigRevisions,
   agentTaskSessions,
   agents,
+  authUsers,
   companies,
   companyMemberships,
+  chatEndpoints,
+  chatSlackRegistrations,
+  projects,
   companySecretBindingApprovalRequirements,
   companySecretBindingUnsortedSecrets,
   companySecretBindings,
@@ -41,6 +45,7 @@ import { companyService } from "../services/companies.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { secretService } from "../services/secrets.js";
+import { secretReferenceColumns } from "../services/secret-reference-columns.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -94,12 +99,14 @@ describe("agent secret binding policy", () => {
     await db.delete(companySecretBindingApprovalRequirements).where(inArray(companySecretBindingApprovalRequirements.companyId, ids));
     await db.delete(companySecretBindings).where(inArray(companySecretBindings.companyId, ids));
     await db.delete(connectionGrants).where(inArray(connectionGrants.companyId, ids));
+    await db.delete(chatEndpoints).where(inArray(chatEndpoints.companyId, ids));
     await db.delete(toolConnections).where(inArray(toolConnections.companyId, ids));
     await db.delete(toolApplications).where(inArray(toolApplications.companyId, ids));
     await db.delete(companySecretVersions).where(inArray(companySecretVersions.secretId, secretIds));
     await db.delete(companySecrets).where(inArray(companySecrets.companyId, ids));
     await db.delete(companySecretProviderConfigs).where(inArray(companySecretProviderConfigs.companyId, ids));
     await db.delete(issues).where(inArray(issues.companyId, ids));
+    await db.delete(projects).where(inArray(projects.companyId, ids));
     await db.delete(agentTaskSessions).where(inArray(agentTaskSessions.companyId, ids));
     await db.delete(userCompanyPreferences).where(inArray(userCompanyPreferences.companyId, ids));
     await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, ids));
@@ -108,6 +115,7 @@ describe("agent secret binding policy", () => {
     await db.delete(agents).where(inArray(agents.companyId, ids));
     await db.delete(companySkills).where(inArray(companySkills.companyId, ids));
     await db.delete(companies).where(inArray(companies.id, ids));
+    await db.delete(authUsers).where(inArray(authUsers.id, ids.map((id) => `binding-${id}`)));
   }
 
   /**
@@ -194,12 +202,19 @@ describe("agent secret binding policy", () => {
     });
     await db.insert(agents).values(agent(leadId, "Lead", null, options.leadPermissions));
     await db.insert(agents).values([agent(reportId, "Writer", leadId), agent(peerId, "Peer", null)]);
+    const responsibleUserId = `binding-${companyId}`;
+    await db.insert(authUsers).values({
+      id: responsibleUserId, name: "Member", email: `${responsibleUserId}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: responsibleUserId, status: "active", membershipRole: "member",
+    });
     await db.insert(heartbeatRuns).values({
-      id: runId, companyId, agentId: leadId, status: "running", responsibleUserId: "user-1", contextSnapshot: { issueId },
+      id: runId, companyId, agentId: leadId, status: "running", responsibleUserId, contextSnapshot: { issueId },
     });
     await db.insert(issues).values({
       id: issueId, companyId, title: "Needs a key", identifier: `BP-${companyId.slice(0, 4)}`, status: "in_progress",
-      responsibleUserId: "user-1", executionRunId: runId,
+      responsibleUserId, executionRunId: runId,
     });
     const secret = await secretService(db).create(companyId, {
       name: "deploy/token", key: "DEPLOY_TOKEN", provider: "local_encrypted", value: "binding-policy-test-value",
@@ -216,7 +231,7 @@ describe("agent secret binding policy", () => {
     });
     await sortedFineForAgents(secret.id);
     await sortedFineForAgents(notHeld.id);
-    return { companyId, leadId, reportId, peerId, runId, issueId, secretId: secret.id, notHeldSecretId: notHeld.id };
+    return { companyId, leadId, reportId, peerId, runId, issueId, responsibleUserId, secretId: secret.id, notHeldSecretId: notHeld.id };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
   /** As a company admin's sort of a secret as fine for agents leaves it: off the list of secrets not sorted yet. */
@@ -228,7 +243,10 @@ describe("agent secret binding policy", () => {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      req.actor = { type: "agent", agentId, companyId: fixture.companyId, runId, source: "agent_jwt", keyScope: { kind: "standard" } };
+      req.actor = {
+        type: "agent", agentId, companyId: fixture.companyId, runId, source: "agent_jwt",
+        keyScope: { kind: "standard" }, onBehalfOfUserId: fixture.responsibleUserId,
+      };
       next();
     });
     app.use("/api", secretRoutes(db));
@@ -1892,6 +1910,175 @@ describe("agent secret binding policy", () => {
     expect((await proposalsOf(fixture)).map((row) => row.waitsFor)).toEqual([null, null]);
     expect(await cards(fixture)).toHaveLength(2);
     expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  it("classifies every secret ID and credential reference column in the migrated database", async () => {
+    const columns = await db.execute<{ name: string }>(sql`
+      select table_name || '.' || column_name as name
+      from information_schema.columns
+      where table_schema = 'public'
+        and column_name ~ '(^|_)(secret_ids?|credential(_secret)?_refs)$'
+      union
+      select t.relname || '.' || a.attname as name
+      from pg_constraint c
+      join pg_class t on t.oid = c.conrelid
+      join pg_attribute a on a.attrelid = c.conrelid and a.attnum = any(c.conkey)
+      where c.contype = 'f' and c.confrelid = 'public.company_secrets'::regclass
+    `);
+    expect(columns.map(({ name }) => name).sort()).toEqual(
+      secretReferenceColumns.map(({ column }) => `${getTableName(column.table)}.${column.name}`).sort(),
+    );
+  });
+
+  const lowTrust = (fixture: Fixture) => ({
+    trustPreset: "low_trust_review",
+    authorizationPolicy: { trustBoundary: { mode: "low_trust_review", rootIssueId: fixture.issueId } },
+  });
+
+  async function waitingReport(fixture: Fixture) {
+    const busy = await keepConversation(fixture, fixture.reportId);
+    const proposal = await proposeOwn(fixture);
+    expect(proposal.status).toBe(201);
+    expect(proposal.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    return busy;
+  }
+
+  async function settleReport(fixture: Fixture, busy: string) {
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, busy));
+    await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+    expect(await cards(fixture)).toHaveLength(0);
+    return (await proposalsOf(fixture))[0];
+  }
+
+  it.each([
+    "terminated proposer", "paused proposer", "low-trust proposer", "removed manager",
+    "terminated target", "paused target", "low-trust target", "departed member", "viewer",
+    "paused company", "archived company",
+  ])("rechecks a waiting binding before applying: %s", async (change) => {
+    const f = await seed();
+    if (change === "removed manager") {
+      await db.update(agents).set({ reportsTo: f.leadId }).where(eq(agents.id, f.peerId));
+      await db.update(agents).set({ reportsTo: f.peerId }).where(eq(agents.id, f.reportId));
+    }
+    const busy = await waitingReport(f);
+    if (change === "departed member" || change === "viewer") {
+      await db.update(companyMemberships).set(change === "viewer" ? { membershipRole: "viewer" } : { status: "inactive" })
+        .where(eq(companyMemberships.principalId, f.responsibleUserId));
+    } else if (change.endsWith("company")) {
+      await db.update(companies).set({ status: change.split(" ")[0] }).where(eq(companies.id, f.companyId));
+    } else {
+      const id = change === "removed manager" ? f.peerId : change.endsWith("target") ? f.reportId : f.leadId;
+      await db.update(agents).set(change.startsWith("low-trust")
+        ? { permissions: lowTrust(f) }
+        : { status: change.startsWith("paused") ? "paused" : "terminated" }).where(eq(agents.id, id));
+    }
+    expect(await settleReport(f, busy)).toMatchObject({
+      status: "rejected", waitsFor: null, resolutionReason: expect.any(String), resolvedByPolicy: null,
+    });
+  });
+
+  it.each(["issue", "project"])("uses the run's current %s trust at request and again at settlement", async (source) => {
+    const f = await seed();
+    const busy = await waitingReport(f);
+    if (source === "project") {
+      const [project] = await db.insert(projects).values({
+        companyId: f.companyId, name: "Reviews", executionWorkspacePolicy: lowTrust(f),
+      }).returning();
+      await db.update(issues).set({ projectId: project!.id }).where(eq(issues.id, f.issueId));
+    } else {
+      await db.update(issues).set({ executionPolicy: lowTrust(f) }).where(eq(issues.id, f.issueId));
+    }
+    const second = await proposeOwn(f, { configPath: "env.SECOND" });
+    expect.soft(second.status).toBe(403);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    expect(await settleReport(f, busy)).toMatchObject({ status: "rejected" });
+    expect(await proposalsOf(f)).toHaveLength(1);
+  });
+
+  it("waits for a concurrent main-agent choice before deciding who approves", async () => {
+    const f = await seed();
+    let pending!: Promise<request.Response>;
+    await db.transaction(async (tx) => {
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, f.reportId)).for("update");
+      await tx.insert(userCompanyPreferences).values({
+        companyId: f.companyId, userId: f.responsibleUserId, primaryAgentId: f.reportId, primaryAgentInitialized: true,
+      });
+      pending = proposeOwn(f).then((result) => result);
+      await blockedBy(backend!.pid);
+    });
+    expect(await pending).toMatchObject({ status: 201, body: { status: "pending", waitsFor: null } });
+    expect(await cards(f)).toHaveLength(1);
+    expect(await agentEnv(f.reportId)).toEqual({});
+  });
+
+  it("refuses a proposal from a viewer's run", async () => {
+    const f = await seed();
+    await db.update(companyMemberships).set({ membershipRole: "viewer" })
+      .where(eq(companyMemberships.principalId, f.responsibleUserId));
+    expect((await proposeOwn(f)).status).toBe(403);
+    expect(await proposalsOf(f)).toHaveLength(0);
+    expect(await agentEnv(f.reportId)).toEqual({});
+  });
+
+  it("leaves a Slack registration credential with a person, including when registered during a wait", async () => {
+    const f = await seed();
+    const busy = await waitingReport(f);
+    const [app] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Slack", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: f.companyId, applicationId: app!.id, name: "Slack", uid: randomUUID(),
+      transport: "chat_sdk", connectionPurpose: "channel", authKind: "api_key", enabled: true, status: "active",
+    }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({
+      companyId: f.companyId, connectionId: connection!.id, provider: "slack", publicId: randomUUID(), assignedAgentId: f.leadId,
+    }).returning();
+    await db.insert(chatSlackRegistrations).values({
+      endpointId: endpoint!.id, companyId: f.companyId, requestId: randomUUID(), status: "credentials_saved",
+      manifest: {}, manifestHash: "test", callbackUri: "https://example.test/callback", createdByUserId: f.responsibleUserId,
+      secretIds: { clientSecret: f.secretId, botToken: f.notHeldSecretId },
+    });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, busy));
+    await createSecretProposalsService(db).settleWaitingBindings(f.companyId);
+    const next = await propose(f, { secretId: f.notHeldSecretId, targetAgentId: f.reportId, configPath: "env.VENDOR_KEY" });
+    expect(next.body).toMatchObject({ status: "pending", waitsFor: null });
+    expect(await cards(f)).toHaveLength(2);
+    expect(await agentEnv(f.reportId)).toEqual({});
+  });
+
+  it("keeps a busy target's card actionable when a plug-in tries to accept it", async () => {
+    const { buildHostServices } = await import("../services/plugin-host-services.js");
+    const { createPluginEventBus } = await import("../services/plugin-event-bus.js");
+    const f = await seed();
+    const busy = await waitingReport(f);
+    await db.update(companies).set({ agentSecretBindingPolicy: "approval" }).where(eq(companies.id, f.companyId));
+    await createSecretProposalsService(db).settleWaitingBindings(f.companyId);
+    const [card] = await cards(f);
+    const host = buildHostServices(db, randomUUID(), "paperclip.gateway", createPluginEventBus());
+    try {
+      await expect(host.issues.respondInteraction({
+        issueId: f.issueId, interactionId: card!.id, companyId: f.companyId, action: "accept", actorUserId: f.responsibleUserId,
+      })).rejects.toMatchObject({ status: 409, details: { code: "secret_binding_target_busy" } });
+    } finally {
+      host.dispose();
+    }
+    expect((await cards(f))[0]!.status).toBe("pending");
+    expect((await proposalsOf(f))[0]!.status).toBe("pending");
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, busy));
+    expect((await acceptCard(f, card!.id)).status).toBe(200);
+    expect((await proposalsOf(f))[0]!.status).toBe("approved");
+  });
+
+  it.each(["done", "cancelled"])("expires a waiting binding on a %s task instead of applying it or creating a card", async (status) => {
+    for (const mode of ["automatic", "approval"] as const) {
+      const f = await seed();
+      const busy = await waitingReport(f);
+      await db.update(companies).set({ agentSecretBindingPolicy: mode }).where(eq(companies.id, f.companyId));
+      await db.update(issues).set({ status, executionRunId: null }).where(eq(issues.id, f.issueId));
+      expect(await settleReport(f, busy)).toMatchObject({
+        status: "expired", waitsFor: null, resolutionReason: "Issue closed before the secret proposal was resolved",
+      });
+    }
   });
 
   it("leaves every row it did not create, on a shared test database too", async () => {
