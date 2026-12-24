@@ -11,6 +11,7 @@ import { attentionService } from "../services/attention.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { createHeartbeatRunPreparation, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
@@ -262,16 +263,14 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
 
   // The system keeps a stopped run's remote files under a hold of its own. Once
   // they are saved, it goes through the messages that waited.
-  it.each([
-    { status: "in_progress", starts: 1 }, { status: "blocked", starts: 0 },
-  ] as const)("a message saved after the Stop starts $starts run(s) on a task that is $status", async ({ status, starts }) => {
+  async function messageAfterSavedFiles(status: string) {
     const { db } = h;
     const cause = "native_continuation_requires_reconciliation";
-    const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat } = await seed({ stamped: true }, cause);
+    const { companyId, issueId, runId, workerId, userId, pressedAt, heartbeat, wakes } = await seed({ stamped: true }, cause);
     await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["--version"] } })
       .where(and(eq(agents.companyId, companyId), eq(agents.id, workerId)));
     const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
-    if (status === "blocked") await db.update(issues).set({ status, blockedTransitionAt: new Date() }).where(task);
+    await db.update(issues).set({ status, blockedTransitionAt: status === "blocked" ? new Date() : null }).where(task);
     const [{ statusVersion } = { statusVersion: 0 }] = await db.select({ statusVersion: issues.statusVersion }).from(issues).where(task);
     const saveId = randomUUID();
     const [hold] = await db.insert(issueRecoveryActions).values({
@@ -302,14 +301,53 @@ describeAttentionEmbeddedPostgres("native run-only Stop at startup", () => {
         _paperclipWakeContext: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
           source: "issue.comment", wakeReason: "issue_commented" } },
     });
-    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-    for (let pass = 0; pass < 2; pass++) await heartbeat.resumeRemoteStopComments(run!);
-    await heartbeat.drainActiveRunExecutions();
-    const carried = (await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)))).filter(row => row.context?.wakeCommentId === commentId);
-    expect(carried).toHaveLength(starts);
-    if (!starts) expect(await db.select({ status: issues.status, statusVersion: issues.statusVersion }).from(issues).where(task))
-      .toEqual([{ status, statusVersion }]);
+    const resume = async () => {
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await heartbeat.resumeRemoteStopComments(run!);
+      await heartbeat.drainActiveRunExecutions();
+    };
+    const carried = async () => (await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, workerId)))).filter(row => row.context?.wakeCommentId === commentId).length;
+    const saved = [{ status: "deferred_issue_execution", runId: null, reason: "issue_commented" }];
+    const current = async () => (await db.select({ status: issues.status, statusVersion: issues.statusVersion }).from(issues).where(task))[0];
+    return { issueId, userId, task, resume, carried, wakes, saved, current, statusVersion };
+  }
+
+  it.each(["todo", "in_progress", "in_review"])("a message saved after the Stop starts one run on a task that is %s", async status => {
+    const t = await messageAfterSavedFiles(status);
+    for (let pass = 0; pass < 2; pass++) await t.resume();
+    expect(await t.carried()).toBe(1);
+    expect((await t.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  });
+
+  it.each(["blocked", "backlog", "done", "cancelled"])("a message saved after the Stop stays saved on a task that is %s", async status => {
+    const t = await messageAfterSavedFiles(status);
+    for (let pass = 0; pass < 2; pass++) await t.resume();
+    expect(await t.carried()).toBe(0);
+    expect(await t.wakes()).toEqual(t.saved);
+    expect(await t.current()).toEqual({ status, statusVersion: t.statusVersion });
+  });
+
+  it("a person's block that lands while the message is being admitted wins; the message starts once after it is lifted", async () => {
+    const { db } = h;
+    const t = await messageAfterSavedFiles("in_progress");
+    const waiting = async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'`))[0]!.n;
+    let settled = false, resumed: Promise<void> | undefined;
+    await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(t.task).for("update");
+      // It reads the task as open, then waits for this lock in admission.
+      resumed = t.resume().finally(() => { settled = true; });
+      await expect.poll(async () => settled || await waiting() > 0, { timeout: 15_000 }).toBe(true);
+      await issueService(tx as unknown as Db).update(t.issueId, { status: "blocked", actorUserId: t.userId }, tx);
+    });
+    await resumed;
+    expect((await t.current())!.status).toBe("blocked");
+    expect(await t.carried()).toBe(0);
+    expect(await t.wakes()).toEqual(t.saved);
+    await issueService(db).update(t.issueId, { status: "in_progress", actorUserId: t.userId });
+    for (let pass = 0; pass < 2; pass++) await t.resume();
+    expect(await t.carried()).toBe(1);
   });
 
   // Each of these leases has a pass that ends it later and then goes through the saved messages again.
