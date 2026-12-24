@@ -330,6 +330,15 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     expect(await f.statuses(first, newest)).toEqual(["running", "running"]);
   }, 60_000);
 
+  it.each([["on", "true", ["queued", "queued"]], ["off", null, ["running", "queued"]]] as const)("a new run leaves the place to one that waits longer also when only each process has a limit, setting %s", async (_name, inLine, after) => {
+    const f = await server({ limit: null, shared: true, inLine }), asks = await f.agent("Asks"), idle = await f.agent("Idle");
+    const waits = await f.run(idle.id, { createdAt: minutesAgo(30) }), newest = await f.run(asks.id, { createdAt: minutesAgo(1) });
+    await f.queue.startNextQueuedRunForAgent(asks.id); await f.settle();
+    expect(await f.statuses(newest, waits)).toEqual(after);
+    await f.drain();
+    expect(await f.statuses(newest, waits)).toEqual(["running", "running"]);
+  }, 60_000);
+
   it("asks nothing more on a server without a limit", async () => {
     const f = await server({ limit: null }), one = await f.agent("One"), two = await f.agent("Two");
     const seen: string[] = [], session = (db as unknown as { _: { session: { prepareQuery: (query: { sql: string }, ...rest: unknown[]) => unknown } } })._.session, prepare = session.prepareQuery;

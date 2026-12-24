@@ -4171,9 +4171,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return runs.filter(run => !waiting.has(run));
   }
 
-  /** Fork: under a run limit, whether a run of another agent has waited longer than one that this agent could start now. */
+  /** Fork: under a run limit, the common one or this process's own, whether a run of another agent has waited longer than one that this agent could start now. */
   async function anotherAgentWaitsLonger(agent: { id: string; companyId: string }, own: QueuedRunCandidate[]) {
-    if (!runsWaitInLine() || serverRunLimit() === null || !own.length) return false;
+    if (!runsWaitInLine() || (serverRunLimit() === null && localDispatch?.capped !== true) || !own.length) return false;
     const ready = await thatCanStart(own);
     // Its youngest one: the agent's own order can put that first, and so keep the place for ever from the runs that wait between.
     const place = new Date(Math.max(...(ready.length ? ready : own).map(run => run.createdAt.getTime())));
