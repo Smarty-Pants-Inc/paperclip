@@ -660,12 +660,31 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         if (!prior) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
       }
       await notifyRecoveryOnce();
-      if (checkpoint.reset) await tx.delete(nativeRunnerCheckpoints).where(and(
-        eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
-      else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(
+      let writtenParts = changed;
+      if (checkpoint.reset) {
+        const existingRows = await tx.select({ part: nativeRunnerCheckpoints.part, material: nativeRunnerCheckpoints.material })
+          .from(nativeRunnerCheckpoints).where(and(
+            eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
+        const staleParts = existingRows.map(row => row.part).filter(part => !checkpoint.changedRecords.has(part));
+        if (staleParts.length) await tx.delete(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
+          inArray(nativeRunnerCheckpoints.part, staleParts)));
+        const rowsToCompare = existingRows.filter(row => checkpoint.changedRecords.has(row.part));
+        if (rowsToCompare.length && changed.length) {
+          try {
+            const existingContents = await decryptNativeRunnerCheckpointParts(
+              createLocalEncryptedCipher("read"), owner, rowsToCompare);
+            writtenParts = changed.filter(part =>
+              existingContents.get(part.part) !== checkpoint.changedRecords.get(part.part));
+          } catch {
+            // A row that cannot be read is rewritten from the snapshot.
+            writtenParts = changed;
+          }
+        }
+      } else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
         inArray(nativeRunnerCheckpoints.part, [...checkpoint.removedRecords])));
-      if (changed.length) await tx.insert(nativeRunnerCheckpoints).values(changed)
+      if (writtenParts.length) await tx.insert(nativeRunnerCheckpoints).values(writtenParts)
         .onConflictDoUpdate({ target: [nativeRunnerCheckpoints.runId, nativeRunnerCheckpoints.part],
           set: { material: sql`excluded.material`, updatedAt: sql`now()` } });
     });
