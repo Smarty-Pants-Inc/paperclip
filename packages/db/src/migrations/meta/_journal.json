@@ -4205,8 +4205,22 @@
     {
       "idx": 609,
       "version": "7",
-      "when": 1797994335292,
-      "tag": "0609_workspace_snapshot_base",
+      "when": 1797939586211,
+      "tag": "0609_invite_primary_agent",
+      "breakpoints": true
+    },
+    {
+      "idx": 612,
+      "version": "7",
+      "when": 1798024023494,
+      "tag": "0612_company_retry_of_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 617,
+      "version": "7",
+      "when": 1798024023495,
+      "tag": "0617_workspace_snapshot_base",
       "breakpoints": true
     }
   ]

@@ -1,5 +1,5 @@
 {
-  "id": "50750439-e3b2-49e7-9717-917e154c799d",
+  "id": "fde9e37b-42fa-4682-be03-8d8113248118",
   "prevId": "73557369-52f1-45b2-bcfb-51268132225b",
   "version": "7",
   "dialect": "postgresql",
@@ -24290,6 +24290,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "runtime_receipt": {
+          "name": "runtime_receipt",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "package_snapshot_id": {
           "name": "package_snapshot_id",
           "type": "uuid",
@@ -24364,12 +24370,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "runtime_receipt": {
-          "name": "runtime_receipt",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -37463,12 +37463,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "base_snapshot_id": {
-          "name": "base_snapshot_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "generation": {
           "name": "generation",
           "type": "integer",
@@ -45962,6 +45956,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "primary_agent_id": {
+          "name": "primary_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "primary_agent_named_by_user_id": {
+          "name": "primary_agent_named_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "revoked_at": {
           "name": "revoked_at",
           "type": "timestamp with time zone",
@@ -46051,6 +46057,19 @@
             "id"
           ],
           "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "invites_primary_agent_id_agents_id_fk": {
+          "name": "invites_primary_agent_id_agents_id_fk",
+          "tableFrom": "invites",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "primary_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

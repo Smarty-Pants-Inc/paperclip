@@ -14,6 +14,15 @@ on:
   push:
     branches: [fix-line]
   workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request whose head is merged into this branch, for the count of its own reds
+        type: string
+        default: ''
+      head:
+        description: That pull request's head commit, 40 hex digits
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -698,7 +707,7 @@ jobs:
     # Hosted server shards average about 800 s and reach about 1,140 s on a loaded pool, so a
     # limit of 20 cancelled the slowest ones with their files unread. The stalled-file reporter
     # still stops a file that makes no progress, so this limit only bounds a slow healthy shard.
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
@@ -965,19 +974,20 @@ jobs:
       - name: Run the S3-backed run-log and run-evidence suites
         if: ${{ !cancelled() }}
         env:
-          PAPERCLIP_RUN_EVIDENCE_MIGRATION_DATABASE_URL: postgres://postgres:ci@127.0.0.1:55432/paperclip_test
-          PAPERCLIP_LOG_TEST_S3_ENDPOINT: http://127.0.0.1:59000
+          PAPERCLIP_RUN_EVIDENCE_MIGRATION_DATABASE_URL: postgres://postgres:ci@127.0.0.1:15432/paperclip_test
+          PAPERCLIP_LOG_TEST_S3_ENDPOINT: http://127.0.0.1:19000
           AWS_ACCESS_KEY_ID: ci-s3-access
           AWS_SECRET_ACCESS_KEY: ci-s3-test-only
           AWS_REGION: us-east-1
         run: |
-          docker run -d --rm --name ci-s3-postgres -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=paperclip_test -p 127.0.0.1:55432:5432 \
+          # Both ports lie below the range the system hands out by itself (32768 and up): 59000 was once taken already.
+          docker run -d --rm --name ci-s3-postgres -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=paperclip_test -p 127.0.0.1:15432:5432 \
             postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-          docker run -d --rm --name ci-s3-server -p 127.0.0.1:59000:8080 \
+          docker run -d --rm --name ci-s3-server -p 127.0.0.1:19000:8080 \
             rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 \
             serve s3 --auth-key "$AWS_ACCESS_KEY_ID,$AWS_SECRET_ACCESS_KEY" --addr :8080 /data
           deadline=$((SECONDS + 120))
-          until docker exec ci-s3-postgres pg_isready -U postgres -d paperclip_test >/dev/null 2>&1 && curl -s -o /dev/null http://127.0.0.1:59000/; do
+          until docker exec ci-s3-postgres pg_isready -U postgres -d paperclip_test >/dev/null 2>&1 && curl -s -o /dev/null http://127.0.0.1:19000/; do
             if [ "$SECONDS" -ge "$deadline" ]; then
               docker logs ci-s3-postgres; docker logs ci-s3-server
               echo "::error title=S3-backed suites::Postgres or the S3 server did not answer within 120 s"
@@ -1128,16 +1138,16 @@ jobs:
     needs: [gate]
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    # The native server suites run in four lanes here. In two, one lane had
-    # grown past 45 min and that limit cut it off without a result (Dec 22,
-    # run 51121043330); one file alone takes 33 min. Hosted lanes of that group
-    # get 60, the other hosted lanes 30, AWS 20. The limit still stops a hung
-    # lane.
-    timeout-minutes: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && (contains(matrix.command, '--native-server') && 60 || 30) || 20 }}
+    # The native server suites run in six lanes here. In two, one lane had grown
+    # past 45 min and that limit cut it off without a result (Dec 22, run
+    # 51121043330); in four, one took 51 of 60 (run 51155720287), because one file
+    # alone takes up to 42. Hosted lanes of that group get 80, the other hosted
+    # lanes 30, AWS 20. The limit still stops a hung lane.
+    timeout-minutes: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && (contains(matrix.command, '--native-server') && 80 || 30) || 20 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
-      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/3)","command":"test:typescript:vitest --package-lane=1/3","task":"ci:runner-package"},{"lane_label":"vitest package (2/3)","command":"test:typescript:vitest --package-lane=2/3","task":"ci:runner-package"},{"lane_label":"vitest package (3/3)","command":"test:typescript:vitest --package-lane=3/3","task":"ci:runner-package"},{"lane_label":"vitest native server (1/4)","command":"test:typescript:vitest --native-server=1/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/4)","command":"test:typescript:vitest --native-server=2/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (3/4)","command":"test:typescript:vitest --native-server=3/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (4/4)","command":"test:typescript:vitest --native-server=4/4","release_crate":true,"task":"ci:runner-vitest"}]}' || '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/6)","command":"test:typescript:vitest --package-lane=1/6","task":"ci:runner-package"},{"lane_label":"vitest package (2/6)","command":"test:typescript:vitest --package-lane=2/6","task":"ci:runner-package"},{"lane_label":"vitest package (3/6)","command":"test:typescript:vitest --package-lane=3/6","task":"ci:runner-package"},{"lane_label":"vitest package (4/6)","command":"test:typescript:vitest --package-lane=4/6","task":"ci:runner-package"},{"lane_label":"vitest package (5/6)","command":"test:typescript:vitest --package-lane=5/6","task":"ci:runner-package"},{"lane_label":"vitest package (6/6)","command":"test:typescript:vitest --package-lane=6/6","task":"ci:runner-package"},{"lane_label":"vitest native server (1/4)","command":"test:typescript:vitest --native-server=1/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/4)","command":"test:typescript:vitest --native-server=2/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (3/4)","command":"test:typescript:vitest --native-server=3/4","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (4/4)","command":"test:typescript:vitest --native-server=4/4","release_crate":true,"task":"ci:runner-vitest"}]}')) }}
+      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/3)","command":"test:typescript:vitest --package-lane=1/3","task":"ci:runner-package"},{"lane_label":"vitest package (2/3)","command":"test:typescript:vitest --package-lane=2/3","task":"ci:runner-package"},{"lane_label":"vitest package (3/3)","command":"test:typescript:vitest --package-lane=3/3","task":"ci:runner-package"},{"lane_label":"vitest native server (1/6)","command":"test:typescript:vitest --native-server=1/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/6)","command":"test:typescript:vitest --native-server=2/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (3/6)","command":"test:typescript:vitest --native-server=3/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (4/6)","command":"test:typescript:vitest --native-server=4/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (5/6)","command":"test:typescript:vitest --native-server=5/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (6/6)","command":"test:typescript:vitest --native-server=6/6","release_crate":true,"task":"ci:runner-vitest"}]}' || '{"include":[{"lane_label":"static checks","command":"check:static","release_crate":true,"task":"ci:runner-static"},{"lane_label":"rust","command":"check:runner","release_crate":true,"task":"ci:runner-rust"},{"lane_label":"vitest package (1/6)","command":"test:typescript:vitest --package-lane=1/6","task":"ci:runner-package"},{"lane_label":"vitest package (2/6)","command":"test:typescript:vitest --package-lane=2/6","task":"ci:runner-package"},{"lane_label":"vitest package (3/6)","command":"test:typescript:vitest --package-lane=3/6","task":"ci:runner-package"},{"lane_label":"vitest package (4/6)","command":"test:typescript:vitest --package-lane=4/6","task":"ci:runner-package"},{"lane_label":"vitest package (5/6)","command":"test:typescript:vitest --package-lane=5/6","task":"ci:runner-package"},{"lane_label":"vitest package (6/6)","command":"test:typescript:vitest --package-lane=6/6","task":"ci:runner-package"},{"lane_label":"vitest native server (1/6)","command":"test:typescript:vitest --native-server=1/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (2/6)","command":"test:typescript:vitest --native-server=2/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (3/6)","command":"test:typescript:vitest --native-server=3/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (4/6)","command":"test:typescript:vitest --native-server=4/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (5/6)","command":"test:typescript:vitest --native-server=5/6","release_crate":true,"task":"ci:runner-vitest"},{"lane_label":"vitest native server (6/6)","command":"test:typescript:vitest --native-server=6/6","release_crate":true,"task":"ci:runner-vitest"}]}')) }}
 
     env:
       PAPERCLIP_CI_FULL: ${{ true && '1' || '' }}
@@ -2122,16 +2132,19 @@ jobs:
           specs="$(node ./scripts/e2e-shard.mjs \
             --shard-index ${{ matrix.shard_index }} --shard-count ${{ matrix.shard_count }})"
           echo "shard ${{ matrix.shard_label }} specs: $specs"
+          # Each command says how it ended: the count of own reds reads that, so a red spec can't cover journeys that never started.
+          rc=0; ended() { echo "ci-count: $1 ended with $2"; if [[ "$2" != 0 ]]; then rc=$2; fi; }
           # specs is an intentional argument list.
           # shellcheck disable=SC2086
-          rc=0; pnpm run test:e2e $specs || rc=$?
+          code=0; pnpm run test:e2e $specs || code=$?; ended specs "$code"
           # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
           # and the last shard also runs the serial ones on one worker.
           # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
-          FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || rc=$?
+          code=0; FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || code=$?
+          ended journeys "$code"
           if [[ "${{ matrix.shard_index }}" == "$(( ${{ matrix.shard_count }} - 1 ))" ]]; then
-            FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || rc=$?
+            code=0; FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || code=$?; ended serial-journeys "$code"
           fi
           exit $rc
 
@@ -2186,3 +2199,32 @@ jobs:
             assert.equal(results[job].result, selected ? 'success' : 'skipped', job);
           }
           NODE
+
+  # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what
+  # scripts/ci/known-reds.json names, and says what is left in the run's summary. In the shadow for now: it writes
+  # the status `ci-count-shadow` beside the one set by hand, and nothing waits for it.
+  count_own_reds:
+    name: Count of own reds
+    if: ${{ always() && !cancelled() && needs.gate.result == 'success' }}
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Count
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+          RUN: ${{ github.run_id }}
+        run: |
+          args=(--run "$RUN")
+          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post ci-count-shadow); fi
+          node scripts/ci/ci-count.mjs "${args[@]}"

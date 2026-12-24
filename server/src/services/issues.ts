@@ -35,6 +35,7 @@ import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuati
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
+import { PERSON_BLOCKED_ACTION } from "./native-runtime/person-block.fork.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -257,6 +258,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
+import { assertAgentDeletesNoTaskRecord } from "./task-record-delete.fork.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
 import {
@@ -326,7 +328,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
-import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
+import { answerToKeep, conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -14060,6 +14062,22 @@ export function issueService(db: Db) {
             kvLabelsPatch,
           );
         }
+        // Fork: a block's time is decided here, under the row lock, from the locked row. `existing` can be older, so
+        // overlapping saves could replace the time of a block, or set a block without one. A person's save that sets
+        // the block gets its own time, and the row below names it. Another save keeps the time of a block already there.
+        // The hook below may still set a time of its own.
+        let personBlockedAt: Date | null = null;
+        if (patch.status === "blocked") {
+          const byPerson = Boolean(actorUserId) && !actorAgentId;
+          if (receiptExisting.status !== "blocked" || (byPerson && (patch.blockedTransitionAt || !receiptExisting.blockedTransitionAt))) {
+            if (byPerson) personBlockedAt = new Date();
+            patch.blockedTransitionAt = personBlockedAt ?? patch.updatedAt;
+            patch.blockedOwnerNotifiedAt = null;
+          } else {
+            delete patch.blockedTransitionAt;
+            delete patch.blockedOwnerNotifiedAt;
+          }
+        }
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
         }
@@ -14705,6 +14723,13 @@ export function issueService(db: Db) {
           );
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
+        // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place.
+        if (personBlockedAt && actorUserId && updated.status === "blocked" && updated.blockedTransitionAt) {
+          const { publication } = await persistActivity(tx as unknown as Db, { companyId: updated.companyId, actorType: "user",
+            actorId: actorUserId, action: PERSON_BLOCKED_ACTION, entityType: "issue", entityId: updated.id,
+            details: { identifier: updated.identifier, blockedAt: updated.blockedTransitionAt.toISOString() } });
+          activityPublications.push(publication);
+        }
         emitTaskStatusTransitionAfterCommit({
           companyId: updated.companyId,
           taskId: updated.id,
@@ -14950,6 +14975,7 @@ export function issueService(db: Db) {
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
           operation: "edit", issueId: id, lock: true });
+        if (task && actorAgentId) await assertAgentDeletesNoTaskRecord(tx, { id, companyId: task.companyId });
         const attachmentAssetIds = await tx
           .select({ assetId: issueAttachments.assetId })
           .from(issueAttachments)
@@ -16056,7 +16082,7 @@ export function issueService(db: Db) {
           and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
         )!,
       );
-      const [recent, human, firstInstruction] = await Promise.all([
+      const [recent, human, agent, firstInstruction] = await Promise.all([
         db
           .select(commentReadFields)
           .from(issueComments)
@@ -16067,6 +16093,12 @@ export function issueService(db: Db) {
           .select(commentReadFields)
           .from(issueComments)
           .where(humanCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(1),
+        db
+          .select(commentReadFields)
+          .from(issueComments)
+          .where(and(baseCondition, isNotNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(1),
         issue.description?.trim()
@@ -16080,7 +16112,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...answerToKeep(human[0], agent[0]), ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);

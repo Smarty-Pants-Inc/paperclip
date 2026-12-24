@@ -609,10 +609,10 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await fs.writeFile(path.join(root, "notes.txt"), "second\n".repeat(2000));
     compressing = true;
     damaging = archive => listedAs(archive, "notes.txt", limit + 1);
-    const stored = () => s3.snapshot().objects;
-    const before = stored();
+    const uploads = () => s3.snapshot().requests.filter(request => request.method === "PUT").length;
+    const initial = uploads();
     await expect(save()).rejects.toThrow(/^remote_workspace_snapshot_expanded_too_large$/);
-    expect(stored()).toEqual(before);
+    expect(uploads()).toBe(initial);
     const [refused] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.parentSnapshotId, older.id));
     expect(refused).toMatchObject({ status: "pending", objectKey: null, key: null });
     expect(refused!.metadata?.uploads).toBeUndefined();
