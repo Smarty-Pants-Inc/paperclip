@@ -6,11 +6,15 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
+import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
@@ -214,6 +218,40 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect(await t.heard(WORDS), seen).toBe(1);
     expect(told.filter(body => body === PERSON), seen).toHaveLength(1);
   }, 420_000);
+
+  // That start has put its own Runner state into the sandbox, where the next one expects the conversation's.
+  boxIt.each(["one server process", "several"])("goes on from the last saved turn when a person stopped the first start that went back to it, %s", async processes => {
+    const { first } = await crash();
+    const several = processes === "several";
+    if (several) vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const end = several ? await startSharedServerWork(t.db, t.heartbeat, t.pluginWorkerManager, fixture.current.temporary.connectionString) : async () => {};
+    try {
+      await t.holdNextResume();
+      const opened = (await t.opens()).length;
+      const saying = t.say("Check May.").catch(() => undefined);
+      await serverWorksUntil({ ...t, drain: t.runs }, async () => (await t.opens()).length > opened, 120_000);
+      expect((await t.opens()).slice(opened).map(open => open.event)).toEqual(["resume"]);
+      const slow = (await t.runs()).at(-1)!;
+      const app = express();
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] } as never; next(); });
+      app.use("/api", express.json(), agentRoutes(t.db));
+      expect((await request(app).post(`/api/heartbeat-runs/${slow.id}/cancel`).send({})).status).toBe(200);
+      await saying;
+      await t.say(WORDS);
+      const { opens, last, said, told, seen } = await next(240_000);
+      expect(last.status, seen).toBe("succeeded");
+      expect(await t.heard(WORDS), seen).toBe(1);
+      expect(opens.filter(open => open.event === "start"), seen).toHaveLength(1);
+      expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+      expect(said.before, seen).toBe(1);
+      expect(said.text, seen).toContain(CUT);
+      expect(told.filter(body => body === PERSON), seen).toHaveLength(1);
+    } finally {
+      await end();
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", undefined);
+    }
+  }, 480_000);
 
   boxIt("answers the message in a new conversation when the save can't be opened", async () => {
     await crash();

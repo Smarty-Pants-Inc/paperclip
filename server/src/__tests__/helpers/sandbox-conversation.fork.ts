@@ -94,6 +94,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/hold-next-resume")) { rmSync(shared + "/hold-next-resume"); return; }
     const refused = existsSync(shared + "/refuse-next-resume");
     if (refused) rmSync(shared + "/refuse-next-resume");
     if (refused || params.threadId !== thread) {
@@ -372,6 +373,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     },
     /** The next model process holds its turn open until it is stopped. */
     holdNext: () => writeFile(join(shared, "hold-next"), ""),
+    /** The next model process never answers the opening of the saved conversation. */
+    holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),

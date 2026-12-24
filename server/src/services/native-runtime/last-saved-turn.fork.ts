@@ -26,6 +26,7 @@ import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun,
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
+import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -202,14 +203,22 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   // A save that was refused stays refused. Another failure gets one more try. Then the message is answered in a new conversation.
   if (tries.length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
     || !await actsForTheSamePerson(db, input, cut.actedFor)) return no;
-  if (cut.turn !== "turn.started") return !kept && (tries.length
-    || await stoppedTurnEndedAndSaved(db, { companyId, issueId, sessionId, runId: cut.id, providerLeaseId: lease.providerLeaseId })) ? "again" : null;
+  if (cut.turn !== "turn.started") return !kept && (tries.length || await nothingUnknownBehind(db, input, earlier.slice(0, earlier.indexOf(cut)))
+    && await stoppedTurnEndedAndSaved(db, { companyId, issueId, sessionId, runId: cut.id, providerLeaseId: lease.providerLeaseId })) ? "again" : null;
   if (!cut.startedAt || !["failed", "interrupted", "timed_out", "cancelled"].includes(cut.status)) return no;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, cut.id)));
   if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no;
   const found = await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true });
   if (!found) return no;
   return await restartedWithEveryFile(input, Number(cut.turnBegan ?? Number.NaN)) ? { ...found, cutRunId: cut.id } : no;
+}
+
+/** No start stands there that a person's Stop ended and of which nobody can say that it did nothing: what it left isn't opened. */
+async function nothingUnknownBehind(db: Db, { companyId, agentId, issueId, sessionId }: Session, starts: { id: string; status: string }[]): Promise<boolean> {
+  for (const start of starts) {
+    if (start.status === "cancelled" && !await stoppedStartDidNothing(db, { companyId, agentId, issueId, normalizedSessionId: sessionId, runId: start.id })) return false;
+  }
+  return true;
 }
 
 const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_checkpoint_resume_refused", "runner_harness_state_mismatch"], MOST_TRIES = 2;

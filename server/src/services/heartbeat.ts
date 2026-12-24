@@ -3898,7 +3898,7 @@ export function heartbeatService(
           return null;
         }) === false) {
           delete context.preTurnRetrySession;
-          context.forceFreshSession = true;
+          freshAskedFor(context);
           preparedSession = await prepareSession();
         }
       }
