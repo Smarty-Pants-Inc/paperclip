@@ -85,7 +85,8 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition, savedWorkspaceForRunCondition, systemHeldNativeTerminalHoldCondition, systemSignInWait, SIGN_IN_HANDOFF,
+  AWAITS_REVIEW_STOP_KEY, boardHeldReviewStopCondition, nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition, savedWorkspaceForRunCondition,
+  systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -956,6 +957,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number, now = new
     .where(
       and(
         not(conversationRecoveryActionPredicate()!),
+        not(boardHeldReviewStopCondition()), // Fork: the board has it until the proof of the stop or the task's end.
         // Saved-work recovery owns its hold until the save is complete. After that this pass decides the hold when
         // that leaves a route (the same rule the pass applies under its locks): the task's owner continues from the
         // saved work. Any other completed save stays with its owner and is not selected, so it never takes a place in
@@ -1012,10 +1014,14 @@ function recoveryStillCurrent(task: typeof issues.$inferSelect, run: typeof hear
     (!task.executionRunId || task.executionRunId === run.id) && (!task.checkoutRunId || task.checkoutRunId === run.id);
 }
 
+/** Fork: what the board reads when the stop of a superseded review was not proven within the bound. */
+const REVIEW_STOP_UNCONFIRMED = "The older review's end could not be confirmed. Retry starts the newest one as soon as it is.";
+
 /** The task can change while the system waits. Fork: a check that the hourly back-off set before the bound comes first,
  * because it can still continue the task without a person. No later check postpones the handoff again. */
 export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
-  const due = and(systemHeldNativeTerminalHoldCondition(),
+  // Fork: a superseded review's hold too, but this timer never clears that one. Only the proof of its stop does.
+  const due = and(timedNativeTerminalHoldCondition(),
     sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
       <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`);
   const candidates = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
@@ -1042,6 +1048,15 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
         sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
       const action = held?.action;
       if (!task || !run || !action || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id) return;
+      if (action.evidence[AWAITS_REVIEW_STOP_KEY] === true) {
+        // Open again if the recovery pass closed it: the board is only shown open actions.
+        await tx.update(issueRecoveryActions).set({ ownerType: "board", status: "active", outcome: null, resolvedAt: null,
+          resolutionNote: null, nextAction: REVIEW_STOP_UNCONFIRMED, updatedAt: now })
+          .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, id)));
+        await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
+        await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_time_bound");
+        return;
+      }
       if (coordinator?.phase === "committed" && !coordinator.runOnly) {
         if (!coordinator.leaseOwner) await settleLockedCommittedHold(tx as unknown as Db, task, run, action, now);
         return;
