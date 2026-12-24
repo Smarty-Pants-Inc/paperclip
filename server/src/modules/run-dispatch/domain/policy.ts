@@ -48,7 +48,9 @@ export type ReviewParticipantFacts = {
   currentParticipant: Record<string, unknown> | null;
 };
 
+// Fork: the cap source's Stop also stands at promotion and queued claim.
 export type ScheduledRetryGateErrorCode =
+  | "operator_interrupted"
   | "agent_not_invokable"
   | "heartbeat_wake_on_demand_disabled"
   | "budget_blocked"
@@ -110,6 +112,7 @@ export type ScheduledRetryFacts = {
 };
 
 export type QueuedRunStalenessErrorCode =
+  | "operator_interrupted"
   | "pi_tool_call_limit_start_refused"
   | "issue_waiting_for_response"
   | "execution_reconciliation_required"

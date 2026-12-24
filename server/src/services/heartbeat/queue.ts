@@ -107,7 +107,7 @@ import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, RUN_LIMIT_CONTINUATION_CODES } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
 import { liveHereOrElsewhere } from "./run-live-elsewhere.fork.js";
@@ -6588,10 +6588,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let activeExecutionAgentNameKey = issue.executionAgentNameKey;
           // A just-committed cap can still be behind the source that is
           // projecting its result. The source remains the ordinary live owner.
-          if (activeExecutionRun?.status === "running" && activeExecutionRun.driverKind === "pi_rpc") {
+          // The limit on writes to other tasks reaches any driver, not only Pi.
+          if (activeExecutionRun?.status === "running") {
             const [successor] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, activeExecutionRun.id),
-              eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE), eq(heartbeatRuns.issueId, issue.id),
+              inArray(heartbeatRuns.scheduledRetryReason, [...RUN_LIMIT_CONTINUATION_CODES]), eq(heartbeatRuns.issueId, issue.id),
               inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
             )).limit(1);
             if (successor) await cancelStaleScheduledRetry(successor);

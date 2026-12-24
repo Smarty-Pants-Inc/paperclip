@@ -1,6 +1,6 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
-import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
+import { harnessCheckoutStatuses, isRunLimitContinuationCode } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
@@ -3961,8 +3961,8 @@ export function heartbeatService(
         const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
-            "native_resume_refused_continuation", "pi_tool_call_limit_reached"].includes(run.scheduledRetryReason ?? "")
-          || context.livenessContinuationReason === "pi_tool_call_limit_reached"));
+            "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")
+          || isRunLimitContinuationCode(run.scheduledRetryReason) || isRunLimitContinuationCode(context.livenessContinuationReason)));
         if (issueId && enforceContinuationOwnership) {
           await options.beforeResolvedInteractionContinuationDispatchCheck?.({ runId: run.id, issueId });
           await options.afterResolvedInteractionContinuationDispatchCheck?.({ runId: run.id, issueId });

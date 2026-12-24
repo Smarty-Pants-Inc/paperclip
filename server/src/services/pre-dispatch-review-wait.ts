@@ -1,9 +1,10 @@
-import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate, isUnclaimedControlPlaneCancellationCandidate, noRetainedExecutionPredicate,
   unclaimedControlPlaneCancellationPredicate } from "./pre-dispatch-execution-evidence.js";
+import { CAP_START_RETRY_KEY, continuesRunLimit, RUN_LIMIT_CONTINUATION_CODES } from "./native-runtime/native-tool-call-limit.js";
 import type { QueuedRunStalenessErrorCode } from "../modules/run-dispatch/index.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -20,6 +21,9 @@ const staleDispatchReconciliationExemptions = {
   issue_dependencies_blocked: true,
   issue_blocked: true,
   pi_tool_call_limit_start_refused: true,
+  // Fork: a Stop is not general proof that a provider never ran. Only a run-limit continuation, or its second try, that
+  // was cancelled for the Stop before it, and never started, is exempt (below): a message that waits behind it must go on.
+  operator_interrupted: false,
   issue_execution_lock_changed: true,
   issue_terminal_status: true,
   issue_review_participant_changed: true,
@@ -36,7 +40,9 @@ const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExempt
 export function neverStartedDispatchCancellationPredicate() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
-    or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate()),
+    or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate(),
+      and(eq(heartbeatRuns.errorCode, "operator_interrupted"), or(inArray(heartbeatRuns.scheduledRetryReason, [...RUN_LIMIT_CONTINUATION_CODES]),
+        sql`${heartbeatRuns.contextSnapshot}->>${CAP_START_RETRY_KEY} = ${heartbeatRuns.retryOfRunId}::text`))),
     isNotNull(heartbeatRuns.finishedAt),
     noRetainedExecutionPredicate(),
   );
@@ -76,7 +82,8 @@ export function isPreDispatchReviewWait(
  * checked against the same evidence that gates explicit user admission. */
 export async function isPreDispatchReviewWaitVerified(db: Db, run: Run): Promise<boolean> {
   if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.finishedAt !== null &&
-      (staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) || isUnclaimedControlPlaneCancellationCandidate(run)) &&
+      (staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) || isUnclaimedControlPlaneCancellationCandidate(run) ||
+        (run.errorCode === "operator_interrupted" && continuesRunLimit(run))) &&
       [run.startedAt, run.runtimeModeResolvedAt, run.processPid, run.processGroupId, run.processStartedAt,
         run.nativeIssueId, run.nativeSessionId, run.sessionIdAfter, run.controllerBootId,
         run.controllerLeaseExpiresAt, run.executionStage].every(value => value === null) &&

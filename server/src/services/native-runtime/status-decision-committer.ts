@@ -115,10 +115,11 @@ import {
   type ActivityPublication,
 } from "../activity-log.js";
 import { emitAgentTaskCompleted, emitAgentTaskRun } from "../agent-task-run-telemetry.js";
-import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry, materializeNativeProviderCapacityRetry,
-  materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-tool-call-limit.js";
-import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
+import { materializeCrossIssueCapContinuation, materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry,
+  materializeNativeProviderCapacityRetry, materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation,
+} from "./native-provider-capacity-retry.js";
+import { CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, isRunLimitDecisionCode } from "./native-tool-call-limit.js";
+import { executionRetryAccounting, runLimitContinuationCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
@@ -988,9 +989,10 @@ async function materializeDecisionEffect(input: {
     failAt("continuation_materialization", input.failpoint);
     if (effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE || effect.cause === NATIVE_TOOL_RECEIPT_LIMIT_CODE
         || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
-        || effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE) {
+        || effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE || effect.cause === CROSS_ISSUE_CAP_REACHED_CODE) {
       const materialize = effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE ? materializeNativeProviderCapacityRetry
         : effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE ? materializeNativeToolCallLimitContinuation
+        : effect.cause === CROSS_ISSUE_CAP_REACHED_CODE ? materializeCrossIssueCapContinuation
         : effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE ? materializeNativeEnvironmentBlockerRetry
           : effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE ? materializeNativeAgentBlockerContinuation
             : materializeNativeToolReceiptLimitContinuation;
@@ -1006,14 +1008,14 @@ async function materializeDecisionEffect(input: {
     let providerOutputObserved = false;
     let sourceTurnCompleted = false;
     let sourceTurnId: string | null = null;
-    // Fork: a failed run in a tool-call-cap chain hands its count on, so the next cap stop does not start again at 1.
+    // Fork: a failed run in a run-limit chain hands its counts on, so the next cap stop does not start again at 1.
     let capAccounting: ExecutionRetryAccounting | null = null;
     if (effect.cause === "native_run_failed") {
       const [run] = await input.tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
-      if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
+      if (run && runLimitContinuationCount(run) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a
@@ -1919,7 +1921,7 @@ export async function commitNativeStatusDecision(input: {
   if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === PROVIDER_POLICY_REFUSAL
       || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
-      || reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
+      || isRunLimitDecisionCode(reasonCode)
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
       || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
@@ -2319,8 +2321,7 @@ export async function commitNativeStatusDecision(input: {
     )) throw new NativeStatusRaceError();
     if (input.requireModelRejectionOwner || input.requireProviderFailureOwner) {
       const owner = (input.requireProviderFailureOwner ?? input.requireModelRejectionOwner)!;
-      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
-          || input.requireProviderFailureOwner?.noQueuedChatRequest) &&
+      if ((isRunLimitDecisionCode(reasonCode) || input.requireProviderFailureOwner?.noQueuedChatRequest) &&
           await hasQueuedChatRequest(tx, { companyId: input.companyId, issueId: issue.id, agentId: owner.agentId })) {
         throw new NativeStatusRaceError();
       }

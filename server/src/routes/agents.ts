@@ -13,7 +13,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
-import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
+import { durableNativeResponsesEnabled, readLatestNativeTurn } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
@@ -255,7 +255,7 @@ import {
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
-import { admitPersonStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
+import { admitPersonStop, answerPersonStop, recordPersonStopPress } from "../services/native-runtime/native-person-stop-delivery.js";
 import { renderOrgChartSvg, renderOrgChartPng, type OrgNode, type OrgChartStyle, ORG_CHART_STYLES } from "./org-chart-svg.js";
 import {
   instanceSettingsService,
@@ -8385,7 +8385,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
             ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`))
+        .returning({ id: heartbeatRuns.id });
+      const press = { pressId: claimId, userId: req.actor.userId ?? null, pressedAt, requestId: requestId ?? null, attemptId: null };
+      let afterTurnId: string | null = null; // The newest turn when the person pressed.
       const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
@@ -8400,6 +8403,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
+          // A miss stays recorded as one, with the turn it came after. Once a run has such a record, its later outcomes join it.
+          if (settlement === "missed") await recordPersonStopPress(tx, existing, { ...press, target: "no_op", afterTurnId });
+          else if (confirmed && released?.resultJson?.personStopPresses)
+            await recordPersonStopPress(tx, existing, { ...press, target: settlement === "confirmed" ? "turn" : "finalization" });
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
@@ -8423,7 +8430,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
-      await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      afterTurnId = (await readLatestNativeTurn(db, existing.companyId, runId))?.turnId ?? null;
+      // No claim: the run's Stop is already confirmed, or the run ended after this request read it as running. That press is a miss.
+      if (!(await claim()).length) await db.transaction(tx => recordPersonStopPress(tx, existing, { ...press, target: "no_op", afterTurnId }, true));
+      try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
@@ -8537,6 +8547,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
         cancelledByUserId: req.actor.userId ?? null,
       },
     });
+    // Unless a person's Stop cancelled the run, it ended or finished its work by itself, whatever its status, and nothing about
+    // this Stop is on it. The person pressed while it ran: record the miss, so that a planned continuation does not go on.
+    if (run && existing.status === "running" && run.runtimeMode === "native" && run.resultJson?.cancelledByActorType !== "user") {
+      const ended = run;
+      await db.transaction(async tx => recordPersonStopPress(tx, ended, { pressId: randomUUID(), userId: req.actor.userId ?? null, pressedAt,
+        requestId: requestId ?? null, target: "no_op", attemptId: null, afterTurnId: (await readLatestNativeTurn(tx, ended.companyId, runId))?.turnId ?? null }));
+    }
     if (run?.status === "cancelled" && existing.status === "scheduled_retry") {
       run = await confirmNeverStartedStop(db, run);
       // Its message goes back only now, with the accepted Stop: a refused Stop hands nothing back.
