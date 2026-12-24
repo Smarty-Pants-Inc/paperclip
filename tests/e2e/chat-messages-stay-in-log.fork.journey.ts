@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { json, send, setup } from "./agent-chat.shared";
 
@@ -173,13 +175,17 @@ test("no line speaks of a recovery while three messages wait for their turn", as
 });
 
 // The queue holds the answer to a card as the text the agent gets, with its data. The person sees their answer, once.
-test("a card answered during a reply stands as the answer, not as the text for the agent", async ({ page, request }) => {
+test("a card answered during a reply stands as the answer, not as the text for the agent", async ({ page, request }, info) => {
   const f = await setup(request);
   try {
+    // The turn lasts until the answer waits behind it, however long the click takes.
+    const answerWaits = info.outputPath("answer-waits");
+    await json(await request.patch(`/api/agents/${f.agent.id}`, { data: { adapterConfig: { command: process.execPath,
+      args: [path.resolve("tests/e2e/fixtures/agent-chat-held-turn.fork.mjs"), answerWaits], graceSec: 1 } } }));
     const said = await watchFor(page, /"(interactionId|optionIds|questionId|schema)"/);
     await page.goto(f.route);
-    await send(page, { action: "delayed" });
-    await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
+    await send(page, "Order lunch.");
+    await expect(log(page).getByText("The turn is running.")).toBeVisible({ timeout: 60_000 });
     const chat = await json(await request.get(f.chatPath));
     await json(await request.post(`/api/issues/${chat.id}/interactions`, { data: {
       kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
@@ -195,6 +201,8 @@ test("a card answered during a reply stands as the answer, not as the text for t
     await expect(log(page).getByText("Answered questions")).toHaveCount(1);
     await page.reload();
     await expect(log(page).getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
+    await mkdir(path.dirname(answerWaits), { recursive: true });
+    await writeFile(answerWaits, "");
     await expect(log(page).getByText(/Reply generation \d+: Clarification received\./)).toBeVisible({ timeout: 90_000 });
     await expect.poll(async () => (await queue()).length).toBe(0);
     await expect(log(page).getByText("Answered questions")).toHaveCount(1);
