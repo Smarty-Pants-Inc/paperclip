@@ -1,9 +1,9 @@
 // Fork integration test (real PostgreSQL, the real queue, heartbeat, monitor tick, executor and finalizer; a scripted provider that
 // refuses as the Pi driver reports it): what the server does not do of its own accord after a refusal. It changes a task's model once,
-// gives the text to no provider that has refused it there, and starts no refused text by a due check.
-import { and, eq } from "drizzle-orm";
+// gives the text to no provider that has refused it there, starts no refused text by a due check, and leaves marked work on its model.
+import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { activityLog, issueComments, issues } from "@paperclipai/db";
+import { activityLog, agents, issueComments, issues } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -127,6 +127,40 @@ describe.skipIf(!support.supported)("what the server does not do of its own acco
       await t.heartbeat.resumeQueuedRuns();
       await t.heartbeat.drainActiveRunExecutions();
       expect(models(t)).toHaveLength(3);
+    }, 120_000);
+  });
+
+  describe("work that is marked to stay on its model", () => {
+    const marks = { "model-change": "never" };
+    it.each<[string, (t: Seeded) => Promise<unknown>]>([
+      ["the task", async t => t.db.update(issues).set({ kvLabels: marks }).where(eq(issues.id, t.issueId))],
+      ["the agent", async t => t.db.update(agents).set({ metadata: marks }).where(eq(agents.id, t.agentId))],
+    ])("%s has the mark: held, and no other model gets the text", async (_name, mark) => {
+      for (const first of [OPUS, SOL]) {
+        const t = await begin(first, [first], [{ from: SOL, to: OPUS }, { from: OPUS, to: SOL }]);
+        await mark(t);
+        await t.run();
+        await expectHeld(t, [first, first], /This work is marked to stay on its model\./);
+        expect(await changes(t)).toBe(0);
+        expect((await task(t)).assigneeAdapterOverrides).toBeNull();
+      }
+    }, 120_000);
+
+    it("an OpenAI flag after some work goes on once on the same model, and is then held", async () => {
+      const t = await begin(SOL, [SOL], [{ from: SOL, to: OPUS }]);
+      await t.db.update(issues).set({ kvLabels: marks }).where(eq(issues.id, t.issueId));
+      t.gate.speaksFirst = "I looked at the files.";
+      await t.run();
+      await expectHeld(t, [SOL, SOL, SOL], /This work is marked to stay on its model\./);
+    }, 120_000);
+
+    it("the mark comes while the change is decided: no change", async () => {
+      const t = await begin(OPUS, [OPUS], [{ from: OPUS, to: SOL }]);
+      await t.db.execute(sql.raw(`create function marks_it() returns trigger language plpgsql as $$ begin
+        update issues set kv_labels = '{"model-change":"never"}'::jsonb where id = '${t.issueId}'; return new; end $$`));
+      await t.db.execute(sql.raw(`create trigger marks_it after update of phase on native_run_finalizations for each row when (new.phase = 'arbitrating') execute function marks_it()`));
+      try { await t.run(); } finally { await t.db.execute(sql.raw("drop function marks_it() cascade")); }
+      await expectHeld(t, [OPUS, OPUS], /This work is marked to stay on its model\./);
     }, 120_000);
   });
 });

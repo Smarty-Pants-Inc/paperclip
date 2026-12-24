@@ -43,6 +43,9 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * A gateway can answer a name with another model, and two names with one. The model that answered counts, as the provider names
  * it: the list is read by it first and by the asked name second, and a next name that the refusing model answers is passed over.
  *
+ * Work whose text must stay with its model, such as tests that try to break in to one's own protection, carries a mark on the task or
+ * on the agent (KEEPS_ITS_MODEL). The server then changes no model, whatever the list says.
+ *
  * A review of a pull request has entries of its own, because it must not come from the model that wrote the work: it never takes
  * the entries of other work. Without one it stops, and what waited for that turn does not ask the refused text again.
  *
@@ -153,6 +156,11 @@ async function refusingModel(db: Db, run: Run, refusal: PiRefusal): Promise<Aske
   const asked = modelOf(run), counted = parseObject(parseObject(run.runnerProfileJson).providerResponseModel).name;
   return asked ? answeredBy(asked, refusal.answeredModel ?? (typeof counted === "string" ? counted : await lastAnswer(db, run.companyId, asked, run.nativeIssueId))) : null;
 }
+
+/** The mark: a label of the task (`kvLabels`), or an entry with the same name and value in the agent's `metadata`. */
+export const KEEPS_ITS_MODEL = { key: "model-change", value: "never" } as const;
+const keepsItsModel = (issue: Pick<Issue, "kvLabels">, agent: { metadata: unknown }) =>
+  [issue.kvLabels, parseObject(agent.metadata)].some(marks => Object.hasOwn(marks, KEEPS_ITS_MODEL.key) && marks[KEEPS_ITS_MODEL.key] === KEEPS_ITS_MODEL.value);
 
 /** A company's list: the models alone, or beside what counts as a review there. */
 const modelsOf = (list: ModelAfterRefusalList | undefined): readonly ModelAfterRefusalEntry[] => Array.isArray(list) ? list : list?.models ?? [];
@@ -336,6 +344,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   const refused = `${modelName(refusing)} refused the task's text${times}${reason(failure)}.`;
   // Without a list no model changes, but a Claude model that refused after some work is not asked again: its refusal repeats.
   if (entries.length === 0 || (list.length === 0 && !review)) return family === "claude" && !refusal.beforeWork ? held(refused) : result;
+  if (keepsItsModel(issue, agent)) return family ? held(`${refused} This work is marked to stay on its model.`) : result;
 
   const earlier = (await Promise.all(before.map(async row => ({ run: row.run, model: await refusingModel(db, row.run, row.refusal) })))).flatMap(({ run, model }) => model ? [{ run, model }] : []);
   const other = earlier.find(row => !same(row.model, refusing));
@@ -416,7 +425,7 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   const { issue, change } = input;
   if (stableHash(issue.assigneeAdapterOverrides ?? null) !== change.overridesDigest || !issue.assigneeAgentId) return null;
   const [agent] = await tx.select().from(agents).where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, issue.companyId))).for("share");
-  if (!agent || agentChoiceOf(agent) !== change.agentChoice) return null;
+  if (!agent || agentChoiceOf(agent) !== change.agentChoice || keepsItsModel(issue, agent)) return null;
   const { perDay, ...entry } = change.entry;
   if (perDay) {
     // One after the other: two refused tasks at the same moment must not both take the last change of the day.
