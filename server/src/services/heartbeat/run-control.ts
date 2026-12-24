@@ -2,6 +2,8 @@ import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
+import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
+import { returnedMessageMayStart, returnInputOfFallenCrashStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -77,6 +79,7 @@ import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { personStoppedAfterDirection, readAgentDirection } from "../agent-direction.fork.js";
 import { personStoppedStart } from "../native-runtime/stopped-start.fork.js";
 import { personStartupStopDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import { messageMayFollowSettledHold, ownStopOnMessage } from "../saved-receipt-authority.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -888,6 +891,9 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
       issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
       errorCode: heartbeatRuns.errorCode,
       livenessState: heartbeatRuns.livenessState,
+      // Fork: the server's own start after a crash did not end well (native-runtime/crash-start-returned.fork.ts).
+      fallenCrashStart: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
+        and ${heartbeatRuns.retryOfRunId} is not null and ${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null`,
       resultJson: sql<Record<string, unknown>>`jsonb_build_object(
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
         'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
@@ -1390,6 +1396,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         fromAgent = !author?.id && Boolean(author?.agentId);
         requestedByActorId = author?.id ?? author?.agentId ?? null;
       }
+      // Fork: this message waited for a start that fell or that somebody else stopped (native-runtime/crash-start-returned.fork.ts).
+      const returned = await returnedMessageMayStart(db, run, issueId, wake);
+      // The first one opens the new conversation, and another person's goes on in it. The fallen start is named, so the page says that the
+      // conversation could not be continued, and not that somebody asked for a new one.
+      if (returned && run.status !== "cancelled") context = { ...context, forceFreshSession: true, previousRunId: run.id };
+      // Fork: a Stop holds back only the words of the person who pressed it.
+      const ownStop = (legacyContinuation || stoppedNativeContinuation) && !returned && commentId && requestedByActorId && isUserCommentContinuationReason(reason)
+        ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId, queuedCommentIdsFromWakePayload(payload)) : null;
+      if (ownStop === "held") continue;
       if (reviewEnded) {
         // Fork: nobody stopped this task, so a comment from before the system's Stop is still input. No hold is left that
         // could admit it, so it starts here. A later run of the task (the review admitted above) starts it when it ends.
@@ -1404,7 +1419,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const direction = commentId && requestedByActorId
           ? await readAgentDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, actorId: requestedByActorId, commentId }) : null;
         if (direction?.runId !== run.id || await personStoppedAfterDirection(db, { companyId: run.companyId, issueId, agentId: run.agentId, comment: direction.comment })) continue;
-      } else if (legacyContinuation || stoppedNativeContinuation) {
+      } else if ((legacyContinuation || stoppedNativeContinuation) && !returned && !ownStop) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
         const [comment] = await db.select().from(issueComments).where(and(
@@ -1416,16 +1431,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
-      } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
+      } else if (!stoppedNativeContinuation && !ownStop && !(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." }, waitNamed = false;
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: fromAgent ? "agent" : "user", actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
-          queuedCommentRequestId: wake.id,
-          onBlocked: (reason, message) => { wait = { reason, message }; },
+          queuedCommentRequestId: wake.id, newConversation: context.forceFreshSession === true,
+          onBlocked: (reason, message) => { wait = { reason, message }; waitNamed = true; },
         });
-        if (!admitted) {
+        // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
+        // and nothing would look at the message again: ordinary admission decides, on an open task this agent still has. A Stop still needs a
+        // message written after it, and a hold that ended in any other way than restored keeps the message.
+        const settledBefore = !admitted && !waitNamed && commentId && await messageMayFollowSettledHold(db, run, issueId, commentId, queuedCommentIdsFromWakePayload(payload))
+          && !(await getExecutionBlocker(db, run.companyId, issueId))
+          && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
+            eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;
+        if (!admitted && !settledBefore && !(!waitNamed && returned)) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
           // R53: a person's message saved while recovery ran asks for the Retry that
           // clears a Git-state save rest once it reaches that wait, as a new message does.
@@ -1733,11 +1755,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
     try {
+      // Fork: the server's own start after a crash comes first, and takes what waits with it.
+      if (options.resumeStrandedQueue && await crashStartStillToCome(db, run)) return;
       const [source] = await releaseSourceRunStatement(db).execute({
         runId: run.id,
         companyId: run.companyId,
       });
-      if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
+      if (isUuidLike(source?.issueId)) {
+        await requeueNativePreDispatchInput(db, run);
+        if (source.fallenCrashStart) await returnInputOfFallenCrashStart(db, run);
+      }
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
         runId: run.id,

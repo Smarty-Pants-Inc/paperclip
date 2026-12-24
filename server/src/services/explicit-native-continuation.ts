@@ -1,3 +1,4 @@
+import { CRASH_START_OWED, CRASH_START_OWED_TEXT, crashStartOwed, crashStoppedAfter } from "./native-runtime/crash-start-owed.fork.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { personStoppedAfterDirection, readAgentDirection } from "./agent-direction.fork.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
@@ -260,6 +261,8 @@ export async function admitExplicitNativeContinuation(input: {
   queuedCommentRequestId?: string;
   /** Fork: only the locked, re-verified question receipt can take this path. */
   resumingSavedResultAnswer?: boolean;
+  /** Fork: the person asked for a new conversation. */
+  newConversation?: boolean;
   durableChatRequest?: DurableChatWakeupRequest;
   interactionPayload?: unknown;
   dryRun?: boolean;
@@ -379,6 +382,12 @@ export async function admitExplicitNativeContinuation(input: {
     : response?.comment.createdAt ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
   if (!input.dryRun) await preserveTaskRemoteWorkspaceWriter(db, companyId, issueId);
   blocker = await getExecutionBlocker(db, companyId, issueId);
+  // Fork: the server still owes this task a start in its saved conversation. This message or Retry waits for it, and goes with it.
+  if (agentIsNative && !input.newConversation && !retry && !input.durableChatRequest && !queuedInterrupt && !taskRetry?.modelCorrection
+      && await crashStartOwed(db, { companyId, issueId, agentId })) return blocked(CRASH_START_OWED, CRASH_START_OWED_TEXT);
+  if (agentIsNative && (queuedRequest || taskRetry) && !queuedInterrupt && await crashStoppedAfter(db, { companyId, issueId, userId: input.actorId ?? null,
+    commentIds: queuedCommentIdsFromWakePayload(savedQueue?.payload) }, authorizedAt))
+    return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   const [boundary] = await db.select({ createdAt: issueComments.createdAt }).from(issues).innerJoin(issueComments, and(
     eq(issueComments.companyId, issues.companyId), eq(issueComments.issueId, issues.id),
     eq(issueComments.id, issues.conversationBoundaryCommentId),
@@ -551,7 +560,8 @@ export async function admitExplicitNativeContinuation(input: {
         (agent.adapterType === "paperclip_runner" && (freshIntent || await hasVerifiedWorkspaceRepair(db, run))));
     // Saved input is a request for a new turn, never permission to undo an
     // operator Stop or redeliver a message already consumed by this run.
-    if (queuedRequest && !queuedInterrupt && (run.contextSnapshot?.wakeCommentId === commentId ||
+    // Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
+    if (queuedRequest && !queuedInterrupt && run.resultJson?.crashInputReturned !== true && (run.contextSnapshot?.wakeCommentId === commentId ||
         (Array.isArray(run.contextSnapshot?.wakeCommentIds) && run.contextSnapshot.wakeCommentIds.includes(commentId)))) return null;
     let historicalAdapter: string | null = null;
     if (legacyUserTurn && !failedPreparation) {
@@ -862,7 +872,7 @@ export async function admitExplicitNativeContinuation(input: {
     sources.push(run);
   }
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
-  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
+  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt, null, input.actorId, queuedCommentIdsFromWakePayload(savedQueue?.payload)))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is

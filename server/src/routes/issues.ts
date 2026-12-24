@@ -1,3 +1,4 @@
+import { withCrashStartWait } from "../services/native-runtime/crash-start-waiting.fork.js";
 import {
   hasPluginAvailabilitySubscription,
   lockSubscription,
@@ -11625,7 +11626,7 @@ export function issueRoutes(
       ...(visibleBlockerAttention ? { blockerAttention: visibleBlockerAttention } : {}),
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
-      executionBlocker,
+      executionBlocker: await withCrashStartWait(db, issue, interruption, executionBlocker), // Fork
       interruption,
       scheduledRetry,
       activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, revalidatedActiveRecoveryAction),
