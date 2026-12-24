@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
@@ -108,6 +108,17 @@ export async function stoppedTurnNote(db: Db, input: { companyId: string; issueI
 }
 const withoutBlockClaim = (instruction: string) => instruction.replace(/(?:;| and) nothing is blocked\./, ".");
 
+/** A run queued before the cap can start after it, do the work and leave a timer. Its decision keeps the task in
+ * progress, so neither the status version nor the last decision names it. The task then waits for that timer. */
+async function laterRunLeftTimer(tx: Db, companyId: string, issueId: string, source: string, cappedAt: Date | null) {
+  if (!cappedAt) return false;
+  const [later] = await tx.select({ id: statusDecisions.id }).from(statusDecisions).innerJoin(issues, eq(issues.id, statusDecisions.issueId))
+    .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId), ne(statusDecisions.runId, source),
+      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_waiting"),
+      gt(statusDecisions.appliedAt, cappedAt), isNotNull(issues.monitorNextCheckAt))).limit(1);
+  return Boolean(later);
+}
+
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
  * or reverse a later task decision. Only the original owner can restore its wait. */
@@ -163,7 +174,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       cancellation: requestedRunCancellation({}, CAP_START_MESSAGE), errorCode: CAP_START_REFUSED, preserveCancellation: true,
     }) }).where(eq(heartbeatRuns.id, run.id));
   }
-  if (!ownsTask) return "superseded";
+  if (!ownsTask || await laterRunLeftTimer(tx, run.companyId, issueId, source, prior.appliedAt)) return "superseded";
   // The waiting or arriving input's own run is the continuation (stoppedTurnNote). The task stays in progress for it.
   if (waiting === "input" || (waiting === null && cause === "input")) return "handed_over";
   const reported = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
