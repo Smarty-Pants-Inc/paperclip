@@ -28,6 +28,7 @@ import { readNativeHarnessBackupSource } from "./native-harness-backup-source.js
 import { pinNativeProviderArtifactsForBackup, restoreNativeProviderArtifacts, retainNativeProviderArtifacts,
   type NativeProviderArtifactReceipt, type NativeProviderArtifactSource } from "./native-provider-artifacts.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
+import { lastWorkedAt } from "./native-run-order.fork.js";
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -281,7 +282,9 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
           eq(nativeHarnessBackups.status, "current"), sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
-          sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${input.owner.runId}::uuid)`)).limit(1);
+          // Fork: only a run that worked after this one supersedes its save; a later-made one can have run before it.
+          sql`${lastWorkedAt()} > coalesce((select ${lastWorkedAt(sql.raw("own"))} from ${heartbeatRuns} own
+            where own.company_id = ${ref.companyId}::uuid and own.id = ${input.owner.runId}::uuid), '-infinity'::timestamptz)`)).limit(1);
       if (successor) fail("owner_superseded");
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {
